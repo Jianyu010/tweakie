@@ -30,6 +30,12 @@ pub struct Settings {
     /// tray's switch opens Settings, where the note on the macOS screen-access prompt sits above
     /// the switch.
     pub record_notice_shown: bool,
+    /// Set when recording-off turned proactive looks off but `rules.toml` could not be written
+    /// (a pending hand edit or a failed save). The next launch or reload forces the switch off
+    /// even with recording on, so re-enabling recording cannot resurrect a look the user did not
+    /// turn back on (#420 F5).
+    #[serde(default)]
+    pub proactive_auto_off: bool,
     /// Apps whose pixels and text may leave the device. Empty denies every app (#177).
     #[serde(default, deserialize_with = "allowed_apps_from_json")]
     pub allowed_apps: Vec<AllowedApp>,
@@ -47,6 +53,7 @@ impl Default for Settings {
             // before this switch existed must keep the behaviour it had.
             remember_text: true,
             record_notice_shown: false,
+            proactive_auto_off: false,
             allowed_apps: Vec::new(),
         }
     }
@@ -380,6 +387,7 @@ mod tests {
             record_activity: true,
             remember_text: false,
             record_notice_shown: true,
+            proactive_auto_off: false,
             allowed_apps: vec![
                 named("com.bank.app", "Bank"),
                 named("com.apple.mail", "Mail"),

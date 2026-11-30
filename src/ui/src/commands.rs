@@ -1544,7 +1544,8 @@ pub(crate) fn set_proactive_switch(
 /// Turns the proactive switch off because recording is going off (#420). Runtime state changes
 /// before the file, so a look cannot start while the recorder unwinds; the save is best-effort
 /// and never blocks turning recording off. A hand edit waiting for Reload is not overwritten
-/// here: the switch is off for this run, and the next launch normalizes the file.
+/// here: the switch is off for this run, and a setting remembers that the file still says on, so
+/// the next launch or reload forces it off even if recording was turned back on meanwhile (F5).
 pub(crate) fn turn_off_proactive(app: &AppHandle, state: &App) {
     let _save = lock(&state.rules_save);
     let mut set = lock(&state.rules).clone();
@@ -1555,15 +1556,34 @@ pub(crate) fn turn_off_proactive(app: &AppHandle, state: &App) {
     set.proactive.enabled = false;
     *lock(&state.rules) = set.clone();
     lock(&state.gate).set_enabled(false);
-    if rules_changed_on_disk(state) {
+    let wrote = if rules_changed_on_disk(state) {
         eprintln!(
             "tweakie: rules.toml changed on disk; the proactive switch is off for this run and follows the file on reload"
         );
+        false
     } else if let Err(error) = crate::settings::save_rules(&state.rules_path, &set) {
         eprintln!("tweakie: could not save the proactive switch: {error}");
+        false
     } else {
         mark_rules_mtime(state);
         *lock(&state.rules_note) = None;
+        true
+    };
+    // Only a file that now says off makes the intent durable. Otherwise remember it, so a later
+    // launch or reload cannot adopt the stale `enabled = true` after recording is back on.
+    let remembered = lock(&state.settings).proactive_auto_off;
+    if wrote {
+        if remembered {
+            lock(&state.settings).proactive_auto_off = false;
+            if let Err(error) = state.save_settings() {
+                eprintln!("tweakie: could not clear the proactive auto-off note: {error}");
+            }
+        }
+    } else if !remembered {
+        lock(&state.settings).proactive_auto_off = true;
+        if let Err(error) = state.save_settings() {
+            eprintln!("tweakie: could not remember the proactive auto-off: {error}");
+        }
     }
     let _ = app.emit("rules-changed", ());
 }
@@ -1657,12 +1677,24 @@ pub fn reload_rules(app: AppHandle, state: State<'_, App>) -> SettingsState {
         }
     }
     // #420: recording is the precondition for every look, so a hand-edited `enabled = true`
-    // cannot outrun it. Normalize and write the switch back, so re-enabling recording later does
-    // not resurrect a look the user did not explicitly re-enable.
-    if crate::normalize_proactive_rules(&mut loaded, state.recording_wanted())
-        && let Err(error) = crate::settings::save_rules(&state.rules_path, &loaded)
-    {
-        eprintln!("tweakie: could not save the normalized proactive switch: {error}");
+    // cannot outrun it. A recording-off switch-off that could not be written earlier is
+    // remembered in settings and wins here too (#420 F5). Normalize and write the switch back,
+    // so re-enabling recording later does not resurrect a look the user did not explicitly
+    // re-enable.
+    let auto_off = lock(&state.settings).proactive_auto_off;
+    if crate::normalize_proactive_rules(&mut loaded, state.recording_wanted(), auto_off) {
+        match crate::settings::save_rules(&state.rules_path, &loaded) {
+            Ok(()) if auto_off => {
+                lock(&state.settings).proactive_auto_off = false;
+                if let Err(error) = state.save_settings() {
+                    eprintln!("tweakie: could not clear the proactive auto-off note: {error}");
+                }
+            }
+            Ok(()) => {}
+            Err(error) => {
+                eprintln!("tweakie: could not save the normalized proactive switch: {error}");
+            }
+        }
     }
     *lock(&state.rules) = loaded.clone();
     *lock(&state.rules_note) = note;

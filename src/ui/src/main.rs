@@ -644,8 +644,15 @@ impl App {
 /// while recording is off describes a look that could never run. Normalize it to off and report
 /// whether it changed, so startup and a hand-edit reload write the switch back; without that, a
 /// later recording toggle could resurrect a look the user never explicitly re-enabled.
-pub(crate) fn normalize_proactive_rules(set: &mut rules::RuleSet, recording: bool) -> bool {
-    if set.proactive.enabled && !recording {
+pub(crate) fn normalize_proactive_rules(
+    set: &mut rules::RuleSet,
+    recording: bool,
+    auto_off: bool,
+) -> bool {
+    // `auto_off` remembers a switch the app turned off while recording was off but could not
+    // write back. It wins even when recording is on now, so re-enabling recording cannot
+    // resurrect a look the user did not turn back on (#420 F5).
+    if set.proactive.enabled && (!recording || auto_off) {
         set.proactive.enabled = false;
         true
     } else {
@@ -2645,6 +2652,10 @@ fn start_companion_loop(app: AppHandle) {
                     && consent_granted
                     && judge_ready
                     && allowed
+                    // The Recorder may still be running while `set_recording(false)` is
+                    // unwinding: without this a look could start after the user turned recent
+                    // activity off (#420 F6).
+                    && state.recording_wanted()
                     && let Some(ring) = state
                         .recorder
                         .look_ring(Duration::from_secs(proactive.event_window_secs()))
@@ -3356,10 +3367,25 @@ fn main() {
             // look is on and re-enabling recording later cannot resurrect it.
             let recording = settings.record_activity
                 && !matches!(driver.capture_pause(), Err(DriverError::Unsupported { .. }));
-            if normalize_proactive_rules(&mut rules, recording)
-                && let Err(error) = crate::settings::save_rules(&rules_path, &rules)
-            {
-                eprintln!("tweakie: could not save the normalized proactive switch: {error}");
+            let auto_off = settings.proactive_auto_off;
+            if normalize_proactive_rules(&mut rules, recording, auto_off) {
+                match crate::settings::save_rules(&rules_path, &rules) {
+                    // The file now says off, so the remembered intent has been served.
+                    Ok(()) if auto_off => {
+                        settings.proactive_auto_off = false;
+                        if let Err(error) = settings.save(&settings_path) {
+                            eprintln!(
+                                "tweakie: could not clear the proactive auto-off note: {error}"
+                            );
+                        }
+                    }
+                    Ok(()) => {}
+                    Err(error) => {
+                        eprintln!(
+                            "tweakie: could not save the normalized proactive switch: {error}"
+                        );
+                    }
+                }
             }
             // What Settings compares against to notice a hand edit between launches.
             let rules_mtime = std::fs::metadata(&rules_path)
@@ -3881,18 +3907,29 @@ mod tests {
     fn a_proactive_switch_without_recording_is_normalized_off() {
         let mut set = rules::RuleSet::default();
         set.proactive.enabled = true;
-        assert!(normalize_proactive_rules(&mut set, false));
+        assert!(normalize_proactive_rules(&mut set, false, false));
         assert!(!set.proactive.enabled);
         assert!(
-            !normalize_proactive_rules(&mut set, false),
+            !normalize_proactive_rules(&mut set, false, false),
             "an already-off switch is not a change"
         );
         set.proactive.enabled = true;
         assert!(
-            !normalize_proactive_rules(&mut set, true),
+            !normalize_proactive_rules(&mut set, true, false),
             "recording keeps an explicit switch"
         );
         assert!(set.proactive.enabled);
+    }
+
+    #[test]
+    fn a_remembered_auto_off_survives_recording_being_turned_back_on() {
+        let mut set = rules::RuleSet::default();
+        set.proactive.enabled = true;
+        assert!(
+            normalize_proactive_rules(&mut set, true, true),
+            "a remembered auto-off wins even with recording on"
+        );
+        assert!(!set.proactive.enabled);
     }
 
     #[cfg(target_os = "macos")]

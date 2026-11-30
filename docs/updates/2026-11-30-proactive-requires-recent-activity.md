@@ -13,7 +13,11 @@
     first, then `rules.toml`, best-effort — a pending hand edit is not overwritten). Startup and a
     hand-edit reload normalize a saved `enabled = true` with recording off back to off and write
     it, so no path leaves a look that cannot run. `looks_status` reports recording as the reason
-    a look cannot run instead of claiming the loop is ready.
+    a look cannot run instead of claiming the loop is ready. When the switch-off cannot be
+    written (a pending hand edit or a failed save), a settings note remembers the intent and the
+    next launch or reload forces the switch off even if recording was turned back on meanwhile;
+    the look loop also refuses to start a look while the recording setting is off, closing the
+    gap while the recorder is still unwinding.
   - **Tray.** A Proactive looks item sits under Record Recent Activity: disabled with a "needs
     Recent Activity" title while recording is off, opening the Proactive page when the first-run
     question is unanswered, and toggling directly (synced both ways) once conditions are met. A
