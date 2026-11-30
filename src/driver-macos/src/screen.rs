@@ -113,10 +113,6 @@ pub fn normalize_rect_against_bounds(
     }
 }
 
-/// Lists visible layer-0 regular application windows in front-to-back Z-order via CoreGraphics
-/// `CGWindowListCopyWindowInfo`. Requires no Screen Recording permission, excludes desktop
-/// wallpaper/system overlays and Tweakie's own windows, and redacts `app`/`title` to `None`
-/// for apps not allowed by [`CapturePolicy`] while preserving a stable numeric `window_id` for
 /// The window number of `pid`'s frontmost on-screen window (#418). The capture keeps it so a
 /// later accessibility read can revisit the same window after Tweakie's panel becomes frontmost.
 pub fn front_window(pid: u32) -> Option<u64> {
@@ -138,8 +134,9 @@ fn on_screen_window(pid: i32, wanted: Option<u64>) -> Option<u64> {
     autoreleasepool(|_| {
         let options =
             CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
-        // SAFETY: the call returns a CFArray of CFDictionary<CFString, CFType>.
-        let raw = unsafe { CGWindowListCopyWindowInfo(options, kCGNullWindowID) }?;
+        let raw = CGWindowListCopyWindowInfo(options, kCGNullWindowID)?;
+        // SAFETY: CGWindowListCopyWindowInfo returns a CFArray of
+        // CFDictionary<CFString, CFType>.
         let list: &CFArray<CFDictionary<CFString, CFType>> = unsafe { raw.cast_unchecked() };
         for dict in list.iter() {
             // SAFETY: reading immutable CoreGraphics dictionary keys.
@@ -167,6 +164,10 @@ fn on_screen_window(pid: i32, wanted: Option<u64>) -> Option<u64> {
     })
 }
 
+/// Lists visible layer-0 regular application windows in front-to-back Z-order via CoreGraphics
+/// `CGWindowListCopyWindowInfo`. Requires no Screen Recording permission, excludes desktop
+/// wallpaper/system overlays and Tweakie's own windows, and redacts `app`/`title` to `None`
+/// for apps not allowed by [`CapturePolicy`] while preserving a stable numeric `window_id` for
 /// local, model-free geometry docking.
 pub fn visible_windows(
     policy: &CapturePolicy,
