@@ -5,21 +5,26 @@
 //! Tweakie's `output_config`/`fallbacks` extensions and their beta header are sent to Anthropic
 //! itself, where they are supported.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
+use contracts::{ContextBundle, IssueKind, ToolCall, ToolCallId, ToolResult};
 use futures_util::StreamExt;
 use inference::api::{Backend, DEFAULT_MAX_TOKENS, Inference, InferenceConfig, StructuredAgent};
 use media_manager::api::ConversationTurn;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::api::{AgentError, AgentProvider, AgentRound, AskRequest, ToolSupport};
+use crate::api::{
+    AgentError, AgentMessage, AgentProvider, AgentRound, AgentToolSpec, AskRequest, ToolSupport,
+};
 use crate::http::{ApiRequest, LineBuffer};
 use crate::model::{ModelConfig, anthropic_endpoint, env_value};
 use crate::prompt::TweakiePrompt;
 use crate::stream::{AnswerStream, Sink};
+use crate::tools::{parse_tool, tool_input, tool_name};
 
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
@@ -90,15 +95,123 @@ impl AnthropicProvider {
     }
 
     pub(crate) fn make_request(&self, request: &AskRequest) -> ApiRequest {
-        let rendered = crate::render::render(&request.bundle, self.supports_images);
+        let mut messages = Self::messages(&request.history);
+        messages.push(Self::user_turn(
+            &request.question,
+            &request.bundle,
+            self.supports_images,
+        ));
+        self.api_request(messages)
+    }
+
+    /// One round of the tool loop (#431). Every round re-sends the question and bundle because
+    /// the Messages API is stateless; later rounds add the assistant tool calls and their
+    /// results after that first user turn. Tools are declared only when the run offers them.
+    pub(crate) fn make_round_request(&self, round: &AgentRound) -> ApiRequest {
+        let bundle = round.bundle.as_deref().cloned().unwrap_or_default();
+        let history = round.history.as_deref().map(Vec::as_slice).unwrap_or(&[]);
+        let mut messages = Self::messages(history);
+        messages.push(Self::user_turn(
+            &round.question,
+            &bundle,
+            self.supports_images,
+        ));
+        Self::tool_turns(&mut messages, &round.messages, self.supports_images);
+        let mut request = self.api_request(messages);
+        if !round.tools.is_empty() {
+            request.body["tools"] = tools(&round.tools);
+        }
+        request
+    }
+
+    /// The question with its rendered context, images first under their fixed labels.
+    fn user_turn(question: &str, bundle: &ContextBundle, images: bool) -> Value {
+        let rendered = crate::render::render(bundle, images);
         let mut content = image_blocks(&rendered.images);
         content.push(json!({
             "type": "text",
-            "text": TweakiePrompt::user_text(&request.question, &rendered.text),
+            "text": TweakiePrompt::user_text(question, &rendered.text),
         }));
-        let mut messages = Self::messages(&request.history);
-        messages.push(json!({ "role": "user", "content": content }));
+        json!({ "role": "user", "content": content })
+    }
 
+    /// The tool conversation so far: assistant text/tool_use blocks, then the user's fenced
+    /// tool_result block. The result content goes through the same fence as an item, so an
+    /// expanded page cannot close it or forge a tag (#431).
+    fn tool_turns(messages: &mut Vec<Value>, turns: &[AgentMessage], images: bool) {
+        for turn in turns {
+            match turn {
+                AgentMessage::AssistantText(text) => {
+                    assistant_block(messages, json!({ "type": "text", "text": text }));
+                }
+                AgentMessage::AssistantToolCall(call) => {
+                    assistant_block(
+                        messages,
+                        json!({
+                            "type": "tool_use",
+                            "id": call.id.0,
+                            "name": tool_name(&call.tool),
+                            "input": tool_input(&call.tool),
+                        }),
+                    );
+                }
+                AgentMessage::ToolResult(result) => {
+                    let rendered = crate::render::render(&result.bundle, images);
+                    let mut content = vec![json!({ "type": "text", "text": rendered.text })];
+                    // The model can only correct a failed call if it can read why: the result's
+                    // own notes travel fenced, beside the (empty) bundle (#431).
+                    if !result.issues.is_empty() {
+                        let notes: Vec<String> = result
+                            .issues
+                            .iter()
+                            .map(|issue| format!("- {}", crate::render::fence_safe(&issue.message)))
+                            .collect();
+                        content.push(json!({
+                            "type": "text",
+                            "text": format!("<tool_notes>\n{}\n</tool_notes>", notes.join("\n")),
+                        }));
+                    }
+                    content.extend(image_blocks(&rendered.images));
+                    let block = json!({
+                        "type": "tool_result",
+                        "tool_use_id": result.id.0,
+                        "content": content,
+                        "is_error": is_error(result),
+                    });
+                    // The API requires all results answering one assistant turn in a single user
+                    // message; parallel tool calls would otherwise become consecutive user
+                    // messages and be rejected (#431 review F6).
+                    match messages.last_mut() {
+                        Some(last) if Self::is_tool_result_message(last) => {
+                            if let Some(blocks) =
+                                last.get_mut("content").and_then(Value::as_array_mut)
+                            {
+                                blocks.push(block);
+                            }
+                        }
+                        _ => messages.push(json!({ "role": "user", "content": [block] })),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether `message` is a user turn made only of `tool_result` blocks: the shape another
+    /// result may be merged into (#431 review F6).
+    fn is_tool_result_message(message: &Value) -> bool {
+        message.get("role").and_then(Value::as_str) == Some("user")
+            && message
+                .get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|blocks| {
+                    !blocks.is_empty()
+                        && blocks.iter().all(|block| {
+                            block.get("type").and_then(Value::as_str) == Some("tool_result")
+                        })
+                })
+    }
+
+    fn api_request(&self, messages: Vec<Value>) -> ApiRequest {
         let mut headers = vec![
             ("content-type", "application/json".into()),
             ("x-api-key", self.api_key.clone()),
@@ -142,6 +255,44 @@ impl AnthropicProvider {
     }
 }
 
+/// Append a block to the last assistant message, or open one: consecutive assistant outputs are
+/// one turn in the Messages API.
+fn assistant_block(messages: &mut Vec<Value>, block: Value) {
+    if let Some(last) = messages.last_mut()
+        && last["role"] == "assistant"
+        && let Some(content) = last["content"].as_array_mut()
+    {
+        content.push(block);
+        return;
+    }
+    messages.push(json!({ "role": "assistant", "content": [block] }));
+}
+
+/// The provider-facing declarations of the run's tools.
+fn tools(specs: &[AgentToolSpec]) -> Value {
+    Value::Array(
+        specs
+            .iter()
+            .map(|spec| {
+                json!({
+                    "name": spec.name,
+                    "description": spec.description,
+                    "input_schema": spec.input_schema,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// A result is an error when it carries a real failure; a downgrade note is information, not a
+/// failed call (#431).
+fn is_error(result: &ToolResult) -> bool {
+    result
+        .issues
+        .iter()
+        .any(|issue| !matches!(issue.kind, IssueKind::Downgraded))
+}
+
 /// Every image, each after a text block naming it, in the bundle's order.
 pub(crate) fn image_blocks(images: &[(String, &[u8])]) -> Vec<Value> {
     let image = |jpeg: &[u8]| {
@@ -177,10 +328,10 @@ impl AgentProvider for AnthropicProvider {
         self.supports_images
     }
 
-    /// The Messages API accepts `tools`; the adapter lands in #431. Until then an agent-loop
-    /// request degrades to a single turn with a note rather than sending tools that are dropped.
+    /// The Messages API takes `tools`, returns `tool_use`, and accepts `tool_result` in the next
+    /// user turn; the adapter below parses each call into the typed surface (#431).
     fn tool_support(&self) -> ToolSupport {
-        ToolSupport::Unsupported
+        ToolSupport::TweakieTools
     }
 
     fn ask(&self, request: AskRequest) -> AnswerStream {
@@ -188,9 +339,9 @@ impl AgentProvider for AnthropicProvider {
         AnswerStream::spawn(|sink| stream(api, sink))
     }
 
-    /// Single-turn for now; the adapter that renders `tools`/`messages` lands in #431.
     fn ask_round(&self, round: AgentRound) -> AnswerStream {
-        self.ask(round.into_ask())
+        let api = self.make_round_request(&round);
+        AnswerStream::spawn(|sink| stream(api, sink))
     }
 
     fn structured(&self) -> Result<Arc<dyn StructuredAgent>, contracts::Issue> {
@@ -231,11 +382,30 @@ async fn stream(api: ApiRequest, sink: Sink) -> Result<(), AgentError> {
     let mut lines = LineBuffer::default();
     let mut input_tokens = None;
     let mut output_tokens = None;
+    let mut tools = ToolStream::default();
     while let Some(chunk) = bytes.next().await {
         let chunk = chunk.map_err(|e| AgentError::Api(e.to_string()))?;
         for line in lines.push(&chunk) {
             match sse::parse(&line) {
                 Some(sse::Event::Text(text)) => sink.text(text),
+                Some(sse::Event::ToolStart {
+                    index,
+                    id,
+                    name,
+                    input,
+                }) => {
+                    if let Some(call) = tools.on_start(index, id, name, input) {
+                        sink.tool_call(call);
+                    }
+                }
+                Some(sse::Event::ToolJson { index, partial }) => {
+                    tools.on_json(index, &partial);
+                }
+                Some(sse::Event::ToolStop { index }) => {
+                    if let Some(call) = tools.on_stop(index) {
+                        sink.tool_call(call);
+                    }
+                }
                 Some(sse::Event::Start {
                     input_tokens: reported,
                 }) => input_tokens = Some(reported),
@@ -261,10 +431,124 @@ async fn stream(api: ApiRequest, sink: Sink) -> Result<(), AgentError> {
             }
         }
     }
+    // A block whose stop (or the rest of the message) was lost is still a call the model made:
+    // answer it instead of dropping the request silently (#431 review F4).
+    if let Some(call) = tools.finish() {
+        sink.tool_call(call);
+    }
     if let (Some(input), Some(output)) = (input_tokens, output_tokens) {
         sink.usage(input, output);
     }
     Ok(())
+}
+
+/// One `tool_use` content block being streamed in: the id and name arrive at the block start and
+/// the arguments in `input_json_delta` fragments until the block stops (#431).
+struct PartialTool {
+    index: u64,
+    id: String,
+    name: String,
+    /// Arguments already present at the start block, JSON text. Official Anthropic sends `{}`
+    /// and streams the real arguments; a relay may send the whole input here with no deltas.
+    start_input: String,
+    json: String,
+}
+
+impl PartialTool {
+    fn into_call(self) -> ToolCall {
+        // Deltas win when present; otherwise the start block's input is the call's arguments
+        // (#431 review F7). A non-blank delta buffer that does not parse must not discard valid
+        // start-block arguments: a relay may send both, with junk in between (#431 review F8).
+        let input = serde_json::from_str::<Value>(&self.json)
+            .ok()
+            .or_else(|| serde_json::from_str::<Value>(&self.start_input).ok())
+            .unwrap_or(Value::Null);
+        ToolCall {
+            id: ToolCallId(self.id),
+            tool: parse_tool(&self.name, &input),
+        }
+    }
+}
+
+/// The `tool_use` blocks of one streamed message, assembled from their SSE events (#431).
+/// Only complete blocks yield a call; a text block's stop is ignored because its index does
+/// not match the tool block being assembled.
+#[derive(Default)]
+struct ToolStream {
+    current: Option<PartialTool>,
+    /// Indices whose block already closed or was answered as stalled. A relay replaying a
+    /// `content_block_start` after its stop must not create a phantom call (#431 review F5).
+    done: HashSet<u64>,
+}
+
+impl ToolStream {
+    /// Starts a `tool_use` block. A block already being assembled under a different index is
+    /// missing its stop event (a relay reordering or dropping one): it is returned so the caller
+    /// can still answer the call rather than lose it (#431 review F3). A start for a block that
+    /// is already being assembled or has already closed is ignored, so a duplicate or replayed
+    /// event cannot discard fragments or create a phantom call (#431 review F5).
+    fn on_start(
+        &mut self,
+        index: u64,
+        id: String,
+        name: String,
+        input: String,
+    ) -> Option<ToolCall> {
+        // A start for the block already being assembled is a duplicate; one for a block that
+        // already closed is a relay replay. Neither may restart or recreate a call.
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|tool| tool.index == index)
+            || self.done.contains(&index)
+        {
+            return None;
+        }
+        let stalled = match self.current.take() {
+            Some(tool) => {
+                self.done.insert(tool.index);
+                Some(tool.into_call())
+            }
+            None => None,
+        };
+        self.current = Some(PartialTool {
+            index,
+            id,
+            name,
+            start_input: input,
+            json: String::new(),
+        });
+        stalled
+    }
+
+    fn on_json(&mut self, index: u64, partial: &str) {
+        if let Some(tool) = self.current.as_mut().filter(|tool| tool.index == index) {
+            tool.json.push_str(partial);
+        }
+    }
+
+    /// Closes the block at `index`. A stop for another block (text, thinking) leaves the tool
+    /// being assembled untouched; only the matching stop yields a call.
+    fn on_stop(&mut self, index: u64) -> Option<ToolCall> {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|tool| tool.index == index)
+        {
+            self.done.insert(index);
+            self.current.take().map(PartialTool::into_call)
+        } else {
+            None
+        }
+    }
+
+    /// Ends the stream: a block still open (its stop or the rest of the message was lost) is
+    /// still answered rather than silently dropped (#431 review F4).
+    fn finish(&mut self) -> Option<ToolCall> {
+        let tool = self.current.take()?;
+        self.done.insert(tool.index);
+        Some(tool.into_call())
+    }
 }
 
 /// Parses Messages API server-sent events. Each `data:` line carries a complete JSON event,
@@ -275,6 +559,23 @@ pub(crate) mod sse {
     #[derive(Debug, PartialEq, Eq)]
     pub enum Event {
         Text(String),
+        /// `content_block_start` of a `tool_use` block: its id and name.
+        ToolStart {
+            index: u64,
+            id: String,
+            name: String,
+            /// JSON text already present at the start block, empty when none was sent.
+            input: String,
+        },
+        /// `content_block_delta` with `input_json_delta`: one fragment of the arguments.
+        ToolJson {
+            index: u64,
+            partial: String,
+        },
+        /// `content_block_stop`: the block is complete and can be assembled.
+        ToolStop {
+            index: u64,
+        },
         /// `message_start`: what the request's prompt cost.
         Start {
             input_tokens: u64,
@@ -293,8 +594,10 @@ pub(crate) mod sse {
     struct Payload {
         #[serde(rename = "type")]
         kind: Option<String>,
+        index: Option<u64>,
         message: Option<Message>,
         delta: Option<Delta>,
+        content_block: Option<ContentBlock>,
         usage: Option<Usage>,
         error: Option<ApiError>,
     }
@@ -315,7 +618,18 @@ pub(crate) mod sse {
         #[serde(rename = "type")]
         kind: Option<String>,
         text: Option<String>,
+        partial_json: Option<String>,
         stop_reason: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct ContentBlock {
+        #[serde(rename = "type")]
+        kind: Option<String>,
+        id: Option<String>,
+        name: Option<String>,
+        /// Some relays put the whole argument object on the start block, with no deltas.
+        input: Option<Value>,
     }
 
     #[derive(Deserialize)]
@@ -327,20 +641,45 @@ pub(crate) mod sse {
         let json = line.strip_prefix("data:")?.trim();
         let Payload {
             kind,
+            index,
             message,
             delta,
+            content_block,
             usage,
             error,
         } = serde_json::from_str(json).ok()?;
         Some(match kind?.as_str() {
+            "content_block_start" => match content_block {
+                Some(ContentBlock {
+                    kind: Some(k),
+                    id: Some(id),
+                    name: Some(name),
+                    input,
+                }) if k == "tool_use" => Event::ToolStart {
+                    index: index?,
+                    id,
+                    name,
+                    input: input.map(|value| value.to_string()).unwrap_or_default(),
+                },
+                _ => Event::Other,
+            },
             "content_block_delta" => match delta {
                 Some(Delta {
                     kind: Some(k),
                     text: Some(text),
                     ..
                 }) if k == "text_delta" => Event::Text(text),
+                Some(Delta {
+                    kind: Some(k),
+                    partial_json: Some(partial),
+                    ..
+                }) if k == "input_json_delta" => Event::ToolJson {
+                    index: index?,
+                    partial,
+                },
                 _ => Event::Other,
             },
+            "content_block_stop" => Event::ToolStop { index: index? },
             "message_start" => match message.and_then(|m| m.usage) {
                 Some(Usage {
                     input_tokens: Some(input_tokens),
@@ -371,6 +710,7 @@ pub(crate) mod sse {
 mod tests {
     use super::sse::{Event, parse};
     use super::*;
+    use crate::stream::AgentOutput;
     use contracts::ContextBundle;
 
     #[test]
@@ -577,6 +917,467 @@ mod tests {
         assert_eq!(messages[1]["content"], "A map of Paris.");
         assert_eq!(messages[2]["content"][0]["text"], "Image 1 (screenshot):");
         assert_eq!(messages[2]["content"][1]["type"], "image");
+    }
+
+    #[test]
+    fn a_tool_use_block_streams_its_id_name_and_argument_fragments() {
+        let start = r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"context.expand","input":{}}}"#;
+        assert_eq!(
+            parse(start),
+            Some(Event::ToolStart {
+                index: 1,
+                id: "toolu_1".into(),
+                name: "context.expand".into(),
+                input: "{}".into(),
+            })
+        );
+        let fragment = r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"handle\":"}}"#;
+        assert_eq!(
+            parse(fragment),
+            Some(Event::ToolJson {
+                index: 1,
+                partial: "{\"handle\":".into(),
+            })
+        );
+        let stop = r#"data: {"type":"content_block_stop","index":1}"#;
+        assert_eq!(parse(stop), Some(Event::ToolStop { index: 1 }));
+        // A text block reports its start and stop too; only the tool block is assembled.
+        let text_start = r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#;
+        assert_eq!(parse(text_start), Some(Event::Other));
+    }
+
+    fn expand_spec() -> AgentToolSpec {
+        AgentToolSpec {
+            name: "context.expand".into(),
+            description: "Return the full cached item behind a handle.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "handle": { "type": "string" } },
+                "required": ["handle"],
+            }),
+            side_effect: contracts::SideEffect::ReadsUserState,
+        }
+    }
+
+    fn round(messages: Vec<AgentMessage>) -> AgentRound {
+        AgentRound {
+            round: 0,
+            question: "Where is this?".into(),
+            bundle: Some(Arc::new(packet())),
+            history: Some(Arc::new(vec![])),
+            messages: Arc::new(messages),
+            tools: Arc::new(vec![expand_spec()]),
+            notice: None,
+            target: contracts::TargetModel::default(),
+        }
+    }
+
+    #[test]
+    fn a_tool_round_declares_the_tools_and_still_sends_the_context() {
+        let provider = AnthropicProvider::new("k");
+        let request = provider.make_round_request(&round(vec![]));
+        let tools = request.body["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "context.expand");
+        assert_eq!(tools[0]["input_schema"]["required"][0], "handle");
+        let messages = request.body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1, "the question turn");
+        let text = messages[0]["content"].as_array().unwrap().last().unwrap()["text"]
+            .as_str()
+            .unwrap();
+        assert!(text.ends_with("Where is this?"), "{text}");
+        assert!(text.contains("app: Preview"));
+    }
+
+    #[test]
+    fn the_second_round_carries_the_call_and_the_fenced_result() {
+        use contracts::{EvidenceHandle, TweakieTool};
+        let call = ToolCall {
+            id: ToolCallId("toolu_1".into()),
+            tool: TweakieTool::Expand {
+                handle: EvidenceHandle("h-1".into()),
+            },
+        };
+        let result = ToolResult {
+            id: call.id.clone(),
+            bundle: packet(),
+            issues: vec![],
+            cached: true,
+        };
+        let provider = AnthropicProvider::new("k");
+        let request = provider.make_round_request(&round(vec![
+            AgentMessage::AssistantText("Let me look.".into()),
+            AgentMessage::AssistantToolCall(call),
+            AgentMessage::ToolResult(result),
+        ]));
+        let messages = request.body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3, "question, assistant turn, tool result");
+        let assistant = messages[1]["content"].as_array().unwrap();
+        assert_eq!(assistant[0]["type"], "text");
+        assert_eq!(assistant[0]["text"], "Let me look.");
+        assert_eq!(assistant[1]["type"], "tool_use");
+        assert_eq!(assistant[1]["id"], "toolu_1");
+        assert_eq!(assistant[1]["name"], "context.expand");
+        assert_eq!(assistant[1]["input"]["handle"], "h-1");
+        let tool_result = &messages[2]["content"][0];
+        assert_eq!(messages[2]["role"], "user");
+        assert_eq!(tool_result["type"], "tool_result");
+        assert_eq!(tool_result["tool_use_id"], "toolu_1");
+        assert_eq!(tool_result["is_error"], false);
+        let text = tool_result["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("<context trust=\"mixed\">"), "{text}");
+        assert!(text.contains("app: Preview"));
+        // The result's images travel under the same fixed label as an item's image.
+        assert_eq!(tool_result["content"][1]["text"], "Image 1 (screenshot):");
+        assert_eq!(tool_result["content"][2]["type"], "image");
+    }
+
+    #[test]
+    fn a_failed_result_is_marked_as_an_error_but_a_downgrade_is_not() {
+        use contracts::{EvidenceHandle, TweakieTool};
+        let call = ToolCall {
+            id: ToolCallId("toolu_2".into()),
+            tool: TweakieTool::Expand {
+                handle: EvidenceHandle("h-gone".into()),
+            },
+        };
+        let failed = ToolResult::failed(
+            call.id.clone(),
+            contracts::Issue::new(IssueKind::Expired, "h-gone is no longer cached"),
+        );
+        let downgraded = ToolResult {
+            id: call.id.clone(),
+            bundle: ContextBundle::default(),
+            issues: vec![contracts::Issue::new(
+                IssueKind::Downgraded,
+                "a higher tier was unavailable",
+            )],
+            cached: true,
+        };
+        let provider = AnthropicProvider::new("k");
+        for (result, expected, needle) in [
+            (failed, true, "h-gone is no longer cached"),
+            (downgraded, false, "a higher tier was unavailable"),
+        ] {
+            let request = provider.make_round_request(&round(vec![
+                AgentMessage::AssistantToolCall(call.clone()),
+                AgentMessage::ToolResult(result),
+            ]));
+            let messages = request.body["messages"].as_array().unwrap();
+            let tool_result = &messages[2]["content"][0];
+            assert_eq!(tool_result["is_error"], expected);
+            // The model reads why the call failed (or was downgraded) in fenced notes.
+            let notes = tool_result["content"][1]["text"].as_str().unwrap();
+            assert!(notes.starts_with("<tool_notes>"), "{notes}");
+            assert!(notes.contains(needle), "{notes}");
+        }
+    }
+
+    #[test]
+    fn two_tool_results_answer_one_assistant_turn_in_one_user_message() {
+        // Parallel calls share one assistant turn, so their results share one user message;
+        // consecutive user messages would be rejected by the API (#431 review F6).
+        let result = |id: &str| {
+            AgentMessage::ToolResult(ToolResult {
+                id: ToolCallId(id.into()),
+                bundle: ContextBundle::default(),
+                issues: Vec::new(),
+                cached: true,
+            })
+        };
+        let mut messages = Vec::new();
+        AnthropicProvider::tool_turns(&mut messages, &[result("call-a"), result("call-b")], false);
+        assert_eq!(messages.len(), 1, "one user turn, not two");
+        let blocks = messages[0]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["tool_use_id"], "call-a");
+        assert_eq!(blocks[1]["tool_use_id"], "call-b");
+    }
+
+    #[test]
+    fn arguments_sent_on_the_start_block_are_used_when_no_deltas_arrive() {
+        use contracts::{EvidenceHandle, TweakieTool};
+        // A relay may put the whole input on content_block_start and send no deltas (#431
+        // review F7).
+        let start = r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_x","name":"context.expand","input":{"handle":"h-2"}}}"#;
+        let Some(Event::ToolStart {
+            index,
+            id,
+            name,
+            input,
+        }) = parse(start)
+        else {
+            panic!("a tool start event");
+        };
+        assert_eq!(input, r#"{"handle":"h-2"}"#);
+        let mut tools = ToolStream::default();
+        assert!(tools.on_start(index, id, name, input).is_none());
+        let call = tools.on_stop(index).expect("the call from the start block");
+        assert_eq!(
+            call.tool,
+            TweakieTool::Expand {
+                handle: EvidenceHandle("h-2".into())
+            }
+        );
+    }
+
+    #[test]
+    fn unparseable_deltas_fall_back_to_the_start_block_arguments() {
+        use contracts::{EvidenceHandle, TweakieTool};
+        // A relay may send both a complete input on the start block and non-empty deltas that do
+        // not concatenate to valid JSON; the start block still holds the real arguments (#431
+        // review F8).
+        let mut tools = ToolStream::default();
+        assert!(
+            tools
+                .on_start(
+                    1,
+                    "toolu_x".into(),
+                    "context.expand".into(),
+                    r#"{"handle":"h-3"}"#.into(),
+                )
+                .is_none()
+        );
+        tools.on_json(1, "\"junk");
+        let call = tools.on_stop(1).expect("the call from the start block");
+        assert_eq!(
+            call.tool,
+            TweakieTool::Expand {
+                handle: EvidenceHandle("h-3".into())
+            }
+        );
+    }
+
+    #[test]
+    fn a_scripted_stream_assembles_two_rounds_and_a_malformed_call() {
+        use contracts::{EvidenceHandle, TweakieTool};
+        let mut tools = ToolStream::default();
+        // Round 1: the text block stops first (no call), then a well-formed expand arrives in
+        // two argument fragments.
+        assert!(tools.on_stop(0).is_none(), "a text block is not a call");
+        assert!(
+            tools
+                .on_start(1, "toolu_1".into(), "context.expand".into(), String::new(),)
+                .is_none()
+        );
+        tools.on_json(1, r#"{"handle":"#);
+        // A stop for another block (a text block behind the relay) must not drop the pending
+        // tool call (#431 review F3).
+        assert!(tools.on_stop(0).is_none());
+        tools.on_json(1, r#""h-1"}"#);
+        let call = tools.on_stop(1).expect("the assembled call");
+        assert_eq!(call.id, ToolCallId("toolu_1".into()));
+        assert_eq!(
+            call.tool,
+            TweakieTool::Expand {
+                handle: EvidenceHandle("h-1".into())
+            }
+        );
+        assert!(tools.on_stop(1).is_none(), "a block is assembled once");
+
+        // Round 2 is a new message, so it gets a fresh assembler: block indices restart at 0.
+        let mut tools = ToolStream::default();
+        // An unknown name and broken argument JSON each become Unknown; they are reported to
+        // the model, never executed.
+        assert!(
+            tools
+                .on_start(1, "toolu_2".into(), "web.search".into(), String::new(),)
+                .is_none()
+        );
+        tools.on_json(1, r#"{"q":"x"}"#);
+        let unknown = tools.on_stop(1).expect("the unknown call");
+        assert_eq!(unknown.id, ToolCallId("toolu_2".into()));
+        assert!(
+            matches!(unknown.tool, TweakieTool::Unknown { ref name, .. } if name == "web.search")
+        );
+
+        assert!(
+            tools
+                .on_start(2, "toolu_3".into(), "context.expand".into(), String::new(),)
+                .is_none()
+        );
+        tools.on_json(2, "{not json");
+        let broken = tools.on_stop(2).expect("the malformed call");
+        assert!(matches!(
+            broken.tool,
+            TweakieTool::Unknown { ref name, .. } if name == "context.expand"
+        ));
+    }
+
+    #[test]
+    fn a_start_whose_predecessor_never_stopped_still_yields_both_calls() {
+        // A relay that drops a content_block_stop must not cost Tweakie the call: the pending
+        // block is returned when the next one starts (#431 review F3).
+        let mut tools = ToolStream::default();
+        assert!(
+            tools
+                .on_start(1, "toolu_a".into(), "context.expand".into(), String::new(),)
+                .is_none()
+        );
+        tools.on_json(1, r#"{"handle":"h-1"}"#);
+        let stalled = tools
+            .on_start(2, "toolu_b".into(), "web.search".into(), String::new())
+            .expect("the block that never stopped is still answered");
+        assert_eq!(stalled.id, ToolCallId("toolu_a".into()));
+        tools.on_json(2, r#"{"q":"y"}"#);
+        let next = tools.on_stop(2).expect("the second call");
+        assert_eq!(next.id, ToolCallId("toolu_b".into()));
+        assert!(tools.on_stop(2).is_none());
+    }
+
+    #[test]
+    fn a_duplicated_start_keeps_the_fragments_already_read() {
+        use contracts::{EvidenceHandle, TweakieTool};
+        let mut tools = ToolStream::default();
+        assert!(
+            tools
+                .on_start(1, "toolu_a".into(), "context.expand".into(), String::new(),)
+                .is_none()
+        );
+        tools.on_json(1, r#"{"handle":"h-1"}"#);
+        // A duplicated content_block_start for the same block is ignored, not restarted.
+        assert!(
+            tools
+                .on_start(1, "toolu_a".into(), "context.expand".into(), String::new(),)
+                .is_none()
+        );
+        let call = tools.on_stop(1).expect("the assembled call");
+        assert_eq!(
+            call.tool,
+            TweakieTool::Expand {
+                handle: EvidenceHandle("h-1".into())
+            }
+        );
+    }
+
+    #[test]
+    fn a_start_after_its_stop_is_a_replay_and_creates_no_call() {
+        // A relay replaying a content_block_start after its stop must not create an empty
+        // phantom call, and must not make the next real block look stalled (#431 review F5).
+        let mut tools = ToolStream::default();
+        assert!(
+            tools
+                .on_start(1, "toolu_a".into(), "context.expand".into(), String::new(),)
+                .is_none()
+        );
+        tools.on_json(1, r#"{"handle":"h-1"}"#);
+        let first = tools.on_stop(1).expect("the real call");
+        assert_eq!(first.id, ToolCallId("toolu_a".into()));
+
+        assert!(
+            tools
+                .on_start(1, "toolu_a".into(), "context.expand".into(), String::new(),)
+                .is_none(),
+            "a replayed start is ignored"
+        );
+        assert!(
+            tools.on_stop(1).is_none(),
+            "the same call is not emitted twice"
+        );
+        // The next real block is not mistaken for the phantom's successor.
+        assert!(
+            tools
+                .on_start(2, "toolu_b".into(), "web.search".into(), String::new(),)
+                .is_none()
+        );
+        assert!(tools.on_stop(2).is_some());
+    }
+
+    #[test]
+    fn a_stream_that_ends_before_the_final_stop_still_yields_the_call() {
+        // The message's last content_block_stop was dropped (or the stream was truncated):
+        // the call the model made must not be lost (#431 review F4).
+        let mut tools = ToolStream::default();
+        assert!(
+            tools
+                .on_start(1, "toolu_a".into(), "context.expand".into(), String::new(),)
+                .is_none()
+        );
+        tools.on_json(1, r#"{"handle":"h-1"}"#);
+        let call = tools
+            .finish()
+            .expect("the unfinished block is still a call");
+        assert_eq!(call.id, ToolCallId("toolu_a".into()));
+        assert!(matches!(call.tool, contracts::TweakieTool::Expand { .. }));
+        assert!(tools.finish().is_none(), "the stream is flushed once");
+        assert!(tools.on_stop(1).is_none(), "a late stop adds nothing");
+    }
+
+    #[test]
+    fn the_messages_api_backend_offers_tweakie_tools() {
+        assert_eq!(
+            AnthropicProvider::new("k").tool_support(),
+            ToolSupport::TweakieTools
+        );
+    }
+
+    /// Manual evidence for #431: a real two-round tool loop against the configured endpoint.
+    /// Ignored by default so CI never makes a network call; run it by hand with
+    /// `cargo test -p model-call live_two_round_tool_use -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "live network round-trip; manual evidence for #431, never run in CI"]
+    async fn live_two_round_tool_use() {
+        use contracts::Issue;
+        let base_url = env_value("ANTHROPIC_BASE_URL").expect("ANTHROPIC_BASE_URL");
+        let api_key = env_value("ANTHROPIC_AUTH_TOKEN")
+            .or_else(|| env_value("ANTHROPIC_API_KEY"))
+            .expect("an Anthropic token");
+        let provider = AnthropicProvider {
+            base_url,
+            model: env_value("ANTHROPIC_MODEL").unwrap_or_else(|| DEFAULT_MODEL.into()),
+            supports_images: false,
+            ..AnthropicProvider::new(api_key)
+        };
+
+        let ask = AgentRound {
+            round: 0,
+            question: "Call context.expand once with handle \"h-live\" and then, in one short \
+                       sentence, say what the tool returned."
+                .into(),
+            bundle: Some(Arc::new(packet())),
+            history: Some(Arc::new(vec![])),
+            messages: Arc::new(vec![]),
+            tools: Arc::new(vec![expand_spec()]),
+            notice: None,
+            target: contracts::TargetModel::default(),
+        };
+        let mut stream = provider.ask_round(ask.clone());
+        let mut text = String::new();
+        let mut call = None;
+        while let Some(item) = stream.next().await {
+            match item.expect("round 0 item") {
+                AgentOutput::Text(chunk) => text += &chunk,
+                AgentOutput::ToolCall(call_item) => call = Some(call_item),
+                _ => {}
+            }
+        }
+        let call = call.expect("round 0 asks for context.expand");
+        println!("round 0 text: {text:?}\nround 0 call: {call:?}");
+
+        let result = ToolResult::failed(
+            call.id.clone(),
+            Issue::new(IssueKind::Expired, "h-live is not in this session's cache"),
+        );
+        let ask = AgentRound {
+            round: 1,
+            messages: Arc::new(vec![
+                AgentMessage::AssistantToolCall(call),
+                AgentMessage::ToolResult(result),
+            ]),
+            ..ask
+        };
+        let mut stream = provider.ask_round(ask);
+        let mut answer = String::new();
+        while let Some(item) = stream.next().await {
+            if let AgentOutput::Text(chunk) = item.expect("round 1 item") {
+                answer += &chunk;
+            }
+        }
+        println!("round 1 answer: {answer:?}");
+        assert!(
+            !answer.trim().is_empty(),
+            "round 1 answers after the result"
+        );
     }
 
     #[test]

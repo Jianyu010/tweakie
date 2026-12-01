@@ -40,6 +40,10 @@ pub struct ToolCallId(pub String);
 pub enum TweakieTool {
     /// Return the full cached item behind an evidence handle, re-fitted to the budget.
     Expand { handle: EvidenceHandle },
+    /// A call this run does not offer (or whose arguments did not parse). It is never executed:
+    /// the dispatcher answers it with an error result the model can correct, and the original
+    /// name and raw arguments are echoed back unchanged (#431).
+    Unknown { name: String, input: String },
     // P5: DesktopSnapshot { scope }, DesktopRead { reference }
     // P6: Act { request: ActionRequest }
 }
