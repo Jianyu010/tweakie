@@ -4,11 +4,11 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
-    AgentSessionPort, BubbleOutcome, Cancel, Consent, ContextEngine, HuntInput, Lane, ModelMode,
-    ModelRouter, PanelState, Session, UsageTotals, fallback, hour_start, hunt,
+    AgentReply, AgentSessionPort, BubbleOutcome, Cancel, Consent, ContextEngine, HuntInput, Lane,
+    ModelMode, ModelRouter, PanelState, Session, UsageTotals, fallback, hour_start, hunt,
 };
 use contracts::{
-    ContextBundle, EvidenceContent, ImageConsent, Issue, IssueKind, TargetModel, UsageMode,
+    Budget, ContextBundle, EvidenceContent, ImageConsent, Issue, IssueKind, TargetModel, UsageMode,
     UsageOutcome, UsageTrigger,
 };
 use driver::{Permission, PermissionState};
@@ -60,6 +60,16 @@ struct ProviderAgentPort {
 impl AgentSessionPort for ProviderAgentPort {
     fn open(&self, request: AskRequest) -> Result<AnswerStream, Issue> {
         Ok(self.provider.ask(request))
+    }
+
+    /// The UI has no blocking form; only the retired `run` path asks for one (#429).
+    fn ask(
+        &self,
+        _request: AskRequest,
+        _budget: Budget,
+        _cancel: &Cancel,
+    ) -> Result<AgentReply, Issue> {
+        Err(Issue::unsupported("the UI's blocking agent ask"))
     }
 }
 
@@ -476,12 +486,15 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         };
         push_run_notes(&state.hunt_notes, &state.session, run, &open.issues);
         let Some(mut stream) = open.stream else {
-            // The plan carried no spend; its `OverBudget` note is already pushed.
+            // No stream: a zero budget or a port failure. The notes are already pushed, so
+            // the failure message is the last one that explains why.
+            let message = open
+                .issues
+                .last()
+                .map(|issue| issue.message.clone())
+                .unwrap_or_else(|| "the model call opened no stream".into());
             drop(send);
-            let ended = lock(&state.session).fail(
-                run,
-                "the token budget is zero; the model call is skipped".into(),
-            );
+            let ended = lock(&state.session).fail(run, message);
             if ended {
                 emit_panel(&handle);
             }

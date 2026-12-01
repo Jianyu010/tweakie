@@ -67,17 +67,15 @@ pub trait AgentSessionPort: Send + Sync {
     /// progress, usage and cancellation; the caller keeps accounting in `Session`.
     fn open(&self, request: AskRequest) -> Result<AnswerStream, Issue>;
 
-    /// The blocking form the retired `run` path still uses. It goes away with
-    /// `WorkflowManagement::explicit_ask` (#429); production uses [`Self::open`] only, so a
-    /// streaming-only adapter may leave this default.
+    /// The blocking form the retired `run` path still uses, until #429 deletes it with
+    /// `WorkflowManagement::explicit_ask`. Every port states it explicitly: a streaming-only
+    /// adapter returns an error rather than inheriting a silent success.
     fn ask(
         &self,
-        _request: AskRequest,
-        _budget: Budget,
-        _cancel: &Cancel,
-    ) -> Result<AgentReply, Issue> {
-        Err(Issue::unsupported("the blocking agent port"))
-    }
+        request: AskRequest,
+        budget: Budget,
+        cancel: &Cancel,
+    ) -> Result<AgentReply, Issue>;
 }
 
 /// What is to be routed. `Ambient` is a proactive observation that passed the Core gate;
@@ -309,11 +307,23 @@ impl ModelRouter {
                 issues,
             });
         }
-        let stream = port.open(request)?;
-        Ok(AgentOpen {
-            stream: Some(stream),
-            issues: plan.issues,
-        })
+        match port.open(request) {
+            Ok(stream) => Ok(AgentOpen {
+                stream: Some(stream),
+                issues: plan.issues,
+            }),
+            // A port failure is a note, not a lost plan: the caller shows the degradation
+            // notes and the failure together, and `stream: None` keeps the shape uniform
+            // with the zero-budget case. `Err` is reserved for a plan that cannot open.
+            Err(failure) => {
+                let mut issues = plan.issues;
+                issues.push(failure);
+                Ok(AgentOpen {
+                    stream: None,
+                    issues,
+                })
+            }
+        }
     }
 
     fn plan_ambient(
@@ -887,6 +897,47 @@ mod tests {
         assert!(open.stream.is_none());
         assert!(open.issues.iter().any(|i| i.kind == IssueKind::OverBudget));
         assert!(port.calls.lock().unwrap().is_empty());
+    }
+
+    struct FailingStreamPort;
+
+    impl AgentSessionPort for FailingStreamPort {
+        fn open(&self, _request: AskRequest) -> Result<AnswerStream, Issue> {
+            Err(Issue::new(IssueKind::Failed, "the provider is down"))
+        }
+
+        fn ask(
+            &self,
+            _request: AskRequest,
+            _budget: Budget,
+            _cancel: &Cancel,
+        ) -> Result<AgentReply, Issue> {
+            Err(Issue::unsupported(
+                "the failing stream port has no blocking form",
+            ))
+        }
+    }
+
+    #[test]
+    fn open_agent_keeps_the_plans_notes_when_the_port_fails() {
+        let router = ModelRouter::new(rules(), engine());
+        let mut plan = router.plan_request(AskRequest::default(), ModelMode::SingleTurn, None, 0);
+        plan.issues = vec![Issue::new(
+            IssueKind::Unsupported,
+            "the agent loop is not built; answering single-turn",
+        )];
+
+        let open = router
+            .open_agent(plan, &FailingStreamPort)
+            .expect("a port failure is a note, not a rejected plan");
+        assert!(open.stream.is_none());
+        assert_eq!(open.issues.len(), 2);
+        assert!(
+            open.issues
+                .iter()
+                .any(|i| i.message.starts_with("the agent loop is not built"))
+        );
+        assert!(open.issues.iter().any(|i| i.kind == IssueKind::Failed));
     }
 
     #[test]
