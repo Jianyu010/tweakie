@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use common::Cancel;
 use contracts::{Issue, IssueKind};
-use driver::{DriverError, OsDriver, UiNode, UiRole, UiTreeRequest};
+use driver::{DriverError, OsDriver, UiNode, UiRole, UiTreeRequest, WindowId};
 
 use crate::readers::ViewedPage;
 
@@ -63,10 +63,12 @@ impl WpsPdfBackend for PdfBackend {
     fn viewed_page(
         &self,
         pid: u32,
+        window: Option<WindowId>,
+        started_at: Option<u64>,
         deadline: Option<Instant>,
         cancel: &Cancel,
     ) -> Result<Option<ViewedPage>, Issue> {
-        PdfBackend::viewed_page(self, pid, deadline, cancel)
+        PdfBackend::viewed_page(self, pid, window, started_at, deadline, cancel)
     }
 }
 
@@ -125,15 +127,21 @@ impl PdfBackend {
     pub(crate) fn viewed_page(
         &self,
         pid: u32,
+        window: Option<WindowId>,
+        started_at: Option<u64>,
         deadline: Option<Instant>,
         cancel: &Cancel,
     ) -> Result<Option<ViewedPage>, Issue> {
         check(deadline, cancel)?;
+        // The capture binding lets the read continue after Tweakie's own panel takes focus
+        // (#423): the driver verifies the captured window and process before reading it, and
+        // refuses a foreground app the user switched to.
         let request = UiTreeRequest {
             max_depth: PDF_TREE_DEPTH,
             max_nodes: PDF_TREE_NODES,
             expected_pid: Some(pid),
-            ..UiTreeRequest::default()
+            expected_window: window,
+            expected_started_at: started_at,
         };
         let tree = self.uia.ui_tree(&request).map_err(|error| {
             Issue::new(
