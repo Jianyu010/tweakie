@@ -233,6 +233,32 @@ impl AgentRun {
 
     /// Feeds one stream item. Items that arrive after the run ended are dropped.
     pub fn observe(&mut self, output: AgentOutput, elapsed: Duration) -> Vec<RunStep> {
+        if matches!(
+            self.state,
+            RunState::Done | RunState::Failed | RunState::Cancelled
+        ) {
+            return Vec::new();
+        }
+        // Usage is charged in any still-open state, including `AwaitingTool`: providers report
+        // the round's tokens at the end of the stream, after the tool call block (#437 F4).
+        if let AgentOutput::Usage {
+            input_tokens,
+            output_tokens,
+        } = output
+        {
+            // One usage record per round; a provider that reports again in the same stream must
+            // not be counted twice (#430).
+            if self.usage_seen {
+                return Vec::new();
+            }
+            self.usage_seen = true;
+            self.total_tokens += input_tokens + output_tokens;
+            return vec![RunStep::Usage {
+                round: self.round.saturating_sub(1),
+                input_tokens,
+                output_tokens,
+            }];
+        }
         if !matches!(self.state, RunState::AwaitingModel | RunState::Finalizing) {
             return Vec::new();
         }
@@ -242,23 +268,8 @@ impl AgentRun {
                 vec![RunStep::Text(chunk)]
             }
             AgentOutput::Status(status) => vec![RunStep::Status(status)],
-            AgentOutput::Usage {
-                input_tokens,
-                output_tokens,
-            } => {
-                // One usage record per round; a provider that reports again in the same stream
-                // must not be counted twice (#430).
-                if self.usage_seen {
-                    return Vec::new();
-                }
-                self.usage_seen = true;
-                self.total_tokens += input_tokens + output_tokens;
-                vec![RunStep::Usage {
-                    round: self.round.saturating_sub(1),
-                    input_tokens,
-                    output_tokens,
-                }]
-            }
+            // Handled above, before the state guard, so the match needs its arm only.
+            AgentOutput::Usage { .. } => Vec::new(),
             AgentOutput::ToolCall(call) => self.tool_call(call, elapsed),
         }
     }
@@ -787,6 +798,34 @@ mod tests {
         );
         assert!(second.is_empty());
         assert_eq!(run.tokens_used(), 15);
+    }
+
+    #[test]
+    fn usage_reported_after_the_tool_call_is_still_charged() {
+        let mut run = looping();
+        run.take_round();
+        let issued = call("call-1", "h-1");
+        run.observe(AgentOutput::ToolCall(issued.clone()), Duration::ZERO);
+        assert_eq!(run.state(), RunState::AwaitingTool);
+        let steps = run.observe(
+            AgentOutput::Usage {
+                input_tokens: 20,
+                output_tokens: 8,
+            },
+            Duration::ZERO,
+        );
+        assert!(
+            matches!(
+                steps.as_slice(),
+                [RunStep::Usage {
+                    round: 0,
+                    input_tokens: 20,
+                    output_tokens: 8
+                }]
+            ),
+            "{steps:?}"
+        );
+        assert_eq!(run.tokens_used(), 28);
     }
 
     #[test]
