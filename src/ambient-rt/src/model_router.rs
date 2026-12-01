@@ -45,14 +45,6 @@ pub trait OneShotModelPort: Send + Sync {
     ) -> Result<OneShotAnswer, Issue>;
 }
 
-/// What an agent session answered: the collected text plus its reported usage.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct AgentReply {
-    pub text: String,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-}
-
 /// An opened agent lane: the provider's stream plus the plan's degradation notes. `stream` is
 /// `None` when the plan had no spend left; the caller must not wait for an answer then.
 pub struct AgentOpen {
@@ -66,16 +58,6 @@ pub trait AgentSessionPort: Send + Sync {
     /// Opens the provider's answer stream. Dropping it cancels the request. The port owns
     /// progress, usage and cancellation; the caller keeps accounting in `Session`.
     fn open(&self, request: AskRequest) -> Result<AnswerStream, Issue>;
-
-    /// The blocking form the retired `run` path still uses, until #429 deletes it with
-    /// `WorkflowManagement::explicit_ask`. Every port states it explicitly: a streaming-only
-    /// adapter returns an error rather than inheriting a silent success.
-    fn ask(
-        &self,
-        request: AskRequest,
-        budget: Budget,
-        cancel: &Cancel,
-    ) -> Result<AgentReply, Issue>;
 }
 
 /// What is to be routed. `Ambient` is a proactive observation that passed the Core gate;
@@ -114,31 +96,6 @@ pub struct LanePlan {
     /// Notes for a degradation (a session with no budget left): the plan still exists, but
     /// the caller should expect zero spend.
     pub issues: Vec<Issue>,
-}
-
-/// The finished run: the structured one-shot value or the agent's text, plus what it spent
-/// so the Core can account it against the session ceiling.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ModelRun {
-    pub kind: ModelRouteKind,
-    /// The one-shot lane's structured answer.
-    pub value: Option<serde_json::Value>,
-    /// The agent lane's collected answer text.
-    pub text: String,
-    pub tokens_spent: u64,
-    pub issues: Vec<Issue>,
-}
-
-impl Default for ModelRun {
-    fn default() -> Self {
-        Self {
-            kind: ModelRouteKind::OneShotModel,
-            value: None,
-            text: String::new(),
-            tokens_spent: 0,
-            issues: Vec::new(),
-        }
-    }
 }
 
 /// Routes tasks by kind and complexity. Stateless beyond the rules and the context engine;
@@ -219,63 +176,32 @@ impl ModelRouter {
         }
     }
 
-    /// Run a planned call on the lane it names. A zero-token budget never reaches the port:
-    /// the call degrades to an `OverBudget` note, so an over-budget session cannot spend.
-    pub fn run(
+    /// Run a one-shot plan on the port it names. The explicit agent lane cannot run here: it
+    /// opens through `open_agent` and its caller streams. A zero-token budget never reaches
+    /// the port and is an `OverBudget` error.
+    ///
+    /// The plan's degradation notes stay with the caller: it still owns `plan.issues` on
+    /// success and failure alike. The error carries only the lane's own failure, so a port
+    /// error is never mistaken for a plan note (F18).
+    pub fn run_one_shot(
         &self,
         plan: &LanePlan,
         one_shot: &dyn OneShotModelPort,
-        agent: &dyn AgentSessionPort,
         cancel: &Cancel,
-    ) -> ModelRun {
+    ) -> Result<OneShotAnswer, Issue> {
+        if plan.kind != ModelRouteKind::OneShotModel {
+            return Err(Issue::new(
+                IssueKind::Unsupported,
+                "the plan does not take the one-shot lane",
+            ));
+        }
         if plan.budget.tokens == Some(0) {
-            let mut issues = plan.issues.clone();
-            issues.push(Issue::new(
+            return Err(Issue::new(
                 IssueKind::OverBudget,
                 "the token budget is zero; the model call is skipped",
             ));
-            return ModelRun {
-                kind: plan.kind,
-                issues,
-                ..ModelRun::default()
-            };
         }
-        match plan.kind {
-            ModelRouteKind::OneShotModel => {
-                match one_shot.infer(&plan.prompt, &plan.images, plan.budget, cancel) {
-                    Ok(answer) => ModelRun {
-                        kind: plan.kind,
-                        tokens_spent: answer.input_tokens + answer.output_tokens,
-                        value: Some(answer.value),
-                        issues: plan.issues.clone(),
-                        ..ModelRun::default()
-                    },
-                    Err(issue) => ModelRun {
-                        kind: plan.kind,
-                        issues: [plan.issues.clone(), vec![issue]].concat(),
-                        ..ModelRun::default()
-                    },
-                }
-            }
-            ModelRouteKind::AgentSession => match agent.ask(
-                plan.request.clone().unwrap_or_default(),
-                plan.budget,
-                cancel,
-            ) {
-                Ok(reply) => ModelRun {
-                    kind: plan.kind,
-                    text: reply.text,
-                    tokens_spent: reply.input_tokens + reply.output_tokens,
-                    issues: plan.issues.clone(),
-                    ..ModelRun::default()
-                },
-                Err(issue) => ModelRun {
-                    kind: plan.kind,
-                    issues: [plan.issues.clone(), vec![issue]].concat(),
-                    ..ModelRun::default()
-                },
-            },
-        }
+        one_shot.infer(&plan.prompt, &plan.images, plan.budget, cancel)
     }
 
     /// Open the explicit agent lane. The plan is consumed so its request moves into the port,
@@ -526,33 +452,6 @@ mod tests {
         }
     }
 
-    struct FakeAgent {
-        calls: StdMutex<Vec<String>>,
-    }
-
-    impl AgentSessionPort for FakeAgent {
-        fn open(&self, request: AskRequest) -> Result<AnswerStream, Issue> {
-            self.calls.lock().unwrap().push(request.question.clone());
-            Ok(AnswerStream::from_outputs([Ok(
-                model_call::api::AgentOutput::Text(format!("answer to {}", request.question)),
-            )]))
-        }
-
-        fn ask(
-            &self,
-            request: AskRequest,
-            budget: Budget,
-            _cancel: &Cancel,
-        ) -> Result<AgentReply, Issue> {
-            self.calls.lock().unwrap().push(request.question.clone());
-            Ok(AgentReply {
-                text: format!("answer to {}", request.question),
-                input_tokens: 10,
-                output_tokens: budget.tokens.map_or(5, |t| t / 2),
-            })
-        }
-    }
-
     fn text_item(body: &str) -> Evidence {
         Evidence {
             handle: EvidenceHandle("h-1".into()),
@@ -651,22 +550,19 @@ mod tests {
         );
         assert!(plan.prompt.contains("paused at 3:12"));
 
-        // The run dispatches to the one-shot port only.
         let one_shot = FakeOneShot {
             calls: StdMutex::new(Vec::new()),
         };
-        let agent = FakeAgent {
-            calls: StdMutex::new(Vec::new()),
-        };
-        let run = router.run(&plan, &one_shot, &agent, &Cancel::default());
-        assert_eq!(run.kind, ModelRouteKind::OneShotModel);
-        assert_eq!(run.value, Some(serde_json::json!({"verdict": "quiet"})));
+        let answer = router
+            .run_one_shot(&plan, &one_shot, &Cancel::default())
+            .expect("the one-shot lane runs");
+        assert_eq!(answer.value, serde_json::json!({"verdict": "quiet"}));
         assert_eq!(
-            run.tokens_spent, 12,
+            answer.input_tokens + answer.output_tokens,
+            12,
             "the run reports the port's actual usage"
         );
         assert_eq!(one_shot.calls.lock().unwrap().len(), 1);
-        assert!(agent.calls.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -731,21 +627,6 @@ mod tests {
             plan.budget.tokens,
             Some(rules().budgets.session_token_budget)
         );
-
-        let one_shot = FakeOneShot {
-            calls: StdMutex::new(Vec::new()),
-        };
-        let agent = FakeAgent {
-            calls: StdMutex::new(Vec::new()),
-        };
-        let run = router.run(&plan, &one_shot, &agent, &Cancel::default());
-        assert_eq!(run.text, "answer to what does this error mean?");
-        assert_eq!(
-            run.tokens_spent,
-            10 + rules().budgets.session_token_budget / 2
-        );
-        assert_eq!(agent.calls.lock().unwrap().len(), 1);
-        assert!(one_shot.calls.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -809,17 +690,6 @@ mod tests {
         fn open(&self, request: AskRequest) -> Result<AnswerStream, Issue> {
             self.calls.lock().unwrap().push(request.question.clone());
             Ok(AnswerStream::from_outputs(self.outputs.clone()))
-        }
-
-        fn ask(
-            &self,
-            _request: AskRequest,
-            _budget: Budget,
-            _cancel: &Cancel,
-        ) -> Result<AgentReply, Issue> {
-            Err(Issue::unsupported(
-                "the fake stream port has no blocking form",
-            ))
         }
     }
 
@@ -904,17 +774,6 @@ mod tests {
     impl AgentSessionPort for FailingStreamPort {
         fn open(&self, _request: AskRequest) -> Result<AnswerStream, Issue> {
             Err(Issue::new(IssueKind::Failed, "the provider is down"))
-        }
-
-        fn ask(
-            &self,
-            _request: AskRequest,
-            _budget: Budget,
-            _cancel: &Cancel,
-        ) -> Result<AgentReply, Issue> {
-            Err(Issue::unsupported(
-                "the failing stream port has no blocking form",
-            ))
         }
     }
 
@@ -1012,14 +871,11 @@ mod tests {
         let one_shot = FakeOneShot {
             calls: StdMutex::new(Vec::new()),
         };
-        let agent = FakeAgent {
-            calls: StdMutex::new(Vec::new()),
-        };
-        let run = router.run(&plan, &one_shot, &agent, &Cancel::default());
-        assert_eq!(run.issues[0].kind, IssueKind::OverBudget);
-        assert!(run.value.is_none() && run.text.is_empty());
+        let err = router
+            .run_one_shot(&plan, &one_shot, &Cancel::default())
+            .expect_err("a zero budget never reaches the port");
+        assert_eq!(err.kind, IssueKind::OverBudget);
         assert!(one_shot.calls.lock().unwrap().is_empty());
-        assert!(agent.calls.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1040,7 +896,7 @@ mod tests {
     }
 
     #[test]
-    fn a_port_error_is_a_note_on_the_run() {
+    fn a_port_error_is_an_error_from_run_one_shot() {
         struct Failing;
         impl OneShotModelPort for Failing {
             fn infer(
@@ -1061,17 +917,10 @@ mod tests {
             None,
             0,
         );
-        let run = router.run(
-            &plan,
-            &Failing,
-            &FakeAgent {
-                calls: StdMutex::new(Vec::new()),
-            },
-            &Cancel::default(),
-        );
-        assert_eq!(run.issues.len(), 1);
-        assert_eq!(run.issues[0].kind, IssueKind::Failed);
-        assert_eq!(run.tokens_spent, 0);
+        let err = router
+            .run_one_shot(&plan, &Failing, &Cancel::default())
+            .expect_err("a port failure is an error");
+        assert_eq!(err.kind, IssueKind::Failed);
     }
 
     #[test]

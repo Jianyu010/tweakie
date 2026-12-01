@@ -4,11 +4,11 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
-    AgentReply, AgentSessionPort, BubbleOutcome, Cancel, Consent, ContextEngine, HuntInput, Lane,
-    ModelMode, ModelRouter, PanelState, Session, UsageTotals, fallback, hour_start, hunt,
+    AgentSessionPort, BubbleOutcome, Cancel, Consent, ContextEngine, HuntInput, Lane, ModelMode,
+    ModelRouter, PanelState, Session, UsageTotals, fallback, hour_start, hunt,
 };
 use contracts::{
-    Budget, ContextBundle, EvidenceContent, ImageConsent, Issue, IssueKind, TargetModel, UsageMode,
+    ContextBundle, EvidenceContent, ImageConsent, Issue, IssueKind, TargetModel, UsageMode,
     UsageOutcome, UsageTrigger,
 };
 use driver::{Permission, PermissionState};
@@ -60,16 +60,6 @@ struct ProviderAgentPort {
 impl AgentSessionPort for ProviderAgentPort {
     fn open(&self, request: AskRequest) -> Result<AnswerStream, Issue> {
         Ok(self.provider.ask(request))
-    }
-
-    /// The UI has no blocking form; only the retired `run` path asks for one (#429).
-    fn ask(
-        &self,
-        _request: AskRequest,
-        _budget: Budget,
-        _cancel: &Cancel,
-    ) -> Result<AgentReply, Issue> {
-        Err(Issue::unsupported("the UI's blocking agent ask"))
     }
 }
 
