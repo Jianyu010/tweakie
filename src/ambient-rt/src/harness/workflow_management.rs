@@ -668,6 +668,16 @@ mod tests {
     }
 
     impl AgentSessionPort for FakeAgent {
+        fn open(
+            &self,
+            request: model_call::api::AskRequest,
+        ) -> Result<model_call::api::AnswerStream, Issue> {
+            self.log.push(format!("agent:{}", request.question));
+            Ok(model_call::api::AnswerStream::from_outputs([Ok(
+                model_call::api::AgentOutput::Text("the agent's answer".into()),
+            )]))
+        }
+
         fn ask(
             &self,
             request: model_call::api::AskRequest,
@@ -769,6 +779,15 @@ mod tests {
     struct FakeAgentSession;
 
     impl AgentSessionPort for FakeAgentSession {
+        fn open(
+            &self,
+            _request: model_call::api::AskRequest,
+        ) -> Result<model_call::api::AnswerStream, Issue> {
+            Ok(model_call::api::AnswerStream::from_outputs([Ok(
+                model_call::api::AgentOutput::Text(String::new()),
+            )]))
+        }
+
         fn ask(
             &self,
             _request: model_call::api::AskRequest,

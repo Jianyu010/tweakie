@@ -21,7 +21,7 @@ pub enum AgentOutput {
 /// The answer as it streams in. Ends after the last chunk, or after one error.
 pub struct AnswerStream {
     rx: mpsc::UnboundedReceiver<Result<AgentOutput, AgentError>>,
-    task: JoinHandle<()>,
+    task: Option<JoinHandle<()>>,
 }
 
 impl AnswerStream {
@@ -39,7 +39,24 @@ impl AnswerStream {
                 let _ = tx.send(Err(e));
             }
         });
-        Self { rx, task }
+        Self {
+            rx,
+            task: Some(task),
+        }
+    }
+
+    /// A finite stream that yields `outputs` in order and then ends, with no producer task.
+    /// Adapters and tests use it to fake a session without a runtime; dropping it closes the
+    /// channel, so a later send from a wrapper fails rather than reaching a reader.
+    pub fn from_outputs(
+        outputs: impl IntoIterator<Item = Result<AgentOutput, AgentError>>,
+    ) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        for output in outputs {
+            let _ = tx.send(output);
+        }
+        drop(tx);
+        Self { rx, task: None }
     }
 
     pub async fn next(&mut self) -> Option<Result<AgentOutput, AgentError>> {
@@ -60,7 +77,9 @@ impl AnswerStream {
 
 impl Drop for AnswerStream {
     fn drop(&mut self) {
-        self.task.abort();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -82,5 +101,71 @@ impl Sink {
             input_tokens,
             output_tokens,
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    /// Marks that the producer future was dropped (aborted) rather than completed.
+    struct Mark(Arc<AtomicBool>);
+
+    impl Drop for Mark {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn from_outputs_yields_in_order_and_ends() {
+        let mut stream = AnswerStream::from_outputs([
+            Ok(AgentOutput::Text("a".into())),
+            Ok(AgentOutput::Status("working".into())),
+            Ok(AgentOutput::Usage {
+                input_tokens: 3,
+                output_tokens: 4,
+            }),
+        ]);
+        assert_eq!(stream.next().await, Some(Ok(AgentOutput::Text("a".into()))));
+        assert_eq!(
+            stream.next().await,
+            Some(Ok(AgentOutput::Status("working".into())))
+        );
+        assert!(matches!(
+            stream.next().await,
+            Some(Ok(AgentOutput::Usage {
+                input_tokens: 3,
+                output_tokens: 4
+            }))
+        ));
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn dropping_the_stream_aborts_the_producer() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&dropped);
+        let stream = AnswerStream::spawn(move |sink| async move {
+            let _mark = Mark(flag);
+            loop {
+                sink.text("x");
+                tokio::task::yield_now().await;
+            }
+        });
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        drop(stream);
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the producer task outlived the stream"
+        );
     }
 }
