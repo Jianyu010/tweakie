@@ -439,7 +439,11 @@ impl ToolStream {
     /// can still answer the call rather than lose it (#431 review F3). A repeated start for the
     /// same index is ignored so a duplicated event cannot discard the fragments already read.
     fn on_start(&mut self, index: u64, id: String, name: String) -> Option<ToolCall> {
-        if self.current.as_ref().is_some_and(|tool| tool.index == index) {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|tool| tool.index == index)
+        {
             return None;
         }
         let stalled = self.current.take().map(PartialTool::into_call);
@@ -461,7 +465,11 @@ impl ToolStream {
     /// Closes the block at `index`. A stop for another block (text, thinking) leaves the tool
     /// being assembled untouched; only the matching stop yields a call.
     fn on_stop(&mut self, index: u64) -> Option<ToolCall> {
-        if self.current.as_ref().is_some_and(|tool| tool.index == index) {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|tool| tool.index == index)
+        {
             self.current.take().map(PartialTool::into_call)
         } else {
             None
@@ -1043,7 +1051,11 @@ mod tests {
         // A relay that drops a content_block_stop must not cost Tweakie the call: the pending
         // block is returned when the next one starts (#431 review F3).
         let mut tools = ToolStream::default();
-        assert!(tools.on_start(1, "toolu_a".into(), "context.expand".into()).is_none());
+        assert!(
+            tools
+                .on_start(1, "toolu_a".into(), "context.expand".into())
+                .is_none()
+        );
         tools.on_json(1, r#"{"handle":"h-1"}"#);
         let stalled = tools
             .on_start(2, "toolu_b".into(), "web.search".into())
@@ -1059,10 +1071,18 @@ mod tests {
     fn a_duplicated_start_keeps_the_fragments_already_read() {
         use contracts::{EvidenceHandle, TweakieTool};
         let mut tools = ToolStream::default();
-        assert!(tools.on_start(1, "toolu_a".into(), "context.expand".into()).is_none());
+        assert!(
+            tools
+                .on_start(1, "toolu_a".into(), "context.expand".into())
+                .is_none()
+        );
         tools.on_json(1, r#"{"handle":"h-1"}"#);
         // A duplicated content_block_start for the same block is ignored, not restarted.
-        assert!(tools.on_start(1, "toolu_a".into(), "context.expand".into()).is_none());
+        assert!(
+            tools
+                .on_start(1, "toolu_a".into(), "context.expand".into())
+                .is_none()
+        );
         let call = tools.on_stop(1).expect("the assembled call");
         assert_eq!(
             call.tool,
