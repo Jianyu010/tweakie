@@ -11,8 +11,14 @@ pub use crate::diff::DiffBaseline;
 pub use crate::digest::{
     Coverage, Episode, IntervalDigest, MAX_EPISODES, MAX_SPANS, SPAN_CHARS, SpanExcerpt, digest,
 };
+pub use crate::harness::agent_run::{
+    AgentRun, CancelReason, FINAL_ROUND_NOTICE, FinalizeReason, RunLimits, RunState, RunStep,
+};
 pub use crate::harness::context_engine::{
     AssembledContext, ContextEngine, UNTRUSTED_CLOSE, UNTRUSTED_OPEN,
+};
+pub use crate::harness::tool_dispatch::{
+    ContextExpand, ToolDispatchPort, ToolPolicyPort, context_expand_spec,
 };
 pub use crate::harness::workflow_management::{
     AmbientAnalysis, AmbientTask, FlowOutcome, MetadataPort, WorkflowManagement,

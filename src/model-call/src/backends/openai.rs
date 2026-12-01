@@ -14,7 +14,7 @@ use media_manager::api::ConversationTurn;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::api::{AgentError, AgentProvider, AskRequest};
+use crate::api::{AgentError, AgentProvider, AskRequest, ToolSupport};
 use crate::http::{ApiRequest, LineBuffer};
 use crate::model::{ModelConfig, env_value, openai_chat_endpoint};
 use crate::prompt::TweakiePrompt;
@@ -141,6 +141,11 @@ impl AgentProvider for OpenAiProvider {
 
     fn supports_images(&self) -> bool {
         self.supports_images
+    }
+
+    /// The capability gate only (#431): no tools are sent until the adapter parses `tool_calls`.
+    fn tool_support(&self) -> ToolSupport {
+        ToolSupport::Unsupported
     }
 
     fn ask(&self, request: AskRequest) -> AnswerStream {

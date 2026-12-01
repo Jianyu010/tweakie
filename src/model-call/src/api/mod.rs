@@ -12,4 +12,6 @@ pub use crate::check::test_connection;
 pub use crate::model::ModelConfig;
 pub use crate::stream::{AgentOutput, AnswerStream};
 pub use choice::AgentChoice;
-pub use provider::{AgentError, AgentProvider, AskRequest};
+pub use provider::{
+    AgentError, AgentMessage, AgentProvider, AgentRound, AgentToolSpec, AskRequest, ToolSupport,
+};

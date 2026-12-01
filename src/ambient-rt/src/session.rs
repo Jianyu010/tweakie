@@ -457,6 +457,9 @@ impl Session {
                 self.answer += &chunk;
             }
             AgentOutput::Status(status) => self.status = Some(status),
+            // The agent loop's tool calls are executed by the caller (the UI pump, #432);
+            // the session only renders text, statuses and usage.
+            AgentOutput::ToolCall(_) => {}
             // Counts only, never content (ADR-0009). The panel reads the last record back from
             // the ledger in `snapshot`, so it can show what one real call cost.
             AgentOutput::Usage {

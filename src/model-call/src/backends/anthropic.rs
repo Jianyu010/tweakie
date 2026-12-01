@@ -15,7 +15,7 @@ use media_manager::api::ConversationTurn;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::api::{AgentError, AgentProvider, AskRequest};
+use crate::api::{AgentError, AgentProvider, AskRequest, ToolSupport};
 use crate::http::{ApiRequest, LineBuffer};
 use crate::model::{ModelConfig, anthropic_endpoint, env_value};
 use crate::prompt::TweakiePrompt;
@@ -175,6 +175,12 @@ impl AgentProvider for AnthropicProvider {
 
     fn supports_images(&self) -> bool {
         self.supports_images
+    }
+
+    /// The Messages API accepts `tools`; the adapter lands in #431. Until then an agent-loop
+    /// request degrades to a single turn with a note rather than sending tools that are dropped.
+    fn tool_support(&self) -> ToolSupport {
+        ToolSupport::Unsupported
     }
 
     fn ask(&self, request: AskRequest) -> AnswerStream {

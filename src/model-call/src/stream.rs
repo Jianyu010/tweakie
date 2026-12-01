@@ -1,11 +1,12 @@
 use std::future::Future;
 
+use contracts::ToolCall;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::api::AgentError;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum AgentOutput {
     /// A chunk of the answer.
     Text(String),
@@ -16,6 +17,9 @@ pub enum AgentOutput {
         input_tokens: u64,
         output_tokens: u64,
     },
+    /// The model asked for a Tweakie tool (#430). A stream that carries this ends after it; the
+    /// caller runs the tool and opens the next round with the result.
+    ToolCall(ToolCall),
 }
 
 /// The answer as it streams in. Ends after the last chunk, or after one error.

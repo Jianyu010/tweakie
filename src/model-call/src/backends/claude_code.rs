@@ -12,7 +12,7 @@ use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-use crate::api::{AgentError, AgentProvider, AskRequest};
+use crate::api::{AgentError, AgentProvider, AskRequest, ToolSupport};
 use crate::backends::anthropic::image_blocks;
 use crate::prompt::TweakiePrompt;
 use crate::stream::{AnswerStream, Sink};
@@ -300,6 +300,12 @@ impl AgentProvider for ClaudeCodeProvider {
     /// text-only switch in Settings; `input_line` renders with images unconditionally.
     fn supports_images(&self) -> bool {
         true
+    }
+
+    /// The CLI has its own WebSearch/WebFetch, but it cannot call Tweakie's `context.expand`;
+    /// an agent-loop request degrades to a single turn with a note (#430).
+    fn tool_support(&self) -> ToolSupport {
+        ToolSupport::BackendOnly
     }
 
     fn ask(&self, request: AskRequest) -> AnswerStream {

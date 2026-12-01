@@ -1,0 +1,812 @@
+//! The bounded agent-run state machine (#430): rounds, tool calls, limits and finalization.
+//!
+//! Pure by design: it owns no provider, no tool, no I/O and no clock. The caller pumps one
+//! stream per round, feeds every item to [`AgentRun::observe`], executes the tool the run asks
+//! for, and calls [`AgentRun::complete_tool`] with the result. Elapsed time is passed in, so
+//! tests are deterministic.
+//!
+//! The loop is bounded on four axes — rounds, tool calls, wall time and tokens — plus repeated
+//! identical calls. Reaching any of them closes the tools and adds one forced final round with
+//! an "answer with what you have" notice; the streamed text is never discarded.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use contracts::{
+    Budget, ContextBundle, Issue, IssueKind, ModelMode, TargetModel, ToolCall, ToolResult,
+    TweakieTool,
+};
+use media_manager::api::ConversationTurn;
+use model_call::api::{
+    AgentMessage, AgentOutput, AgentRound, AgentToolSpec, AskRequest, ToolSupport,
+};
+
+/// The forced final round's instruction: spent budget, answer from what is already known.
+pub const FINAL_ROUND_NOTICE: &str =
+    "The tool budget is spent. Answer with what you have; do not call tools.";
+
+/// Where the run is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunState {
+    AwaitingModel,
+    AwaitingTool,
+    /// A limit closed the tools; one final round is still to be sent (or is in flight).
+    Finalizing,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+/// What the caller must apply after an input or an event.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunStep {
+    Text(String),
+    Status(String),
+    Usage {
+        round: u32,
+        input_tokens: u64,
+        output_tokens: u64,
+    },
+    ToolCall(ToolCall),
+    /// A note about the run itself (the degraded single-turn mode), not an answer.
+    Issue(Issue),
+    Finalize {
+        reason: FinalizeReason,
+    },
+    Done,
+    Failed(Issue),
+    Cancelled(CancelReason),
+}
+
+/// Why the tools closed and a final round was forced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinalizeReason {
+    RoundLimit,
+    ToolLimit,
+    WallLimit,
+    TokenLimit,
+    RepeatedTool,
+    PolicyChanged,
+}
+
+/// Why the run stopped without a final round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelReason {
+    NewAsk,
+    PanelClosed,
+    PolicyChanged,
+}
+
+/// The loop's ceilings. `Budget::actions` is the first source for the tool-call cap; the
+/// defaults fill the rest (#430).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunLimits {
+    /// Normal model rounds, not counting the forced final round.
+    pub max_rounds: u32,
+    pub max_tool_calls: u32,
+    pub max_wall: Duration,
+    /// Total input+output tokens across the run; `None` means no hard cap.
+    pub max_tokens: Option<u64>,
+}
+
+impl RunLimits {
+    /// The plan's budget wins where it has a value; defaults fill the rest.
+    pub fn from_budget(budget: Budget) -> Self {
+        Self {
+            max_rounds: 4,
+            max_tool_calls: budget.actions.unwrap_or(8),
+            max_wall: budget.time.unwrap_or(Duration::from_secs(90)),
+            max_tokens: budget.tokens.or(Some(64_000)),
+        }
+    }
+}
+
+impl Default for RunLimits {
+    fn default() -> Self {
+        Self::from_budget(Budget::default())
+    }
+}
+
+/// One bounded agent run.
+pub struct AgentRun {
+    state: RunState,
+    question: String,
+    bundle: Arc<ContextBundle>,
+    history: Arc<Vec<ConversationTurn>>,
+    messages: Vec<AgentMessage>,
+    tools: Vec<AgentToolSpec>,
+    target: TargetModel,
+    limits: RunLimits,
+    round: u32,
+    tool_calls_used: u32,
+    total_tokens: u64,
+    usage_seen: bool,
+    round_text: String,
+    pending_call: Option<ToolCall>,
+    last_tool: Option<TweakieTool>,
+    repeat_run: u32,
+    tools_closed: bool,
+    final_sent: bool,
+}
+
+impl AgentRun {
+    /// Starts a run. The returned steps carry any degradation note: an `AgentLoop` request on
+    /// a provider that cannot take Tweakie's tools becomes a single turn and says why, rather
+    /// than silently upgrading.
+    pub fn start(
+        request: AskRequest,
+        mode: ModelMode,
+        support: ToolSupport,
+        target: TargetModel,
+        limits: RunLimits,
+        tools: Vec<AgentToolSpec>,
+    ) -> (Self, Vec<RunStep>) {
+        let mut run = Self {
+            state: RunState::AwaitingModel,
+            question: request.question,
+            bundle: Arc::new(request.bundle),
+            history: Arc::new(request.history),
+            messages: Vec::new(),
+            tools,
+            target,
+            limits,
+            round: 0,
+            tool_calls_used: 0,
+            total_tokens: 0,
+            usage_seen: false,
+            round_text: String::new(),
+            pending_call: None,
+            last_tool: None,
+            repeat_run: 0,
+            tools_closed: false,
+            final_sent: false,
+        };
+        let mut steps = Vec::new();
+        if mode != ModelMode::AgentLoop {
+            run.degrade_single_turn(1);
+        } else {
+            match support {
+                ToolSupport::TweakieTools => {}
+                ToolSupport::BackendOnly => {
+                    steps.push(RunStep::Issue(Issue::new(
+                        IssueKind::Unsupported,
+                        "this provider's tools are its own; the Tweakie tool loop is not \
+                         available, answering single-turn",
+                    )));
+                    run.degrade_single_turn(1);
+                }
+                ToolSupport::Unsupported => {
+                    steps.push(RunStep::Issue(Issue::new(
+                        IssueKind::Unsupported,
+                        "the agent loop is not built for this provider; answering single-turn",
+                    )));
+                    run.degrade_single_turn(1);
+                }
+            }
+        }
+        (run, steps)
+    }
+
+    fn degrade_single_turn(&mut self, rounds: u32) {
+        self.tools.clear();
+        self.limits.max_rounds = rounds;
+    }
+
+    /// The next round to send, or `None` when none may be sent. Round 0 carries the bundle and
+    /// history; every later round carries the accumulated tool messages instead. The forced
+    /// final round carries no tools and the closing notice.
+    pub fn take_round(&mut self) -> Option<AgentRound> {
+        if !matches!(self.state, RunState::AwaitingModel | RunState::Finalizing) {
+            return None;
+        }
+        if self.tools_closed {
+            if self.final_sent {
+                return None;
+            }
+        } else if self.round >= self.limits.max_rounds {
+            // A normal round would exceed the round cap; the caller must `end_stream`.
+            return None;
+        }
+        let first = self.round == 0;
+        let round = AgentRound {
+            round: self.round,
+            question: self.question.clone(),
+            bundle: first.then(|| Arc::clone(&self.bundle)),
+            history: first.then(|| Arc::clone(&self.history)),
+            messages: Arc::new(self.messages.clone()),
+            tools: Arc::new(if self.tools_closed {
+                Vec::new()
+            } else {
+                self.tools.clone()
+            }),
+            notice: self.tools_closed.then(|| FINAL_ROUND_NOTICE.to_owned()),
+            target: self.target,
+        };
+        if self.tools_closed {
+            self.final_sent = true;
+        }
+        self.round += 1;
+        self.usage_seen = false;
+        self.round_text.clear();
+        Some(round)
+    }
+
+    /// Feeds one stream item. Items that arrive after the run ended are dropped.
+    pub fn observe(&mut self, output: AgentOutput, elapsed: Duration) -> Vec<RunStep> {
+        if !matches!(self.state, RunState::AwaitingModel | RunState::Finalizing) {
+            return Vec::new();
+        }
+        match output {
+            AgentOutput::Text(chunk) => {
+                self.round_text += &chunk;
+                vec![RunStep::Text(chunk)]
+            }
+            AgentOutput::Status(status) => vec![RunStep::Status(status)],
+            AgentOutput::Usage {
+                input_tokens,
+                output_tokens,
+            } => {
+                // One usage record per round; a provider that reports again in the same stream
+                // must not be counted twice (#430).
+                if self.usage_seen {
+                    return Vec::new();
+                }
+                self.usage_seen = true;
+                self.total_tokens += input_tokens + output_tokens;
+                vec![RunStep::Usage {
+                    round: self.round.saturating_sub(1),
+                    input_tokens,
+                    output_tokens,
+                }]
+            }
+            AgentOutput::ToolCall(call) => self.tool_call(call, elapsed),
+        }
+    }
+
+    fn tool_call(&mut self, call: ToolCall, elapsed: Duration) -> Vec<RunStep> {
+        if self.pending_call.is_some() {
+            return vec![RunStep::Issue(Issue::new(
+                IssueKind::Unsupported,
+                "one tool call per stream; the extra call is ignored",
+            ))];
+        }
+        if self.tools_closed || self.tools.is_empty() {
+            let issue = Issue::new(
+                IssueKind::Unsupported,
+                "tools are closed; answer with what you have",
+            );
+            self.state = RunState::Failed;
+            return vec![RunStep::Failed(issue)];
+        }
+        if call.id.0.trim().is_empty() {
+            let issue = Issue::new(IssueKind::Failed, "the tool call has no id");
+            self.state = RunState::Failed;
+            return vec![RunStep::Failed(issue)];
+        }
+        self.note_repeat(&call.tool);
+        if self.repeat_run >= 3 {
+            return self.finalize(FinalizeReason::RepeatedTool);
+        }
+        if self.tool_calls_used >= self.limits.max_tool_calls {
+            return self.finalize(FinalizeReason::ToolLimit);
+        }
+        if self.round >= self.limits.max_rounds {
+            return self.finalize(FinalizeReason::RoundLimit);
+        }
+        if self
+            .limits
+            .max_tokens
+            .is_some_and(|max| self.total_tokens >= max)
+        {
+            return self.finalize(FinalizeReason::TokenLimit);
+        }
+        if elapsed >= self.limits.max_wall {
+            return self.finalize(FinalizeReason::WallLimit);
+        }
+        self.tool_calls_used += 1;
+        self.pending_call = Some(call.clone());
+        self.state = RunState::AwaitingTool;
+        vec![RunStep::ToolCall(call)]
+    }
+
+    fn note_repeat(&mut self, tool: &TweakieTool) {
+        if self.last_tool.as_ref() == Some(tool) {
+            self.repeat_run += 1;
+        } else {
+            self.last_tool = Some(tool.clone());
+            self.repeat_run = 1;
+        }
+    }
+
+    fn finalize(&mut self, reason: FinalizeReason) -> Vec<RunStep> {
+        self.tools_closed = true;
+        self.state = RunState::Finalizing;
+        vec![RunStep::Finalize { reason }]
+    }
+
+    /// The stream ended. In `AwaitingTool` a tool call completed the phase, so there is nothing
+    /// to finish; otherwise the text streamed in this round is the answer, and a round with no
+    /// text is a failure rather than an empty answer.
+    pub fn end_stream(&mut self, _elapsed: Duration) -> Vec<RunStep> {
+        if matches!(self.state, RunState::AwaitingTool) {
+            return Vec::new();
+        }
+        if self.state == RunState::Finalizing && !self.final_sent {
+            // A limit cut this round short; the forced final round still has to answer.
+            return Vec::new();
+        }
+        if !matches!(self.state, RunState::AwaitingModel | RunState::Finalizing) {
+            return Vec::new();
+        }
+        if self.round_text.trim().is_empty() {
+            let issue = Issue::new(IssueKind::Failed, "the model returned no answer");
+            self.state = RunState::Failed;
+            return vec![RunStep::Failed(issue)];
+        }
+        self.state = RunState::Done;
+        vec![RunStep::Done]
+    }
+
+    /// The caller executed the pending tool; the result opens the next round.
+    pub fn complete_tool(&mut self, result: ToolResult, elapsed: Duration) -> Vec<RunStep> {
+        let Some(call) = self.pending_call.clone() else {
+            return Vec::new();
+        };
+        if self.state != RunState::AwaitingTool {
+            return Vec::new();
+        }
+        if result.id != call.id {
+            let issue = Issue::new(IssueKind::Failed, "the tool result does not match the call");
+            self.state = RunState::Failed;
+            return vec![RunStep::Failed(issue)];
+        }
+        self.pending_call = None;
+        self.messages.push(AgentMessage::AssistantToolCall(call));
+        self.messages.push(AgentMessage::ToolResult(result));
+        self.state = RunState::AwaitingModel;
+        if elapsed >= self.limits.max_wall {
+            return self.finalize(FinalizeReason::WallLimit);
+        }
+        if self
+            .limits
+            .max_tokens
+            .is_some_and(|max| self.total_tokens >= max)
+        {
+            return self.finalize(FinalizeReason::TokenLimit);
+        }
+        Vec::new()
+    }
+
+    /// Stops the run; no round is returned afterwards. Late stream items are ignored.
+    pub fn cancel(&mut self, reason: CancelReason) -> Vec<RunStep> {
+        if matches!(
+            self.state,
+            RunState::Done | RunState::Failed | RunState::Cancelled
+        ) {
+            return Vec::new();
+        }
+        self.state = RunState::Cancelled;
+        vec![RunStep::Cancelled(reason)]
+    }
+
+    pub fn state(&self) -> RunState {
+        self.state
+    }
+
+    /// The round most recently started (0 before the first one).
+    pub fn round(&self) -> u32 {
+        self.round.saturating_sub(1)
+    }
+
+    pub fn tool_calls_used(&self) -> u32 {
+        self.tool_calls_used
+    }
+
+    pub fn tokens_used(&self) -> u64 {
+        self.total_tokens
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::{EvidenceHandle, ToolCallId};
+
+    fn tool_specs() -> Vec<AgentToolSpec> {
+        vec![crate::harness::tool_dispatch::context_expand_spec()]
+    }
+
+    fn start(mode: ModelMode, support: ToolSupport, limits: RunLimits) -> AgentRun {
+        AgentRun::start(
+            AskRequest::default(),
+            mode,
+            support,
+            TargetModel::default(),
+            limits,
+            tool_specs(),
+        )
+        .0
+    }
+
+    fn looping() -> AgentRun {
+        start(
+            ModelMode::AgentLoop,
+            ToolSupport::TweakieTools,
+            RunLimits::default(),
+        )
+    }
+
+    fn call(id: &str, handle: &str) -> ToolCall {
+        ToolCall {
+            id: ToolCallId(id.into()),
+            tool: TweakieTool::Expand {
+                handle: EvidenceHandle(handle.into()),
+            },
+        }
+    }
+
+    fn result(call: &ToolCall) -> ToolResult {
+        ToolResult {
+            id: call.id.clone(),
+            bundle: ContextBundle::default(),
+            issues: Vec::new(),
+            cached: true,
+        }
+    }
+
+    fn text(run: &mut AgentRun, chunk: &str) {
+        let steps = run.observe(AgentOutput::Text(chunk.into()), Duration::ZERO);
+        assert!(matches!(steps.as_slice(), [RunStep::Text(t)] if t == chunk));
+    }
+
+    #[test]
+    fn a_single_turn_sends_one_round_with_no_tools() {
+        let mut run = start(
+            ModelMode::SingleTurn,
+            ToolSupport::TweakieTools,
+            RunLimits::default(),
+        );
+        let round = run.take_round().expect("the first round is available");
+        assert_eq!(round.round, 0);
+        assert!(round.bundle.is_some());
+        assert!(round.history.is_some());
+        assert!(round.tools.is_empty(), "single turn offers no tools");
+        assert!(round.notice.is_none());
+        assert!(run.take_round().is_none());
+
+        text(&mut run, "the answer");
+        let steps = run.end_stream(Duration::ZERO);
+        assert!(matches!(steps.as_slice(), [RunStep::Done]));
+        assert!(
+            run.take_round().is_none(),
+            "a single turn never opens another"
+        );
+    }
+
+    #[test]
+    fn two_turns_carry_the_tool_result_and_not_the_bundle_again() {
+        let mut run = looping();
+        let first = run.take_round().expect("round 0");
+        assert_eq!(first.round, 0);
+        assert!(first.tools.iter().any(|t| t.name == "context.expand"));
+
+        text(&mut run, "let me look");
+        let issued = call("call-1", "h-1");
+        let steps = run.observe(AgentOutput::ToolCall(issued.clone()), Duration::ZERO);
+        assert!(matches!(steps.as_slice(), [RunStep::ToolCall(c)] if *c == issued));
+        assert_eq!(run.state(), RunState::AwaitingTool);
+        assert!(
+            run.end_stream(Duration::ZERO).is_empty(),
+            "the tool phase ends the stream"
+        );
+
+        let steps = run.complete_tool(result(&issued), Duration::ZERO);
+        assert!(steps.is_empty());
+        assert_eq!(run.state(), RunState::AwaitingModel);
+
+        let second = run.take_round().expect("round 1");
+        assert_eq!(second.round, 1);
+        assert!(second.bundle.is_none(), "the bundle is sent once");
+        assert!(second.history.is_none());
+        assert_eq!(
+            second.messages.len(),
+            2,
+            "the assistant call and the tool result"
+        );
+        assert!(matches!(
+            second.messages[0],
+            AgentMessage::AssistantToolCall(_)
+        ));
+        assert!(matches!(second.messages[1], AgentMessage::ToolResult(_)));
+        assert!(!second.tools.is_empty());
+
+        text(&mut run, "the answer");
+        assert!(matches!(
+            run.end_stream(Duration::ZERO).as_slice(),
+            [RunStep::Done]
+        ));
+    }
+
+    #[test]
+    fn the_tool_limit_closes_the_tools_for_one_final_round() {
+        let mut run = start(
+            ModelMode::AgentLoop,
+            ToolSupport::TweakieTools,
+            RunLimits {
+                max_tool_calls: 1,
+                ..RunLimits::default()
+            },
+        );
+        let _first = run.take_round().expect("round 0");
+        let issued = call("call-1", "h-1");
+        run.observe(AgentOutput::ToolCall(issued.clone()), Duration::ZERO);
+        run.complete_tool(result(&issued), Duration::ZERO);
+
+        let second = run.take_round().expect("round 1");
+        assert_eq!(second.round, 1);
+        let steps = run.observe(AgentOutput::ToolCall(call("call-2", "h-2")), Duration::ZERO);
+        assert_eq!(
+            steps,
+            vec![RunStep::Finalize {
+                reason: FinalizeReason::ToolLimit
+            }]
+        );
+
+        let final_round = run.take_round().expect("the forced final round");
+        assert!(
+            final_round.tools.is_empty(),
+            "the final round offers no tools"
+        );
+        assert_eq!(final_round.notice.as_deref(), Some(FINAL_ROUND_NOTICE));
+        text(&mut run, "here is what I have");
+        assert!(matches!(
+            run.end_stream(Duration::ZERO).as_slice(),
+            [RunStep::Done]
+        ));
+        assert!(run.take_round().is_none());
+    }
+
+    #[test]
+    fn the_round_limit_lets_the_normally_allowed_rounds_run() {
+        let mut run = start(
+            ModelMode::AgentLoop,
+            ToolSupport::TweakieTools,
+            RunLimits {
+                max_rounds: 1,
+                ..RunLimits::default()
+            },
+        );
+        let first = run.take_round().expect("round 0");
+        assert_eq!(first.round, 0);
+        // The one normal round already ran: a tool call cannot open another one.
+        let steps = run.observe(AgentOutput::ToolCall(call("call-1", "h-1")), Duration::ZERO);
+        assert_eq!(
+            steps,
+            vec![RunStep::Finalize {
+                reason: FinalizeReason::RoundLimit
+            }]
+        );
+        let final_round = run.take_round().expect("the forced final round");
+        assert!(final_round.tools.is_empty());
+        text(&mut run, "answer");
+        assert!(matches!(
+            run.end_stream(Duration::ZERO).as_slice(),
+            [RunStep::Done]
+        ));
+    }
+
+    #[test]
+    fn the_wall_limit_finalizes_before_the_tool_runs() {
+        let mut run = start(
+            ModelMode::AgentLoop,
+            ToolSupport::TweakieTools,
+            RunLimits {
+                max_wall: Duration::from_secs(10),
+                ..RunLimits::default()
+            },
+        );
+        run.take_round();
+        let steps = run.observe(
+            AgentOutput::ToolCall(call("call-1", "h-1")),
+            Duration::from_secs(11),
+        );
+        assert_eq!(
+            steps,
+            vec![RunStep::Finalize {
+                reason: FinalizeReason::WallLimit
+            }]
+        );
+    }
+
+    #[test]
+    fn the_token_limit_finalizes_before_the_tool_runs() {
+        let mut run = start(
+            ModelMode::AgentLoop,
+            ToolSupport::TweakieTools,
+            RunLimits {
+                max_tokens: Some(100),
+                ..RunLimits::default()
+            },
+        );
+        run.take_round();
+        let steps = run.observe(
+            AgentOutput::Usage {
+                input_tokens: 80,
+                output_tokens: 30,
+            },
+            Duration::ZERO,
+        );
+        assert_eq!(
+            steps,
+            vec![RunStep::Usage {
+                round: 0,
+                input_tokens: 80,
+                output_tokens: 30
+            }]
+        );
+        let steps = run.observe(AgentOutput::ToolCall(call("call-1", "h-1")), Duration::ZERO);
+        assert_eq!(
+            steps,
+            vec![RunStep::Finalize {
+                reason: FinalizeReason::TokenLimit
+            }]
+        );
+        assert_eq!(run.tokens_used(), 110);
+    }
+
+    #[test]
+    fn the_third_consecutive_identical_call_finalizes() {
+        let mut run = looping();
+        for n in 1..=2 {
+            run.take_round();
+            let c = call(&format!("call-{n}"), "h-1");
+            let steps = run.observe(AgentOutput::ToolCall(c.clone()), Duration::ZERO);
+            assert!(matches!(steps.as_slice(), [RunStep::ToolCall(_)]));
+            run.complete_tool(result(&c), Duration::ZERO);
+        }
+        run.take_round();
+        let steps = run.observe(AgentOutput::ToolCall(call("call-3", "h-1")), Duration::ZERO);
+        assert_eq!(
+            steps,
+            vec![RunStep::Finalize {
+                reason: FinalizeReason::RepeatedTool
+            }]
+        );
+        assert!(run.take_round().expect("final round").tools.is_empty());
+    }
+
+    #[test]
+    fn a_tool_call_in_the_final_round_fails_but_keeps_the_text() {
+        let mut run = start(
+            ModelMode::AgentLoop,
+            ToolSupport::TweakieTools,
+            RunLimits {
+                max_tool_calls: 0,
+                ..RunLimits::default()
+            },
+        );
+        run.take_round();
+        let steps = run.observe(AgentOutput::ToolCall(call("call-1", "h-1")), Duration::ZERO);
+        assert!(matches!(
+            steps.as_slice(),
+            [RunStep::Finalize {
+                reason: FinalizeReason::ToolLimit
+            }]
+        ));
+        run.take_round().expect("final round");
+        text(&mut run, "partial answer");
+        let steps = run.observe(AgentOutput::ToolCall(call("call-2", "h-2")), Duration::ZERO);
+        let [RunStep::Failed(issue)] = steps.as_slice() else {
+            panic!("expected a failure: {steps:?}");
+        };
+        assert!(issue.message.contains("tools are closed"));
+        assert_eq!(run.state(), RunState::Failed);
+    }
+
+    #[test]
+    fn an_unsupported_backend_degrades_with_one_note_and_one_round() {
+        let (mut run, steps) = AgentRun::start(
+            AskRequest::default(),
+            ModelMode::AgentLoop,
+            ToolSupport::BackendOnly,
+            TargetModel::default(),
+            RunLimits::default(),
+            tool_specs(),
+        );
+        assert!(
+            matches!(steps.as_slice(), [RunStep::Issue(issue)] if issue.kind == IssueKind::Unsupported)
+        );
+        let round = run.take_round().expect("one round");
+        assert!(round.tools.is_empty());
+        text(&mut run, "answer");
+        assert!(matches!(
+            run.end_stream(Duration::ZERO).as_slice(),
+            [RunStep::Done]
+        ));
+        assert!(run.take_round().is_none());
+    }
+
+    #[test]
+    fn a_cancelled_run_opens_no_round_and_drops_late_items() {
+        let mut run = looping();
+        run.take_round();
+        let steps = run.cancel(CancelReason::NewAsk);
+        assert_eq!(steps, vec![RunStep::Cancelled(CancelReason::NewAsk)]);
+        assert_eq!(run.state(), RunState::Cancelled);
+        assert!(run.take_round().is_none());
+        assert!(
+            run.observe(AgentOutput::Text("late".into()), Duration::ZERO)
+                .is_empty()
+        );
+        assert!(run.end_stream(Duration::ZERO).is_empty());
+    }
+
+    #[test]
+    fn an_empty_stream_is_a_failure_not_an_empty_answer() {
+        let mut run = looping();
+        run.take_round();
+        let steps = run.end_stream(Duration::ZERO);
+        let [RunStep::Failed(issue)] = steps.as_slice() else {
+            panic!("expected a failure: {steps:?}");
+        };
+        assert_eq!(issue.kind, IssueKind::Failed);
+        assert_eq!(run.state(), RunState::Failed);
+    }
+
+    #[test]
+    fn a_duplicate_usage_in_one_round_is_counted_once() {
+        let mut run = looping();
+        run.take_round();
+        let first = run.observe(
+            AgentOutput::Usage {
+                input_tokens: 10,
+                output_tokens: 5,
+            },
+            Duration::ZERO,
+        );
+        assert!(matches!(first.as_slice(), [RunStep::Usage { .. }]));
+        let second = run.observe(
+            AgentOutput::Usage {
+                input_tokens: 10,
+                output_tokens: 6,
+            },
+            Duration::ZERO,
+        );
+        assert!(second.is_empty());
+        assert_eq!(run.tokens_used(), 15);
+    }
+
+    #[test]
+    fn a_mismatched_tool_result_fails_the_run() {
+        let mut run = looping();
+        run.take_round();
+        let issued = call("call-1", "h-1");
+        run.observe(AgentOutput::ToolCall(issued.clone()), Duration::ZERO);
+        let steps = run.complete_tool(result(&call("call-9", "h-1")), Duration::ZERO);
+        let [RunStep::Failed(issue)] = steps.as_slice() else {
+            panic!("expected a failure: {steps:?}");
+        };
+        assert!(issue.message.contains("does not match"));
+        assert_eq!(run.state(), RunState::Failed);
+    }
+
+    #[test]
+    fn limits_come_from_the_plans_budget_first() {
+        let budget = Budget {
+            actions: Some(3),
+            time: Some(Duration::from_secs(30)),
+            tokens: Some(2_000),
+            ..Budget::default()
+        };
+        let limits = RunLimits::from_budget(budget);
+        assert_eq!(limits.max_tool_calls, 3);
+        assert_eq!(limits.max_wall, Duration::from_secs(30));
+        assert_eq!(limits.max_tokens, Some(2_000));
+        assert_eq!(limits.max_rounds, 4);
+
+        let defaults = RunLimits::from_budget(Budget::default());
+        assert_eq!(defaults.max_tool_calls, 8);
+        assert_eq!(defaults.max_wall, Duration::from_secs(90));
+        assert_eq!(defaults.max_tokens, Some(64_000));
+    }
+}

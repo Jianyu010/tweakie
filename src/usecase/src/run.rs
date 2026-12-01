@@ -487,6 +487,8 @@ pub(crate) async fn ask_request(
                     text += &chunk;
                 }
                 AgentOutput::Status(_) => {}
+                // The evaluation asks single-turn; a tool call is not part of this lane (#430).
+                AgentOutput::ToolCall(_) => {}
                 AgentOutput::Usage {
                     input_tokens,
                     output_tokens,
