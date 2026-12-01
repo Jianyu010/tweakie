@@ -173,6 +173,8 @@ pub(crate) trait WpsPdfBackend: Send + Sync {
     fn viewed_page(
         &self,
         pid: u32,
+        window: Option<driver::WindowId>,
+        started_at: Option<u64>,
         deadline: Option<Instant>,
         cancel: &Cancel,
     ) -> Result<Option<ViewedPage>, Issue>;
@@ -356,13 +358,20 @@ impl PageProvider for WpsPositionProvider {
         let Some(pid) = wps_pdf_pid(context) else {
             return Ok(None);
         };
+        // The capture binding lets the page label be read after Tweakie's own panel takes
+        // focus (#423). Without one the read stays foreground-only, as before.
+        let window = context.live.as_ref().and_then(|live| live.window);
+        let started_at = context
+            .live
+            .as_ref()
+            .and_then(|live| live.process_started_at);
         let pdf = Arc::clone(&self.pdf);
         self.run_pdf(
             PDF_PAGE_GUARD,
             "tweakie-wps-pdf-page",
             deadline,
             cancel,
-            move |limit, cancel| pdf.viewed_page(pid, limit, &cancel),
+            move |limit, cancel| pdf.viewed_page(pid, window, started_at, limit, &cancel),
         )
     }
 }

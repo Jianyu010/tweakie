@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use driver::Platform;
 
 use super::*;
-use crate::readers::{PageProvider, ViewedPage};
+use crate::readers::{LiveHandle, PageProvider, ViewedPage};
 use contracts::IssueKind;
 
 #[derive(Default)]
@@ -55,6 +55,8 @@ struct FakePdf {
     path: Option<PathBuf>,
     page: Option<ViewedPage>,
     calls: AtomicUsize,
+    /// The window binding the provider forwarded to the page read (#423).
+    binding: Mutex<Option<(Option<driver::WindowId>, Option<u64>)>>,
 }
 
 impl WpsPdfBackend for FakePdf {
@@ -71,10 +73,13 @@ impl WpsPdfBackend for FakePdf {
     fn viewed_page(
         &self,
         _: u32,
+        window: Option<driver::WindowId>,
+        started_at: Option<u64>,
         _: Option<Instant>,
         _: &Cancel,
     ) -> Result<Option<ViewedPage>, Issue> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        *self.binding.lock().unwrap() = Some((window, started_at));
         Ok(self.page)
     }
 }
@@ -570,6 +575,40 @@ fn the_pdf_seam_uses_the_wps_backends() {
         })
     );
     assert_eq!(pdf.calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn the_pdf_page_read_carries_the_capture_binding() {
+    // #423: after the panel opens the page label is read through the captured window.
+    let pdf = Arc::new(FakePdf {
+        page: Some(ViewedPage {
+            page: 3,
+            pages: Some(10),
+        }),
+        ..FakePdf::default()
+    });
+    let provider = WpsPositionProvider::with_backends(
+        Arc::new(FakeBackend::default()),
+        pdf.clone() as Arc<dyn WpsPdfBackend>,
+    );
+    let mut context = context("wps.exe", None);
+    context.app.as_mut().unwrap().window_title = Some("paper.pdf - WPS Office".into());
+    context.live = Some(LiveHandle {
+        app_id: Some("wps.exe".into()),
+        pid: 42,
+        window: Some(driver::WindowId(11)),
+        process_started_at: Some(900),
+    });
+    assert!(
+        provider
+            .viewed_page(&context, &Cancel::default())
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        *pdf.binding.lock().unwrap(),
+        Some((Some(driver::WindowId(11)), Some(900)))
+    );
 }
 
 #[test]

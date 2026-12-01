@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use driver::{DriverError, UiNode};
 
@@ -227,12 +227,14 @@ impl CommandLineSource for FakeProcess {
 struct FakeUia {
     tree: UiNode,
     calls: AtomicUsize,
+    requests: Mutex<Vec<UiTreeRequest>>,
 }
 
 impl UiTreeSource for FakeUia {
     fn ui_tree(&self, request: &UiTreeRequest) -> Result<UiNode, DriverError> {
         assert_eq!(request.expected_pid, Some(7));
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.requests.lock().unwrap().push(*request);
         Ok(self.tree.clone())
     }
 }
@@ -243,6 +245,7 @@ fn backend(line: &str, tree: UiNode) -> PdfBackend {
         uia: Arc::new(FakeUia {
             tree,
             calls: AtomicUsize::new(0),
+            requests: Mutex::new(Vec::new()),
         }),
     }
 }
@@ -278,7 +281,8 @@ fn a_pdf_path_is_rooted_and_pdf_named() {
 fn the_viewed_page_comes_from_the_uia_label() {
     let pdf = backend(r"wps.exe /pdf C:\docs\paper.pdf", tree(Some("2/7")));
     assert_eq!(
-        pdf.viewed_page(7, None, &Cancel::default()).unwrap(),
+        pdf.viewed_page(7, None, None, None, &Cancel::default())
+            .unwrap(),
         Some(ViewedPage {
             page: 2,
             pages: Some(7)
@@ -287,9 +291,34 @@ fn the_viewed_page_comes_from_the_uia_label() {
 }
 
 #[test]
+fn the_page_read_is_bound_to_the_captured_window() {
+    // #423: the page label can be read after Tweakie's panel takes focus because the request
+    // names the captured window and process.
+    let uia = Arc::new(FakeUia {
+        tree: tree(Some("2/7")),
+        calls: AtomicUsize::new(0),
+        requests: Mutex::new(Vec::new()),
+    });
+    let pdf = PdfBackend {
+        process: Arc::new(FakeProcess(Some(r"wps.exe /pdf C:\docs\paper.pdf".into()))),
+        uia: uia.clone() as Arc<dyn UiTreeSource>,
+    };
+    assert!(
+        pdf.viewed_page(7, Some(WindowId(11)), Some(900), None, &Cancel::default())
+            .unwrap()
+            .is_some()
+    );
+    let request = uia.requests.lock().unwrap()[0];
+    assert_eq!(request.expected_window, Some(WindowId(11)));
+    assert_eq!(request.expected_started_at, Some(900));
+}
+
+#[test]
 fn a_different_uia_tree_yields_an_issue_not_a_page() {
     let pdf = backend(r"wps.exe /pdf C:\docs\paper.pdf", UiNode::default());
-    let issue = pdf.viewed_page(7, None, &Cancel::default()).unwrap_err();
+    let issue = pdf
+        .viewed_page(7, None, None, None, &Cancel::default())
+        .unwrap_err();
     assert_eq!(issue.kind, IssueKind::Downgraded);
     assert!(issue.message.contains("no UI Automation tree"));
 }
@@ -300,7 +329,9 @@ fn cancellation_stops_the_pdf_read() {
     let cancel = Cancel::default();
     cancel.cancel();
     assert_eq!(
-        pdf.viewed_page(7, None, &cancel).unwrap_err().kind,
+        pdf.viewed_page(7, None, None, None, &cancel)
+            .unwrap_err()
+            .kind,
         IssueKind::Cancelled
     );
     assert_eq!(
