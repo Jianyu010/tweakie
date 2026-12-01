@@ -4,12 +4,12 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
-    BubbleOutcome, Cancel, Consent, HuntInput, Lane, ModelCallOrigin, ModelMode, ModelRouter,
+    BubbleOutcome, Cancel, Consent, ContextEngine, HuntInput, Lane, ModelMode, ModelRouter,
     PanelState, Session, UsageTotals, fallback, hour_start, hunt,
 };
 use contracts::{
-    ContextBundle, EvidenceContent, ImageConsent, Issue, IssueKind, UsageMode, UsageOutcome,
-    UsageTrigger,
+    ContextBundle, EvidenceContent, ImageConsent, Issue, IssueKind, TargetModel, UsageMode,
+    UsageOutcome, UsageTrigger,
 };
 use driver::{Permission, PermissionState};
 use media_manager::api::EvidenceCachePort;
@@ -421,6 +421,19 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         {
             return;
         }
+        // ADR-0011: the execution shape is the caller's static choice. The router validates it
+        // and reports a degradation where the answer's other notes go; with `ASK_MODE` this is
+        // a no-op today, and a future `AgentLoop` request cannot be silently downgraded. The
+        // request is moved, so the image filter above reaches the provider exactly as planned.
+        // Planning stays outside `policy_change`: it reads only rules and the request.
+        let router = ModelRouter::new(
+            lock(&state.rules).clone(),
+            ContextEngine::new(TargetModel {
+                supports_images,
+                ..TargetModel::default()
+            }),
+        );
+        let plan = router.plan_request(request, ASK_MODE, None, 0);
         // Publishing a policy change and starting the provider are serialized with Settings. If
         // revocation landed while tails or the request were being prepared, this clone is stale.
         let send = lock(&state.policy_change);
@@ -430,12 +443,8 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             emit_panel(&handle);
             return;
         }
-        // ADR-0011: the execution shape is the caller's static choice. The router validates it
-        // and reports a degradation where the answer's other notes go; with `ASK_MODE` this is
-        // a no-op today, and a future `AgentLoop` request cannot be silently downgraded.
-        let resolution = ModelRouter::resolve_mode(ModelCallOrigin::Explicit, ASK_MODE);
-        push_run_notes(&state.hunt_notes, &state.session, run, &resolution.issues);
-        let mut stream = provider.ask(request);
+        push_run_notes(&state.hunt_notes, &state.session, run, &plan.issues);
+        let mut stream = provider.ask(plan.request.expect("the agent lane carries its request"));
         drop(send);
         emit_panel(&handle);
         while let Some(item) = stream.next().await {

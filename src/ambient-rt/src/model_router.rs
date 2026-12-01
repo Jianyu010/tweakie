@@ -328,11 +328,13 @@ impl ModelRouter {
         }
     }
 
-    fn plan_explicit(
+    /// Plan the explicit ask from the request the caller already built, moving it in rather
+    /// than rebuilding it from question/bundle/history. The caller filters images and the
+    /// policy revision on that request; planning must not undo either. This is the one
+    /// explicit-ask planning path: `plan` delegates here for an owned `ModelTask`.
+    pub fn plan_request(
         &self,
-        question: &str,
-        bundle: &ContextBundle,
-        history: &[ConversationTurn],
+        request: AskRequest,
         mode: ModelMode,
         theme: Option<&ThemeSessionId>,
         spent: u64,
@@ -346,11 +348,7 @@ impl ModelRouter {
             effective_mode: resolution.effective,
             prompt: String::new(),
             images: Vec::new(),
-            request: Some(AskRequest {
-                question: question.to_owned(),
-                bundle: bundle.clone(),
-                history: history.to_vec(),
-            }),
+            request: Some(request),
             budget: Budget {
                 time: Some(Duration::from_secs(
                     self.rules.budgets.agent_session_time_secs,
@@ -361,6 +359,27 @@ impl ModelRouter {
             },
             issues: [resolution.issues, budget_issues].concat(),
         }
+    }
+
+    fn plan_explicit(
+        &self,
+        question: &str,
+        bundle: &ContextBundle,
+        history: &[ConversationTurn],
+        mode: ModelMode,
+        theme: Option<&ThemeSessionId>,
+        spent: u64,
+    ) -> LanePlan {
+        self.plan_request(
+            AskRequest {
+                question: question.to_owned(),
+                bundle: bundle.clone(),
+                history: history.to_vec(),
+            },
+            mode,
+            theme,
+            spent,
+        )
     }
 
     /// The one-shot lane's token cap: the rule's ceiling, narrowed to what the session has
@@ -657,6 +676,45 @@ mod tests {
         );
         assert_eq!(agent.calls.lock().unwrap().len(), 1);
         assert!(one_shot.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn plan_request_moves_the_callers_request_unchanged() {
+        let router = ModelRouter::new(rules(), engine());
+        let request = AskRequest {
+            question: "what changed in this build?".into(),
+            bundle: ContextBundle {
+                evidence: vec![text_item("the body the hunt kept")],
+                return_tail: Some(contracts::AttentionTail {
+                    kind: contracts::TailKind::Return,
+                    left_at: SystemTime::now(),
+                    returned_to: None,
+                    frames: Vec::new(),
+                    events: Vec::new(),
+                    issues: Vec::new(),
+                }),
+            },
+            history: vec![media_manager::api::ConversationTurn::new(
+                "earlier question",
+                "earlier answer",
+                "earlier context",
+            )],
+        };
+        let (question, bundle, history) = (
+            request.question.clone(),
+            request.bundle.clone(),
+            request.history.clone(),
+        );
+
+        let plan = router.plan_request(request, ModelMode::SingleTurn, None, 0);
+
+        assert_eq!(plan.kind, ModelRouteKind::AgentSession);
+        assert_eq!(plan.origin, ModelCallOrigin::Explicit);
+        assert!(plan.issues.is_empty());
+        let planned = plan.request.expect("the agent lane carries its request");
+        assert_eq!(planned.question, question);
+        assert_eq!(planned.bundle, bundle);
+        assert_eq!(planned.history, history);
     }
 
     #[test]
