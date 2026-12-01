@@ -5,6 +5,7 @@
 //! Tweakie's `output_config`/`fallbacks` extensions and their beta header are sent to Anthropic
 //! itself, where they are supported.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -431,22 +432,35 @@ impl PartialTool {
 #[derive(Default)]
 struct ToolStream {
     current: Option<PartialTool>,
+    /// Indices whose block already closed or was answered as stalled. A relay replaying a
+    /// `content_block_start` after its stop must not create a phantom call (#431 review F5).
+    done: HashSet<u64>,
 }
 
 impl ToolStream {
     /// Starts a `tool_use` block. A block already being assembled under a different index is
     /// missing its stop event (a relay reordering or dropping one): it is returned so the caller
-    /// can still answer the call rather than lose it (#431 review F3). A repeated start for the
-    /// same index is ignored so a duplicated event cannot discard the fragments already read.
+    /// can still answer the call rather than lose it (#431 review F3). A start for a block that
+    /// is already being assembled or has already closed is ignored, so a duplicate or replayed
+    /// event cannot discard fragments or create a phantom call (#431 review F5).
     fn on_start(&mut self, index: u64, id: String, name: String) -> Option<ToolCall> {
+        // A start for the block already being assembled is a duplicate; one for a block that
+        // already closed is a relay replay. Neither may restart or recreate a call.
         if self
             .current
             .as_ref()
             .is_some_and(|tool| tool.index == index)
+            || self.done.contains(&index)
         {
             return None;
         }
-        let stalled = self.current.take().map(PartialTool::into_call);
+        let stalled = match self.current.take() {
+            Some(tool) => {
+                self.done.insert(tool.index);
+                Some(tool.into_call())
+            }
+            None => None,
+        };
         self.current = Some(PartialTool {
             index,
             id,
@@ -470,6 +484,7 @@ impl ToolStream {
             .as_ref()
             .is_some_and(|tool| tool.index == index)
         {
+            self.done.insert(index);
             self.current.take().map(PartialTool::into_call)
         } else {
             None
@@ -1019,8 +1034,10 @@ mod tests {
         );
         assert!(tools.on_stop(1).is_none(), "a block is assembled once");
 
-        // Round 2: an unknown name and broken argument JSON each become Unknown; they are
-        // reported to the model, never executed.
+        // Round 2 is a new message, so it gets a fresh assembler: block indices restart at 0.
+        let mut tools = ToolStream::default();
+        // An unknown name and broken argument JSON each become Unknown; they are reported to
+        // the model, never executed.
         assert!(
             tools
                 .on_start(1, "toolu_2".into(), "web.search".into())
@@ -1035,11 +1052,11 @@ mod tests {
 
         assert!(
             tools
-                .on_start(1, "toolu_3".into(), "context.expand".into())
+                .on_start(2, "toolu_3".into(), "context.expand".into())
                 .is_none()
         );
-        tools.on_json(1, "{not json");
-        let broken = tools.on_stop(1).expect("the malformed call");
+        tools.on_json(2, "{not json");
+        let broken = tools.on_stop(2).expect("the malformed call");
         assert!(matches!(
             broken.tool,
             TweakieTool::Unknown { ref name, .. } if name == "context.expand"
@@ -1090,6 +1107,39 @@ mod tests {
                 handle: EvidenceHandle("h-1".into())
             }
         );
+    }
+
+    #[test]
+    fn a_start_after_its_stop_is_a_replay_and_creates_no_call() {
+        // A relay replaying a content_block_start after its stop must not create an empty
+        // phantom call, and must not make the next real block look stalled (#431 review F5).
+        let mut tools = ToolStream::default();
+        assert!(
+            tools
+                .on_start(1, "toolu_a".into(), "context.expand".into())
+                .is_none()
+        );
+        tools.on_json(1, r#"{"handle":"h-1"}"#);
+        let first = tools.on_stop(1).expect("the real call");
+        assert_eq!(first.id, ToolCallId("toolu_a".into()));
+
+        assert!(
+            tools
+                .on_start(1, "toolu_a".into(), "context.expand".into())
+                .is_none(),
+            "a replayed start is ignored"
+        );
+        assert!(
+            tools.on_stop(1).is_none(),
+            "the same call is not emitted twice"
+        );
+        // The next real block is not mistaken for the phantom's successor.
+        assert!(
+            tools
+                .on_start(2, "toolu_b".into(), "web.search".into())
+                .is_none()
+        );
+        assert!(tools.on_stop(2).is_some());
     }
 
     #[test]
