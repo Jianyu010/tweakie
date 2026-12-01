@@ -363,7 +363,9 @@ async fn stream(api: ApiRequest, sink: Sink) -> Result<(), AgentError> {
             match sse::parse(&line) {
                 Some(sse::Event::Text(text)) => sink.text(text),
                 Some(sse::Event::ToolStart { index, id, name }) => {
-                    tools.on_start(index, id, name);
+                    if let Some(call) = tools.on_start(index, id, name) {
+                        sink.tool_call(call);
+                    }
                 }
                 Some(sse::Event::ToolJson { index, partial }) => {
                     tools.on_json(index, &partial);
@@ -432,13 +434,22 @@ struct ToolStream {
 }
 
 impl ToolStream {
-    fn on_start(&mut self, index: u64, id: String, name: String) {
+    /// Starts a `tool_use` block. A block already being assembled under a different index is
+    /// missing its stop event (a relay reordering or dropping one): it is returned so the caller
+    /// can still answer the call rather than lose it (#431 review F3). A repeated start for the
+    /// same index is ignored so a duplicated event cannot discard the fragments already read.
+    fn on_start(&mut self, index: u64, id: String, name: String) -> Option<ToolCall> {
+        if self.current.as_ref().is_some_and(|tool| tool.index == index) {
+            return None;
+        }
+        let stalled = self.current.take().map(PartialTool::into_call);
         self.current = Some(PartialTool {
             index,
             id,
             name,
             json: String::new(),
         });
+        stalled
     }
 
     fn on_json(&mut self, index: u64, partial: &str) {
@@ -447,11 +458,14 @@ impl ToolStream {
         }
     }
 
+    /// Closes the block at `index`. A stop for another block (text, thinking) leaves the tool
+    /// being assembled untouched; only the matching stop yields a call.
     fn on_stop(&mut self, index: u64) -> Option<ToolCall> {
-        self.current
-            .take()
-            .filter(|tool| tool.index == index)
-            .map(PartialTool::into_call)
+        if self.current.as_ref().is_some_and(|tool| tool.index == index) {
+            self.current.take().map(PartialTool::into_call)
+        } else {
+            None
+        }
     }
 }
 
@@ -977,8 +991,15 @@ mod tests {
         // Round 1: the text block stops first (no call), then a well-formed expand arrives in
         // two argument fragments.
         assert!(tools.on_stop(0).is_none(), "a text block is not a call");
-        tools.on_start(1, "toolu_1".into(), "context.expand".into());
+        assert!(
+            tools
+                .on_start(1, "toolu_1".into(), "context.expand".into())
+                .is_none()
+        );
         tools.on_json(1, r#"{"handle":"#);
+        // A stop for another block (a text block behind the relay) must not drop the pending
+        // tool call (#431 review F3).
+        assert!(tools.on_stop(0).is_none());
         tools.on_json(1, r#""h-1"}"#);
         let call = tools.on_stop(1).expect("the assembled call");
         assert_eq!(call.id, ToolCallId("toolu_1".into()));
@@ -992,7 +1013,11 @@ mod tests {
 
         // Round 2: an unknown name and broken argument JSON each become Unknown; they are
         // reported to the model, never executed.
-        tools.on_start(1, "toolu_2".into(), "web.search".into());
+        assert!(
+            tools
+                .on_start(1, "toolu_2".into(), "web.search".into())
+                .is_none()
+        );
         tools.on_json(1, r#"{"q":"x"}"#);
         let unknown = tools.on_stop(1).expect("the unknown call");
         assert_eq!(unknown.id, ToolCallId("toolu_2".into()));
@@ -1000,13 +1025,51 @@ mod tests {
             matches!(unknown.tool, TweakieTool::Unknown { ref name, .. } if name == "web.search")
         );
 
-        tools.on_start(1, "toolu_3".into(), "context.expand".into());
+        assert!(
+            tools
+                .on_start(1, "toolu_3".into(), "context.expand".into())
+                .is_none()
+        );
         tools.on_json(1, "{not json");
         let broken = tools.on_stop(1).expect("the malformed call");
         assert!(matches!(
             broken.tool,
             TweakieTool::Unknown { ref name, .. } if name == "context.expand"
         ));
+    }
+
+    #[test]
+    fn a_start_whose_predecessor_never_stopped_still_yields_both_calls() {
+        // A relay that drops a content_block_stop must not cost Tweakie the call: the pending
+        // block is returned when the next one starts (#431 review F3).
+        let mut tools = ToolStream::default();
+        assert!(tools.on_start(1, "toolu_a".into(), "context.expand".into()).is_none());
+        tools.on_json(1, r#"{"handle":"h-1"}"#);
+        let stalled = tools
+            .on_start(2, "toolu_b".into(), "web.search".into())
+            .expect("the block that never stopped is still answered");
+        assert_eq!(stalled.id, ToolCallId("toolu_a".into()));
+        tools.on_json(2, r#"{"q":"y"}"#);
+        let next = tools.on_stop(2).expect("the second call");
+        assert_eq!(next.id, ToolCallId("toolu_b".into()));
+        assert!(tools.on_stop(2).is_none());
+    }
+
+    #[test]
+    fn a_duplicated_start_keeps_the_fragments_already_read() {
+        use contracts::{EvidenceHandle, TweakieTool};
+        let mut tools = ToolStream::default();
+        assert!(tools.on_start(1, "toolu_a".into(), "context.expand".into()).is_none());
+        tools.on_json(1, r#"{"handle":"h-1"}"#);
+        // A duplicated content_block_start for the same block is ignored, not restarted.
+        assert!(tools.on_start(1, "toolu_a".into(), "context.expand".into()).is_none());
+        let call = tools.on_stop(1).expect("the assembled call");
+        assert_eq!(
+            call.tool,
+            TweakieTool::Expand {
+                handle: EvidenceHandle("h-1".into())
+            }
+        );
     }
 
     #[test]

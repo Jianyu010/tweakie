@@ -26,10 +26,13 @@ pub trait ToolPolicyPort: Send + Sync {
     fn allow(&self, call: &ToolCall, budget: Budget) -> Result<(), Issue>;
 }
 
+/// The name the model sees for the one tool Tweakie offers today (#430).
+pub const CONTEXT_EXPAND: &str = "context.expand";
+
 /// The provider-facing declaration of `context.expand`.
 pub fn context_expand_spec() -> AgentToolSpec {
     AgentToolSpec {
-        name: "context.expand".into(),
+        name: CONTEXT_EXPAND.into(),
         description: "Return the full cached item behind an evidence handle, re-fitted to the \
                       current budget. Read-only: it never captures the screen again."
             .into(),
@@ -56,6 +59,21 @@ impl ToolDispatchPort for ContextExpand {
         // unknown call is answered, not run: the model gets an error result it can correct.
         let handle = match &call.tool {
             TweakieTool::Expand { handle } => handle,
+            // An offered tool with unusable arguments is a different mistake from a tool that
+            // does not exist, and the note says which: the model can retry the first (#431
+            // review F1). `Unknown` is never executed either way.
+            TweakieTool::Unknown { name, .. } if name == CONTEXT_EXPAND => {
+                return ToolResult::failed(
+                    call.id.clone(),
+                    Issue::new(
+                        IssueKind::Failed,
+                        format!(
+                            "the call to `{CONTEXT_EXPAND}` was not run: its arguments did not \
+                             parse or did not contain a string `handle`"
+                        ),
+                    ),
+                );
+            }
             TweakieTool::Unknown { name, .. } => {
                 return ToolResult::failed(
                     call.id.clone(),
@@ -271,9 +289,30 @@ mod tests {
     }
 
     #[test]
+    fn an_offered_tool_with_bad_arguments_is_told_what_was_wrong() {
+        // `context.expand` with a non-string handle parses to `Unknown`, but the note must not
+        // claim the tool does not exist (#431 review F1).
+        let cache = Arc::new(EvidenceCache::new());
+        let call = ToolCall {
+            id: ToolCallId("call-3".into()),
+            tool: TweakieTool::Unknown {
+                name: CONTEXT_EXPAND.into(),
+                input: r#"{"h":1}"#.into(),
+            },
+        };
+        let outcome = expander(cache, true).call(&call, &Cancel::default());
+        assert!(outcome.bundle.evidence.is_empty());
+        assert_eq!(outcome.issues.len(), 1);
+        assert_eq!(outcome.issues[0].kind, IssueKind::Failed);
+        assert!(outcome.issues[0].message.contains("handle"));
+        assert!(!outcome.issues[0].message.contains("not one Tweakie offers"));
+        assert!(!outcome.cached);
+    }
+
+    #[test]
     fn the_spec_declares_the_typed_handle_schema() {
         let spec = context_expand_spec();
-        assert_eq!(spec.name, "context.expand");
+        assert_eq!(spec.name, CONTEXT_EXPAND);
         assert_eq!(spec.side_effect, SideEffect::ReadsUserState);
         assert_eq!(spec.input_schema["required"][0], "handle");
     }

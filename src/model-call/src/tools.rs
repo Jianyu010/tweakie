@@ -16,11 +16,13 @@ pub(crate) fn tool_name(tool: &TweakieTool) -> &str {
 pub(crate) fn tool_input(tool: &TweakieTool) -> serde_json::Value {
     match tool {
         TweakieTool::Expand { handle } => serde_json::json!({ "handle": handle.0 }),
-        // Unknown arguments are echoed as they arrived; a provider that sent malformed JSON
-        // gets the same text back rather than a repair Tweakie invented.
-        TweakieTool::Unknown { input, .. } => {
-            serde_json::from_str(input).unwrap_or(serde_json::Value::Null)
-        }
+        // Unknown arguments are echoed as they arrived, but a provider's `tool_use` input must be
+        // a JSON object: malformed or non-object text is echoed as `{}` rather than `null`, and
+        // the matching `<tool_notes>` explains why the call did not run (#431 review F2).
+        TweakieTool::Unknown { input, .. } => serde_json::from_str(input)
+            .ok()
+            .filter(serde_json::Value::is_object)
+            .unwrap_or_else(|| serde_json::json!({})),
     }
 }
 
@@ -74,6 +76,20 @@ mod tests {
         assert_eq!(tool_input(&unknown), serde_json::json!({ "q": "x" }));
 
         let malformed = parse_tool("context.expand", &serde_json::json!({ "h": 1 }));
-        assert!(matches!(malformed, TweakieTool::Unknown { name, .. } if name == "context.expand"));
+        assert!(
+            matches!(malformed, TweakieTool::Unknown { ref name, .. } if name == "context.expand")
+        );
+        // A valid but unexpected object is echoed unchanged; only non-object text falls back.
+        assert_eq!(tool_input(&malformed), serde_json::json!({ "h": 1 }));
+        let broken = TweakieTool::Unknown {
+            name: "context.expand".into(),
+            input: "{not json".into(),
+        };
+        assert_eq!(tool_input(&broken), serde_json::json!({}));
+        let scalar = TweakieTool::Unknown {
+            name: "context.expand".into(),
+            input: "42".into(),
+        };
+        assert_eq!(tool_input(&scalar), serde_json::json!({}));
     }
 }
