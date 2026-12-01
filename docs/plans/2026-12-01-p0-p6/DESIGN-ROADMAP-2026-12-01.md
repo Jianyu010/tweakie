@@ -2,7 +2,7 @@
 
 - 性质：架构设计与施工路线（只读分析；除本文件外未改动 `tweakie` 仓库）
 - 日期：2026-12-01
-- 代码基线：`E:/tweakie/tweakie` @ `3060724`，分支 `fix/423-wps-page-binding`（含 #418/#421/#422/#423）
+- 代码基线：`main` @ `07d92c6`；本计划先落文档，不含生产代码
 - 输入：`CUA-MODES.md`、`HARNESS-AND-CUA-NEXT.md`、`REFERENCE-PROJECTS.md`、`REANALYSIS-2026-11-30.md`、`ROUTER-FIRST-STEP-2026-11-30.md`、`REVIEW-2026-11-30.md`
 - 证据边界：逐文件读代码；**未运行** `cargo test` / `make check` / `make check-mac`；未核对第三方参考实现的现状；构建、测试与真机运行时行为不在本文证据内。
 - 施工状态：P0–P6 的**施工细节**以 [`P0-P6-施工清单-2026-12-01.md`](P0-P6-施工清单-2026-12-01.md) 与七份阶段详单为准；本文保留事实、公理与决策背景。两者冲突时以详单为准。
@@ -41,9 +41,9 @@
 
 | 项 | 值 |
 |---|---|
-| HEAD | `3060724` `fix(context): bind the WPS PDF page read to the captured window (#423)` |
-| 分支 | `fix/423-wps-page-binding` |
-| 上一周 | `be8d53a`（#418/#421）→ `a5a3d88`（#422 合并）→ `3060724` |
+| HEAD | `07d92c6` `Merge pull request #424 from Jianyu010/fix/423-wps-page-binding` |
+| 分支 | `main` |
+| 上一周 | `be8d53a`（#418/#421）→ `a5a3d88`（#422 合并）→ `3060724`（#423）→ `07d92c6`（#424） |
 | 工作区 | 只有未跟踪的 `crates/`（Tauri 生成物），无未提交源码改动 |
 | 六份文档的基线 | 11-23：`2f21e90`；11-30：`0b595c1` / `be8d53a`；本路线按 HEAD 重核 |
 
