@@ -259,6 +259,15 @@ impl AgentRun {
                 output_tokens,
             }];
         }
+        // P2 runs one tool call per stream. A second call while the first is still awaiting its
+        // result is answered with a note, not dropped silently: `tool_call`'s own pending guard
+        // is unreachable once the state guard below would return (#432 review F5).
+        if self.state == RunState::AwaitingTool && matches!(output, AgentOutput::ToolCall(_)) {
+            return vec![RunStep::Issue(Issue::new(
+                IssueKind::Unsupported,
+                "one tool call per stream; the extra call is ignored",
+            ))];
+        }
         if !matches!(self.state, RunState::AwaitingModel | RunState::Finalizing) {
             return Vec::new();
         }
@@ -676,6 +685,32 @@ mod tests {
             }]
         );
         assert_eq!(run.tokens_used(), 110);
+    }
+
+    #[test]
+    fn a_second_tool_call_in_the_same_stream_is_an_ignored_extra() {
+        // The UI pump keeps one remembered call per round; the run guarantees at most one
+        // `ToolCall` step before that call completes, and the extra arrives as a note (#432
+        // review F5).
+        let mut run = start(
+            ModelMode::AgentLoop,
+            ToolSupport::TweakieTools,
+            RunLimits::default(),
+        );
+        run.take_round();
+        let first = call("call-1", "h-1");
+        let steps = run.observe(AgentOutput::ToolCall(first.clone()), Duration::ZERO);
+        assert!(matches!(steps.as_slice(), [RunStep::ToolCall(c)] if *c == first));
+
+        let steps = run.observe(AgentOutput::ToolCall(call("call-2", "h-2")), Duration::ZERO);
+        assert_eq!(
+            steps,
+            vec![RunStep::Issue(Issue::new(
+                IssueKind::Unsupported,
+                "one tool call per stream; the extra call is ignored"
+            ))]
+        );
+        assert!(run.complete_tool(result(&first), Duration::ZERO).is_empty());
     }
 
     #[test]
