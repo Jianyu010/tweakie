@@ -175,35 +175,60 @@ fn apply_run_step(
         // The closed tool set travels in the next round's notice; nothing to apply here.
         RunStep::Finalize { .. } => {}
         RunStep::Done => {
-            let change = lock(&state.policy_change);
-            let finished = lock(&state.session).finish(run);
-            if let Some(mut conversation) = finished {
-                conversation.allowed_apps = Some(current_allowlist(state));
-                if let Err(e) = lock(&state.store).save(&conversation) {
-                    eprintln!("tweakie: could not save history: {e}");
-                }
-                emit_panel(handle);
-                log_smoke(state);
-                crate::notify_companion_turn_finished(handle, &conversation);
-            }
-            drop(change);
+            finish_run(handle, state, run);
             return StepOutcome::Finished;
         }
         RunStep::Failed(issue) => {
-            let ended = lock(&state.session).fail(run, issue.message);
-            if ended {
-                emit_panel(handle);
-            }
+            fail_run(handle, state, run, issue.message);
             return StepOutcome::Finished;
         }
         RunStep::Cancelled(_) => {
-            lock(&state.session).cancel();
-            emit_panel(handle);
+            cancel_run(handle, state, run);
             return StepOutcome::Finished;
         }
     }
     emit_panel(handle);
     StepOutcome::Continue
+}
+
+/// Ends run `run` as done: saves the conversation and notifies the companion, serialized with
+/// Settings through the policy-change lock (the P1 behavior). Reached both from a `Done` step
+/// and from a terminal state that arrived without one (#432 review F4); `finish` is a no-op
+/// for a run that is no longer live, so a second call cannot end another ask.
+fn finish_run(handle: &AppHandle, state: &App, run: u64) {
+    let change = lock(&state.policy_change);
+    let finished = lock(&state.session).finish(run);
+    if let Some(mut conversation) = finished {
+        conversation.allowed_apps = Some(current_allowlist(state));
+        if let Err(e) = lock(&state.store).save(&conversation) {
+            eprintln!("tweakie: could not save history: {e}");
+        }
+        emit_panel(handle);
+        log_smoke(state);
+        crate::notify_companion_turn_finished(handle, &conversation);
+    }
+    drop(change);
+}
+
+/// Ends run `run` with an error. No-op for a run that is no longer live (`fail` checks the id).
+fn fail_run(handle: &AppHandle, state: &App, run: u64, message: String) {
+    let ended = lock(&state.session).fail(run, message);
+    if ended {
+        emit_panel(handle);
+    }
+}
+
+/// Ends run `run` as cancelled. `Session::cancel` clears whatever run is live, so it is only
+/// called when this run still owns the session: a late `Cancelled` step from an abandoned task
+/// must not wipe out the ask that replaced it (#432 review F1).
+fn cancel_run(handle: &AppHandle, state: &App, run: u64) {
+    {
+        let mut session = lock(&state.session);
+        if session.run_id() == run {
+            session.cancel();
+        }
+    }
+    emit_panel(handle);
 }
 
 /// Clears the cat's conversation animation when the submit task ends, whatever the outcome. A
@@ -606,30 +631,57 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 }
             }
             if let Some(call) = pending_tool.take() {
+                // The ask that requested this call may have been replaced while the stream
+                // closed; never run a tool for a session this run no longer owns (#432 review
+                // F2).
+                if lock(&state.session).run_id() != run {
+                    return;
+                }
+                // A revocation that landed after the `tool_use` stream but before this
+                // dispatch stops the call, serialized with Settings like a round opening.
+                let send = lock(&state.policy_change);
+                if state.driver.capture_policy_revision() != policy_revision {
+                    drop(send);
+                    agent.cancel(CancelReason::PolicyChanged);
+                    lock(&state.session).reject_for_policy_change(&asked_for_error);
+                    emit_panel(&handle);
+                    return;
+                }
                 // Permission before execution: a refused call becomes a result the model can
-                // read, and the dispatcher is not called (P2 §7.1).
+                // read, and the dispatcher is not called (P2 §7.1). `context.expand` only reads
+                // this ask's cache and is bounded, so the default token suffices; P6's Guard
+                // brings the cancellation channel with the side-effecting tools (#432 review F2).
                 let result = match policy.allow(&call, plan.budget) {
                     Ok(()) => tools.call(&call, &Cancel::default()),
                     Err(issue) => ToolResult::failed(call.id.clone(), issue),
                 };
+                drop(send);
                 steps = agent.complete_tool(result, started.elapsed());
                 continue;
             }
             let Some(round) = agent.take_round() else {
-                // The run's own steps end it; anything else leaves the panel busy with no
-                // answer, so fail instead of returning silently.
-                if !matches!(
-                    agent.state(),
-                    RunState::Done | RunState::Failed | RunState::Cancelled
-                ) {
-                    let ended = lock(&state.session)
-                        .fail(run, "the agent run ended without an answer".into());
-                    if ended {
-                        emit_panel(&handle);
+                // Drive the session from the run's actual state: a terminal transition that
+                // produced no step (a limit tripped inside `take_round`) must still end the
+                // panel's busy state. Each helper is a no-op once the step already ended it,
+                // so this cannot double-end (#432 review F4).
+                match agent.state() {
+                    RunState::Done => finish_run(&handle, &state, run),
+                    RunState::Failed => {
+                        fail_run(&handle, &state, run, "the agent run failed".into());
+                    }
+                    RunState::Cancelled => cancel_run(&handle, &state, run),
+                    _ => {
+                        fail_run(
+                            &handle,
+                            &state,
+                            run,
+                            "the agent run ended without an answer".into(),
+                        );
                     }
                 }
                 return;
             };
+            let round_index = round.round;
             // Publishing a policy change and starting the provider are serialized with Settings:
             // check before every round, so a revocation that landed during a round stops the
             // next one before it is sent (#432).
@@ -694,7 +746,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                         // The request reached the provider, so the failure is a call the ledger
                         // counts; non-provider failures (no provider, stopped hunt) never get here.
                         let mut session = lock(&state.session);
-                        session.charge_provider_error(run);
+                        session.charge_provider_error(run, round_index);
                         let ended = session.fail(run, e.to_string());
                         // A write or prune that failed after startup would otherwise degrade the
                         // ledger to memory silently; log each such note once.

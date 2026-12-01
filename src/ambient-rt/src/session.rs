@@ -63,14 +63,10 @@ pub struct Session {
     usage_facts: (u64, u64),
     /// The rounds of this run that already charged the ledger. `AgentRun` dedupes a repeated
     /// usage report within a round; this is the second guard and the only ledger writer, so a
-    /// replayed round never bills twice (#432). A provider error that reported no usage takes
-    /// `PROVIDER_ERROR_ROUND`.
+    /// replayed round never bills twice (#432). A provider error that reported no usage occupies
+    /// its own round, so a later round's error is still counted.
     usage_charged_rounds: HashSet<u32>,
 }
-
-/// The round slot a provider error without usage occupies. A model round index never reaches
-/// it; the run ends after the error, so it only keeps that one record unique.
-const PROVIDER_ERROR_ROUND: u32 = u32::MAX;
 
 impl Default for Session {
     fn default() -> Self {
@@ -527,13 +523,16 @@ impl Session {
 
     /// Charges a model call that ended in a provider error. Counts one error and no tokens:
     /// the provider did not report usage, so any spend before the failure is unknown. Returns
-    /// whether a record was added; a run that already reported usage, or is no longer live, is
-    /// not charged again.
-    pub fn charge_provider_error(&mut self, run: u64) -> bool {
-        if run != self.run || !self.busy || !self.usage_charged_rounds.is_empty() {
+    /// whether a record was added; a round that already charged usage or an error, or a run no
+    /// longer live, is not charged again. Charging is per round, so a failure in a later round
+    /// is counted even when an earlier round billed usage (#432 review F3).
+    pub fn charge_provider_error(&mut self, run: u64, round: u32) -> bool {
+        if run != self.run || !self.busy {
             return false;
         }
-        self.usage_charged_rounds.insert(PROVIDER_ERROR_ROUND);
+        if !self.usage_charged_rounds.insert(round) {
+            return false;
+        }
         let now = Instant::now();
         let latency_ms = self.last_charge.take().map_or(0, |started| {
             now.duration_since(started)
@@ -1411,7 +1410,7 @@ mod tests {
         let run = s.begin("q").unwrap();
         assert!(s.set_usage_context(run, "test-model", 2, 50));
 
-        assert!(s.charge_provider_error(run));
+        assert!(s.charge_provider_error(run, 0));
         let record = s.ledger().last().unwrap();
         assert_eq!(record.outcome, UsageOutcome::Error);
         assert_eq!((record.input_tokens, record.output_tokens), (0, 0));
@@ -1479,8 +1478,32 @@ mod tests {
                 output_tokens: 2,
             },
         );
-        assert!(!s.charge_provider_error(run));
+        assert!(!s.charge_provider_error(run, 0));
         assert_eq!(s.snapshot(Vec::new()).usage.unwrap().hour_calls, 1);
+    }
+
+    #[test]
+    fn a_provider_error_in_a_later_round_is_charged() {
+        let mut s = session();
+        let run = s.begin("q").unwrap();
+        assert!(s.charge_round(run, 0, 100, 10));
+        assert!(
+            s.charge_provider_error(run, 1),
+            "a failure in a later round is a call the ledger missed"
+        );
+        assert!(
+            !s.charge_provider_error(run, 1),
+            "the same round is not billed twice"
+        );
+        assert!(
+            !s.charge_provider_error(run, 0),
+            "a round that already reported usage is not an error call"
+        );
+
+        assert_eq!(s.ledger().recent().len(), 2);
+        let usage = s.snapshot(Vec::new()).usage.unwrap();
+        assert_eq!(usage.hour_calls, 2);
+        assert_eq!(usage.hour_tokens, 110);
     }
 
     #[test]
