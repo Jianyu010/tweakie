@@ -401,6 +401,11 @@ async fn stream(api: ApiRequest, sink: Sink) -> Result<(), AgentError> {
             }
         }
     }
+    // A block whose stop (or the rest of the message) was lost is still a call the model made:
+    // answer it instead of dropping the request silently (#431 review F4).
+    if let Some(call) = tools.finish() {
+        sink.tool_call(call);
+    }
     if let (Some(input), Some(output)) = (input_tokens, output_tokens) {
         sink.usage(input, output);
     }
@@ -489,6 +494,14 @@ impl ToolStream {
         } else {
             None
         }
+    }
+
+    /// Ends the stream: a block still open (its stop or the rest of the message was lost) is
+    /// still answered rather than silently dropped (#431 review F4).
+    fn finish(&mut self) -> Option<ToolCall> {
+        let tool = self.current.take()?;
+        self.done.insert(tool.index);
+        Some(tool.into_call())
     }
 }
 
@@ -1140,6 +1153,26 @@ mod tests {
                 .is_none()
         );
         assert!(tools.on_stop(2).is_some());
+    }
+
+    #[test]
+    fn a_stream_that_ends_before_the_final_stop_still_yields_the_call() {
+        // The message's last content_block_stop was dropped (or the stream was truncated):
+        // the call the model made must not be lost (#431 review F4).
+        let mut tools = ToolStream::default();
+        assert!(
+            tools
+                .on_start(1, "toolu_a".into(), "context.expand".into())
+                .is_none()
+        );
+        tools.on_json(1, r#"{"handle":"h-1"}"#);
+        let call = tools
+            .finish()
+            .expect("the unfinished block is still a call");
+        assert_eq!(call.id, ToolCallId("toolu_a".into()));
+        assert!(matches!(call.tool, contracts::TweakieTool::Expand { .. }));
+        assert!(tools.finish().is_none(), "the stream is flushed once");
+        assert!(tools.on_stop(1).is_none(), "a late stop adds nothing");
     }
 
     #[test]
