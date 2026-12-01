@@ -21,5 +21,5 @@ Format: copy `template.md`, next number, kebab-case title.
 | [0007](0007-media-manager-sqlite-store.md) | An embedded SQLite store for MediaManager history and metadata | Proposed |
 | [0008](0008-loopback-media-fetch.md) | A chunked media fetch over the Probe loopback IPC | Proposed |
 | [0009](0009-usage-ledger.md) | A third SQLite domain for model-call usage | Proposed |
-| [0010](0010-text-first-attention.md) | A text-first attention payload; an event ring and a text ring replace dense frames | Accepted; amends 0003 |
-| [0011](0011-static-model-modes-and-call-origins.md) | Static model-call modes and separate call origins | Proposed |
+| [0010](0010-text-first-attention.md) | A text-first attention payload; an event ring and a text ring replace dense frames | Accepted; amends 0003; corrected 2026-12-01 (#426) |
+| [0011](0011-static-model-modes-and-call-origins.md) | Static model-call modes and separate call origins | Proposed; amended 2026-12-01 (#425/#426) |

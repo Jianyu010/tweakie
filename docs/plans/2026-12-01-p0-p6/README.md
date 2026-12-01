@@ -1,0 +1,43 @@
+# P0–P6 execution plan
+
+[Documentation updates](../../UPDATES.md)
+
+- Status: Proposed; P0 decisions recorded 2026-12-01
+- Source RFC: [#210](https://github.com/Jianyu010/tweakie/issues/210) (Stream 6: Workflow Management & Multi-Step Execution)
+- Tracking issue: [#425](https://github.com/Jianyu010/tweakie/issues/425)
+- First batch: [#426](https://github.com/Jianyu010/tweakie/issues/426) (docs), [#427](https://github.com/Jianyu010/tweakie/issues/427)–[#432](https://github.com/Jianyu010/tweakie/issues/432) (P1–P2)
+- Code baseline: `main` at `07d92c6`; the plan changes documentation only.
+
+This plan turns RFC #210 into a sequence that keeps each phase independently reviewable and revertible. It deliberately does **not** make the user-facing mode switch, Job lane, CUA or `act` part of P1 or P2.
+
+## Core boundaries
+
+| Axis | Question | Values | Phase |
+|---|---|---|---|
+| Answer mode | answer directly, or look first | `SingleTurn` / `AgentLoop` | P3 |
+| Run location | foreground dialogue, or background work | dialogue / `Job` | P4 |
+| Action delivery | observe, or act | read-only CUA / guarded `act` | P5 / P6 |
+
+- A mode is not a permission.
+- A background Job is not background CUA.
+- The cat bubble is an invitation to continue, not the mode control panel.
+
+## Documents
+
+| Document | Contents |
+|---|---|
+| [Design roadmap](DESIGN-ROADMAP-2026-12-01.md) | The analysis, decisions and phase rationale behind this plan. |
+| [P0–P6 overview](P0-P6-施工清单-2026-12-01.md) | The three axes, Harness disposition, phase table and gates. |
+| [P0 — decisions and cleanup](P0-拍板与清账-2026-12-01.md) | D0.1–D0.10, issue tree and P0 exit gate. |
+| [P1 — the seam](P1-接缝-2026-12-01.md) | `plan_request`, `open_agent`, streaming port and retirement of `explicit_ask`. |
+| [P2 — the bounded loop](P2-多轮回路-2026-12-01.md) | `AgentRun`, `context.expand`, provider tool use and per-round accounting. |
+| [P3 — the mode surface](P3-模式面-2026-12-01.md) | Per-conversation mode, capability gating, persistence and proactive handoff. |
+| [P4 — the Job lane](P4-Job车道-2026-12-01.md) | Background work, artifacts, progress, cancellation and completion bubbles. |
+| [P5 — read-only CUA](P5-只读CUA-2026-12-01.md) | Node identity, `desktop.snapshot` / `desktop.read`, staleness rules. |
+| [P6 — guarded act](P6-act-2026-12-01.md) | `ActionReceipt`, Guard, engine ladder, confirmation, e-stop and audit. |
+
+## Order
+
+P1 → P2 → P3 is the answer-mode path. P4 and P5 may be designed in parallel after P2, but not merged in parallel with a failing predecessor gate. P6 starts only after P5 and after ADR-0004 is accepted.
+
+Every child PR states `Part of #210` and `Part of #425`, and passes `make check`; macOS evidence is posted by `make check-mac` CI.
