@@ -30,8 +30,8 @@ pub use crate::look_host::{
 };
 pub use crate::media_port::media_port;
 pub use crate::model_router::{
-    AgentReply, AgentSessionPort, LanePlan, ModeResolution, ModelRouter, ModelRun, ModelTask,
-    OneShotAnswer, OneShotModelPort,
+    AgentOpen, AgentReply, AgentSessionPort, LanePlan, ModeResolution, ModelRouter, ModelRun,
+    ModelTask, OneShotAnswer, OneShotModelPort,
 };
 pub use crate::presentation::{
     AnalysisResult, ArbiterOutput, HighlightRequest, PresentationArbiter,

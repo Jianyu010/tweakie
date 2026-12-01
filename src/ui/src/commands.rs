@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
-    BubbleOutcome, Cancel, Consent, ContextEngine, HuntInput, Lane, ModelMode, ModelRouter,
-    PanelState, Session, UsageTotals, fallback, hour_start, hunt,
+    AgentSessionPort, BubbleOutcome, Cancel, Consent, ContextEngine, HuntInput, Lane, ModelMode,
+    ModelRouter, PanelState, Session, UsageTotals, fallback, hour_start, hunt,
 };
 use contracts::{
     ContextBundle, EvidenceContent, ImageConsent, Issue, IssueKind, TargetModel, UsageMode,
@@ -13,7 +13,10 @@ use contracts::{
 };
 use driver::{Permission, PermissionState};
 use media_manager::api::EvidenceCachePort;
-use model_call::api::{AgentChoice, AgentError, ClaudeCodeProvider, ModelConfig};
+use model_call::api::{
+    AgentChoice, AgentError, AgentProvider, AnswerStream, AskRequest, ClaudeCodeProvider,
+    ModelConfig,
+};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, State};
 
@@ -46,6 +49,19 @@ pub fn abort_task(state: &App) {
 /// (ADR-0011). The visible control is a follow-up; today the default preserves existing
 /// behavior.
 const ASK_MODE: ModelMode = ModelMode::SingleTurn;
+
+/// The UI's streaming adapter: `ModelRouter::open_agent` opens the lane and the provider owns
+/// the stream. `commands.rs` never calls `provider.ask` directly, so the router stays the one
+/// execution seam.
+struct ProviderAgentPort {
+    provider: Arc<dyn AgentProvider>,
+}
+
+impl AgentSessionPort for ProviderAgentPort {
+    fn open(&self, request: AskRequest) -> Result<AnswerStream, Issue> {
+        Ok(self.provider.ask(request))
+    }
+}
 
 /// Appends a mode resolution's degradation notes to `run`'s notes slot, but only while `run`
 /// still owns the session and its notes. A newer ask or conversation can never receive — or
@@ -443,8 +459,34 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             emit_panel(&handle);
             return;
         }
-        push_run_notes(&state.hunt_notes, &state.session, run, &plan.issues);
-        let mut stream = provider.ask(plan.request.expect("the agent lane carries its request"));
+        // The router owns the execution seam: it validates the plan and opens the stream.
+        let port = ProviderAgentPort {
+            provider: provider.clone(),
+        };
+        let open = match router.open_agent(plan, &port) {
+            Ok(open) => open,
+            Err(issue) => {
+                drop(send);
+                let ended = lock(&state.session).fail(run, issue.message);
+                if ended {
+                    emit_panel(&handle);
+                }
+                return;
+            }
+        };
+        push_run_notes(&state.hunt_notes, &state.session, run, &open.issues);
+        let Some(mut stream) = open.stream else {
+            // The plan carried no spend; its `OverBudget` note is already pushed.
+            drop(send);
+            let ended = lock(&state.session).fail(
+                run,
+                "the token budget is zero; the model call is skipped".into(),
+            );
+            if ended {
+                emit_panel(&handle);
+            }
+            return;
+        };
         drop(send);
         emit_panel(&handle);
         while let Some(item) = stream.next().await {

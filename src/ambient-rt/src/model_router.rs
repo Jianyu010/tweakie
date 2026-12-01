@@ -17,7 +17,7 @@ use contracts::{
     ModelRouteKind, ObservationEvent, ThemeSessionId,
 };
 use media_manager::api::ConversationTurn;
-use model_call::api::AskRequest;
+use model_call::api::{AnswerStream, AskRequest};
 use rules::RuleSet;
 
 use crate::harness::context_engine::ContextEngine;
@@ -53,15 +53,31 @@ pub struct AgentReply {
     pub output_tokens: u64,
 }
 
+/// An opened agent lane: the provider's stream plus the plan's degradation notes. `stream` is
+/// `None` when the plan had no spend left; the caller must not wait for an answer then.
+pub struct AgentOpen {
+    pub stream: Option<AnswerStream>,
+    pub issues: Vec<Issue>,
+}
+
 /// The agent lane's seam: a full `AgentProvider` session through `model-call` (implemented
 /// by the runtime wiring, which owns the Tokio runtime the providers need).
 pub trait AgentSessionPort: Send + Sync {
+    /// Opens the provider's answer stream. Dropping it cancels the request. The port owns
+    /// progress, usage and cancellation; the caller keeps accounting in `Session`.
+    fn open(&self, request: AskRequest) -> Result<AnswerStream, Issue>;
+
+    /// The blocking form the retired `run` path still uses. It goes away with
+    /// `WorkflowManagement::explicit_ask` (#429); production uses [`Self::open`] only, so a
+    /// streaming-only adapter may leave this default.
     fn ask(
         &self,
-        request: AskRequest,
-        budget: Budget,
-        cancel: &Cancel,
-    ) -> Result<AgentReply, Issue>;
+        _request: AskRequest,
+        _budget: Budget,
+        _cancel: &Cancel,
+    ) -> Result<AgentReply, Issue> {
+        Err(Issue::unsupported("the blocking agent port"))
+    }
 }
 
 /// What is to be routed. `Ambient` is a proactive observation that passed the Core gate;
@@ -264,6 +280,42 @@ impl ModelRouter {
         }
     }
 
+    /// Open the explicit agent lane. The plan is consumed so its request moves into the port,
+    /// never cloned; `Session` remains the only usage accountant. A zero-token budget never
+    /// reaches the port: it returns `stream: None` plus an `OverBudget` note. P2 keeps this
+    /// same seam and evolves the parameters; it does not add a second opening method.
+    pub fn open_agent(
+        &self,
+        mut plan: LanePlan,
+        port: &dyn AgentSessionPort,
+    ) -> Result<AgentOpen, Issue> {
+        if plan.kind != ModelRouteKind::AgentSession {
+            return Err(Issue::new(
+                IssueKind::Unsupported,
+                "the plan does not take the agent session lane",
+            ));
+        }
+        let request = plan.request.take().ok_or_else(|| {
+            Issue::new(IssueKind::Failed, "the agent lane plan carries no request")
+        })?;
+        if plan.budget.tokens == Some(0) {
+            let mut issues = plan.issues;
+            issues.push(Issue::new(
+                IssueKind::OverBudget,
+                "the token budget is zero; the model call is skipped",
+            ));
+            return Ok(AgentOpen {
+                stream: None,
+                issues,
+            });
+        }
+        let stream = port.open(request)?;
+        Ok(AgentOpen {
+            stream: Some(stream),
+            issues: plan.issues,
+        })
+    }
+
     fn plan_ambient(
         &self,
         event: &ObservationEvent,
@@ -434,6 +486,7 @@ mod tests {
         ImageRegion, ProbeTrigger, Provenance, Redaction, RedactionStatus, TargetModel, Tier,
         Trust,
     };
+    use std::future::Future;
     use std::sync::Mutex as StdMutex;
     use std::time::SystemTime;
 
@@ -468,6 +521,13 @@ mod tests {
     }
 
     impl AgentSessionPort for FakeAgent {
+        fn open(&self, request: AskRequest) -> Result<AnswerStream, Issue> {
+            self.calls.lock().unwrap().push(request.question.clone());
+            Ok(AnswerStream::from_outputs([Ok(
+                model_call::api::AgentOutput::Text(format!("answer to {}", request.question)),
+            )]))
+        }
+
         fn ask(
             &self,
             request: AskRequest,
@@ -715,6 +775,157 @@ mod tests {
         assert_eq!(planned.question, question);
         assert_eq!(planned.bundle, bundle);
         assert_eq!(planned.history, history);
+    }
+
+    /// Drives a stream future to completion without a runtime: every item is already buffered,
+    /// so the no-op waker's lost wakeups only bend a spin, not the result.
+    fn block_on<F: Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            match future.as_mut().poll(&mut context) {
+                std::task::Poll::Ready(output) => return output,
+                std::task::Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+
+    struct FakeStreamPort {
+        calls: StdMutex<Vec<String>>,
+        outputs: Vec<Result<model_call::api::AgentOutput, model_call::api::AgentError>>,
+    }
+
+    impl AgentSessionPort for FakeStreamPort {
+        fn open(&self, request: AskRequest) -> Result<AnswerStream, Issue> {
+            self.calls.lock().unwrap().push(request.question.clone());
+            Ok(AnswerStream::from_outputs(self.outputs.clone()))
+        }
+
+        fn ask(
+            &self,
+            _request: AskRequest,
+            _budget: Budget,
+            _cancel: &Cancel,
+        ) -> Result<AgentReply, Issue> {
+            Err(Issue::unsupported(
+                "the fake stream port has no blocking form",
+            ))
+        }
+    }
+
+    #[test]
+    fn open_agent_opens_the_plans_stream_in_order() {
+        let router = ModelRouter::new(rules(), engine());
+        let plan = router.plan_request(
+            AskRequest {
+                question: "q".into(),
+                bundle: ContextBundle::default(),
+                history: Vec::new(),
+            },
+            ModelMode::SingleTurn,
+            None,
+            0,
+        );
+        let port = FakeStreamPort {
+            calls: StdMutex::new(Vec::new()),
+            outputs: vec![
+                Ok(model_call::api::AgentOutput::Text("a".into())),
+                Ok(model_call::api::AgentOutput::Status("working".into())),
+                Ok(model_call::api::AgentOutput::Usage {
+                    input_tokens: 3,
+                    output_tokens: 4,
+                }),
+            ],
+        };
+
+        let open = router
+            .open_agent(plan, &port)
+            .expect("the agent lane opens");
+        assert!(open.issues.is_empty());
+        assert_eq!(port.calls.lock().unwrap().as_slice(), ["q"]);
+        let mut stream = open.stream.expect("a non-zero budget opens the stream");
+        assert_eq!(
+            block_on(stream.next()),
+            Some(Ok(model_call::api::AgentOutput::Text("a".into())))
+        );
+        assert_eq!(
+            block_on(stream.next()),
+            Some(Ok(model_call::api::AgentOutput::Status("working".into())))
+        );
+        assert!(matches!(
+            block_on(stream.next()),
+            Some(Ok(model_call::api::AgentOutput::Usage {
+                input_tokens: 3,
+                output_tokens: 4
+            }))
+        ));
+        assert_eq!(block_on(stream.next()), None);
+    }
+
+    #[test]
+    fn open_agent_never_opens_a_zero_budget_plan() {
+        let router = ModelRouter::new(rules(), engine());
+        let mut plan = router.plan_request(
+            AskRequest {
+                question: "q".into(),
+                bundle: ContextBundle::default(),
+                history: Vec::new(),
+            },
+            ModelMode::SingleTurn,
+            None,
+            0,
+        );
+        plan.budget.tokens = Some(0);
+        let port = FakeStreamPort {
+            calls: StdMutex::new(Vec::new()),
+            outputs: Vec::new(),
+        };
+
+        let open = router
+            .open_agent(plan, &port)
+            .expect("a zero budget is a note, not an error");
+        assert!(open.stream.is_none());
+        assert!(open.issues.iter().any(|i| i.kind == IssueKind::OverBudget));
+        assert!(port.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn open_agent_refuses_a_non_agent_plan_without_calling_the_port() {
+        let router = ModelRouter::new(rules(), engine());
+        let plan = router.plan(
+            &ModelTask::Ambient {
+                event: ambient_event(),
+            },
+            None,
+            0,
+        );
+        let port = FakeStreamPort {
+            calls: StdMutex::new(Vec::new()),
+            outputs: Vec::new(),
+        };
+
+        let Err(issue) = router.open_agent(plan, &port) else {
+            panic!("the one-shot lane must not open an agent session");
+        };
+        assert_eq!(issue.kind, IssueKind::Unsupported);
+        assert!(port.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn open_agent_refuses_an_agent_plan_without_a_request() {
+        let router = ModelRouter::new(rules(), engine());
+        let mut plan = router.plan_request(AskRequest::default(), ModelMode::SingleTurn, None, 0);
+        plan.request = None;
+        let port = FakeStreamPort {
+            calls: StdMutex::new(Vec::new()),
+            outputs: Vec::new(),
+        };
+
+        let Err(issue) = router.open_agent(plan, &port) else {
+            panic!("a plan without a request cannot open");
+        };
+        assert_eq!(issue.kind, IssueKind::Failed);
+        assert!(port.calls.lock().unwrap().is_empty());
     }
 
     #[test]
