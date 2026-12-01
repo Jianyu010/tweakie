@@ -121,11 +121,12 @@ decision table and does not make `AgentLoop` user-available.
   only usage accountant.
 - `WorkflowManagement::explicit_ask` is removed in P1c; `ambient_analysis` remains as the P4
   seed. `ContextEngine` / `plan_ambient` are legacy and are replaced by `probe::assembler` in P4.
-- `Explicit + AgentLoop` remains unsupported in P1/P2. P2 builds a bounded `AgentRun` internally
-  and in use cases; P3 is the first user-visible mode surface. The table row changes only when a
-  provider reports `ToolSupport::TweakieTools` and the loop gate passes.
+- `Explicit + AgentLoop` remains unsupported in P1/P2. P2 builds a bounded `AgentRun` and pumps it
+  in the UI with `ASK_MODE = SingleTurn`; it is user-invisible, with additional internal and
+  use-case validation. P3 is the first user-visible mode surface. The table row changes only when
+  a provider reports `ToolSupport::TweakieTools` and the loop gate passes.
 - #210 Flow C uses `AgentRun`; Flow B remains `look_host` / `Judge`; Flow D is P4.
-  `context.hunt` is deferred to a P2b follow-up and is not a P2 gate.
+  `context.hunt` is deferred to a P2-hunt follow-up and is not a P2 gate.
 - Still rejected: model-inferred mode, silent upgrade, a second event type for tool calls, and a
   user toggle that always degrades.
 

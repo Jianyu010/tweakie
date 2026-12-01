@@ -79,7 +79,8 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   `docs/plans/2026-12-01-p0-p6/`; P0 decisions were recorded 2026-12-01. The first batch is
   #426 (docs), #427–#429 (P1: `plan_request`, streaming `open_agent`, retire `explicit_ask`) and
   #430–#432 (P2: bounded `AgentRun`, provider tool use, UI pump). P1 is zero-behavior; P2 is
-  internal and use-case validation only. The user-facing mode control is P3, the Job lane is P4,
+  user-invisible but does include the UI pump behind `ASK_MODE = SingleTurn`, plus internal and
+  use-case validation. The user-facing mode control is P3, the Job lane is P4,
   read-only CUA is P5, and `act` is P6 behind ADR-0004. This entry changes documentation only;
   production behavior is unchanged.
 
