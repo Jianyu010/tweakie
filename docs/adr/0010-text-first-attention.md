@@ -108,7 +108,8 @@ a later payload.
 
 The `AppClass::Visual` references in this ADR predate #417, which removed `AppClass` and
 `AppRules` from `rules`. `visual_app` remains a caller input to the hunt and the frozen payload;
-the ask path currently passes `false`, so every app takes the text fallback. This is a wording
+the ask path currently passes `false`, so the visual-app trigger never fires. The other one-image
+triggers (short body, no reader output, visual referent) are unchanged. This is a wording
 correction, not a change to the decision.
 
 #412 also makes `NoFrames` the default frame policy. The one-image ask fallback described above
