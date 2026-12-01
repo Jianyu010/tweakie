@@ -15,8 +15,7 @@ pub use crate::harness::context_engine::{
     AssembledContext, ContextEngine, UNTRUSTED_CLOSE, UNTRUSTED_OPEN,
 };
 pub use crate::harness::workflow_management::{
-    AmbientAnalysis, AmbientTask, FlowOutcome, FocusPort, FrozenScene, HistoryPort, MetadataPort,
-    ScenePort, WorkflowManagement,
+    AmbientAnalysis, AmbientTask, FlowOutcome, MetadataPort, WorkflowManagement,
 };
 pub use crate::hunt::{HuntInput, expand, fallback, hunt};
 pub use crate::judge_schedule::{Digest, JudgeSchedule, LookSignals, MIN_LOOK_GAP};
@@ -30,8 +29,8 @@ pub use crate::look_host::{
 };
 pub use crate::media_port::media_port;
 pub use crate::model_router::{
-    AgentOpen, AgentReply, AgentSessionPort, LanePlan, ModeResolution, ModelRouter, ModelRun,
-    ModelTask, OneShotAnswer, OneShotModelPort,
+    AgentOpen, AgentSessionPort, LanePlan, ModeResolution, ModelRouter, ModelTask, OneShotAnswer,
+    OneShotModelPort,
 };
 pub use crate::presentation::{
     AnalysisResult, ArbiterOutput, HighlightRequest, PresentationArbiter,

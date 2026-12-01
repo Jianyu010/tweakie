@@ -1,5 +1,5 @@
-//! Workflow Management (RFC #198, issue #197): the Harness's orchestration of the two
-//! end-to-end flows.
+//! Workflow Management (RFC #198, issue #197): the Harness's orchestration of the proactive
+//! ambient flow.
 //!
 //! The **proactive ambient analysis** runs an `ObservationEvent` through the pipeline:
 //! Core gate → ThemeRouter → WorkerRouter (the per-theme analysis runs on the pool; the
@@ -7,62 +7,28 @@
 //! Arbiter, with the observation recorded through `media-manager` as an
 //! `MetadataRecord::Observation`.
 //!
-//! The **explicit ask** freezes the original scene *before* any Tweakie UI takes focus,
-//! assembles the context, runs the ModelRouter's agent session through `model-call`, and
-//! writes the turn's history through `media-manager`.
+//! The explicit ask is not orchestrated here: the UI freezes the scene, assembles the
+//! context and opens the ModelRouter's agent lane itself (#429), so this module only holds
+//! the proactive flow.
 //!
-//! Every external effect sits behind a small port trait — scene freeze, UI focus, the two
-//! model lanes, metadata and history — so the flows are plain orchestration over the ports;
-//! the concrete wiring (the real probe client, the real providers) lands in a later wave.
-//! Errors are notes everywhere: a failed step degrades the flow with an `Issue`, it never
-//! panics or fails hard.
+//! Every external effect sits behind a small port trait — the one-shot lane and metadata —
+//! so the flow is plain orchestration over the ports; the concrete wiring (the real probe
+//! client, the real providers) lands in a later wave. Errors are notes everywhere: a failed
+//! step degrades the flow with an `Issue`, it never panics or fails hard.
 
-use std::sync::Arc;
 use std::time::SystemTime;
 
-use common::Cancel;
 use contracts::{
-    Budget, ContextBundle, Issue, IssueKind, MediaRef, MetadataKind, MetadataRecord, ModelMode,
-    ObservationEvent, PresentationCommand, RouteDecision, ThemeSessionId,
+    Budget, Issue, IssueKind, MetadataKind, MetadataRecord, ObservationEvent, PresentationCommand,
+    RouteDecision, ThemeSessionId,
 };
-use media_manager::api::{CapturePolicy, Conversation, ConversationTurn};
+use media_manager::api::CapturePolicy;
 use rules::ActivationResponse;
 
 use crate::core::{Core, CoreDecision};
-use crate::harness::context_engine::ContextEngine;
-use crate::model_router::{AgentSessionPort, ModelRouter, ModelTask, OneShotModelPort};
 use crate::presentation::{AnalysisResult, PresentationArbiter};
 use crate::theme_router::{ThemeRouter, evidence_from_event};
 use crate::worker_router::{TaskExecutor, TaskReport, WorkerRouter};
-
-/// The scene frozen before any Tweakie UI takes focus: the context the user was looking at,
-/// plus the media the Probe stored for it. Attention up to the hotkey is captured first
-/// (spec §6); this port is the seam that guarantee rides on.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct FrozenScene {
-    pub bundle: ContextBundle,
-    pub media: Vec<MediaRef>,
-    /// The stable app id the scene belongs to, when the capture identifies it. This is the
-    /// only value that may feed the metadata privacy gate's `frontmost_app`: a provenance
-    /// source is a display label, not a stable id (F10).
-    pub frontmost_app: Option<String>,
-    /// Whether the scene's frontmost app is outside the Settings allowlist, decided by the
-    /// capture that froze it (#417). An unidentified app is excluded. The metadata gate needs
-    /// the decision here because neither this orchestrator nor the Core owns the allowlist.
-    pub app_excluded: bool,
-}
-
-/// Captures the original scene. Implemented by the runtime wiring against the probe's
-/// capture; faked in tests.
-pub trait ScenePort: Send + Sync {
-    fn freeze(&self) -> Result<FrozenScene, Issue>;
-}
-
-/// The moment Tweakie UI takes focus. Implemented by the runtime wiring; faked in tests so
-/// the freeze-before-focus ordering is asserted, not assumed.
-pub trait FocusPort: Send + Sync {
-    fn take_focus(&self);
-}
 
 /// Writes one `MetadataRecord` through `media-manager` (`MediaManager::append_metadata`);
 /// the policy comes from the rules, so the privacy gate lives in the data owner.
@@ -70,18 +36,12 @@ pub trait MetadataPort: Send {
     fn append(&mut self, record: MetadataRecord, policy: CapturePolicy) -> Vec<Issue>;
 }
 
-/// Saves a finished conversation through `media-manager` (`ConversationStore::save`).
-pub trait HistoryPort: Send {
-    fn save(&mut self, conversation: &Conversation) -> Vec<Issue>;
-}
-
-/// What one flow produced: the gate's decision, the presentation commands (ambient flow),
-/// the answer (explicit flow), what the model calls spent, and every note the flow accrued.
+/// What one flow produced: the gate's decision, the presentation commands, what the model
+/// calls spent, and every note the flow accrued.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FlowOutcome {
     pub decision: CoreDecision,
     pub commands: Vec<PresentationCommand>,
-    pub answer: Option<String>,
     pub tokens_spent: u64,
     pub issues: Vec<Issue>,
 }
@@ -106,51 +66,29 @@ pub struct AmbientAnalysis {
     pub issues: Vec<Issue>,
 }
 
-/// Orchestrates both flows over the ports. Owns the gate, the routers the flows sequence
-/// and the context engine; the model lanes, the scene/focus ports and the data ports are
-/// injected, so tests drive everything with fakes.
+/// Orchestrates the ambient flow over the ports. Owns the gate and the theme router the flow
+/// sequences; the model lane rides the worker's executor and the metadata port is injected,
+/// so tests drive everything with fakes.
 pub struct WorkflowManagement {
     core: Core,
     theme_router: ThemeRouter,
-    model_router: ModelRouter,
     arbiter: PresentationArbiter,
-    engine: ContextEngine,
-    scene: Arc<dyn ScenePort>,
-    focus: Arc<dyn FocusPort>,
-    one_shot: Arc<dyn OneShotModelPort>,
-    agent: Arc<dyn AgentSessionPort>,
     metadata: Box<dyn MetadataPort>,
-    history: Box<dyn HistoryPort>,
     next_metadata_id: u64,
 }
 
 impl WorkflowManagement {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         core: Core,
         theme_router: ThemeRouter,
-        model_router: ModelRouter,
         arbiter: PresentationArbiter,
-        engine: ContextEngine,
-        scene: Arc<dyn ScenePort>,
-        focus: Arc<dyn FocusPort>,
-        one_shot: Arc<dyn OneShotModelPort>,
-        agent: Arc<dyn AgentSessionPort>,
         metadata: Box<dyn MetadataPort>,
-        history: Box<dyn HistoryPort>,
     ) -> Self {
         Self {
             core,
             theme_router,
-            model_router,
             arbiter,
-            engine,
-            scene,
-            focus,
-            one_shot,
-            agent,
             metadata,
-            history,
             next_metadata_id: 0,
         }
     }
@@ -348,105 +286,6 @@ impl WorkflowManagement {
         outcome
     }
 
-    /// The explicit ask flow. The original scene is frozen *before* the Raised Chatbox takes
-    /// focus — the pre-UI capture guarantee — then the context is assembled, the question runs
-    /// on the agent lane, and the turn's observation and history are written through
-    /// `media-manager`.
-    pub fn explicit_ask(
-        &mut self,
-        question: &str,
-        theme: Option<&ThemeSessionId>,
-        history: Vec<ConversationTurn>,
-        now: SystemTime,
-    ) -> FlowOutcome {
-        let mut outcome = FlowOutcome::default();
-
-        // Freeze first: nothing of Tweakie's UI may leak into the scene the user was
-        // looking at when they asked.
-        let scene = match self.scene.freeze() {
-            Ok(scene) => scene,
-            Err(issue) => {
-                outcome.issues.push(issue);
-                // A scene the capture could not identify is excluded: the question must not be
-                // persisted for an app the allowlist may not name.
-                FrozenScene {
-                    app_excluded: true,
-                    ..FrozenScene::default()
-                }
-            }
-        };
-        let frontmost = scene.frontmost_app.clone();
-        let app_excluded = scene.app_excluded;
-        // Only now may the chatbox take focus.
-        self.focus.take_focus();
-
-        let mut plan = self.model_router.plan(
-            &ModelTask::Explicit {
-                question: question.to_owned(),
-                bundle: scene.bundle.clone(),
-                history: history.clone(),
-                mode: ModelMode::SingleTurn,
-            },
-            theme,
-            theme.map_or(0, |t| self.core.session_spent(t)),
-        );
-        // Fit the frozen evidence to what the lane may spend, then hand the bundle over.
-        let assembled = self.engine.assemble(scene.bundle.evidence, plan.budget);
-        outcome.issues.extend(assembled.issues);
-        if let Some(request) = &mut plan.request {
-            request.bundle = assembled.bundle.clone();
-        }
-
-        let run = self
-            .model_router
-            .run(&plan, &*self.one_shot, &*self.agent, &Cancel::default());
-        outcome.issues.extend(run.issues);
-        outcome.tokens_spent = run.tokens_spent;
-        outcome.answer = if run.text.is_empty() {
-            None
-        } else {
-            Some(run.text.clone())
-        };
-        if let Some(theme) = theme {
-            self.core.record_spend(theme, run.tokens_spent);
-        }
-
-        outcome.issues.extend(self.record_metadata(
-            MetadataKind::Observation,
-            theme.map_or("explicit".into(), |t| t.0.clone()),
-            now,
-            frontmost,
-            app_excluded,
-            serde_json::json!({
-                "kind": "explicit-ask",
-                "question": question,
-                "tokens": run.tokens_spent,
-                "media": scene.media.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
-            }),
-        ));
-        if !run.text.is_empty() {
-            // F4: the saved conversation keeps the turns the agent saw — the earlier history
-            // plus this one — so resume and replay see the whole exchange.
-            let mut conversation = Conversation {
-                allowed_apps: None,
-                turns: history,
-                ..Conversation::default()
-            };
-            conversation.turns.push(ConversationTurn {
-                question: question.to_owned(),
-                answer: run.text,
-                context_description: format!(
-                    "{} items, ~{} tokens",
-                    assembled.bundle.evidence.len(),
-                    assembled.tokens
-                ),
-                asked_at: now,
-            });
-            outcome.issues.extend(self.history.save(&conversation));
-        }
-        outcome
-    }
-
     /// Route the event's evidence to its theme session; a new session resolves to the id the
     /// router just minted, a pending decision degrades to no theme with a note.
     fn resolve_theme(
@@ -545,13 +384,16 @@ fn newest_session(router: &ThemeRouter) -> Option<ThemeSessionId> {
 mod tests {
     use super::*;
     use crate::core::Core;
-    use crate::model_router::{AgentReply, OneShotAnswer};
+    use crate::harness::context_engine::ContextEngine;
+    use crate::model_router::{ModelRouter, ModelTask, OneShotAnswer, OneShotModelPort};
     use crate::theme_router::AmbiguityResolver;
+    use common::Cancel;
     use contracts::{
-        Budget, Evidence, EvidenceContent, EvidenceHandle, OutputGrade, Provenance, Redaction,
-        Tier, Trust,
+        Budget, ContextBundle, Evidence, EvidenceContent, EvidenceHandle, OutputGrade, Provenance,
+        Redaction, Tier, Trust,
     };
     use rules::RuleSet;
+    use std::sync::Arc;
     use std::sync::Mutex as StdMutex;
     use std::time::Duration;
 
@@ -588,28 +430,6 @@ mod tests {
         }
     }
 
-    struct FakeScene {
-        log: CallLog,
-        scene: FrozenScene,
-    }
-
-    impl ScenePort for FakeScene {
-        fn freeze(&self) -> Result<FrozenScene, Issue> {
-            self.log.push("freeze");
-            Ok(self.scene.clone())
-        }
-    }
-
-    struct FakeFocus {
-        log: CallLog,
-    }
-
-    impl FocusPort for FakeFocus {
-        fn take_focus(&self) {
-            self.log.push("focus");
-        }
-    }
-
     struct FakeMetadata {
         log: CallLog,
     }
@@ -623,19 +443,6 @@ mod tests {
                 app_excluded: policy.app_excluded,
                 frontmost_app: policy.frontmost_app.map(str::to_owned),
             });
-            Vec::new()
-        }
-    }
-
-    struct FakeHistory {
-        log: CallLog,
-        saved: Arc<StdMutex<Vec<Conversation>>>,
-    }
-
-    impl HistoryPort for FakeHistory {
-        fn save(&mut self, conversation: &Conversation) -> Vec<Issue> {
-            self.log.push("history");
-            self.saved.lock().unwrap().push(conversation.clone());
             Vec::new()
         }
     }
@@ -657,36 +464,6 @@ mod tests {
                 .push(format!("one-shot:{}", budget.tokens.unwrap_or(0)));
             Ok(OneShotAnswer {
                 value: self.answer.clone(),
-                input_tokens: 8,
-                output_tokens: 4,
-            })
-        }
-    }
-
-    struct FakeAgent {
-        log: CallLog,
-    }
-
-    impl AgentSessionPort for FakeAgent {
-        fn open(
-            &self,
-            request: model_call::api::AskRequest,
-        ) -> Result<model_call::api::AnswerStream, Issue> {
-            self.log.push(format!("agent:{}", request.question));
-            Ok(model_call::api::AnswerStream::from_outputs([Ok(
-                model_call::api::AgentOutput::Text("the agent's answer".into()),
-            )]))
-        }
-
-        fn ask(
-            &self,
-            request: model_call::api::AskRequest,
-            _budget: Budget,
-            _cancel: &Cancel,
-        ) -> Result<AgentReply, Issue> {
-            self.log.push(format!("agent:{}", request.question));
-            Ok(AgentReply {
-                text: "the agent's answer".into(),
                 input_tokens: 8,
                 output_tokens: 4,
             })
@@ -739,24 +516,13 @@ mod tests {
                 .router
                 .plan_ambient_with_budget(&task.event, task.budget);
             assert_eq!(plan.kind, contracts::ModelRouteKind::OneShotModel);
-            let run = self.router.run(
-                &plan,
-                &*self.one_shot,
-                &FakeAgentSession,
-                &Cancel::default(),
-            );
-            let Some(value) = run.value else {
-                // The lane failed: surface the port's error — the last note, appended after
-                // the plan's degradation notes — instead of fabricating a benign quiet
-                // result (F17) or misreporting a plan note as the failure (F18).
-                return Err(run.issues.into_iter().next_back().unwrap_or_else(|| {
-                    Issue::new(
-                        IssueKind::Failed,
-                        "ambient-analysis: the one-shot lane failed",
-                    )
-                }));
-            };
-            let verdict = value
+            // The lane failure surfaces the port's own issue — not a plan degradation note
+            // (F17, F18) — while the plan's notes ride the success path.
+            let run = self
+                .router
+                .run_one_shot(&plan, &*self.one_shot, &Cancel::default())?;
+            let verdict = run
+                .value
                 .get("verdict")
                 .and_then(|s| s.as_str())
                 .map(str::to_owned)
@@ -770,31 +536,9 @@ mod tests {
             result.text = Some(verdict);
             Ok(AmbientAnalysis {
                 result,
-                tokens_spent: run.tokens_spent,
-                issues: run.issues,
+                tokens_spent: run.input_tokens + run.output_tokens,
+                issues: plan.issues,
             })
-        }
-    }
-
-    struct FakeAgentSession;
-
-    impl AgentSessionPort for FakeAgentSession {
-        fn open(
-            &self,
-            _request: model_call::api::AskRequest,
-        ) -> Result<model_call::api::AnswerStream, Issue> {
-            Ok(model_call::api::AnswerStream::from_outputs([Ok(
-                model_call::api::AgentOutput::Text(String::new()),
-            )]))
-        }
-
-        fn ask(
-            &self,
-            _request: model_call::api::AskRequest,
-            _budget: Budget,
-            _cancel: &Cancel,
-        ) -> Result<AgentReply, Issue> {
-            Ok(AgentReply::default())
         }
     }
 
@@ -864,7 +608,7 @@ mod tests {
     struct Harness {
         workflow: WorkflowManagement,
         log: CallLog,
-        history: Arc<StdMutex<Vec<Conversation>>>,
+        one_shot: Arc<dyn OneShotModelPort>,
     }
 
     fn harness(answer: serde_json::Value) -> Harness {
@@ -873,46 +617,20 @@ mod tests {
 
     fn harness_with(rules: RuleSet, answer: serde_json::Value) -> Harness {
         let log = CallLog::default();
-        let history = Arc::new(StdMutex::new(Vec::new()));
-        let engine = ContextEngine::new(contracts::TargetModel {
-            supports_images: true,
-            image_tokens: 1_600,
+        let one_shot = Arc::new(FakeOneShot {
+            log: log.clone(),
+            answer,
         });
         let workflow = WorkflowManagement::new(
             Core::new(rules.clone()),
             ThemeRouter::new(rules.clone(), Arc::new(NoResolver)),
-            ModelRouter::new(rules.clone(), engine),
             PresentationArbiter::new(rules.persona.clone()),
-            engine,
-            Arc::new(FakeScene {
-                log: log.clone(),
-                scene: FrozenScene {
-                    bundle: ContextBundle {
-                        evidence: vec![text_item("h-scene", "the frozen scene")],
-                        return_tail: None,
-                    },
-                    media: vec![],
-                    frontmost_app: None,
-                    // The fake capture identified no app, so the record fails closed.
-                    app_excluded: true,
-                },
-            }),
-            Arc::new(FakeFocus { log: log.clone() }),
-            Arc::new(FakeOneShot {
-                log: log.clone(),
-                answer,
-            }),
-            Arc::new(FakeAgent { log: log.clone() }),
             Box::new(FakeMetadata { log: log.clone() }),
-            Box::new(FakeHistory {
-                log: log.clone(),
-                saved: Arc::clone(&history),
-            }),
         );
         Harness {
             workflow,
             log,
-            history,
+            one_shot,
         }
     }
 
@@ -933,7 +651,7 @@ mod tests {
     #[test]
     fn mechanical_and_session_events_reach_no_lane_and_record_no_observation() {
         let mut h = harness(serde_json::json!({"verdict": "attention"}));
-        let mut pool = worker(h.log.clone(), h.workflow.one_shot.clone());
+        let mut pool = worker(h.log.clone(), h.one_shot.clone());
 
         let moved = h.workflow.ambient_analysis(
             &mut pool,
@@ -971,7 +689,7 @@ mod tests {
     #[test]
     fn the_ambient_flow_runs_gate_route_worker_model_and_presents() {
         let mut h = harness(serde_json::json!({"verdict": "attention"}));
-        let mut pool = worker(h.log.clone(), h.workflow.one_shot.clone());
+        let mut pool = worker(h.log.clone(), h.one_shot.clone());
 
         let outcome = h.workflow.ambient_analysis(
             &mut pool,
@@ -1025,7 +743,7 @@ mod tests {
         let theme = ThemeSessionId("theme-1".into());
         let budget = rules().budgets.session_token_budget;
         h.workflow.core.record_spend(&theme, budget);
-        let mut pool = worker(h.log.clone(), h.workflow.one_shot.clone());
+        let mut pool = worker(h.log.clone(), h.one_shot.clone());
 
         let outcome = h
             .workflow
@@ -1053,114 +771,25 @@ mod tests {
     }
 
     #[test]
-    fn the_explicit_flow_freezes_before_focus_runs_the_agent_and_writes_history() {
-        let mut h = harness(serde_json::json!({"verdict": "quiet"}));
-        let theme = ThemeSessionId("theme-1".into());
-
-        let outcome = h.workflow.explicit_ask(
-            "what does this mean?",
-            Some(&theme),
-            Vec::new(),
-            SystemTime::UNIX_EPOCH,
-        );
-
-        // The world was touched in exactly this order: freeze, focus, agent, record, save.
-        assert_eq!(
-            h.log.calls(),
-            vec![
-                "freeze",
-                "focus",
-                "agent:what does this mean?",
-                "metadata:md-1",
-                "history"
-            ]
-        );
-        let freeze = h.log.calls().iter().position(|c| c == "freeze").unwrap();
-        let focus = h.log.calls().iter().position(|c| c == "focus").unwrap();
-        assert!(
-            freeze < focus,
-            "the scene is frozen before any UI takes focus"
-        );
-        let agent = h
-            .log
-            .calls()
-            .iter()
-            .position(|c| c.starts_with("agent:"))
-            .unwrap();
-        assert!(focus < agent, "focus precedes the agent call");
-
-        assert_eq!(outcome.answer.as_deref(), Some("the agent's answer"));
-        assert_eq!(outcome.tokens_spent, 12);
-        assert_eq!(h.workflow.core.session_spent(&theme), 12);
-
-        // The observation record and the saved history both exist.
-        let records = h.log.metadata();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].payload["kind"], "explicit-ask");
-        let saved = h.history.lock().unwrap();
-        assert_eq!(saved.len(), 1);
-        assert_eq!(saved[0].turns.len(), 1);
-        assert_eq!(saved[0].turns[0].question, "what does this mean?");
-        assert_eq!(saved[0].turns[0].answer, "the agent's answer");
-        assert!(saved[0].allowed_apps.is_none());
-    }
-
-    #[test]
-    fn a_freeze_failure_degrades_with_a_note_but_the_flow_completes() {
-        struct BrokenScene;
-        impl ScenePort for BrokenScene {
-            fn freeze(&self) -> Result<FrozenScene, Issue> {
-                Err(Issue::new(
-                    IssueKind::PermissionDenied,
-                    "screen capture denied",
-                ))
-            }
-        }
-        let mut h = harness(serde_json::json!({"verdict": "quiet"}));
-        h.workflow.scene = Arc::new(BrokenScene);
-
-        let outcome = h
-            .workflow
-            .explicit_ask("anything", None, Vec::new(), SystemTime::UNIX_EPOCH);
-
-        assert!(
-            outcome
-                .issues
-                .iter()
-                .any(|i| i.kind == IssueKind::PermissionDenied)
-        );
-        // Focus still followed the freeze attempt; the agent still answered; history saved.
-        assert_eq!(
-            h.log.calls(),
-            vec!["focus", "agent:anything", "metadata:md-1", "history"]
-        );
-        assert_eq!(outcome.answer.as_deref(), Some("the agent's answer"));
-    }
-
-    #[test]
     fn the_plan_is_runnable_against_the_ports_the_workflow_holds() {
-        // The workflow's own router plans what its own ports run: a small end-to-end
-        // consistency check across the ModelRouter ports without a pool.
+        // The workflow's own router plans what its own one-shot port runs: a small
+        // end-to-end consistency check across the ModelRouter port without a pool.
         let h = harness(serde_json::json!({"verdict": "quiet"}));
         let event = observation(contracts::ProbeTrigger::ErrorDialog, "build failed");
-        let model_plan = h
-            .workflow
-            .model_router
-            .plan(&ModelTask::Ambient { event }, None, 0);
-        let run = h.workflow.model_router.run(
-            &model_plan,
-            &*h.workflow.one_shot,
-            &*h.workflow.agent,
-            &Cancel::default(),
-        );
-        assert_eq!(run.value, Some(serde_json::json!({"verdict": "quiet"})));
+        let router = ModelRouter::new(rules(), engine());
+        let model_plan = router.plan(&ModelTask::Ambient { event }, None, 0);
+        let run = router
+            .run_one_shot(&model_plan, &*h.one_shot, &Cancel::default())
+            .expect("the one-shot lane runs");
+        assert_eq!(run.value, serde_json::json!({"verdict": "quiet"}));
+        assert_eq!(run.input_tokens + run.output_tokens, 12);
         assert!(h.log.calls().contains(&"one-shot:2048".to_string()));
     }
 
     #[test]
     fn new_session_routes_resolve_to_the_minted_theme_id() {
         let mut h = harness(serde_json::json!({"verdict": "quiet"}));
-        let mut pool = worker(h.log.clone(), h.workflow.one_shot.clone());
+        let mut pool = worker(h.log.clone(), h.one_shot.clone());
         let first = h.workflow.ambient_analysis(
             &mut pool,
             &observation(contracts::ProbeTrigger::ErrorDialog, "error one"),
@@ -1205,7 +834,7 @@ mod tests {
         h.workflow
             .core
             .record_spend(&theme, rules().budgets.session_token_budget - headroom);
-        let mut pool = worker(h.log.clone(), h.workflow.one_shot.clone());
+        let mut pool = worker(h.log.clone(), h.one_shot.clone());
 
         let outcome = h
             .workflow
@@ -1231,32 +860,12 @@ mod tests {
     }
 
     #[test]
-    fn the_saved_conversation_keeps_the_history_the_agent_saw() {
-        // F4: a follow-up persists the earlier turns too, not only its own.
-        let mut h = harness(serde_json::json!({"verdict": "quiet"}));
-        let history = vec![media_manager::api::ConversationTurn::new(
-            "earlier question",
-            "earlier answer",
-            "earlier context",
-        )];
-        let outcome = h
-            .workflow
-            .explicit_ask("a follow-up", None, history, SystemTime::UNIX_EPOCH);
-        assert_eq!(outcome.answer.as_deref(), Some("the agent's answer"));
-        let saved = h.history.lock().unwrap();
-        assert_eq!(saved.len(), 1);
-        assert_eq!(saved[0].turns.len(), 2, "history plus the new turn");
-        assert_eq!(saved[0].turns[0].question, "earlier question");
-        assert_eq!(saved[0].turns[1].question, "a follow-up");
-    }
-
-    #[test]
     fn the_metadata_policy_carries_the_stable_app_id_it_knows() {
         // F10: the privacy gate matches stable app ids, never provenance display labels. An
-        // ambient observation has no stable id at hand, so its record carries none; the
-        // explicit flow carries the scene's stable id for the item's provenance.
+        // ambient observation has no stable id at hand, so its record carries none and fails
+        // closed. (The explicit flow's own record carries its scene's id; the UI owns it.)
         let mut h = harness_with(rules(), serde_json::json!({"verdict": "quiet"}));
-        let mut pool = worker(h.log.clone(), h.workflow.one_shot.clone());
+        let mut pool = worker(h.log.clone(), h.one_shot.clone());
 
         h.workflow.ambient_analysis(
             &mut pool,
@@ -1274,41 +883,6 @@ mod tests {
             ambient.frontmost_app, None,
             "no stable id on the observation"
         );
-
-        // The frozen scene knows the stable app id and that the capture allowed it.
-        h.workflow.scene = Arc::new(FakeScene {
-            log: h.log.clone(),
-            scene: FrozenScene {
-                bundle: ContextBundle {
-                    evidence: vec![text_item("h-x", "scene")],
-                    return_tail: None,
-                },
-                media: vec![],
-                frontmost_app: Some("com.apple.Safari".into()),
-                app_excluded: false,
-            },
-        });
-        h.workflow
-            .explicit_ask("anything", None, Vec::new(), SystemTime::UNIX_EPOCH);
-        let explicit = h.log.policies()[1].clone();
-        assert!(!explicit.app_excluded);
-        assert_eq!(explicit.frontmost_app.as_deref(), Some("com.apple.Safari"));
-
-        // A scene the capture excluded keeps that decision: the question's record is refused.
-        h.workflow.scene = Arc::new(FakeScene {
-            log: h.log.clone(),
-            scene: FrozenScene {
-                bundle: ContextBundle::default(),
-                media: vec![],
-                frontmost_app: Some("com.bank.app".into()),
-                app_excluded: true,
-            },
-        });
-        h.workflow
-            .explicit_ask("anything", None, Vec::new(), SystemTime::UNIX_EPOCH);
-        let excluded = h.log.policies()[2].clone();
-        assert!(excluded.app_excluded);
-        assert_eq!(excluded.frontmost_app.as_deref(), Some("com.bank.app"));
         pool.shutdown();
     }
 
@@ -1320,7 +894,7 @@ mod tests {
         // the flow's task, so the order is deterministic.
         let mut h = harness(serde_json::json!({"verdict": "attention"}));
         let log = h.log.clone();
-        let one_shot = h.workflow.one_shot.clone();
+        let one_shot = h.one_shot.clone();
         let side = Arc::new("a-other".to_string());
         let mut pool =
             WorkerRouter::new(crate::worker_router::WorkerConfig { max_concurrency: 1 }, {
