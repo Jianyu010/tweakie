@@ -172,18 +172,43 @@ impl AnthropicProvider {
                         }));
                     }
                     content.extend(image_blocks(&rendered.images));
-                    messages.push(json!({
-                        "role": "user",
-                        "content": [{
-                            "type": "tool_result",
-                            "tool_use_id": result.id.0,
-                            "content": content,
-                            "is_error": is_error(result),
-                        }],
-                    }));
+                    let block = json!({
+                        "type": "tool_result",
+                        "tool_use_id": result.id.0,
+                        "content": content,
+                        "is_error": is_error(result),
+                    });
+                    // The API requires all results answering one assistant turn in a single user
+                    // message; parallel tool calls would otherwise become consecutive user
+                    // messages and be rejected (#431 review F6).
+                    match messages.last_mut() {
+                        Some(last) if Self::is_tool_result_message(last) => {
+                            if let Some(blocks) =
+                                last.get_mut("content").and_then(Value::as_array_mut)
+                            {
+                                blocks.push(block);
+                            }
+                        }
+                        _ => messages.push(json!({ "role": "user", "content": [block] })),
+                    }
                 }
             }
         }
+    }
+
+    /// Whether `message` is a user turn made only of `tool_result` blocks: the shape another
+    /// result may be merged into (#431 review F6).
+    fn is_tool_result_message(message: &Value) -> bool {
+        message.get("role").and_then(Value::as_str) == Some("user")
+            && message
+                .get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|blocks| {
+                    !blocks.is_empty()
+                        && blocks.iter().all(|block| {
+                            block.get("type").and_then(Value::as_str) == Some("tool_result")
+                        })
+                })
     }
 
     fn api_request(&self, messages: Vec<Value>) -> ApiRequest {
@@ -363,8 +388,13 @@ async fn stream(api: ApiRequest, sink: Sink) -> Result<(), AgentError> {
         for line in lines.push(&chunk) {
             match sse::parse(&line) {
                 Some(sse::Event::Text(text)) => sink.text(text),
-                Some(sse::Event::ToolStart { index, id, name }) => {
-                    if let Some(call) = tools.on_start(index, id, name) {
+                Some(sse::Event::ToolStart {
+                    index,
+                    id,
+                    name,
+                    input,
+                }) => {
+                    if let Some(call) = tools.on_start(index, id, name, input) {
                         sink.tool_call(call);
                     }
                 }
@@ -418,12 +448,22 @@ struct PartialTool {
     index: u64,
     id: String,
     name: String,
+    /// Arguments already present at the start block, JSON text. Official Anthropic sends `{}`
+    /// and streams the real arguments; a relay may send the whole input here with no deltas.
+    start_input: String,
     json: String,
 }
 
 impl PartialTool {
     fn into_call(self) -> ToolCall {
-        let input = serde_json::from_str(&self.json).unwrap_or(Value::Null);
+        // Deltas win when present; otherwise the start block's input is the call's arguments
+        // (#431 review F7).
+        let text = if self.json.trim().is_empty() {
+            &self.start_input
+        } else {
+            &self.json
+        };
+        let input = serde_json::from_str(text).unwrap_or(Value::Null);
         ToolCall {
             id: ToolCallId(self.id),
             tool: parse_tool(&self.name, &input),
@@ -448,7 +488,13 @@ impl ToolStream {
     /// can still answer the call rather than lose it (#431 review F3). A start for a block that
     /// is already being assembled or has already closed is ignored, so a duplicate or replayed
     /// event cannot discard fragments or create a phantom call (#431 review F5).
-    fn on_start(&mut self, index: u64, id: String, name: String) -> Option<ToolCall> {
+    fn on_start(
+        &mut self,
+        index: u64,
+        id: String,
+        name: String,
+        input: String,
+    ) -> Option<ToolCall> {
         // A start for the block already being assembled is a duplicate; one for a block that
         // already closed is a relay replay. Neither may restart or recreate a call.
         if self
@@ -470,6 +516,7 @@ impl ToolStream {
             index,
             id,
             name,
+            start_input: input,
             json: String::new(),
         });
         stalled
@@ -518,6 +565,8 @@ pub(crate) mod sse {
             index: u64,
             id: String,
             name: String,
+            /// JSON text already present at the start block, empty when none was sent.
+            input: String,
         },
         /// `content_block_delta` with `input_json_delta`: one fragment of the arguments.
         ToolJson {
@@ -580,6 +629,8 @@ pub(crate) mod sse {
         kind: Option<String>,
         id: Option<String>,
         name: Option<String>,
+        /// Some relays put the whole argument object on the start block, with no deltas.
+        input: Option<Value>,
     }
 
     #[derive(Deserialize)]
@@ -604,10 +655,12 @@ pub(crate) mod sse {
                     kind: Some(k),
                     id: Some(id),
                     name: Some(name),
+                    input,
                 }) if k == "tool_use" => Event::ToolStart {
                     index: index?,
                     id,
                     name,
+                    input: input.map(|value| value.to_string()).unwrap_or_default(),
                 },
                 _ => Event::Other,
             },
@@ -876,6 +929,7 @@ mod tests {
                 index: 1,
                 id: "toolu_1".into(),
                 name: "context.expand".into(),
+                input: "{}".into(),
             })
         );
         let fragment = r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"handle\":"}}"#;
@@ -1021,6 +1075,54 @@ mod tests {
     }
 
     #[test]
+    fn two_tool_results_answer_one_assistant_turn_in_one_user_message() {
+        // Parallel calls share one assistant turn, so their results share one user message;
+        // consecutive user messages would be rejected by the API (#431 review F6).
+        let result = |id: &str| {
+            AgentMessage::ToolResult(ToolResult {
+                id: ToolCallId(id.into()),
+                bundle: ContextBundle::default(),
+                issues: Vec::new(),
+                cached: true,
+            })
+        };
+        let mut messages = Vec::new();
+        AnthropicProvider::tool_turns(&mut messages, &[result("call-a"), result("call-b")], false);
+        assert_eq!(messages.len(), 1, "one user turn, not two");
+        let blocks = messages[0]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["tool_use_id"], "call-a");
+        assert_eq!(blocks[1]["tool_use_id"], "call-b");
+    }
+
+    #[test]
+    fn arguments_sent_on_the_start_block_are_used_when_no_deltas_arrive() {
+        use contracts::{EvidenceHandle, TweakieTool};
+        // A relay may put the whole input on content_block_start and send no deltas (#431
+        // review F7).
+        let start = r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_x","name":"context.expand","input":{"handle":"h-2"}}}"#;
+        let Some(Event::ToolStart {
+            index,
+            id,
+            name,
+            input,
+        }) = parse(start)
+        else {
+            panic!("a tool start event");
+        };
+        assert_eq!(input, r#"{"handle":"h-2"}"#);
+        let mut tools = ToolStream::default();
+        assert!(tools.on_start(index, id, name, input).is_none());
+        let call = tools.on_stop(index).expect("the call from the start block");
+        assert_eq!(
+            call.tool,
+            TweakieTool::Expand {
+                handle: EvidenceHandle("h-2".into())
+            }
+        );
+    }
+
+    #[test]
     fn a_scripted_stream_assembles_two_rounds_and_a_malformed_call() {
         use contracts::{EvidenceHandle, TweakieTool};
         let mut tools = ToolStream::default();
@@ -1029,7 +1131,7 @@ mod tests {
         assert!(tools.on_stop(0).is_none(), "a text block is not a call");
         assert!(
             tools
-                .on_start(1, "toolu_1".into(), "context.expand".into())
+                .on_start(1, "toolu_1".into(), "context.expand".into(), String::new(),)
                 .is_none()
         );
         tools.on_json(1, r#"{"handle":"#);
@@ -1053,7 +1155,7 @@ mod tests {
         // the model, never executed.
         assert!(
             tools
-                .on_start(1, "toolu_2".into(), "web.search".into())
+                .on_start(1, "toolu_2".into(), "web.search".into(), String::new(),)
                 .is_none()
         );
         tools.on_json(1, r#"{"q":"x"}"#);
@@ -1065,7 +1167,7 @@ mod tests {
 
         assert!(
             tools
-                .on_start(2, "toolu_3".into(), "context.expand".into())
+                .on_start(2, "toolu_3".into(), "context.expand".into(), String::new(),)
                 .is_none()
         );
         tools.on_json(2, "{not json");
@@ -1083,12 +1185,12 @@ mod tests {
         let mut tools = ToolStream::default();
         assert!(
             tools
-                .on_start(1, "toolu_a".into(), "context.expand".into())
+                .on_start(1, "toolu_a".into(), "context.expand".into(), String::new(),)
                 .is_none()
         );
         tools.on_json(1, r#"{"handle":"h-1"}"#);
         let stalled = tools
-            .on_start(2, "toolu_b".into(), "web.search".into())
+            .on_start(2, "toolu_b".into(), "web.search".into(), String::new())
             .expect("the block that never stopped is still answered");
         assert_eq!(stalled.id, ToolCallId("toolu_a".into()));
         tools.on_json(2, r#"{"q":"y"}"#);
@@ -1103,14 +1205,14 @@ mod tests {
         let mut tools = ToolStream::default();
         assert!(
             tools
-                .on_start(1, "toolu_a".into(), "context.expand".into())
+                .on_start(1, "toolu_a".into(), "context.expand".into(), String::new(),)
                 .is_none()
         );
         tools.on_json(1, r#"{"handle":"h-1"}"#);
         // A duplicated content_block_start for the same block is ignored, not restarted.
         assert!(
             tools
-                .on_start(1, "toolu_a".into(), "context.expand".into())
+                .on_start(1, "toolu_a".into(), "context.expand".into(), String::new(),)
                 .is_none()
         );
         let call = tools.on_stop(1).expect("the assembled call");
@@ -1129,7 +1231,7 @@ mod tests {
         let mut tools = ToolStream::default();
         assert!(
             tools
-                .on_start(1, "toolu_a".into(), "context.expand".into())
+                .on_start(1, "toolu_a".into(), "context.expand".into(), String::new(),)
                 .is_none()
         );
         tools.on_json(1, r#"{"handle":"h-1"}"#);
@@ -1138,7 +1240,7 @@ mod tests {
 
         assert!(
             tools
-                .on_start(1, "toolu_a".into(), "context.expand".into())
+                .on_start(1, "toolu_a".into(), "context.expand".into(), String::new(),)
                 .is_none(),
             "a replayed start is ignored"
         );
@@ -1149,7 +1251,7 @@ mod tests {
         // The next real block is not mistaken for the phantom's successor.
         assert!(
             tools
-                .on_start(2, "toolu_b".into(), "web.search".into())
+                .on_start(2, "toolu_b".into(), "web.search".into(), String::new(),)
                 .is_none()
         );
         assert!(tools.on_stop(2).is_some());
@@ -1162,7 +1264,7 @@ mod tests {
         let mut tools = ToolStream::default();
         assert!(
             tools
-                .on_start(1, "toolu_a".into(), "context.expand".into())
+                .on_start(1, "toolu_a".into(), "context.expand".into(), String::new(),)
                 .is_none()
         );
         tools.on_json(1, r#"{"handle":"h-1"}"#);
