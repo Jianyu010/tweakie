@@ -179,6 +179,10 @@ impl ModelRouter {
     /// Run a one-shot plan on the port it names. The explicit agent lane cannot run here: it
     /// opens through `open_agent` and its caller streams. A zero-token budget never reaches
     /// the port and is an `OverBudget` error.
+    ///
+    /// The plan's degradation notes stay with the caller: it still owns `plan.issues` on
+    /// success and failure alike. The error carries only the lane's own failure, so a port
+    /// error is never mistaken for a plan note (F18).
     pub fn run_one_shot(
         &self,
         plan: &LanePlan,
