@@ -124,7 +124,9 @@ decision table and does not make `AgentLoop` user-available.
 - `Explicit + AgentLoop` remains unsupported in P1/P2. P2 builds a bounded `AgentRun` and pumps it
   in the UI with `ASK_MODE = SingleTurn`; it is user-invisible, with additional internal and
   use-case validation. P3 is the first user-visible mode surface. The table row changes only when
-  a provider reports `ToolSupport::TweakieTools` and the loop gate passes.
+  the loop ships; `resolve_mode` stays pure and never reads provider state. The caller performs
+  the capability gate and requests `AgentLoop` only for `ToolSupport::TweakieTools`; otherwise it
+  stays single-turn with a visible note.
 - #210 Flow C uses `AgentRun`; Flow B remains `look_host` / `Judge`; Flow D is P4.
   `context.hunt` is deferred to a P2-hunt follow-up and is not a P2 gate.
 - Still rejected: model-inferred mode, silent upgrade, a second event type for tool calls, and a
