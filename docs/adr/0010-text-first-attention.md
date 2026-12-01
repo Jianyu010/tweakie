@@ -37,7 +37,8 @@ Keep ADR-0003's buffer as a component, but change what it stores and what an ask
    **Only an allowed, non-private, non-Tweakie target contributes a span.** A private browser
    window and Tweakie's own windows contribute at most the bare focus event, exactly as in
    ADR-0003; the ring never receives their body, title, URL or selection. The CapturePolicy
-   check happens before the read, not after it.
+   check happens before the read, not after it. (#417 later removed the `AppClass` list; see the
+   correction at the end.)
 
    **A clear also invalidates reads already in flight.** The ring carries a generation counter;
    each of the five clears increments it. The policy check, the generation capture and the append
@@ -48,7 +49,7 @@ Keep ADR-0003's buffer as a component, but change what it stores and what an ask
    generation. This mirrors ADR-0003's rule that a policy revision discards in-flight captures.
 3. **Frames become fallback, not the track.** An ask carries at most one image: a current-screen
    screenshot (or cursor crop) when the body is below `text-floor` (default 200 chars), the
-   reader produced nothing, the app is on the `AppClass::Visual` list, or the user asked about a
+   reader produced nothing, the caller marks the app `visual_app`, or the user asked about a
    visual referent. `ImagePart` carries a `MediaRef`, never inline bytes.
 
    **The fallback obeys ADR-0003's masking too.** A private browser window, an app outside the
@@ -70,8 +71,8 @@ Keep ADR-0003's buffer as a component, but change what it stores and what an ask
 5. **The four ADR-0003 motives still hold, with one honest exception.** Events identify the last
    click and one of several windows more precisely than a frame; movement between displays,
    windows or pages is a timeline; selected-then-deselected text is a selection event; a paused
-   video is covered by its position/timecode and, when the app is on `AppClass::Visual`, by the
-   fallback image. **"Just scrolled past a figure" is not covered by the current-screen
+   video is covered by its position/timecode and, when the caller marks the app `visual_app`, by
+   the fallback image. **"Just scrolled past a figure" is not covered by the current-screen
    fallback** (the figure is no longer on screen). That case is the S4-2 gate scenario; if it
    fails, the intermediate state of at most four stable keyframes lands before any deletion.
 
@@ -94,14 +95,26 @@ a later payload.
   (about 4/s before frame deletion, ≤1.5/s after) and the privacy probe at ≤1/s (spec §2.7②/§7);
   removing frame encoding does not remove the pause, focus or tail polling.
 - Quality now depends on reader coverage. The S4 gate must show C (text plus fallback image) at
-  ≥95% of B (screenshot-only) and at ≤50% of B's tokens before the frame track is gated. Apps
-  that fail go on `AppClass::Visual` and keep the image.
+  ≥95% of B (screenshot-only) and at ≤50% of B's tokens before the frame track is gated. A
+  caller can mark an app that fails `visual_app` and keep the image.
 - The frame track is not deleted on this ADR alone. If the gate's visual-referent scenario fails,
   the keyframe branch (at most four stable keyframes) lands first; deletion waits for two
   consecutive releases that meet the metrics (plan S5-5/S5-6).
 - ADR-0003 remains in force for everything not superseded here: the rolling buffer, tails,
   privacy and default-deny clauses. This ADR is the third amendment to ADR-0003, effective from
   its acceptance (2026-11-23); ADR-0003 records it as an amendment.
+
+## Correction (2026-12-01, #425/#426)
+
+The `AppClass::Visual` references in this ADR predate #417, which removed `AppClass` and
+`AppRules` from `rules`. `visual_app` remains a caller input to the hunt and the frozen payload;
+the ask path currently passes `false`, so the visual-app trigger never fires. The other one-image
+triggers (short body, no reader output, visual referent) are unchanged. This is a wording
+correction, not a change to the decision.
+
+#412 also makes `NoFrames` the default frame policy. The one-image ask fallback described above
+is unchanged; a rolling frame track is now opt-in (`Keyframes`) or legacy (`Legacy`), not the
+default.
 
 ## References
 

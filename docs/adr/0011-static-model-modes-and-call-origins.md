@@ -109,3 +109,28 @@ the ask path did not, so the same Settings worked for one mode and not the other
 Not in this amendment: the agent tool loop, `context.expand`/`hunt`/`act`, MCP, and a Claude
 Code CLI structured judge. They change the execution shape in the table above, not the
 connection.
+
+## Amendment (2026-12-01, #425/#426)
+
+This amendment records the execution seam chosen by the P0–P6 plan. It does not change the
+decision table and does not make `AgentLoop` user-available.
+
+- The explicit `SingleTurn` lane is planned and opened by `ModelRouter`:
+  `plan_request` owns the request by value, and `open_agent` opens the `AnswerStream` through
+  `AgentSessionPort`. The UI still owns `Session` and consumes the stream; `Session` remains the
+  only usage accountant.
+- `WorkflowManagement::explicit_ask` is removed in P1c; `ambient_analysis` remains as the P4
+  seed. `ContextEngine` / `plan_ambient` are legacy and are replaced by `probe::assembler` in P4.
+- `Explicit + AgentLoop` remains unsupported in P1/P2. P2 builds a bounded `AgentRun` and pumps it
+  in the UI with `ASK_MODE = SingleTurn`; it is user-invisible, with additional internal and
+  use-case validation. P3 is the first user-visible mode surface. The table row changes only when
+  the loop ships; `resolve_mode` stays pure and never reads provider state. The caller performs
+  the capability gate and requests `AgentLoop` only for `ToolSupport::TweakieTools`; otherwise it
+  stays single-turn with a visible note.
+- #210 Flow C uses `AgentRun`; Flow B remains `look_host` / `Judge`; Flow D is P4.
+  `context.hunt` is deferred to a P2-hunt follow-up and is not a P2 gate.
+- Still rejected: model-inferred mode, silent upgrade, a second event type for tool calls, and a
+  user toggle that always degrades.
+
+The amendment is proposed with this ADR and takes effect when the ADR is accepted. Its first
+consumer is P1; the status is not evidence that the seam is built.
