@@ -72,16 +72,17 @@ pub struct AskRequest {
     pub history: Vec<ConversationTurn>,
 }
 
-/// One round of a bounded agent run (#430). Round 0 carries the initial bundle and history;
-/// later rounds carry only the accumulated tool messages, so images and history are sent once.
+/// One round of a bounded agent run (#430). Every round carries the initial bundle and history
+/// beside the accumulated tool messages: the Messages API is stateless, so a later round has to
+/// re-send the captured context, and the `Arc`s mean the run never copies it.
 #[derive(Debug, Clone)]
 pub struct AgentRound {
     /// Zero-based round index. The forced final round follows the normal rounds.
     pub round: u32,
     pub question: String,
-    /// Only round 0 carries the initial bundle; later rounds carry tool results.
+    /// The initial bundle, re-sent on every round (a stateless provider needs it each time).
     pub bundle: Option<Arc<ContextBundle>>,
-    /// Only round 0 carries the prior conversation.
+    /// The prior conversation, re-sent on every round.
     pub history: Option<Arc<Vec<ConversationTurn>>>,
     /// Tool turns accumulated so far.
     pub messages: Arc<Vec<AgentMessage>>,

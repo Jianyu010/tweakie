@@ -192,9 +192,10 @@ impl AgentRun {
         self.limits.max_rounds = rounds;
     }
 
-    /// The next round to send, or `None` when none may be sent. Round 0 carries the bundle and
-    /// history; every later round carries the accumulated tool messages instead. The forced
-    /// final round carries no tools and the closing notice.
+    /// The next round to send, or `None` when none may be sent. Every round carries the initial
+    /// bundle and history, because the provider APIs are stateless: a later round re-sends the
+    /// captured context beside the accumulated tool messages. The copies share the run's `Arc`s.
+    /// The forced final round carries no tools and the closing notice.
     pub fn take_round(&mut self) -> Option<AgentRound> {
         if !matches!(self.state, RunState::AwaitingModel | RunState::Finalizing) {
             return None;
@@ -207,12 +208,11 @@ impl AgentRun {
             // A normal round would exceed the round cap; the caller must `end_stream`.
             return None;
         }
-        let first = self.round == 0;
         let round = AgentRound {
             round: self.round,
             question: self.question.clone(),
-            bundle: first.then(|| Arc::clone(&self.bundle)),
-            history: first.then(|| Arc::clone(&self.history)),
+            bundle: Some(Arc::clone(&self.bundle)),
+            history: Some(Arc::clone(&self.history)),
             messages: Arc::new(self.messages.clone()),
             tools: Arc::new(if self.tools_closed {
                 Vec::new()
@@ -484,11 +484,13 @@ mod tests {
     }
 
     #[test]
-    fn two_turns_carry_the_tool_result_and_not_the_bundle_again() {
+    fn a_later_round_carries_the_tool_result_and_the_initial_context() {
         let mut run = looping();
         let first = run.take_round().expect("round 0");
         assert_eq!(first.round, 0);
         assert!(first.tools.iter().any(|t| t.name == "context.expand"));
+        let first_bundle = Arc::clone(first.bundle.as_ref().expect("round 0 carries the bundle"));
+        let first_history = Arc::clone(first.history.as_ref().expect("round 0 carries history"));
 
         text(&mut run, "let me look");
         let issued = call("call-1", "h-1");
@@ -506,8 +508,19 @@ mod tests {
 
         let second = run.take_round().expect("round 1");
         assert_eq!(second.round, 1);
-        assert!(second.bundle.is_none(), "the bundle is sent once");
-        assert!(second.history.is_none());
+        // The provider APIs are stateless: the later round re-sends the initial context beside
+        // the tool messages, sharing the run's Arcs rather than copying them.
+        assert!(
+            Arc::ptr_eq(second.bundle.as_ref().expect("the bundle"), &first_bundle),
+            "the bundle is carried every round"
+        );
+        assert!(
+            Arc::ptr_eq(
+                second.history.as_ref().expect("the history"),
+                &first_history
+            ),
+            "the history is carried every round"
+        );
         assert_eq!(
             second.messages.len(),
             2,

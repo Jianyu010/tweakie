@@ -45,7 +45,7 @@ pub enum TweakieTool {
 }
 
 /// One tool call the model asked for.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ToolCall {
     pub id: ToolCallId,
     pub tool: TweakieTool,
