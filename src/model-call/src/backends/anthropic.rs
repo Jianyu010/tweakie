@@ -457,13 +457,12 @@ struct PartialTool {
 impl PartialTool {
     fn into_call(self) -> ToolCall {
         // Deltas win when present; otherwise the start block's input is the call's arguments
-        // (#431 review F7).
-        let text = if self.json.trim().is_empty() {
-            &self.start_input
-        } else {
-            &self.json
-        };
-        let input = serde_json::from_str(text).unwrap_or(Value::Null);
+        // (#431 review F7). A non-blank delta buffer that does not parse must not discard valid
+        // start-block arguments: a relay may send both, with junk in between (#431 review F8).
+        let input = serde_json::from_str::<Value>(&self.json)
+            .ok()
+            .or_else(|| serde_json::from_str::<Value>(&self.start_input).ok())
+            .unwrap_or(Value::Null);
         ToolCall {
             id: ToolCallId(self.id),
             tool: parse_tool(&self.name, &input),
@@ -1118,6 +1117,33 @@ mod tests {
             call.tool,
             TweakieTool::Expand {
                 handle: EvidenceHandle("h-2".into())
+            }
+        );
+    }
+
+    #[test]
+    fn unparseable_deltas_fall_back_to_the_start_block_arguments() {
+        use contracts::{EvidenceHandle, TweakieTool};
+        // A relay may send both a complete input on the start block and non-empty deltas that do
+        // not concatenate to valid JSON; the start block still holds the real arguments (#431
+        // review F8).
+        let mut tools = ToolStream::default();
+        assert!(
+            tools
+                .on_start(
+                    1,
+                    "toolu_x".into(),
+                    "context.expand".into(),
+                    r#"{"handle":"h-3"}"#.into(),
+                )
+                .is_none()
+        );
+        tools.on_json(1, "\"junk");
+        let call = tools.on_stop(1).expect("the call from the start block");
+        assert_eq!(
+            call.tool,
+            TweakieTool::Expand {
+                handle: EvidenceHandle("h-3".into())
             }
         );
     }
