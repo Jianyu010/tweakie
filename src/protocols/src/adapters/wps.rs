@@ -359,12 +359,17 @@ impl PageProvider for WpsPositionProvider {
             return Ok(None);
         };
         // The capture binding lets the page label be read after Tweakie's own panel takes
-        // focus (#423). Without one the read stays foreground-only, as before.
-        let window = context.live.as_ref().and_then(|live| live.window);
-        let started_at = context
-            .live
-            .as_ref()
-            .and_then(|live| live.process_started_at);
+        // focus (#423). It is used only when it names the same process this read targets, and
+        // its creation stamp is sent only alongside a window: a stamp without a window would
+        // revalidate nothing. Without a binding the read stays foreground-only, as before.
+        let binding = context.live.as_ref().filter(|live| live.pid == pid);
+        let (window, started_at) = match binding.and_then(|live| live.window) {
+            Some(window) => (
+                Some(window),
+                binding.and_then(|live| live.process_started_at),
+            ),
+            None => (None, None),
+        };
         let pdf = Arc::clone(&self.pdf);
         self.run_pdf(
             PDF_PAGE_GUARD,
