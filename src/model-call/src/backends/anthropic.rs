@@ -15,7 +15,7 @@ use media_manager::api::ConversationTurn;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::api::{AgentError, AgentProvider, AskRequest, ToolSupport};
+use crate::api::{AgentError, AgentProvider, AgentRound, AskRequest, ToolSupport};
 use crate::http::{ApiRequest, LineBuffer};
 use crate::model::{ModelConfig, anthropic_endpoint, env_value};
 use crate::prompt::TweakiePrompt;
@@ -186,6 +186,11 @@ impl AgentProvider for AnthropicProvider {
     fn ask(&self, request: AskRequest) -> AnswerStream {
         let api = self.make_request(&request);
         AnswerStream::spawn(|sink| stream(api, sink))
+    }
+
+    /// Single-turn for now; the adapter that renders `tools`/`messages` lands in #431.
+    fn ask_round(&self, round: AgentRound) -> AnswerStream {
+        self.ask(round.into_ask())
     }
 
     fn structured(&self) -> Result<Arc<dyn StructuredAgent>, contracts::Issue> {

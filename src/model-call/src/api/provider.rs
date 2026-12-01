@@ -41,16 +41,11 @@ pub trait AgentProvider: Send + Sync {
     /// inside a Tokio runtime. Dropping the stream cancels the request.
     fn ask(&self, request: AskRequest) -> AnswerStream;
 
-    /// One round of the agent loop. The default serves single-turn backends: round 0 carries the
-    /// bundle and history, which is exactly an `ask`. A provider that reports
-    /// `ToolSupport::TweakieTools` overrides it and renders `messages`/`tools` itself (#431).
-    fn ask_round(&self, round: AgentRound) -> AnswerStream {
-        self.ask(AskRequest {
-            question: round.question,
-            bundle: round.bundle.as_deref().cloned().unwrap_or_default(),
-            history: round.history.as_deref().cloned().unwrap_or_default(),
-        })
-    }
+    /// One round of the agent loop. Required rather than defaulted, for the same reason as
+    /// `tool_support`: a `TweakieTools` backend must render `messages` and `tools` itself, and a
+    /// default that dropped them would let the run silently lose its tool turns (#437 F5). A
+    /// single-turn backend implements it by forwarding to `ask` through [`AgentRound::into_ask`].
+    fn ask_round(&self, round: AgentRound) -> AnswerStream;
 
     /// A one-shot structured call over the same connection [`AgentProvider::ask`] uses: the same
     /// endpoint, key, model and proxy. The proactive look needs one, so the user configures one
@@ -105,6 +100,17 @@ impl AgentRound {
             tools: Arc::new(Vec::new()),
             notice: None,
             target,
+        }
+    }
+
+    /// The single-turn view of this round, for a backend that cannot render tools. The tool
+    /// turns and the closing notice have no place in an `AskRequest`; a `TweakieTools` backend
+    /// must not use this.
+    pub fn into_ask(self) -> AskRequest {
+        AskRequest {
+            question: self.question,
+            bundle: self.bundle.as_deref().cloned().unwrap_or_default(),
+            history: self.history.as_deref().cloned().unwrap_or_default(),
         }
     }
 }
