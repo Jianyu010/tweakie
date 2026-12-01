@@ -18,7 +18,7 @@ pub use crate::harness::context_engine::{
     AssembledContext, ContextEngine, UNTRUSTED_CLOSE, UNTRUSTED_OPEN,
 };
 pub use crate::harness::tool_dispatch::{
-    ContextExpand, ToolDispatchPort, ToolPolicyPort, context_expand_spec,
+    CONTEXT_EXPAND, ContextExpand, ToolDispatchPort, ToolPolicyPort, context_expand_spec,
 };
 pub use crate::harness::workflow_management::{
     AmbientAnalysis, AmbientTask, FlowOutcome, MetadataPort, WorkflowManagement,

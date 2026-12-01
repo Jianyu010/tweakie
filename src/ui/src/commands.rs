@@ -4,18 +4,20 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
-    AgentSessionPort, BubbleOutcome, Cancel, Consent, ContextEngine, HuntInput, Lane, ModelMode,
-    ModelRouter, PanelState, Session, UsageTotals, fallback, hour_start, hunt,
+    AgentRun, AgentSessionPort, BubbleOutcome, CONTEXT_EXPAND, Cancel, CancelReason, Consent,
+    ContextEngine, ContextExpand, HuntInput, Lane, ModelMode, ModelRouter, PanelState, RunLimits,
+    RunState, RunStep, Session, ToolDispatchPort, ToolPolicyPort, UsageTotals, context_expand_spec,
+    fallback, hour_start, hunt,
 };
 use contracts::{
-    ContextBundle, EvidenceContent, ImageConsent, Issue, IssueKind, TargetModel, UsageMode,
-    UsageOutcome, UsageTrigger,
+    Budget, ContextBundle, EvidenceContent, ImageConsent, Issue, IssueKind, TargetModel, ToolCall,
+    ToolResult, TweakieTool, UsageMode, UsageOutcome, UsageTrigger,
 };
 use driver::{Permission, PermissionState};
 use media_manager::api::EvidenceCachePort;
 use model_call::api::{
-    AgentChoice, AgentError, AgentProvider, AnswerStream, AskRequest, ClaudeCodeProvider,
-    ModelConfig,
+    AgentChoice, AgentError, AgentOutput, AgentProvider, AgentRound, AnswerStream,
+    ClaudeCodeProvider, ModelConfig,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, State};
@@ -58,8 +60,27 @@ struct ProviderAgentPort {
 }
 
 impl AgentSessionPort for ProviderAgentPort {
-    fn open(&self, request: AskRequest) -> Result<AnswerStream, Issue> {
-        Ok(self.provider.ask(request))
+    fn open(&self, round: AgentRound) -> Result<AnswerStream, Issue> {
+        Ok(self.provider.ask_round(round))
+    }
+}
+
+/// P2's tool permission seam: the only offered tool reads the ask's own cache. A genuinely
+/// unknown tool is refused before dispatch; an offered tool whose arguments did not parse is
+/// let through so the dispatcher can say exactly what was wrong (#431 review F1). P6's Guard
+/// replaces this implementation; the pump already asks it before every call (#432).
+struct ReadOnlyTools;
+
+impl ToolPolicyPort for ReadOnlyTools {
+    fn allow(&self, call: &ToolCall, _budget: Budget) -> Result<(), Issue> {
+        match &call.tool {
+            TweakieTool::Expand { .. } => Ok(()),
+            TweakieTool::Unknown { name, .. } if name == CONTEXT_EXPAND => Ok(()),
+            TweakieTool::Unknown { name, .. } => Err(Issue::new(
+                IssueKind::Unsupported,
+                format!("the tool `{name}` is not one Tweakie offers"),
+            )),
+        }
     }
 }
 
@@ -97,6 +118,117 @@ fn push_run_notes(
             ));
         }
     }
+}
+
+/// Whether applying a run step ended the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepOutcome {
+    Continue,
+    Finished,
+}
+
+/// Applies one step of run `run` to the session and the panel (#432). Text and status go
+/// through the existing session writers; usage is charged once per `(run, round)`; a tool call
+/// is only remembered, because the caller runs it after the stream that asked for it closes.
+fn apply_run_step(
+    handle: &AppHandle,
+    state: &App,
+    run: u64,
+    step: RunStep,
+    pending_tool: &mut Option<ToolCall>,
+) -> StepOutcome {
+    match step {
+        RunStep::Text(chunk) => {
+            // A false result means a newer ask or a cancel owns the session: stop the pump
+            // rather than keep streaming into a run nobody can see.
+            if !lock(&state.session).apply(run, AgentOutput::Text(chunk)) {
+                return StepOutcome::Finished;
+            }
+        }
+        RunStep::Status(status) => {
+            if !lock(&state.session).apply(run, AgentOutput::Status(status)) {
+                return StepOutcome::Finished;
+            }
+        }
+        RunStep::Issue(issue) => {
+            push_run_notes(
+                &state.hunt_notes,
+                &state.session,
+                run,
+                std::slice::from_ref(&issue),
+            );
+        }
+        RunStep::Usage {
+            round,
+            input_tokens,
+            output_tokens,
+        } => {
+            let mut session = lock(&state.session);
+            session.charge_round(run, round, input_tokens, output_tokens);
+            // A write or prune that failed after startup would otherwise degrade the ledger to
+            // memory silently; log each such note once, as the app does for opening issues.
+            for issue in session.ledger_mut().take_issues() {
+                eprintln!("tweakie: usage ledger: {}", issue.message);
+            }
+        }
+        RunStep::ToolCall(call) => *pending_tool = Some(call),
+        // The closed tool set travels in the next round's notice; nothing to apply here.
+        RunStep::Finalize { .. } => {}
+        RunStep::Done => {
+            finish_run(handle, state, run);
+            return StepOutcome::Finished;
+        }
+        RunStep::Failed(issue) => {
+            fail_run(handle, state, run, issue.message);
+            return StepOutcome::Finished;
+        }
+        RunStep::Cancelled(_) => {
+            cancel_run(handle, state, run);
+            return StepOutcome::Finished;
+        }
+    }
+    emit_panel(handle);
+    StepOutcome::Continue
+}
+
+/// Ends run `run` as done: saves the conversation and notifies the companion, serialized with
+/// Settings through the policy-change lock (the P1 behavior). Reached both from a `Done` step
+/// and from a terminal state that arrived without one (#432 review F4); `finish` is a no-op
+/// for a run that is no longer live, so a second call cannot end another ask.
+fn finish_run(handle: &AppHandle, state: &App, run: u64) {
+    let change = lock(&state.policy_change);
+    let finished = lock(&state.session).finish(run);
+    if let Some(mut conversation) = finished {
+        conversation.allowed_apps = Some(current_allowlist(state));
+        if let Err(e) = lock(&state.store).save(&conversation) {
+            eprintln!("tweakie: could not save history: {e}");
+        }
+        emit_panel(handle);
+        log_smoke(state);
+        crate::notify_companion_turn_finished(handle, &conversation);
+    }
+    drop(change);
+}
+
+/// Ends run `run` with an error. No-op for a run that is no longer live (`fail` checks the id).
+fn fail_run(handle: &AppHandle, state: &App, run: u64, message: String) {
+    let ended = lock(&state.session).fail(run, message);
+    if ended {
+        emit_panel(handle);
+    }
+}
+
+/// Ends run `run` as cancelled. `Session::cancel` clears whatever run is live, so it is only
+/// called when this run still owns the session: a late `Cancelled` step from an abandoned task
+/// must not wipe out the ask that replaced it (#432 review F1).
+fn cancel_run(handle: &AppHandle, state: &App, run: u64) {
+    {
+        let mut session = lock(&state.session);
+        if session.run_id() == run {
+            session.cancel();
+        }
+    }
+    emit_panel(handle);
 }
 
 /// Clears the cat's conversation animation when the submit task ends, whatever the outcome. A
@@ -449,85 +581,197 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 ..TargetModel::default()
             }),
         );
-        let plan = router.plan_request(request, ASK_MODE, None, 0);
-        // Publishing a policy change and starting the provider are serialized with Settings. If
-        // revocation landed while tails or the request were being prepared, this clone is stale.
-        let send = lock(&state.policy_change);
-        if state.driver.capture_policy_revision() != policy_revision {
-            drop(send);
-            lock(&state.session).reject_for_policy_change(&asked_for_error);
-            emit_panel(&handle);
-            return;
-        }
-        // The router owns the execution seam: it validates the plan and opens the stream.
-        let port = ProviderAgentPort {
-            provider: provider.clone(),
-        };
-        let open = match router.open_agent(plan, &port) {
-            Ok(open) => open,
-            Err(issue) => {
-                drop(send);
-                let ended = lock(&state.session).fail(run, issue.message);
-                if ended {
-                    emit_panel(&handle);
-                }
-                return;
-            }
-        };
-        push_run_notes(&state.hunt_notes, &state.session, run, &open.issues);
-        let Some(mut stream) = open.stream else {
-            // No stream: a zero budget or a port failure. The notes are already pushed, so
-            // the failure message is the last one that explains why.
-            let message = open
-                .issues
-                .last()
-                .map(|issue| issue.message.clone())
-                .unwrap_or_else(|| "the model call opened no stream".into());
-            drop(send);
-            let ended = lock(&state.session).fail(run, message);
+        let mut plan = router.plan_request(request, ASK_MODE, None, 0);
+        // The run owns the request: every round re-sends the question, bundle and history, as
+        // the provider APIs are stateless (#431). The plan itself stays for each opening.
+        let Some(initial) = plan.request.take() else {
+            let ended =
+                lock(&state.session).fail(run, "the agent lane plan carries no request".into());
             if ended {
                 emit_panel(&handle);
             }
             return;
         };
-        drop(send);
-        emit_panel(&handle);
-        while let Some(item) = stream.next().await {
-            let mut session = lock(&state.session);
-            let live = match item {
-                Ok(output) => session.apply(run, output),
-                Err(e) => {
-                    // The request reached the provider, so the failure is a call the ledger
-                    // counts; non-provider failures (no provider, stopped hunt) never get here.
-                    session.charge_provider_error(run);
-                    session.fail(run, e.to_string())
+        let target = TargetModel {
+            supports_images,
+            ..TargetModel::default()
+        };
+        let (mut agent, mut steps) = AgentRun::start(
+            initial,
+            ASK_MODE,
+            provider.tool_support(),
+            target,
+            RunLimits::from_budget(plan.budget),
+            vec![context_expand_spec()],
+        );
+        // `context.expand` reads the ask's cache only; it never captures or touches the network.
+        let cache: Arc<dyn EvidenceCachePort> = state.evidence_cache.clone();
+        let tools = ContextExpand {
+            cache,
+            budget: plan.budget,
+            target,
+            supports_images,
+        };
+        let policy = ReadOnlyTools;
+        let started = std::time::Instant::now();
+        let port = ProviderAgentPort {
+            provider: provider.clone(),
+        };
+        let mut first_round = true;
+        // A tool call seen in a stream survives the round's end: it is dispatched at the top
+        // of the next iteration, after that stream has closed.
+        let mut pending_tool = None;
+        loop {
+            // Apply what the run has produced so far.
+            for step in steps.drain(..) {
+                if apply_run_step(&handle, &state, run, step, &mut pending_tool)
+                    == StepOutcome::Finished
+                {
+                    return;
                 }
-            };
-            // A write or prune that failed after startup would otherwise degrade the ledger to
-            // memory silently; log each such note once, as the app does for opening issues.
-            for issue in session.ledger_mut().take_issues() {
-                eprintln!("tweakie: usage ledger: {}", issue.message);
             }
-            drop(session);
-            log_smoke(&state);
-            if !live {
+            if let Some(call) = pending_tool.take() {
+                // The ask that requested this call may have been replaced while the stream
+                // closed; never run a tool for a session this run no longer owns (#432 review
+                // F2).
+                if lock(&state.session).run_id() != run {
+                    return;
+                }
+                // A revocation that landed after the `tool_use` stream but before this
+                // dispatch stops the call, serialized with Settings like a round opening.
+                let send = lock(&state.policy_change);
+                if state.driver.capture_policy_revision() != policy_revision {
+                    drop(send);
+                    agent.cancel(CancelReason::PolicyChanged);
+                    lock(&state.session).reject_for_policy_change(&asked_for_error);
+                    emit_panel(&handle);
+                    return;
+                }
+                // Permission before execution: a refused call becomes a result the model can
+                // read, and the dispatcher is not called (P2 §7.1). `context.expand` only reads
+                // this ask's cache and is bounded, so the default token suffices; P6's Guard
+                // brings the cancellation channel with the side-effecting tools (#432 review F2).
+                let result = match policy.allow(&call, plan.budget) {
+                    Ok(()) => tools.call(&call, &Cancel::default()),
+                    Err(issue) => ToolResult::failed(call.id.clone(), issue),
+                };
+                drop(send);
+                steps = agent.complete_tool(result, started.elapsed());
+                continue;
+            }
+            let Some(round) = agent.take_round() else {
+                // Drive the session from the run's actual state: a terminal transition that
+                // produced no step (a limit tripped inside `take_round`) must still end the
+                // panel's busy state. Each helper is a no-op once the step already ended it,
+                // so this cannot double-end (#432 review F4).
+                match agent.state() {
+                    RunState::Done => finish_run(&handle, &state, run),
+                    RunState::Failed => {
+                        fail_run(&handle, &state, run, "the agent run failed".into());
+                    }
+                    RunState::Cancelled => cancel_run(&handle, &state, run),
+                    _ => {
+                        fail_run(
+                            &handle,
+                            &state,
+                            run,
+                            "the agent run ended without an answer".into(),
+                        );
+                    }
+                }
+                return;
+            };
+            let round_index = round.round;
+            // Publishing a policy change and starting the provider are serialized with Settings:
+            // check before every round, so a revocation that landed during a round stops the
+            // next one before it is sent (#432).
+            let send = lock(&state.policy_change);
+            if state.driver.capture_policy_revision() != policy_revision {
+                drop(send);
+                agent.cancel(CancelReason::PolicyChanged);
+                lock(&state.session).reject_for_policy_change(&asked_for_error);
                 emit_panel(&handle);
                 return;
             }
-            emit_panel(&handle);
-        }
-        let change = lock(&state.policy_change);
-        let finished = lock(&state.session).finish(run);
-        if let Some(mut conversation) = finished {
-            conversation.allowed_apps = Some(current_allowlist(&state));
-            if let Err(e) = lock(&state.store).save(&conversation) {
-                eprintln!("tweakie: could not save history: {e}");
+            // The router owns the execution seam: it validates the plan and opens the round.
+            let open = match router.open_agent(&plan, round, &port) {
+                Ok(open) => open,
+                Err(issue) => {
+                    drop(send);
+                    let ended = lock(&state.session).fail(run, issue.message);
+                    if ended {
+                        emit_panel(&handle);
+                    }
+                    return;
+                }
+            };
+            // The plan's notes describe the ask, not a round: show them with the first opening.
+            if first_round {
+                push_run_notes(&state.hunt_notes, &state.session, run, &open.issues);
+                first_round = false;
             }
+            let Some(mut stream) = open.stream else {
+                // No stream: a zero budget or a port failure. The notes are already pushed, so
+                // the failure message is the last one that explains why.
+                let message = open
+                    .issues
+                    .last()
+                    .map(|issue| issue.message.clone())
+                    .unwrap_or_else(|| "the model call opened no stream".into());
+                drop(send);
+                let ended = lock(&state.session).fail(run, message);
+                if ended {
+                    emit_panel(&handle);
+                }
+                return;
+            };
+            drop(send);
             emit_panel(&handle);
-            log_smoke(&state);
-            crate::notify_companion_turn_finished(&handle, &conversation);
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(output) => {
+                        for step in agent.observe(output, started.elapsed()) {
+                            if apply_run_step(&handle, &state, run, step, &mut pending_tool)
+                                == StepOutcome::Finished
+                            {
+                                return;
+                            }
+                        }
+                        // A cancel between items leaves no live run to answer.
+                        if lock(&state.session).run_id() != run {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        // The request reached the provider, so the failure is a call the ledger
+                        // counts; non-provider failures (no provider, stopped hunt) never get here.
+                        let mut session = lock(&state.session);
+                        session.charge_provider_error(run, round_index);
+                        let ended = session.fail(run, e.to_string());
+                        // A write or prune that failed after startup would otherwise degrade the
+                        // ledger to memory silently; log each such note once.
+                        for issue in session.ledger_mut().take_issues() {
+                            eprintln!("tweakie: usage ledger: {}", issue.message);
+                        }
+                        drop(session);
+                        if ended {
+                            emit_panel(&handle);
+                        }
+                        return;
+                    }
+                }
+                log_smoke(&state);
+            }
+            drop(stream);
+            // A stream that ended on `tool_use` is a completed tool phase, not final text:
+            // `complete_tool` opens the next round (P2 §7.1). Only a stream with no tool call
+            // is closed here.
+            steps = if pending_tool.is_some() {
+                Vec::new()
+            } else {
+                agent.end_stream(started.elapsed())
+            };
         }
-        drop(change);
     });
     abort_task(&state);
     *lock(&state.task) = Some(task);
@@ -2807,6 +3051,45 @@ mod tests {
             id: id.into(),
             label: label.into(),
         }
+    }
+
+    #[test]
+    fn the_pump_lets_the_read_tool_through_and_refuses_an_unoffered_one() {
+        let expand = ToolCall {
+            id: contracts::ToolCallId("call-1".into()),
+            tool: TweakieTool::Expand {
+                handle: contracts::EvidenceHandle("h-1".into()),
+            },
+        };
+        assert!(ReadOnlyTools.allow(&expand, Budget::default()).is_ok());
+
+        // A declared tool with bad arguments still reaches the dispatcher, which explains the
+        // real problem; an unoffered name is refused before dispatch (P2 §7.1).
+        let bad_arguments = ToolCall {
+            id: contracts::ToolCallId("call-2".into()),
+            tool: TweakieTool::Unknown {
+                name: CONTEXT_EXPAND.into(),
+                input: r#"{"h":1}"#.into(),
+            },
+        };
+        assert!(
+            ReadOnlyTools
+                .allow(&bad_arguments, Budget::default())
+                .is_ok()
+        );
+
+        let unoffered = ToolCall {
+            id: contracts::ToolCallId("call-3".into()),
+            tool: TweakieTool::Unknown {
+                name: "web.search".into(),
+                input: "{}".into(),
+            },
+        };
+        let issue = ReadOnlyTools
+            .allow(&unoffered, Budget::default())
+            .expect_err("an unoffered tool is refused");
+        assert_eq!(issue.kind, IssueKind::Unsupported);
+        assert!(issue.message.contains("web.search"));
     }
 
     #[test]

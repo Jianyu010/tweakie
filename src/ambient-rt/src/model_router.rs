@@ -17,7 +17,7 @@ use contracts::{
     ModelRouteKind, ObservationEvent, ThemeSessionId,
 };
 use media_manager::api::ConversationTurn;
-use model_call::api::{AnswerStream, AskRequest};
+use model_call::api::{AgentRound, AnswerStream, AskRequest};
 use rules::RuleSet;
 
 use crate::harness::context_engine::ContextEngine;
@@ -55,9 +55,9 @@ pub struct AgentOpen {
 /// The agent lane's seam: a full `AgentProvider` session through `model-call` (implemented
 /// by the runtime wiring, which owns the Tokio runtime the providers need).
 pub trait AgentSessionPort: Send + Sync {
-    /// Opens the provider's answer stream. Dropping it cancels the request. The port owns
-    /// progress, usage and cancellation; the caller keeps accounting in `Session`.
-    fn open(&self, request: AskRequest) -> Result<AnswerStream, Issue>;
+    /// Opens one round of the provider's answer stream (#432). Dropping it cancels the round.
+    /// The port owns progress, usage and cancellation; the caller keeps accounting in `Session`.
+    fn open(&self, round: AgentRound) -> Result<AnswerStream, Issue>;
 }
 
 /// What is to be routed. `Ambient` is a proactive observation that passed the Core gate;
@@ -204,13 +204,14 @@ impl ModelRouter {
         one_shot.infer(&plan.prompt, &plan.images, plan.budget, cancel)
     }
 
-    /// Open the explicit agent lane. The plan is consumed so its request moves into the port,
-    /// never cloned; `Session` remains the only usage accountant. A zero-token budget never
-    /// reaches the port: it returns `stream: None` plus an `OverBudget` note. P2 keeps this
-    /// same seam and evolves the parameters; it does not add a second opening method.
+    /// Open one round of the explicit agent lane (#432). The run owns the request (it started
+    /// from the plan's copy), so each round is passed through untouched; `Session` remains the
+    /// only usage accountant. A zero-token budget never reaches the port: it returns
+    /// `stream: None` plus an `OverBudget` note.
     pub fn open_agent(
         &self,
-        mut plan: LanePlan,
+        plan: &LanePlan,
+        round: AgentRound,
         port: &dyn AgentSessionPort,
     ) -> Result<AgentOpen, Issue> {
         if plan.kind != ModelRouteKind::AgentSession {
@@ -219,11 +220,8 @@ impl ModelRouter {
                 "the plan does not take the agent session lane",
             ));
         }
-        let request = plan.request.take().ok_or_else(|| {
-            Issue::new(IssueKind::Failed, "the agent lane plan carries no request")
-        })?;
         if plan.budget.tokens == Some(0) {
-            let mut issues = plan.issues;
+            let mut issues = plan.issues.clone();
             issues.push(Issue::new(
                 IssueKind::OverBudget,
                 "the token budget is zero; the model call is skipped",
@@ -233,16 +231,16 @@ impl ModelRouter {
                 issues,
             });
         }
-        match port.open(request) {
+        match port.open(round) {
             Ok(stream) => Ok(AgentOpen {
                 stream: Some(stream),
-                issues: plan.issues,
+                issues: plan.issues.clone(),
             }),
             // A port failure is a note, not a lost plan: the caller shows the degradation
             // notes and the failure together, and `stream: None` keeps the shape uniform
             // with the zero-budget case. `Err` is reserved for a plan that cannot open.
             Err(failure) => {
-                let mut issues = plan.issues;
+                let mut issues = plan.issues.clone();
                 issues.push(failure);
                 Ok(AgentOpen {
                     stream: None,
@@ -687,10 +685,20 @@ mod tests {
     }
 
     impl AgentSessionPort for FakeStreamPort {
-        fn open(&self, request: AskRequest) -> Result<AnswerStream, Issue> {
-            self.calls.lock().unwrap().push(request.question.clone());
+        fn open(&self, round: AgentRound) -> Result<AnswerStream, Issue> {
+            self.calls.lock().unwrap().push(round.question.clone());
             Ok(AnswerStream::from_outputs(self.outputs.clone()))
         }
+    }
+
+    fn round(question: &str) -> AgentRound {
+        AgentRound::single_turn(
+            AskRequest {
+                question: question.into(),
+                ..AskRequest::default()
+            },
+            contracts::TargetModel::default(),
+        )
     }
 
     #[test]
@@ -719,10 +727,16 @@ mod tests {
         };
 
         let open = router
-            .open_agent(plan, &port)
+            .open_agent(&plan, round("q"), &port)
             .expect("the agent lane opens");
         assert!(open.issues.is_empty());
         assert_eq!(port.calls.lock().unwrap().as_slice(), ["q"]);
+        // The plan is not consumed: the next round opens through the same plan (#432).
+        let second = router
+            .open_agent(&plan, round("q"), &port)
+            .expect("the next round opens");
+        assert!(second.stream.is_some());
+        assert_eq!(port.calls.lock().unwrap().as_slice(), ["q", "q"]);
         let mut stream = open.stream.expect("a non-zero budget opens the stream");
         assert_eq!(
             block_on(stream.next()),
@@ -762,7 +776,7 @@ mod tests {
         };
 
         let open = router
-            .open_agent(plan, &port)
+            .open_agent(&plan, round("q"), &port)
             .expect("a zero budget is a note, not an error");
         assert!(open.stream.is_none());
         assert!(open.issues.iter().any(|i| i.kind == IssueKind::OverBudget));
@@ -772,7 +786,7 @@ mod tests {
     struct FailingStreamPort;
 
     impl AgentSessionPort for FailingStreamPort {
-        fn open(&self, _request: AskRequest) -> Result<AnswerStream, Issue> {
+        fn open(&self, _round: AgentRound) -> Result<AnswerStream, Issue> {
             Err(Issue::new(IssueKind::Failed, "the provider is down"))
         }
     }
@@ -787,7 +801,7 @@ mod tests {
         )];
 
         let open = router
-            .open_agent(plan, &FailingStreamPort)
+            .open_agent(&plan, round("q"), &FailingStreamPort)
             .expect("a port failure is a note, not a rejected plan");
         assert!(open.stream.is_none());
         assert_eq!(open.issues.len(), 2);
@@ -814,27 +828,10 @@ mod tests {
             outputs: Vec::new(),
         };
 
-        let Err(issue) = router.open_agent(plan, &port) else {
+        let Err(issue) = router.open_agent(&plan, round("q"), &port) else {
             panic!("the one-shot lane must not open an agent session");
         };
         assert_eq!(issue.kind, IssueKind::Unsupported);
-        assert!(port.calls.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn open_agent_refuses_an_agent_plan_without_a_request() {
-        let router = ModelRouter::new(rules(), engine());
-        let mut plan = router.plan_request(AskRequest::default(), ModelMode::SingleTurn, None, 0);
-        plan.request = None;
-        let port = FakeStreamPort {
-            calls: StdMutex::new(Vec::new()),
-            outputs: Vec::new(),
-        };
-
-        let Err(issue) = router.open_agent(plan, &port) else {
-            panic!("a plan without a request cannot open");
-        };
-        assert_eq!(issue.kind, IssueKind::Failed);
         assert!(port.calls.lock().unwrap().is_empty());
     }
 

@@ -1,6 +1,7 @@
 //! The ask panel's model: one conversation about the screen captured when the panel opened.
 //! Port of `AskModel` in `AskPanel.swift`, without any UI so it can be tested.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
@@ -50,17 +51,21 @@ pub struct Session {
     run: u64,
     /// Model-call usage: the persisted hourly buckets plus this run's detail ring (ADR-0009).
     ledger: Ledger,
-    /// When the live run started, for the usage record's latency. `None` between runs.
-    run_started: Option<Instant>,
+    /// When the run started, then the moment of the last usage charge. Each record's latency
+    /// is the interval since the previous charge, so round two is not reported as instant.
+    /// `None` between runs.
+    last_charge: Option<Instant>,
     /// The provider name for the next usage output. Set by the app before sending, because the
     /// session does not own provider configuration.
     usage_model: Option<String>,
     /// What the next request sends: images and visible-text characters. Counts only, set by the
     /// app when it has the assembled request.
     usage_facts: (u64, u64),
-    /// Whether this run already charged a usage output. A provider error after one is not a
-    /// second call, and must not double-count the run.
-    usage_charged: bool,
+    /// The rounds of this run that already charged the ledger. `AgentRun` dedupes a repeated
+    /// usage report within a round; this is the second guard and the only ledger writer, so a
+    /// replayed round never bills twice (#432). A provider error that reported no usage occupies
+    /// its own round, so a later round's error is still counted.
+    usage_charged_rounds: HashSet<u32>,
 }
 
 impl Default for Session {
@@ -144,10 +149,10 @@ impl Session {
             read_only: false,
             run: 0,
             ledger,
-            run_started: None,
+            last_charge: None,
             usage_model: None,
             usage_facts: (0, 0),
-            usage_charged: false,
+            usage_charged_rounds: HashSet::new(),
         }
     }
 
@@ -380,7 +385,7 @@ impl Session {
         self.status = None;
         self.error = None;
         self.busy = false;
-        self.run_started = None;
+        self.last_charge = None;
         self.clear_tails();
     }
 
@@ -425,9 +430,9 @@ impl Session {
         self.clear_pending();
         self.pending = Some(question.to_owned());
         self.busy = true;
-        self.run_started = Some(Instant::now());
+        self.last_charge = Some(Instant::now());
         self.usage_facts = (0, 0);
-        self.usage_charged = false;
+        self.usage_charged_rounds.clear();
         Some(self.run)
     }
 
@@ -460,56 +465,79 @@ impl Session {
             // The agent loop's tool calls are executed by the caller (the UI pump, #432);
             // the session only renders text, statuses and usage.
             AgentOutput::ToolCall(_) => {}
-            // Counts only, never content (ADR-0009). The panel reads the last record back from
-            // the ledger in `snapshot`, so it can show what one real call cost.
+            // A single-turn caller has no round index; round 0 is the only round it runs. The
+            // agent-loop pump charges its own rounds through `charge_round` (#432).
             AgentOutput::Usage {
                 input_tokens,
                 output_tokens,
             } => {
-                // A provider that reports usage more than once for one stream is counted once:
-                // the first report is the call, and a later cumulative or duplicate report must
-                // not add its tokens again.
-                if self.usage_charged {
-                    return true;
-                }
-                let outcome = if self.answer.trim().is_empty() {
-                    UsageOutcome::Silent
-                } else {
-                    UsageOutcome::Spoke
-                };
-                let latency_ms = self.run_started.take().map_or(0, |started| {
-                    started.elapsed().as_millis().min(u64::MAX as u128) as u64
-                });
-                self.usage_charged = true;
-                self.ledger.charge(UsageRecord {
-                    at: SystemTime::now(),
-                    mode: UsageMode::Dialogue,
-                    trigger: UsageTrigger::Hotkey,
-                    model: self.usage_model.clone(),
-                    input_tokens,
-                    output_tokens,
-                    cached_tokens: 0,
-                    images: self.usage_facts.0,
-                    body_chars: self.usage_facts.1,
-                    outcome,
-                    latency_ms,
-                });
+                self.charge_round(run, 0, input_tokens, output_tokens);
             }
         }
         true
     }
 
-    /// Charges a model call that ended in a provider error. Counts one error and no tokens:
-    /// the provider did not report usage, so any spend before the failure is unknown. Returns
-    /// whether a record was added; a run that already reported usage, or is no longer live, is
-    /// not charged again.
-    pub fn charge_provider_error(&mut self, run: u64) -> bool {
-        if run != self.run || !self.busy || self.usage_charged {
+    /// Charges one round of run `run` once, counts only (ADR-0009). The panel reads the last
+    /// record back from the ledger in `snapshot`, so it can show what one real call cost.
+    /// Returns whether a record was added; a round already charged, or a run no longer live,
+    /// adds nothing.
+    pub fn charge_round(
+        &mut self,
+        run: u64,
+        round: u32,
+        input_tokens: u64,
+        output_tokens: u64,
+    ) -> bool {
+        if run != self.run || !self.busy {
             return false;
         }
-        self.usage_charged = true;
-        let latency_ms = self.run_started.take().map_or(0, |started| {
-            started.elapsed().as_millis().min(u64::MAX as u128) as u64
+        if !self.usage_charged_rounds.insert(round) {
+            return false;
+        }
+        let outcome = if self.answer.trim().is_empty() {
+            UsageOutcome::Silent
+        } else {
+            UsageOutcome::Spoke
+        };
+        let now = Instant::now();
+        let latency_ms = self.last_charge.replace(now).map_or(0, |started| {
+            now.duration_since(started)
+                .as_millis()
+                .min(u64::MAX as u128) as u64
+        });
+        self.ledger.charge(UsageRecord {
+            at: SystemTime::now(),
+            mode: UsageMode::Dialogue,
+            trigger: UsageTrigger::Hotkey,
+            model: self.usage_model.clone(),
+            input_tokens,
+            output_tokens,
+            cached_tokens: 0,
+            images: self.usage_facts.0,
+            body_chars: self.usage_facts.1,
+            outcome,
+            latency_ms,
+        });
+        true
+    }
+
+    /// Charges a model call that ended in a provider error. Counts one error and no tokens:
+    /// the provider did not report usage, so any spend before the failure is unknown. Returns
+    /// whether a record was added; a round that already charged usage or an error, or a run no
+    /// longer live, is not charged again. Charging is per round, so a failure in a later round
+    /// is counted even when an earlier round billed usage (#432 review F3).
+    pub fn charge_provider_error(&mut self, run: u64, round: u32) -> bool {
+        if run != self.run || !self.busy {
+            return false;
+        }
+        if !self.usage_charged_rounds.insert(round) {
+            return false;
+        }
+        let now = Instant::now();
+        let latency_ms = self.last_charge.take().map_or(0, |started| {
+            now.duration_since(started)
+                .as_millis()
+                .min(u64::MAX as u128) as u64
         });
         self.ledger.charge(UsageRecord {
             at: SystemTime::now(),
@@ -1382,7 +1410,7 @@ mod tests {
         let run = s.begin("q").unwrap();
         assert!(s.set_usage_context(run, "test-model", 2, 50));
 
-        assert!(s.charge_provider_error(run));
+        assert!(s.charge_provider_error(run, 0));
         let record = s.ledger().last().unwrap();
         assert_eq!(record.outcome, UsageOutcome::Error);
         assert_eq!((record.input_tokens, record.output_tokens), (0, 0));
@@ -1421,6 +1449,25 @@ mod tests {
     }
 
     #[test]
+    fn two_rounds_charge_once_each_and_a_replayed_round_is_ignored() {
+        let mut s = session();
+        let run = s.begin("q").unwrap();
+        assert!(s.charge_round(run, 0, 100, 10));
+        assert!(s.charge_round(run, 1, 200, 20));
+        assert!(
+            !s.charge_round(run, 1, 999, 99),
+            "a replayed usage for the same round is not billed twice"
+        );
+        assert!(
+            !s.charge_round(run + 1, 2, 1, 1),
+            "an abandoned run charges nothing"
+        );
+
+        assert_eq!(s.ledger().recent().len(), 2);
+        assert_eq!(s.snapshot(Vec::new()).usage.unwrap().hour_tokens, 330);
+    }
+
+    #[test]
     fn a_provider_error_after_usage_is_not_counted_twice() {
         let mut s = session();
         let run = s.begin("q").unwrap();
@@ -1431,8 +1478,32 @@ mod tests {
                 output_tokens: 2,
             },
         );
-        assert!(!s.charge_provider_error(run));
+        assert!(!s.charge_provider_error(run, 0));
         assert_eq!(s.snapshot(Vec::new()).usage.unwrap().hour_calls, 1);
+    }
+
+    #[test]
+    fn a_provider_error_in_a_later_round_is_charged() {
+        let mut s = session();
+        let run = s.begin("q").unwrap();
+        assert!(s.charge_round(run, 0, 100, 10));
+        assert!(
+            s.charge_provider_error(run, 1),
+            "a failure in a later round is a call the ledger missed"
+        );
+        assert!(
+            !s.charge_provider_error(run, 1),
+            "the same round is not billed twice"
+        );
+        assert!(
+            !s.charge_provider_error(run, 0),
+            "a round that already reported usage is not an error call"
+        );
+
+        assert_eq!(s.ledger().recent().len(), 2);
+        let usage = s.snapshot(Vec::new()).usage.unwrap();
+        assert_eq!(usage.hour_calls, 2);
+        assert_eq!(usage.hour_tokens, 110);
     }
 
     #[test]
