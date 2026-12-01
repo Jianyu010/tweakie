@@ -106,6 +106,10 @@ impl Sink {
             output_tokens,
         }));
     }
+
+    pub fn tool_call(&self, call: ToolCall) {
+        let _ = self.0.send(Ok(AgentOutput::ToolCall(call)));
+    }
 }
 
 #[cfg(test)]

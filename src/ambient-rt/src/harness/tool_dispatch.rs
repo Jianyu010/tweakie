@@ -52,8 +52,20 @@ pub struct ContextExpand {
 
 impl ToolDispatchPort for ContextExpand {
     fn call(&self, call: &ToolCall, cancel: &Cancel) -> ToolResult {
-        // One typed tool today; a new variant forces its dispatch to be written here.
-        let TweakieTool::Expand { handle } = &call.tool;
+        // One typed tool today; a new variant forces its dispatch to be written here. An
+        // unknown call is answered, not run: the model gets an error result it can correct.
+        let handle = match &call.tool {
+            TweakieTool::Expand { handle } => handle,
+            TweakieTool::Unknown { name, .. } => {
+                return ToolResult::failed(
+                    call.id.clone(),
+                    Issue::new(
+                        IssueKind::Unsupported,
+                        format!("the tool `{name}` is not one Tweakie offers"),
+                    ),
+                );
+            }
+        };
         if cancel.is_cancelled() {
             return ToolResult::failed(
                 call.id.clone(),
@@ -235,6 +247,27 @@ mod tests {
                 .any(|item| matches!(item.content, EvidenceContent::Image(_))),
             "a text-only model is sent no image"
         );
+    }
+
+    #[test]
+    fn an_unknown_tool_is_answered_and_never_runs() {
+        // A name parse_tool could not turn into a typed tool: the dispatcher reports it and
+        // still answers with a result the model can correct (#431).
+        let cache = Arc::new(EvidenceCache::new());
+        let call = ToolCall {
+            id: ToolCallId("call-2".into()),
+            tool: TweakieTool::Unknown {
+                name: "web.search".into(),
+                input: r#"{"q":"x"}"#.into(),
+            },
+        };
+        let outcome = expander(cache, true).call(&call, &Cancel::default());
+        assert_eq!(outcome.id, ToolCallId("call-2".into()));
+        assert!(outcome.bundle.evidence.is_empty());
+        assert_eq!(outcome.issues.len(), 1);
+        assert_eq!(outcome.issues[0].kind, IssueKind::Unsupported);
+        assert!(outcome.issues[0].message.contains("web.search"));
+        assert!(!outcome.cached);
     }
 
     #[test]
