@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Tier;
+use crate::{ContextBundle, EvidenceHandle, Issue};
 
 /// What a hunt tool declares about itself: MCP-shaped (name, description, input schema), the tier
 /// its evidence occupies and its side-effect class (spec §6 rule 7). The rest of the manifest is
@@ -26,4 +27,48 @@ pub enum SideEffect {
     /// Changes a copy (a hidden window, a headless browser), never the user's own window.
     MutatesShadowView,
     Mutates,
+}
+
+/// The provider's id for one tool call, echoed back with its result.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ToolCallId(pub String);
+
+/// The typed tool surface (#430). A provider's JSON arguments are parsed into one of these at
+/// the adapter boundary; an unknown name or a malformed argument is a tool error, never a
+/// free-form command.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TweakieTool {
+    /// Return the full cached item behind an evidence handle, re-fitted to the budget.
+    Expand { handle: EvidenceHandle },
+    // P5: DesktopSnapshot { scope }, DesktopRead { reference }
+    // P6: Act { request: ActionRequest }
+}
+
+/// One tool call the model asked for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ToolCall {
+    pub id: ToolCallId,
+    pub tool: TweakieTool,
+}
+
+/// A tool's answer: the assembled, fenced bundle plus its own notes. `cached` says the result
+/// came from the ask's evidence cache rather than a new capture.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolResult {
+    pub id: ToolCallId,
+    pub bundle: ContextBundle,
+    pub issues: Vec<Issue>,
+    pub cached: bool,
+}
+
+impl ToolResult {
+    /// A refused or failed call: no evidence, one note. The model may correct or finalize.
+    pub fn failed(id: ToolCallId, issue: Issue) -> Self {
+        Self {
+            id,
+            bundle: ContextBundle::default(),
+            issues: vec![issue],
+            cached: false,
+        }
+    }
 }

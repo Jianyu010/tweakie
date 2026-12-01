@@ -58,6 +58,6 @@ pub use probe::{
 pub use router::{
     ModelCallOrigin, ModelMode, ModelRouteKind, RouteDecision, RoutingEvidence, ThemeSessionId,
 };
-pub use tool::{SideEffect, ToolManifest};
+pub use tool::{SideEffect, ToolCall, ToolCallId, ToolManifest, ToolResult, TweakieTool};
 pub use trace::TraceEvent;
 pub use usage::{UsageBucket, UsageMode, UsageOutcome, UsageRecord, UsageTrigger};

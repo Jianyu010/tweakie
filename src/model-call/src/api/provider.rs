@@ -1,11 +1,27 @@
 use std::fmt;
 use std::sync::Arc;
 
-use contracts::{ContextBundle, Issue};
+use contracts::{
+    ContextBundle, Issue, SideEffect, TargetModel, ToolCall, ToolManifest, ToolResult,
+};
 use inference::api::StructuredAgent;
 use media_manager::api::ConversationTurn;
 
 use crate::stream::AnswerStream;
+
+/// What a provider can do with Tweakie's tools (#430). Required, like `supports_images`: a
+/// backend must state its tool capability, so a new backend cannot inherit tool use by
+/// omission. Anything but `TweakieTools` degrades an agent-loop request to a single turn with a
+/// note; it never silently upgrades.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolSupport {
+    /// No tool protocol at all.
+    Unsupported,
+    /// The backend has its own tools (Claude Code's WebSearch/WebFetch), but not ours.
+    BackendOnly,
+    /// Accepts Tweakie's tool manifests and emits `AgentOutput::ToolCall`.
+    TweakieTools,
+}
 
 /// A connected agent that can answer a question given Tweakie's context.
 pub trait AgentProvider: Send + Sync {
@@ -17,9 +33,19 @@ pub trait AgentProvider: Send + Sync {
     /// can never inherit image support by omission.
     fn supports_images(&self) -> bool;
 
+    /// What this backend can do with Tweakie's tools. Required for the same reason as
+    /// `supports_images`.
+    fn tool_support(&self) -> ToolSupport;
+
     /// Streams the answer as text chunks, interleaved with progress statuses. Must be called
     /// inside a Tokio runtime. Dropping the stream cancels the request.
     fn ask(&self, request: AskRequest) -> AnswerStream;
+
+    /// One round of the agent loop. Required rather than defaulted, for the same reason as
+    /// `tool_support`: a `TweakieTools` backend must render `messages` and `tools` itself, and a
+    /// default that dropped them would let the run silently lose its tool turns (#437 F5). A
+    /// single-turn backend implements it by forwarding to `ask` through [`AgentRound::into_ask`].
+    fn ask_round(&self, round: AgentRound) -> AnswerStream;
 
     /// A one-shot structured call over the same connection [`AgentProvider::ask`] uses: the same
     /// endpoint, key, model and proxy. The proactive look needs one, so the user configures one
@@ -39,6 +65,83 @@ pub struct AskRequest {
     /// assembled once it is wired (#4).
     pub bundle: ContextBundle,
     pub history: Vec<ConversationTurn>,
+}
+
+/// One round of a bounded agent run (#430). Every round carries the initial bundle and history
+/// beside the accumulated tool messages: the Messages API is stateless, so a later round has to
+/// re-send the captured context, and the `Arc`s mean the run never copies it.
+#[derive(Debug, Clone)]
+pub struct AgentRound {
+    /// Zero-based round index. The forced final round follows the normal rounds.
+    pub round: u32,
+    pub question: String,
+    /// The initial bundle, re-sent on every round (a stateless provider needs it each time).
+    pub bundle: Option<Arc<ContextBundle>>,
+    /// The prior conversation, re-sent on every round.
+    pub history: Option<Arc<Vec<ConversationTurn>>>,
+    /// Tool turns accumulated so far.
+    pub messages: Arc<Vec<AgentMessage>>,
+    /// Empty on the forced final round.
+    pub tools: Arc<Vec<AgentToolSpec>>,
+    /// Set only on the final round: the budget is spent, answer with what you have.
+    pub notice: Option<String>,
+    pub target: TargetModel,
+}
+
+impl AgentRound {
+    /// P1's single-turn request, carried through the same port.
+    pub fn single_turn(request: AskRequest, target: TargetModel) -> Self {
+        Self {
+            round: 0,
+            question: request.question,
+            bundle: Some(Arc::new(request.bundle)),
+            history: Some(Arc::new(request.history)),
+            messages: Arc::new(Vec::new()),
+            tools: Arc::new(Vec::new()),
+            notice: None,
+            target,
+        }
+    }
+
+    /// The single-turn view of this round, for a backend that cannot render tools. The tool
+    /// turns and the closing notice have no place in an `AskRequest`; a `TweakieTools` backend
+    /// must not use this.
+    pub fn into_ask(self) -> AskRequest {
+        AskRequest {
+            question: self.question,
+            bundle: self.bundle.as_deref().cloned().unwrap_or_default(),
+            history: self.history.as_deref().cloned().unwrap_or_default(),
+        }
+    }
+}
+
+/// The provider-facing tool declaration: an MCP-shaped manifest without the hunt-only `tier`.
+/// An `act` tool has no ladder rung, and inventing one would be a lie.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentToolSpec {
+    pub name: String,
+    pub description: String,
+    pub input_schema: serde_json::Value,
+    pub side_effect: SideEffect,
+}
+
+impl From<&ToolManifest> for AgentToolSpec {
+    fn from(manifest: &ToolManifest) -> Self {
+        Self {
+            name: manifest.name.clone(),
+            description: manifest.description.clone(),
+            input_schema: manifest.input_schema.clone(),
+            side_effect: manifest.side_effect,
+        }
+    }
+}
+
+/// One turn of the tool conversation, in order, as the provider sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AgentMessage {
+    AssistantText(String),
+    AssistantToolCall(ToolCall),
+    ToolResult(ToolResult),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

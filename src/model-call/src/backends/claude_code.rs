@@ -12,7 +12,7 @@ use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-use crate::api::{AgentError, AgentProvider, AskRequest};
+use crate::api::{AgentError, AgentProvider, AgentRound, AskRequest, ToolSupport};
 use crate::backends::anthropic::image_blocks;
 use crate::prompt::TweakiePrompt;
 use crate::stream::{AnswerStream, Sink};
@@ -302,6 +302,12 @@ impl AgentProvider for ClaudeCodeProvider {
         true
     }
 
+    /// The CLI has its own WebSearch/WebFetch, but it cannot call Tweakie's `context.expand`;
+    /// an agent-loop request degrades to a single turn with a note (#430).
+    fn tool_support(&self) -> ToolSupport {
+        ToolSupport::BackendOnly
+    }
+
     fn ask(&self, request: AskRequest) -> AnswerStream {
         let mut args = Self::arguments();
         if let Some(model) = self.endpoint.as_ref().and_then(|e| e.model.clone()) {
@@ -315,6 +321,11 @@ impl AgentProvider for ClaudeCodeProvider {
                 .stderr(Stdio::piped());
             run(cmd, input, sink).await
         })
+    }
+
+    /// The CLI runs its own tools inside one turn, so a round is an ask (#430).
+    fn ask_round(&self, round: AgentRound) -> AnswerStream {
+        self.ask(round.into_ask())
     }
 
     /// Only an API-key endpoint has a one-shot HTTP endpoint behind it. The subscription login
