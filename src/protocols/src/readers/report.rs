@@ -998,6 +998,7 @@ fn issue_kind_name(kind: IssueKind) -> &'static str {
         IssueKind::Cancelled => "cancelled",
         IssueKind::Downgraded => "downgraded",
         IssueKind::Expired => "expired",
+        IssueKind::Ambiguous => "ambiguous",
     }
 }
 

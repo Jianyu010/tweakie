@@ -6,5 +6,6 @@
 
 pub mod agent_run;
 pub mod context_engine;
+pub mod desktop;
 pub mod tool_dispatch;
 pub mod workflow_management;

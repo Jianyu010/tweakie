@@ -14,6 +14,7 @@ use model_call::api::{AgentOutput, AskRequest};
 use serde::Serialize;
 
 use crate::diff::DiffBaseline;
+use crate::harness::desktop::DesktopBinding;
 use crate::ledger::Ledger;
 
 #[derive(Debug)]
@@ -39,6 +40,9 @@ pub struct Session {
     /// The answer mode a new conversation starts with, from Settings. `None` conversations
     /// (legacy rows) still replay as `SingleTurn`; this never rewrites an existing choice.
     default_mode: ModelMode,
+    /// The app and window this conversation's capture bound to, for P5's read-only desktop
+    /// tools. `None` after a resume or when the capture was refused; the tools then refuse too.
+    desktop: Option<DesktopBinding>,
     /// The previous finished turn's description and the facts the next turn's diff compares,
     /// kept in memory only: a new conversation or a resume clears it (#4, slice F).
     baseline: Option<DiffBaseline>,
@@ -170,6 +174,7 @@ impl Session {
             return_tail: None,
             conversation: Conversation::default(),
             default_mode: ModelMode::SingleTurn,
+            desktop: None,
             baseline: None,
             pending: None,
             answer: String::new(),
@@ -195,6 +200,17 @@ impl Session {
     /// The usage ledger, so the app can clear it or checkpoint it.
     pub fn ledger_mut(&mut self) -> &mut Ledger {
         &mut self.ledger
+    }
+
+    /// Records the app and window the pre-panel capture bound to. Cleared whenever the
+    /// conversation is replaced or resumed; only a fresh capture sets it again.
+    pub fn set_desktop_binding(&mut self, binding: Option<DesktopBinding>) {
+        self.desktop = binding;
+    }
+
+    /// The capture binding the P5 desktop tools may read. `None` means they must refuse.
+    pub fn desktop_binding(&self) -> Option<&DesktopBinding> {
+        self.desktop.as_ref()
     }
 
     /// Names the provider and records what the live request sends, for its usage record: image
@@ -361,6 +377,9 @@ impl Session {
         self.cancel();
         self.conversation = conversation;
         self.read_only = false;
+        // A resumed conversation has no capture of its own, and a new one re-binds after its
+        // capture; neither may inherit the previous conversation's window.
+        self.desktop = None;
         // A resumed conversation has no in-memory base (the baseline is never written to disk),
         // and a new one has none either: the first turn sends the full text (#4, slice F).
         self.baseline = None;

@@ -21,6 +21,8 @@ pub(crate) const MAX_TEXT_CHARS: usize = 20_000;
 /// Per-name and per-value caps: a provider-supplied string never fills the block on its own.
 const MAX_NAME_CHARS: usize = 160;
 const MAX_VALUE_CHARS: usize = 320;
+/// An identity is echoed for `desktop.read`; a provider-supplied automation id is capped too.
+const MAX_ID_CHARS: usize = 160;
 
 /// Appended when the character cap stops the walk, leaving the result within [`MAX_TEXT_CHARS`].
 const TRUNCATED: &str = "… ui tree truncated";
@@ -110,6 +112,15 @@ pub(crate) fn render_text(root: &UiNode) -> (String, bool) {
     (rendered.text, rendered.truncated)
 }
 
+/// Render a tree for `desktop.snapshot` (P5): the reader's bounded text plus each node's stable
+/// identity, so the model can name a node in `desktop.read`. A node with no stable identity is
+/// printed `[-]` and must not be referenced. The identity is escaped and capped like any other
+/// provider-supplied string.
+pub fn render_snapshot_tree(root: &UiNode) -> (String, bool) {
+    let rendered = render_with(root, true);
+    (rendered.text, rendered.truncated)
+}
+
 /// The rendered block, and whether the character cap stopped the walk before the tree ended.
 struct Rendered {
     text: String,
@@ -118,10 +129,14 @@ struct Rendered {
 
 /// Render the tree one line per element, children indented two spaces, within the cap.
 fn render(root: &UiNode) -> Rendered {
+    render_with(root, false)
+}
+
+fn render_with(root: &UiNode, include_ids: bool) -> Rendered {
     let mut text = String::new();
     let mut chars = 0;
     let mut truncated = false;
-    write_node(root, 0, &mut text, &mut chars, &mut truncated);
+    write_node(root, 0, &mut text, &mut chars, &mut truncated, include_ids);
     if truncated {
         text.push_str(TRUNCATED);
         text.push('\n');
@@ -135,11 +150,12 @@ fn write_node(
     out: &mut String,
     chars: &mut usize,
     truncated: &mut bool,
+    include_ids: bool,
 ) {
     if *truncated {
         return;
     }
-    if let Some(line) = line_for(node) {
+    if let Some(line) = line_for(node, include_ids) {
         let indent = "  ".repeat(depth);
         let line_chars = indent.chars().count() + line.chars().count() + 1;
         let limit = MAX_TEXT_CHARS - TRUNCATED.chars().count() - 1;
@@ -153,7 +169,7 @@ fn write_node(
         *chars += line_chars;
     }
     for child in &node.children {
-        write_node(child, depth + 1, out, chars, truncated);
+        write_node(child, depth + 1, out, chars, truncated, include_ids);
         if *truncated {
             return;
         }
@@ -162,7 +178,7 @@ fn write_node(
 
 /// One element as a line, or `None` for a leaf that carries nothing a model could use (an
 /// unnamed icon, a spacer pane).
-fn line_for(node: &UiNode) -> Option<String> {
+fn line_for(node: &UiNode, include_ids: bool) -> Option<String> {
     let name = node
         .name
         .as_deref()
@@ -185,7 +201,26 @@ fn line_for(node: &UiNode) -> Option<String> {
         return None;
     }
 
-    let mut line = format!("{:?}", node.role);
+    let mut line = String::new();
+    if include_ids {
+        // Only an id that can be copied back verbatim is offered. A fallback, a missing id, or
+        // an id that would need escaping or truncation to print is `[-]`: the model must not be
+        // handed a reference that cannot round-trip through `desktop.read` (P5 review F3).
+        match node
+            .id
+            .as_ref()
+            .filter(|_| !node.id_is_fallback)
+            .and_then(|id| snapshot_id_text(&id.0))
+        {
+            Some(id) => {
+                line.push('[');
+                line.push_str(&id);
+                line.push_str("] ");
+            }
+            None => line.push_str("[-] "),
+        }
+    }
+    line.push_str(&format!("{:?}", node.role));
     if node.role == UiRole::Unknown && !node.platform_role.is_empty() {
         line.push(' ');
         line.push_str(&quoted(&node.platform_role, MAX_NAME_CHARS));
@@ -213,9 +248,69 @@ fn line_for(node: &UiNode) -> Option<String> {
     Some(line)
 }
 
+/// One printable node id, or `None` when printing it would change it: a character that needs
+/// escaping, the bracket that closes the reference, or a value beyond the display cap cannot be
+/// copied back verbatim. The id is then shown as `[-]` instead of a reference that fails later.
+fn snapshot_id_text(id: &str) -> Option<String> {
+    let mut out = String::with_capacity(id.len());
+    for character in id.chars() {
+        // `char::escape_debug` escapes for a char literal, so it leaves a double quote alone
+        // even though `str::escape_debug`, used by the quoting path, would escape it. Reject the
+        // quote explicitly so an id is never printed in a form a reader could mis-copy.
+        let escaped: String = character.escape_debug().collect();
+        if escaped != character.to_string() || matches!(character, '[' | ']' | '"') {
+            return None;
+        }
+        out.push(character);
+    }
+    // Surrounding whitespace would be read back differently from the raw id, so it is not
+    // printable verbatim either.
+    (out.trim() == out.as_str() && !out.is_empty() && out.chars().count() <= MAX_ID_CHARS)
+        .then_some(out)
+}
+
+/// Render one node for `desktop.read` (P5): role, escaped name and value, bounds and state.
+/// Provider-supplied text is escaped and capped exactly like the tree renderer, so a node's
+/// name or value can never break the line or fill the result. `value_cap` bounds a text field's
+/// value; the returned flag says whether any field was clipped.
+pub fn render_node_detail(node: &UiNode, value_cap: usize) -> (String, bool) {
+    let mut text = format!("role: {:?}\n", node.role);
+    let mut truncated = false;
+    let (platform, clipped) = quoted_with_clip(&node.platform_role, MAX_NAME_CHARS);
+    truncated |= clipped;
+    text.push_str(&format!("platform: {platform}\n"));
+    if let Some(name) = node.name.as_deref().filter(|name| !name.trim().is_empty()) {
+        let (name, clipped) = quoted_with_clip(name, MAX_NAME_CHARS);
+        truncated |= clipped;
+        text.push_str(&format!("name: {name}\n"));
+    }
+    if let Some(value) = node.value.as_deref().filter(|value| !value.is_empty()) {
+        let (value, clipped) = quoted_with_clip(value, value_cap);
+        truncated |= clipped;
+        text.push_str(&format!("value: {value}\n"));
+    }
+    if let Some(bounds) = node.bounds {
+        text.push_str(&format!(
+            "bounds: {:.2},{:.2} {:.2}x{:.2}\n",
+            bounds.x, bounds.y, bounds.width, bounds.height
+        ));
+    }
+    if node.focused {
+        text.push_str("focused\n");
+    }
+    if !node.enabled {
+        text.push_str("disabled\n");
+    }
+    (text, truncated)
+}
+
 /// A Rust-quoted string, clipped to `cap` **escaped** characters: control characters expand
 /// under `escape_debug`, so capping the raw input first would not bound the emitted string.
 fn quoted(text: &str, cap: usize) -> String {
+    quoted_with_clip(text, cap).0
+}
+
+fn quoted_with_clip(text: &str, cap: usize) -> (String, bool) {
     let mut out = String::with_capacity(cap + 3);
     out.push('"');
     let mut emitted = 0;
@@ -236,7 +331,7 @@ fn quoted(text: &str, cap: usize) -> String {
         out.push('…');
     }
     out.push('"');
-    out
+    (out, clipped)
 }
 
 #[cfg(test)]
@@ -314,6 +409,72 @@ mod tests {
             render(&without).text,
             "identity is for references, not for the reader's evidence text"
         );
+    }
+
+    #[test]
+    fn snapshot_text_shows_stable_ids_and_marks_unreadable_nodes() {
+        let mut root = node(UiRole::Window, "Notes");
+        root.id = Some(NodeId("uia-rt:1.2".into()));
+        let mut stable = node(UiRole::Button, "Save");
+        stable.id = Some(NodeId("uia-rt:1.3".into()));
+        let mut fallback = node(UiRole::StaticText, "Line 1");
+        fallback.id = Some(NodeId("position:r/1".into()));
+        fallback.id_is_fallback = true;
+        root.children = vec![stable, fallback];
+
+        let (text, truncated) = render_snapshot_tree(&root);
+        assert!(!truncated);
+        assert!(text.contains("[uia-rt:1.2] Window \"Notes\""), "{text}");
+        assert!(text.contains("[uia-rt:1.3] Button \"Save\""), "{text}");
+        assert!(text.contains("[-] StaticText \"Line 1\""), "{text}");
+        // The reader's own text stays identity-free.
+        assert!(!render(&root).text.contains("uia-rt"));
+    }
+
+    #[test]
+    fn snapshot_offers_only_identities_that_round_trip_verbatim() {
+        let mut root = node(UiRole::Window, "Notes");
+        root.id = Some(NodeId("uia-rt:1.2".into()));
+        let mut ids = Vec::new();
+        for (name, id) in [
+            ("Quoted", "ax:a\"b".to_string()),
+            ("Newline", "ax:a\nb".to_string()),
+            ("Bracket", "ax:a]b".to_string()),
+            ("Long", "x".repeat(MAX_ID_CHARS + 1)),
+        ] {
+            let mut child = node(UiRole::Button, name);
+            child.id = Some(NodeId(id));
+            ids.push(child);
+        }
+        root.children = ids;
+
+        let (text, truncated) = render_snapshot_tree(&root);
+        assert!(!truncated);
+        // An identity that printing would change is unreadable, exactly like a fallback.
+        assert!(!text.contains("ax:"), "{text}");
+        assert_eq!(text.matches("[-] Button").count(), 4, "{text}");
+    }
+
+    #[test]
+    fn node_detail_escapes_and_caps_provider_text() {
+        let mut field = node(UiRole::TextField, "line\nbreak");
+        field.platform_role = "P".repeat(MAX_NAME_CHARS + 50);
+        field.value = Some("x".repeat(100));
+
+        let (text, truncated) = render_node_detail(&field, 32);
+        assert!(truncated);
+        assert!(text.contains("role: TextField"), "{text}");
+        // The newline is escaped, not emitted as a line break of its own.
+        assert!(text.contains("line\\nbreak"), "{text}");
+        assert!(!text.contains("line\nbreak"), "{text}");
+        assert!(text.contains('…'), "{text}");
+        // A value over the caller's cap is clipped and flagged, never emitted whole.
+        let value = text
+            .lines()
+            .find(|line| line.starts_with("value: "))
+            .expect("value line");
+        assert_eq!(value.matches('x').count(), 32, "{text}");
+        assert!(value.ends_with("…\""), "{text}");
     }
 
     #[test]

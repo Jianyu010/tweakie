@@ -35,6 +35,9 @@ pub enum IssueKind {
     Downgraded,
     /// A drill-down handle outlived the evidence cache (#4).
     Expired,
+    /// A reference names no single stable target (P5): the node has no stable identity, or a
+    /// duplicate identity matches more than one node. Callers must not map it by position.
+    Ambiguous,
 }
 
 impl Issue {

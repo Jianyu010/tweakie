@@ -5,9 +5,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
     AgentRun, AgentSessionPort, BubbleOutcome, CONTEXT_EXPAND, Cancel, CancelReason, Consent,
-    ContextEngine, ContextExpand, HuntInput, Lane, ModelMode, ModelRouter, PanelState, RunLimits,
-    RunState, RunStep, Session, ToolDispatchPort, ToolPolicyPort, UsageTotals, context_expand_spec,
-    fallback, hour_start, hunt,
+    ContextEngine, ContextExpand, DESKTOP_READ, DESKTOP_SNAPSHOT, DesktopTools, HuntInput, Lane,
+    ModelMode, ModelRouter, PanelState, RunLimits, RunState, RunStep, Session, ToolDispatchPort,
+    ToolPolicyPort, UsageTotals, fallback, hour_start, hunt, tool_specs,
 };
 use contracts::{
     Budget, ContextBundle, EvidenceContent, ImageConsent, Issue, IssueKind, TargetModel, ToolCall,
@@ -60,17 +60,24 @@ impl AgentSessionPort for ProviderAgentPort {
     }
 }
 
-/// P2's tool permission seam: the only offered tool reads the ask's own cache. A genuinely
-/// unknown tool is refused before dispatch; an offered tool whose arguments did not parse is
-/// let through so the dispatcher can say exactly what was wrong (#431 review F1). P6's Guard
-/// replaces this implementation; the pump already asks it before every call (#432).
+/// The P2/P5 tool permission seam: every offered tool is read-only (the ask's evidence cache or
+/// the captured window's accessibility tree). A genuinely unknown tool is refused before
+/// dispatch; an offered tool whose arguments did not parse is let through so the dispatcher can
+/// say exactly what was wrong (#431 review F1). P6's Guard replaces this implementation; the
+/// pump already asks it before every call (#432).
 struct ReadOnlyTools;
 
 impl ToolPolicyPort for ReadOnlyTools {
     fn allow(&self, call: &ToolCall, _budget: Budget) -> Result<(), Issue> {
         match &call.tool {
-            TweakieTool::Expand { .. } => Ok(()),
-            TweakieTool::Unknown { name, .. } if name == CONTEXT_EXPAND => Ok(()),
+            TweakieTool::Expand { .. }
+            | TweakieTool::DesktopSnapshot { .. }
+            | TweakieTool::DesktopRead { .. } => Ok(()),
+            TweakieTool::Unknown { name, .. }
+                if name == CONTEXT_EXPAND || name == DESKTOP_SNAPSHOT || name == DESKTOP_READ =>
+            {
+                Ok(())
+            }
             TweakieTool::Unknown { name, .. } => Err(Issue::new(
                 IssueKind::Unsupported,
                 format!("the tool `{name}` is not one Tweakie offers"),
@@ -610,16 +617,24 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             provider.tool_support(),
             target,
             RunLimits::from_budget(plan.budget),
-            vec![context_expand_spec()],
+            tool_specs(),
         );
-        // `context.expand` reads the ask's cache only; it never captures or touches the network.
+        // `context.expand` reads the ask's cache; the desktop tools read the accessibility tree
+        // of the window this conversation captured. None of them captures again, clicks, focuses
+        // or moves the pointer.
         let cache: Arc<dyn EvidenceCachePort> = state.evidence_cache.clone();
-        let tools = ContextExpand {
+        let expand = ContextExpand {
             cache,
             budget: plan.budget,
             target,
             supports_images,
         };
+        let tools = DesktopTools::new(
+            expand,
+            state.driver.clone(),
+            state.driver.capture_policy(),
+            lock(&state.session).desktop_binding().cloned(),
+        );
         let policy = ReadOnlyTools;
         let started = std::time::Instant::now();
         let port = ProviderAgentPort {
@@ -3646,5 +3661,103 @@ mod tests {
         assert!(state.activation.iter().all(|row| row.enabled));
         assert_eq!(state.rules_path, "rules.toml");
         assert!(state.rules_changed_on_disk);
+    }
+
+    /// The P5 path end to end on a real desktop: capture binding, snapshot, then one node read.
+    /// Prints counts and identities only, never window content, like the driver's live probe.
+    #[test]
+    #[cfg(target_os = "windows")]
+    #[ignore = "needs an interactive desktop with a foreground window"]
+    fn a_real_window_snapshot_and_read_are_read_only() {
+        use ambient_rt::api::{DESKTOP_READ, DESKTOP_SNAPSHOT, DesktopBinding};
+        use contracts::{
+            EvidenceContent, NodeId, NodeRef, SnapshotId, SnapshotScope, ToolCall, ToolCallId,
+        };
+        use driver::OsDriver;
+
+        let driver = Arc::new(driver_windows::WindowsDriver::new());
+        let app = driver.focused_app().expect("focused app");
+        let (Some(app_id), Some(pid)) = (app.id.clone(), app.pid) else {
+            eprintln!("the foreground app has no stable id or pid; nothing to probe");
+            return;
+        };
+        let started_at = driver
+            .process_identity(pid)
+            .ok()
+            .flatten()
+            .and_then(|identity| identity.started_at);
+        driver.set_allowed_apps(vec![app_id.clone()]);
+        let expand = ContextExpand {
+            cache: Arc::new(media_manager::api::EvidenceCache::new()),
+            budget: Budget::default(),
+            target: TargetModel::default(),
+            supports_images: false,
+        };
+        let tools = DesktopTools::new(
+            expand,
+            driver.clone(),
+            driver.capture_policy(),
+            Some(DesktopBinding {
+                app_id: Some(app_id),
+                pid,
+                window: app.window,
+                started_at,
+            }),
+        );
+        let snapshot = tools.call(
+            &ToolCall {
+                id: ToolCallId("live-snapshot".into()),
+                tool: TweakieTool::DesktopSnapshot {
+                    scope: SnapshotScope::Foreground,
+                },
+            },
+            &Cancel::default(),
+        );
+        // A large real window may be cut by the walk's caps; that is a downgrade note, not a
+        // refusal, and the nodes that were read stay addressable.
+        assert!(
+            snapshot
+                .issues
+                .iter()
+                .all(|issue| issue.kind == IssueKind::Downgraded),
+            "{:?}",
+            snapshot.issues
+        );
+        let EvidenceContent::Text(text) = &snapshot.bundle.evidence[0].content else {
+            panic!("snapshot evidence is text");
+        };
+        let snapshot_id = text
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("snapshot "))
+            .expect("snapshot header")
+            .to_string();
+        let node = text
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix('['))
+            .filter_map(|rest| rest.split_once("] ").map(|(id, _)| id.to_string()))
+            .find(|id| id != "-")
+            .expect("at least one stable node");
+        let read = tools.call(
+            &ToolCall {
+                id: ToolCallId("live-read".into()),
+                tool: TweakieTool::DesktopRead {
+                    reference: NodeRef {
+                        snapshot: SnapshotId(snapshot_id),
+                        node: NodeId(node),
+                    },
+                },
+            },
+            &Cancel::default(),
+        );
+        assert!(read.issues.is_empty(), "{:?}", read.issues);
+        assert_eq!(read.bundle.evidence[0].provenance.tool, DESKTOP_READ);
+        println!(
+            "{DESKTOP_SNAPSHOT}: {} lines, {:.1} KiB tree; {DESKTOP_READ}: 1 stable node, \
+             {} evidence",
+            text.lines().count(),
+            text.len() as f64 / 1024.0,
+            read.bundle.evidence.len()
+        );
     }
 }

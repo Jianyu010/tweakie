@@ -55,10 +55,21 @@ pub struct ContextExpand {
 
 impl ToolDispatchPort for ContextExpand {
     fn call(&self, call: &ToolCall, cancel: &Cancel) -> ToolResult {
-        // One typed tool today; a new variant forces its dispatch to be written here. An
-        // unknown call is answered, not run: the model gets an error result it can correct.
+        // A new variant forces its dispatch to be written here. The desktop reads are offered by
+        // `DesktopTools`, which routes `context.expand` to this type, so they are never a valid
+        // call here. An unknown call is answered, not run: the model gets an error result it can
+        // correct.
         let handle = match &call.tool {
             TweakieTool::Expand { handle } => handle,
+            TweakieTool::DesktopSnapshot { .. } | TweakieTool::DesktopRead { .. } => {
+                return ToolResult::failed(
+                    call.id.clone(),
+                    Issue::new(
+                        IssueKind::Unsupported,
+                        "the desktop read tools are not run by the context-expand dispatcher",
+                    ),
+                );
+            }
             // An offered tool with unusable arguments is a different mistake from a tool that
             // does not exist, and the note says which: the model can retry the first (#431
             // review F1). `Unknown` is never executed either way.
