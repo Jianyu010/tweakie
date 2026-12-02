@@ -402,6 +402,10 @@ impl App {
         *lock(&self.judge) = judge;
         *lock(&self.provider) = provider;
         *lock(&self.proxy) = proxy;
+        // The provider decides whether step-by-step is available, so the session's default is
+        // re-clamped after every rebuild: a policy reset starts its conversation through
+        // `Session::new_conversation`, which reads this default (#442 review F1).
+        self.apply_effective_default_mode();
     }
 
     /// The panel's notes and snapshot, taken together under one session lock: the run the notes
@@ -413,15 +417,13 @@ impl App {
         // Read the provider once, before taking the session lock, so both capability answers
         // describe the same provider and the two locks are never held together. A missing
         // provider can receive neither a screenshot nor Tweakie's tool loop; the tool loop is a
-        // capability of the backend, not a permission, and the reason beside a disabled control
-        // is filled in P3c.
-        let (vision, agent_loop_available) = {
+        // capability of the backend, not a permission.
+        let (vision, (agent_loop_available, agent_loop_reason)) = {
             let provider = lock(&self.provider);
-            let provider = provider.as_ref();
+            let provider = provider.as_deref();
             (
                 provider.is_some_and(|provider| provider.supports_images()),
-                provider
-                    .is_some_and(|provider| provider.tool_support() == ToolSupport::TweakieTools),
+                Self::agent_loop_status_of(provider),
             )
         };
         // Read the reader job before the session lock: the completion task takes the job slot
@@ -435,7 +437,60 @@ impl App {
         snapshot.vision = vision;
         snapshot.reading = reading;
         snapshot.agent_loop_available = agent_loop_available;
+        snapshot.agent_loop_reason = agent_loop_reason;
         snapshot
+    }
+
+    /// Writes the Settings default into the session, degraded to a direct answer when the
+    /// connected agent cannot run Tweakie's tool loop. Every new conversation — including one a
+    /// policy reset starts — therefore begins usable; a conversation's own stored mode is never
+    /// rewritten (an agent that changes later still degrades at submit).
+    pub fn apply_effective_default_mode(&self) {
+        let (agent_loop_available, _) = self.agent_loop_status();
+        let stored = lock(&self.settings).default_mode;
+        let effective = if agent_loop_available {
+            stored
+        } else {
+            ModelMode::SingleTurn
+        };
+        lock(&self.session).set_default_mode(effective);
+    }
+
+    /// Whether the connected provider can run Tweakie's tool loop, with the display reason when
+    /// it cannot. A backend capability, not a permission: a provider that can run the loop still
+    /// only gets the tools the tool list and policy allow.
+    pub fn agent_loop_status(&self) -> (bool, Option<String>) {
+        let provider = lock(&self.provider);
+        Self::agent_loop_status_of(provider.as_deref())
+    }
+
+    /// [`Self::agent_loop_status`] for a provider the caller already holds, so a snapshot can
+    /// read the vision and tool-loop capabilities under one lock.
+    fn agent_loop_status_of(provider: Option<&dyn AgentProvider>) -> (bool, Option<String>) {
+        match provider.map(|provider| provider.tool_support()) {
+            Some(ToolSupport::TweakieTools) => (true, None),
+            Some(ToolSupport::BackendOnly) => (
+                false,
+                Some(tr(
+                    "panel.mode.reason-backend-only",
+                    "This agent runs its own tools; it cannot run Tweakie's step-by-step tools.",
+                )),
+            ),
+            Some(ToolSupport::Unsupported) => (
+                false,
+                Some(tr(
+                    "panel.mode.reason-unsupported",
+                    "This agent has no tool protocol; step-by-step is unavailable.",
+                )),
+            ),
+            None => (
+                false,
+                Some(tr(
+                    "panel.mode.reason-no-agent",
+                    "Connect an agent to use step-by-step.",
+                )),
+            ),
+        }
     }
 
     /// Notes shown at the top of the panel for run `run`. Reads the hunt slots without locking
@@ -918,6 +973,8 @@ fn open_ask(app: AppHandle, open: AskOpen) {
         if let AskOpen::Bubble(remark) = &open {
             lock(&state.session).resume_from_bubble(remark, &observation);
         }
+        // Either path starts a new conversation, which takes the session's effective default
+        // mode; the proactive look that raised a bubble stayed single-turn.
         // The readers are started now, before the panel appears: at submit the panel is
         // frontmost and a second look would be refused (spec §3.0).
         if !refused && !state.readers.is_empty() {
@@ -3292,6 +3349,8 @@ fn main() {
             commands::cancel,
             commands::close_panel,
             commands::new_conversation,
+            commands::set_mode,
+            commands::set_default_mode,
             commands::history,
             commands::resume,
             commands::clear_history,
@@ -3491,6 +3550,7 @@ fn main() {
             let handle = app.handle();
             build_tray(handle)?;
             let state = handle.state::<App>();
+            // Also installs the effective default mode for new conversations (ADR-0011).
             state.reload_provider();
             state.apply_allowed_apps();
             // Recording turned on before the note existed: show it once, since macOS repeats

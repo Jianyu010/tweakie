@@ -381,6 +381,21 @@
           </div>
         </section>
 
+        <section class="card">
+          <div class="row">
+            <span class="row-text">
+              <span class="row-title" data-i18n="settings.model.default-mode.title">New conversation default</span>
+              <span class="row-desc" data-i18n="settings.model.default-mode.desc">Conversations you start from now on begin in this mode. Each chatbox conversation can switch for itself, and the mode never grants a tool permission.</span>
+            </span>
+            <select id="default-mode" aria-label="Default answer mode" data-i18n-aria-label="settings.model.default-mode.aria_label">
+              <option value="single-turn" data-i18n="settings.model.default-mode.direct">Answer directly</option>
+              <option value="agent-loop" data-i18n="settings.model.default-mode.steps">Work step by step</option>
+            </select>
+          </div>
+          <div id="default-mode-note" class="hint" hidden></div>
+          <div id="default-mode-status" class="status"></div>
+        </section>
+
         <!-- display: contents keeps these two cards out of the wrapper's box, so hiding `api` hides both. -->
         <div id="api" style="display: contents">
           <section class="card" id="model-endpoint-card" data-form="model">

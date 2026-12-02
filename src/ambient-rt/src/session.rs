@@ -305,6 +305,11 @@ impl Session {
         self.conversation.mode.unwrap_or(ModelMode::SingleTurn)
     }
 
+    /// A past conversation shown for reading only; it is never replayed or changed.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     /// Records the user's mode choice for this conversation; only the next submission reads it.
     /// A read-only view never changes. Returns whether it was recorded.
     pub fn set_mode(&mut self, mode: ModelMode) -> bool {

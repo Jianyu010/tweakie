@@ -181,7 +181,7 @@
     svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
     .icon:focus-visible, .status:focus-visible, .send:focus-visible, .chip:focus-visible,
     .past:focus-visible, .link:focus-visible, #notes-btn:focus-visible,
-    #context-details:focus-visible {
+    #context-details:focus-visible, .mode-btn:focus-visible {
       outline: 2px solid var(--pet-accent);
       outline-offset: 2px;
     }
@@ -250,6 +250,51 @@
     .send:disabled { background: transparent; color: var(--pet-faint); opacity: 0.62; }
     .send.stop { background: var(--pet-ink); color: var(--pet-card); }
     .send svg { width: 14px; height: 14px; }
+
+    /* The answer-mode choice is a plain two-way switch, not a permission: the labels name the
+       execution shape, and the hint says what the loop costs and what it never grants. */
+    .mode-row { display: flex; align-items: center; gap: 8px; }
+    .mode-row[hidden], .mode-hint[hidden] { display: none; }
+    .mode-label {
+      flex: 0 0 auto;
+      font-size: 11px;
+      color: var(--pet-muted);
+      -webkit-user-select: none;
+      user-select: none;
+    }
+    .mode-seg {
+      display: flex;
+      gap: 2px;
+      padding: 2px;
+      border: 1px solid var(--pet-line);
+      border-radius: 8px;
+      background: var(--pet-sunken);
+    }
+    .mode-btn {
+      border: 0;
+      border-radius: 6px;
+      padding: 3px 8px;
+      background: transparent;
+      color: var(--pet-muted);
+      font: inherit;
+      font-size: 11.5px;
+      cursor: default;
+    }
+    .mode-btn:hover:not(:disabled) { color: var(--pet-ink); }
+    .mode-btn[aria-pressed="true"] {
+      background: var(--pet-card);
+      color: var(--pet-ink);
+      font-weight: 600;
+      box-shadow: 0 1px 2px rgba(72, 48, 24, 0.16);
+    }
+    .mode-btn:disabled { opacity: 0.5; }
+    .mode-hint {
+      margin: -4px 0 0;
+      font-size: 11px;
+      line-height: 1.35;
+      color: var(--pet-muted);
+    }
+    .mode-hint.warn { color: var(--warn); }
 
     #notes-btn {
       align-self: flex-start;
@@ -394,6 +439,15 @@
     </section>
 
     <button id="notes-btn" type="button" hidden></button>
+
+    <div id="mode-row" class="mode-row">
+      <span class="mode-label" data-i18n="panel.mode.label">Answer mode</span>
+      <div class="mode-seg" role="group" aria-label="Answer mode" data-i18n-aria-label="panel.mode.aria">
+        <button id="mode-direct" class="mode-btn" type="button" data-mode="single-turn" aria-pressed="true" data-i18n="panel.mode.direct">Answer directly</button>
+        <button id="mode-steps" class="mode-btn" type="button" data-mode="agent-loop" aria-pressed="false" data-i18n="panel.mode.steps">Work step by step</button>
+      </div>
+    </div>
+    <p id="mode-hint" class="mode-hint" data-i18n="panel.mode.hint">Step by step runs several model calls with Tweakie's tools. The mode itself grants no permission.</p>
 
     <form id="ask-row" class="ask-row" autocomplete="off">
       <label class="sr-only" for="question" data-i18n="panel.question.ask-tweakie">Ask Tweakie</label>
