@@ -799,6 +799,9 @@ dependencies = [
 [[package]]
 name = "driver"
 version = "0.1.0"
+dependencies = [
+ "contracts",
+]
 
 [[package]]
 name = "driver-macos"

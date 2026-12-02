@@ -8,6 +8,7 @@ mod attention;
 mod budget;
 mod evidence;
 mod hunt;
+mod identity;
 mod issue;
 mod media;
 mod packet;
@@ -32,6 +33,7 @@ pub use evidence::{
 pub use hunt::{
     ContextBundle, DEFAULT_TEXT_FLOOR, HuntOutcome, HuntPlan, HuntRequest, HuntStep, TargetModel,
 };
+pub use identity::{NodeId, NodeRef, SnapshotId};
 pub use issue::{Issue, IssueKind};
 pub use media::{
     ArtifactDescriptor, EphemeralMediaDescriptor, LeaseId, MediaId, MediaKind, MediaLocation,

@@ -31,6 +31,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+/// Node identity is a boundary value (`contracts`), re-exported because it is a field of
+/// [`UiNode`]; platform drivers build it without another dependency edge.
+pub use contracts::NodeId;
+
 mod focus;
 
 pub use focus::{Change, FocusEvents, Observed};
@@ -791,6 +795,13 @@ pub struct UiNode {
     pub bounds: Option<Rect>,
     pub focused: bool,
     pub enabled: bool,
+    /// Platform identity within this window, when the element has one (P5). It is opaque and
+    /// only meaningful inside the snapshot that read this tree; `None` means the platform exposes
+    /// no identity and the node cannot be addressed by reference.
+    pub id: Option<NodeId>,
+    /// `id` is a positional fallback rather than a platform identity. A fallback names this
+    /// read's tree shape, not the element: a later read must not treat it as stable.
+    pub id_is_fallback: bool,
     /// The walk stopped at a depth, node or time bound before this element's subtree was
     /// complete. An untruncated tree has this `false` on every node.
     pub truncated: bool,
