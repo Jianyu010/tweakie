@@ -47,12 +47,12 @@ their tool definitions travel as native tool declarations, so they need no MCP b
 Code MCP bridge is deferred until that path is stable. No backend gets raw OS, file or command
 tools either way.
 
-The governed-acting invariant now reads: "**Agents act only through Tweakie's `act` tool, behind
-Guard** (ADR-0004). A backend gets no file, command or computer-use tools of its own; providers
-receive only Tweakie's tool definitions. URL + API-key providers are the primary path. The Claude
-Code provider remains a supported backend and keeps its restrictions: its own `WebSearch` and
-`WebFetch` only, plus Tweakie's read-only tools once its deferred MCP bridge exists; it is never
-offered `act`, has no user settings and keeps no session persistence."
+The governed-acting invariant now reads: "Untrusted screen text is sanitized and XML-fenced;
+agents act only through Tweakie's `act` tool behind Guard, and no backend gets raw OS, file or
+command tools. URL + API-key providers are the primary path; the Claude Code provider stays
+read-only." The Claude Code provider keeps only its own `WebSearch`/`WebFetch` (and Tweakie's
+read-only tools once its deferred MCP bridge exists); it is never offered `act`, has no user
+settings and keeps no session persistence.
 
 ## Consequences
 
