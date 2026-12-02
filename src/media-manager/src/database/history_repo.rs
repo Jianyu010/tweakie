@@ -152,18 +152,37 @@ pub(crate) fn save_one(conn: &Connection, conversation: &Conversation) -> rusqli
         None => None,
     };
     let mode = conversation.mode.map(mode_text);
+    // The two wire names this build reads, so the CASE below can name them without a second
+    // copy of the vocabulary.
+    let known = [
+        mode_text(ModelMode::SingleTurn),
+        mode_text(ModelMode::AgentLoop),
+    ];
 
     conn.execute(
-        // `NULL` means "never chosen", not "clear the choice". Keeping a stored value when the
-        // caller has none means a build that does not recognise a mode written by a newer build
-        // (it loads as `None`, reported) does not erase it when the conversation is saved again.
+        // `NULL` means "never chosen". Written over a value this build reads, it clears the
+        // choice — the only deliberate reset. Written over a name this build does not
+        // recognise (a newer build wrote it; it loaded as `None` and was reported), it keeps
+        // the stored value, so a re-save cannot erase what this build cannot read.
         "INSERT INTO conversations (id, allowed_apps, mode, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(id) DO UPDATE SET
              allowed_apps = excluded.allowed_apps,
-             mode = COALESCE(excluded.mode, conversations.mode),
+             mode = CASE
+                 WHEN excluded.mode IS NULL AND conversations.mode NOT IN (?6, ?7)
+                 THEN conversations.mode
+                 ELSE excluded.mode
+             END,
              updated_at = excluded.updated_at",
-        params![id, allowed_apps, mode, created_at, updated_at],
+        params![
+            id,
+            allowed_apps,
+            mode,
+            created_at,
+            updated_at,
+            known[0],
+            known[1]
+        ],
     )?;
     conn.execute("DELETE FROM turns WHERE conversation_id = ?1", [&id])?;
 
@@ -301,8 +320,9 @@ fn mode_text(mode: ModelMode) -> &'static str {
 }
 
 /// A stored mode, when this build knows it. An unrecognised string is not guessed at: the
-/// conversation loads as "never chosen" and the caller reports the row.
-fn parse_mode(text: &str) -> Option<ModelMode> {
+/// conversation loads as "never chosen" and the caller reports the row. The legacy JSON import
+/// uses the same table, so both storage paths reject the same names.
+pub(crate) fn parse_mode(text: &str) -> Option<ModelMode> {
     match text {
         "single-turn" => Some(ModelMode::SingleTurn),
         "agent-loop" => Some(ModelMode::AgentLoop),
