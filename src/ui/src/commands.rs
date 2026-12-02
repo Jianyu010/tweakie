@@ -689,9 +689,6 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 return;
             };
             let round_index = round.round;
-            // Count the round before it is sent, so one that fails or reports no usage still
-            // appears in the panel's cost line.
-            lock(&state.session).note_round(run, round_index);
             // Publishing a policy change and starting the provider are serialized with Settings:
             // check before every round, so a revocation that landed during a round stops the
             // next one before it is sent (#432).
@@ -701,6 +698,12 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 agent.cancel(CancelReason::PolicyChanged);
                 lock(&state.session).reject_for_policy_change(&asked_for_error);
                 emit_panel(&handle);
+                return;
+            }
+            // A cancel, a new conversation or a resume can land while the previous step
+            // decodes. Do not open a stream for a run that no longer owns the session (#441
+            // review F1).
+            if !lock(&state.session).owns_run(run) {
                 return;
             }
             // The router owns the execution seam: it validates the plan and opens the round.
@@ -735,6 +738,10 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 }
                 return;
             };
+            // Count the round now that its stream is open, so one that fails or reports no
+            // usage still appears in the panel's cost line, while a zero budget or a port
+            // failure never reports a round that was not sent (#441 review F2).
+            lock(&state.session).note_round(run, round_index);
             drop(send);
             emit_panel(&handle);
             while let Some(item) = stream.next().await {

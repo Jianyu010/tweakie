@@ -599,8 +599,14 @@ impl Session {
         true
     }
 
-    /// Counts round `round` of run `run` for the panel's cost line before any usage arrives,
-    /// so a round that fails or reports no usage still appears. Returns whether it counted.
+    /// Whether run `run` still owns the session: no cancel, new conversation or resume since it
+    /// began, so a caller can stop before sending work for an abandoned run.
+    pub fn owns_run(&self, run: u64) -> bool {
+        run == self.run && self.busy
+    }
+
+    /// Counts round `round` of run `run` for the panel's cost line once its stream is open, so a
+    /// round that fails or reports no usage still appears. Returns whether it counted.
     pub fn note_round(&mut self, run: u64, round: u32) -> bool {
         if run != self.run || !self.busy {
             return false;
@@ -1466,6 +1472,18 @@ mod tests {
         s.resume_read_only(Conversation::default());
         assert!(!s.set_mode(ModelMode::AgentLoop));
         assert_eq!(s.mode(), ModelMode::SingleTurn);
+    }
+
+    #[test]
+    fn only_the_live_run_owns_the_session() {
+        let mut s = session();
+        let run = s.begin("Why?").expect("a run starts");
+        assert!(s.owns_run(run));
+        assert!(!s.owns_run(run + 1));
+
+        // A newer conversation takes the session, so the old run stops owning it.
+        s.new_conversation();
+        assert!(!s.owns_run(run));
     }
 
     #[test]
