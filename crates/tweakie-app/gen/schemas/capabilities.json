@@ -1,1 +1,0 @@
-{"default":{"identifier":"default","description":"The panel and settings windows call the app's own commands and listen for its events.","local":true,"windows":["panel","settings"],"permissions":["core:default","core:window:allow-start-dragging"]}}
