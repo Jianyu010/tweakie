@@ -410,16 +410,20 @@ impl App {
     /// while its run is the panel's: a task preempted across one of those moves can still write
     /// them, and they belong to an ask that is no longer there.
     pub fn panel_snapshot(&self) -> PanelState {
-        // Read the provider before taking the session lock, so the two are never held together.
-        // A missing provider cannot receive a screenshot either.
-        let vision = lock(&self.provider)
-            .as_ref()
-            .is_some_and(|provider| provider.supports_images());
-        // Whether the connected provider can run Tweakie's tool loop. A capability of the
-        // backend, not a permission; the reason beside a disabled control is filled in P3c.
-        let agent_loop_available = lock(&self.provider)
-            .as_ref()
-            .is_some_and(|provider| provider.tool_support() == ToolSupport::TweakieTools);
+        // Read the provider once, before taking the session lock, so both capability answers
+        // describe the same provider and the two locks are never held together. A missing
+        // provider can receive neither a screenshot nor Tweakie's tool loop; the tool loop is a
+        // capability of the backend, not a permission, and the reason beside a disabled control
+        // is filled in P3c.
+        let (vision, agent_loop_available) = {
+            let provider = lock(&self.provider);
+            let provider = provider.as_ref();
+            (
+                provider.is_some_and(|provider| provider.supports_images()),
+                provider
+                    .is_some_and(|provider| provider.tool_support() == ToolSupport::TweakieTools),
+            )
+        };
         // Read the reader job before the session lock: the completion task takes the job slot
         // and then the session, so this order never deadlocks. `is_finished` is a non-destructive
         // check: the read itself stays with `join`, which submit's reader rung calls later.
