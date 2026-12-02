@@ -171,7 +171,14 @@ fn apply_run_step(
                 eprintln!("tweakie: usage ledger: {}", issue.message);
             }
         }
-        RunStep::ToolCall(call) => *pending_tool = Some(call),
+        RunStep::ToolCall(call) => {
+            // Count the call the model asked for, even if policy refuses it: the cost line is
+            // about what the run did, not only what it was allowed to do.
+            if !lock(&state.session).note_tool_call(run) {
+                return StepOutcome::Finished;
+            }
+            *pending_tool = Some(call);
+        }
         // The closed tool set travels in the next round's notice; nothing to apply here.
         RunStep::Finalize { .. } => {}
         RunStep::Done => {
@@ -682,6 +689,9 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 return;
             };
             let round_index = round.round;
+            // Count the round before it is sent, so one that fails or reports no usage still
+            // appears in the panel's cost line.
+            lock(&state.session).note_round(run, round_index);
             // Publishing a policy change and starting the provider are serialized with Settings:
             // check before every round, so a revocation that landed during a round stops the
             // next one before it is sent (#432).

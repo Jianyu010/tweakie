@@ -134,3 +134,20 @@ decision table and does not make `AgentLoop` user-available.
 
 The amendment is proposed with this ADR and takes effect when the ADR is accepted. Its first
 consumer is P1; the status is not evidence that the seam is built.
+
+## Amendment (2026-12-02, #441)
+
+The bounded agent loop is built (P2), and P3 gives the user the mode surface. This amendment
+records the one table row the earlier amendment reserved for that moment.
+
+- **`Explicit + AgentLoop` is supported.** `resolve_mode` returns lane `AgentSession`, effective
+  `AgentLoop`, and no issue. `Proactive + AgentLoop` is still refused.
+- **Capability is the caller's check.** The router stays pure and never reads provider state;
+  before requesting `AgentLoop` the caller checks `AgentProvider::tool_support() ==
+  ToolSupport::TweakieTools`. A provider that cannot run Tweakie's tools stays single-turn with
+  a visible note. This is a backend capability, not a permission.
+- **Mode still decides execution shape only.** Selecting `AgentLoop` grants no operation
+  permission and does not change capture or privacy policy. Which tools exist and what each may
+  do is decided by the tool set and policy; P6's `act` stays behind its own `Guard`.
+- **A conversation remembers its mode.** `Session` resolves `None` (a legacy row or JSON) as
+  `SingleTurn` and never upgrades it. A stored mode is a static user choice, not an inference.

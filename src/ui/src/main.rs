@@ -29,7 +29,7 @@ use driver::{DisplayId, DriverError, HotKeyId, InputEvent, OsDriver};
 use media_manager::api::{
     Conversation, ConversationStore, EvidenceCache, MediaManager, UsageStore,
 };
-use model_call::api::{AgentChoice, AgentProvider, ProxySettings};
+use model_call::api::{AgentChoice, AgentProvider, ProxySettings, ToolSupport};
 use probe::api::{SensePort, TextSampler, TextSamplerHandle};
 use protocols::api::{
     AccessibleTextReader, AudioReader, DocumentReader, LivePositionProviders,
@@ -415,6 +415,11 @@ impl App {
         let vision = lock(&self.provider)
             .as_ref()
             .is_some_and(|provider| provider.supports_images());
+        // Whether the connected provider can run Tweakie's tool loop. A capability of the
+        // backend, not a permission; the reason beside a disabled control is filled in P3c.
+        let agent_loop_available = lock(&self.provider)
+            .as_ref()
+            .is_some_and(|provider| provider.tool_support() == ToolSupport::TweakieTools);
         // Read the reader job before the session lock: the completion task takes the job slot
         // and then the session, so this order never deadlocks. `is_finished` is a non-destructive
         // check: the read itself stays with `join`, which submit's reader rung calls later.
@@ -425,6 +430,7 @@ impl App {
         let mut snapshot = session.snapshot(self.panel_notes_for(session.run_id()));
         snapshot.vision = vision;
         snapshot.reading = reading;
+        snapshot.agent_loop_available = agent_loop_available;
         snapshot
     }
 

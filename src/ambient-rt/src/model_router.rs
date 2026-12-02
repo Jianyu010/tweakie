@@ -131,14 +131,12 @@ impl ModelRouter {
             (ModelCallOrigin::Explicit, ModelMode::SingleTurn) => {
                 (ModelRouteKind::AgentSession, ModelMode::SingleTurn, None)
             }
-            (ModelCallOrigin::Explicit, ModelMode::AgentLoop) => (
-                ModelRouteKind::AgentSession,
-                ModelMode::SingleTurn,
-                Some(Issue::new(
-                    IssueKind::Unsupported,
-                    "the agent loop is not built; answering single-turn",
-                )),
-            ),
+            // The bounded loop is built (P2); only this row changed when it landed (ADR-0011).
+            // Whether the provider can actually run Tweakie's tools is a capability the caller
+            // checks before asking for `AgentLoop`; the router itself stays pure.
+            (ModelCallOrigin::Explicit, ModelMode::AgentLoop) => {
+                (ModelRouteKind::AgentSession, ModelMode::AgentLoop, None)
+            }
             (ModelCallOrigin::Proactive, ModelMode::SingleTurn) => {
                 (ModelRouteKind::OneShotModel, ModelMode::SingleTurn, None)
             }
@@ -797,7 +795,7 @@ mod tests {
         let mut plan = router.plan_request(AskRequest::default(), ModelMode::SingleTurn, None, 0);
         plan.issues = vec![Issue::new(
             IssueKind::Unsupported,
-            "the agent loop is not built; answering single-turn",
+            "this provider cannot run Tweakie's tool loop; answering single-turn",
         )];
 
         let open = router
@@ -808,7 +806,7 @@ mod tests {
         assert!(
             open.issues
                 .iter()
-                .any(|i| i.message.starts_with("the agent loop is not built"))
+                .any(|i| i.message.starts_with("this provider cannot run"))
         );
         assert!(open.issues.iter().any(|i| i.kind == IssueKind::Failed));
     }
@@ -929,15 +927,13 @@ mod tests {
         assert_eq!(single.effective, ModelMode::SingleTurn);
         assert!(single.issues.is_empty());
 
-        // The agent loop is reserved: the request keeps the agent lane, degrades to one turn,
-        // and says so.
+        // The bounded loop is built: the request keeps the agent lane, runs the loop, and is
+        // not degraded. Provider capability is the caller's check, not the router's.
         let looped = ModelRouter::resolve_mode(ModelCallOrigin::Explicit, ModelMode::AgentLoop);
         assert_eq!(looped.lane, ModelRouteKind::AgentSession);
         assert_eq!(looped.requested, ModelMode::AgentLoop);
-        assert_eq!(looped.effective, ModelMode::SingleTurn);
-        assert_eq!(looped.issues.len(), 1);
-        assert_eq!(looped.issues[0].kind, IssueKind::Unsupported);
-        assert!(looped.issues[0].message.contains("agent loop"));
+        assert_eq!(looped.effective, ModelMode::AgentLoop);
+        assert!(looped.issues.is_empty());
 
         let proactive =
             ModelRouter::resolve_mode(ModelCallOrigin::Proactive, ModelMode::SingleTurn);
@@ -957,7 +953,7 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_loop_plan_degrades_with_a_note_on_the_same_lane() {
+    fn an_agent_loop_plan_keeps_the_loop_on_the_same_lane() {
         let router = ModelRouter::new(rules(), engine());
         let task = ModelTask::Explicit {
             question: "q".into(),
@@ -968,8 +964,8 @@ mod tests {
         let plan = router.plan(&task, None, 0);
         assert_eq!(plan.kind, ModelRouteKind::AgentSession);
         assert_eq!(plan.requested_mode, ModelMode::AgentLoop);
-        assert_eq!(plan.effective_mode, ModelMode::SingleTurn);
-        assert!(plan.issues.iter().any(|i| i.kind == IssueKind::Unsupported));
+        assert_eq!(plan.effective_mode, ModelMode::AgentLoop);
+        assert!(plan.issues.is_empty(), "{:?}", plan.issues);
         assert_eq!(
             plan.budget.tokens,
             Some(rules().budgets.session_token_budget)
