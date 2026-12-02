@@ -4,11 +4,14 @@
 //! AX calls are thread-safe; each reads from another process, so they get a short messaging
 //! timeout instead of the 6 s default, so a hung app cannot stall capture.
 
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 use std::time::{Duration, Instant};
 
-use driver::{DisplayId, DriverError, Permission, Rect, Result, UiNode, UiRole, UiTreeRequest};
+use driver::{
+    DisplayId, DriverError, NodeId, Permission, Rect, Result, UiNode, UiRole, UiTreeRequest,
+};
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFRetained, CFString, CFType, CFURL, CGPoint, CGRect, CGSize,
@@ -26,6 +29,9 @@ const WALK_BUDGET: Duration = Duration::from_secs(8);
 /// the reader would drop anyway; a text area's AXValue can be the whole document (#240 review).
 const MAX_NAME_CHARS: usize = 160;
 const MAX_VALUE_CHARS: usize = 320;
+/// A provider-supplied identifier is embedded in every node id; cap it like a name so one huge
+/// value cannot inflate the whole tree's identity strings.
+const MAX_ID_CHARS: usize = 160;
 
 /// The subrole macOS gives a password field; its AXValue must never be read.
 const SECURE_TEXT_FIELD_SUBROLE: &str = "AXSecureTextField";
@@ -227,8 +233,9 @@ pub fn ui_tree(pid: u32, request: UiTreeRequest) -> Result<UiNode> {
         nodes: 0,
         deadline: Instant::now() + WALK_BUDGET,
         truncated: false,
+        used_ids: HashSet::new(),
     };
-    let mut tree = read_node(&root, 0, display, &mut walk);
+    let mut tree = read_node(&root, 0, "r", display, &mut walk);
     // A stop recorded by the walk is visible on the root even when the node that tripped it
     // was dropped before it could carry the flag (#240 review).
     tree.truncated |= walk.truncated;
@@ -243,6 +250,9 @@ struct Walk {
     /// Set when a budget check dropped an element, including between a parent's check and its
     /// recursion. The root carries the result so no cut disappears with a dropped node.
     truncated: bool,
+    /// Identifiers already emitted in this tree. A repeated AXIdentifier is addressed by
+    /// position and marked fallback instead of aliasing two nodes.
+    used_ids: HashSet<String>,
 }
 
 impl Walk {
@@ -256,6 +266,7 @@ impl Walk {
 fn read_node(
     element: &AXUIElement,
     depth: u32,
+    path: &str,
     display: Option<DisplayId>,
     walk: &mut Walk,
 ) -> UiNode {
@@ -315,9 +326,12 @@ fn read_node(
         focused: boolean(element, "AXFocused").unwrap_or(false),
         // Most elements omit AXEnabled when enabled; only an explicit false disables one.
         enabled: boolean(element, "AXEnabled").unwrap_or(true),
+        id: stable_node_id(element),
+        id_is_fallback: false,
         truncated: false,
         children: Vec::new(),
     };
+    assign_identity(&mut node, path, &mut walk.used_ids);
     if depth < walk.max_depth {
         if let Some(children) = children(element) {
             // SAFETY: `index` is below `children.count()`; every AXChildren value is an
@@ -340,8 +354,9 @@ fn read_node(
                 let Ok(child) = value.downcast::<AXUIElement>() else {
                     continue;
                 };
+                let child_path = format!("{path}/{}", node.children.len());
                 node.children
-                    .push(read_node(&child, depth + 1, display, walk));
+                    .push(read_node(&child, depth + 1, &child_path, display, walk));
             }
         }
     } else if children(element).is_some_and(|children| children.count() > 0) {
@@ -350,6 +365,43 @@ fn read_node(
         node.truncated = true;
     }
     node
+}
+
+/// The element's platform identity, when AX exposes one. `AXIdentifier` is the primary name;
+/// `AXDOMIdentifier` covers web content and is only read when there is no native identifier, so
+/// the common case costs one attribute read per node. No identifier leaves the node
+/// unaddressable, and the walk then assigns a marked positional fallback.
+fn stable_node_id(element: &AXUIElement) -> Option<NodeId> {
+    let identifier = string(element, "AXIdentifier")
+        .ok()
+        .flatten()
+        .filter(|value| !value.trim().is_empty());
+    let identifier = match identifier {
+        Some(identifier) => Some(identifier),
+        None => string(element, "AXDOMIdentifier").ok().flatten(),
+    };
+    ax_node_id(identifier.as_deref())
+}
+
+fn ax_node_id(identifier: Option<&str>) -> Option<NodeId> {
+    let identifier = identifier.filter(|value| !value.trim().is_empty())?;
+    Some(NodeId(format!(
+        "ax:{}",
+        clip(identifier.trim(), MAX_ID_CHARS)
+    )))
+}
+
+/// Fill one node's reference id. A stable id is kept only if no earlier node claimed it; otherwise
+/// (or with no stable id at all) the node gets this read's position and is marked fallback, which
+/// a `desktop.read` must refuse rather than map by position.
+fn assign_identity(node: &mut UiNode, path: &str, used: &mut HashSet<String>) {
+    match node.id.as_ref() {
+        Some(id) if used.insert(id.0.clone()) => {}
+        _ => {
+            node.id = Some(NodeId(format!("position:{path}")));
+            node.id_is_fallback = true;
+        }
+    }
 }
 
 /// `Some(true)` for a secure text field, `Some(false)` for an ordinary one, and `None` when the
@@ -460,5 +512,45 @@ mod tests {
         assert_eq!(role_from("AXWebArea"), UiRole::Document);
         assert_eq!(role_from("AXOutlineRow"), UiRole::ListItem);
         assert_eq!(role_from("AXSomethingNew"), UiRole::Unknown);
+    }
+
+    #[test]
+    fn node_id_uses_a_bounded_identifier_and_rejects_an_empty_one() {
+        assert_eq!(
+            ax_node_id(Some("save-button")),
+            Some(NodeId("ax:save-button".into()))
+        );
+        assert_eq!(ax_node_id(Some("  ")), None);
+        assert_eq!(ax_node_id(None), None);
+        let long = "x".repeat(MAX_ID_CHARS + 50);
+        let id = ax_node_id(Some(&long)).expect("bounded id");
+        // The ellipsis marks a clipped identifier; the result is still bounded.
+        assert_eq!(id.0.chars().count(), "ax:".len() + MAX_ID_CHARS + 1);
+        assert!(id.0.ends_with('…'));
+    }
+
+    #[test]
+    fn fallback_identity_is_marked_and_duplicates_do_not_collide() {
+        let mut used = HashSet::new();
+        let mut first = UiNode {
+            id: Some(NodeId("ax:save".into())),
+            ..UiNode::default()
+        };
+        assign_identity(&mut first, "r", &mut used);
+        assert_eq!(first.id, Some(NodeId("ax:save".into())));
+        assert!(!first.id_is_fallback);
+
+        let mut duplicate = UiNode {
+            id: Some(NodeId("ax:save".into())),
+            ..UiNode::default()
+        };
+        assign_identity(&mut duplicate, "r/0", &mut used);
+        assert_eq!(duplicate.id, Some(NodeId("position:r/0".into())));
+        assert!(duplicate.id_is_fallback);
+
+        let mut unidentified = UiNode::default();
+        assign_identity(&mut unidentified, "r/1", &mut used);
+        assert_eq!(unidentified.id, Some(NodeId("position:r/1".into())));
+        assert!(unidentified.id_is_fallback);
     }
 }

@@ -242,7 +242,7 @@ fn quoted(text: &str, cap: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use driver::{DisplayId, HotKey, Key, Modifiers, Permission, Platform, Rect};
+    use driver::{DisplayId, HotKey, Key, Modifiers, NodeId, Permission, Platform, Rect};
 
     fn evidence(tree: UiNode) -> Evidence {
         let elapsed = Duration::from_millis(7);
@@ -295,6 +295,24 @@ mod tests {
              Document \"Body\" focused\n    \
              TextField \"Search\" value=\"tweakie\"\n  \
              MenuItem \"File\" disabled\n"
+        );
+    }
+
+    #[test]
+    fn node_identity_does_not_change_the_reader_text() {
+        let mut without = node(UiRole::Window, "Notes");
+        without.children = vec![node(UiRole::Button, "Save")];
+
+        let mut with = without.clone();
+        with.id = Some(NodeId("uia-rt:1.2".into()));
+        with.children[0].id = Some(NodeId("uia-rt:1.3".into()));
+        with.id_is_fallback = false;
+        with.children[0].id_is_fallback = false;
+
+        assert_eq!(
+            render(&with).text,
+            render(&without).text,
+            "identity is for references, not for the reader's evidence text"
         );
     }
 

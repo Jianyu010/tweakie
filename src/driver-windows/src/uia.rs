@@ -10,6 +10,8 @@
 //! A caller that times out drops the worker handle; a later request starts a fresh one, bounded by
 //! a live-worker cap so a provider that never returns cannot leak a thread per capture.
 
+use std::collections::HashSet;
+use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -18,11 +20,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use driver::{
-    CaretField, CaretRequest, DriverError, Rect, Result, TextCaret, UiNode, UiRole, UiTreeRequest,
+    CaretField, CaretRequest, DriverError, NodeId, Rect, Result, TextCaret, UiNode, UiRole,
+    UiTreeRequest,
 };
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
+use windows::Win32::System::Ole::{
+    SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
@@ -65,6 +71,9 @@ const MAX_TREE_NODES: u32 = 4_000;
 const MAX_OFFSCREEN_SCAN: u32 = 256;
 const MAX_NODE_NAME_CHARS: usize = 512;
 const MAX_NODE_VALUE_CHARS: usize = 2_048;
+/// A provider-supplied `AutomationId` is embedded in every node id; cap it like a name so one
+/// huge value cannot inflate the whole tree's identity strings.
+const MAX_ID_CHARS: usize = 160;
 /// Chromium builds its accessibility tree on the first UI Automation query; give it three tries.
 const BROWSER_URL_ATTEMPTS: [(usize, u64); 3] = [(0, 0), (1, 200), (2, 400)];
 const MAX_VALUE_CHARS: usize = 8192;
@@ -1021,14 +1030,15 @@ fn ui_tree(automation: &IUIAutomation, request: UiTreeRequest, window: isize) ->
         )
     })?;
 
-    let walk = Walk {
+    let mut walk = Walk {
         condition: &condition,
         display,
         max_depth,
         deadline: Instant::now() + UI_TREE_WALK_BUDGET,
+        used_ids: HashSet::new(),
     };
     let mut remaining = max_nodes;
-    Ok(walk.node(&root, 0, &mut remaining))
+    Ok(walk.node(&root, 0, "r", &mut remaining))
 }
 
 /// The caps a caller asked for, clamped to what the driver is willing to spend.
@@ -1044,11 +1054,21 @@ struct Walk<'a> {
     display: Option<RECT>,
     max_depth: u32,
     deadline: Instant,
+    /// Stable ids already emitted in this tree. A provider may repeat an AutomationId; the
+    /// second occurrence is addressed by position and marked fallback instead of colliding.
+    used_ids: HashSet<String>,
 }
 
 impl Walk<'_> {
-    fn node(&self, element: &IUIAutomationElement, depth: u32, remaining: &mut u32) -> UiNode {
+    fn node(
+        &mut self,
+        element: &IUIAutomationElement,
+        depth: u32,
+        path: &str,
+        remaining: &mut u32,
+    ) -> UiNode {
         let mut node = node_from(element, self.display);
+        assign_identity(&mut node, path, &mut self.used_ids);
         if *remaining == 0 || Instant::now() >= self.deadline {
             node.truncated = true;
             return node;
@@ -1082,7 +1102,9 @@ impl Walk<'_> {
             if unsafe { child.CurrentIsOffscreen() }.is_ok_and(|offscreen| offscreen.as_bool()) {
                 continue;
             }
-            node.children.push(self.node(&child, depth + 1, remaining));
+            let child_path = format!("{path}/{}", node.children.len());
+            node.children
+                .push(self.node(&child, depth + 1, &child_path, remaining));
         }
         node
     }
@@ -1159,6 +1181,16 @@ fn node_from(element: &IUIAutomationElement, display: Option<RECT>) -> UiNode {
             .ok()
             .and_then(|rect| normalize_rect(rect, display))
     });
+    // The runtime id is the strongest identity, so the AutomationId is only read when it is
+    // missing: an extra cross-process property read per node is not free on a large tree.
+    let id = match runtime_id(element) {
+        Some(runtime) => Some(NodeId(runtime)),
+        None => stable_node_id(
+            Some(property(unsafe { element.CurrentAutomationId() })),
+            &platform_role,
+            name.as_deref(),
+        ),
+    };
     UiNode {
         role,
         platform_role,
@@ -1168,8 +1200,72 @@ fn node_from(element: &IUIAutomationElement, display: Option<RECT>) -> UiNode {
         focused: unsafe { element.CurrentHasKeyboardFocus() }
             .is_ok_and(|focused| focused.as_bool()),
         enabled: unsafe { element.CurrentIsEnabled() }.is_ok_and(|enabled| enabled.as_bool()),
+        id,
+        id_is_fallback: false,
         truncated: false,
         children: Vec::new(),
+    }
+}
+
+/// The element's fallback platform identity when UIA reports no `RuntimeId`: an `AutomationId`
+/// plus role and accessible name. No usable value leaves the node unaddressable (the walk
+/// assigns a marked positional fallback). The id is capped like the name, so a provider cannot
+/// inflate every identity string with one huge value.
+fn stable_node_id(
+    automation_id: Option<String>,
+    platform_role: &str,
+    name: Option<&str>,
+) -> Option<NodeId> {
+    let automation = non_empty(bounded(
+        automation_id.as_deref().unwrap_or_default(),
+        MAX_ID_CHARS,
+    ))?;
+    Some(NodeId(format!(
+        "uia-auto:{automation}|{platform_role}|{}",
+        name.unwrap_or_default()
+    )))
+}
+
+/// The element's UI Automation `RuntimeId`, encoded as dotted integers. The returned array is
+/// owned by the caller and freed here; a provider that does not implement it yields `None`.
+fn runtime_id(element: &IUIAutomationElement) -> Option<String> {
+    // SAFETY: reads the element's runtime id; the returned array is freed below.
+    let array = unsafe { element.GetRuntimeId() }.ok()?;
+    if array.is_null() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    // SAFETY: `array` is a live one-dimensional SAFEARRAY owned by this call.
+    let bounds = unsafe { (SafeArrayGetLBound(array, 1), SafeArrayGetUBound(array, 1)) };
+    if let (Ok(lower), Ok(upper)) = bounds {
+        // A runtime id is short; cap an unexpected giant array instead of looping over it.
+        for index in lower..=upper.min(lower.saturating_add(15)) {
+            let mut value = 0i32;
+            // SAFETY: the index is within the bounds read above and the output is an i32.
+            if unsafe {
+                SafeArrayGetElement(array, &index, (&mut value as *mut i32).cast::<c_void>())
+            }
+            .is_ok()
+            {
+                parts.push(value.to_string());
+            }
+        }
+    }
+    // SAFETY: `GetRuntimeId` returns a new array; this call releases it exactly once.
+    let _ = unsafe { SafeArrayDestroy(array) };
+    (!parts.is_empty()).then(|| format!("uia-rt:{}", parts.join(".")))
+}
+
+/// Fill one node's reference id. A stable id is kept only if no earlier node claimed it; otherwise
+/// (or with no stable id at all) the node gets this read's position and is marked fallback, which
+/// a `desktop.read` must refuse rather than map by position.
+fn assign_identity(node: &mut UiNode, path: &str, used: &mut HashSet<String>) {
+    match node.id.as_ref() {
+        Some(id) if used.insert(id.0.clone()) => {}
+        _ => {
+            node.id = Some(NodeId(format!("position:{path}")));
+            node.id_is_fallback = true;
+        }
     }
 }
 
@@ -1606,13 +1702,60 @@ mod tests {
     }
 
     #[test]
+    fn stable_node_id_uses_a_bounded_automation_id_and_rejects_an_empty_one() {
+        assert_eq!(
+            stable_node_id(Some("Save".into()), "Button", Some("Save")),
+            Some(NodeId("uia-auto:Save|Button|Save".into()))
+        );
+        assert_eq!(stable_node_id(Some("  ".into()), "Group", None), None);
+        assert_eq!(stable_node_id(None, "Group", None), None);
+        let long = "x".repeat(MAX_ID_CHARS + 50);
+        let id = stable_node_id(Some(long), "Button", None).expect("bounded id");
+        // Only the automation id is capped; the role and name are already bounded by the walk.
+        assert_eq!(
+            id.0.chars().count(),
+            "uia-auto:|Button|".len() + MAX_ID_CHARS
+        );
+    }
+
+    #[test]
+    fn fallback_identity_is_marked_and_duplicates_do_not_collide() {
+        let mut used = HashSet::new();
+        let mut first = UiNode {
+            id: Some(NodeId("uia-rt:7.1".into())),
+            ..UiNode::default()
+        };
+        assign_identity(&mut first, "r", &mut used);
+        assert_eq!(first.id, Some(NodeId("uia-rt:7.1".into())));
+        assert!(!first.id_is_fallback);
+
+        let mut duplicate = UiNode {
+            id: Some(NodeId("uia-rt:7.1".into())),
+            ..UiNode::default()
+        };
+        assign_identity(&mut duplicate, "r/0", &mut used);
+        assert_eq!(duplicate.id, Some(NodeId("position:r/0".into())));
+        assert!(duplicate.id_is_fallback);
+
+        let mut unidentified = UiNode::default();
+        assign_identity(&mut unidentified, "r/1", &mut used);
+        assert_eq!(unidentified.id, Some(NodeId("position:r/1".into())));
+        assert!(unidentified.id_is_fallback);
+    }
+
+    #[test]
     #[ignore = "needs an interactive desktop with a foreground window"]
     fn ui_tree_live() {
         let driver = crate::WindowsDriver::new();
+        // The default policy denies everything; a manual probe opts in to the app it is looking at.
+        if let Some(id) = driver.focused_app().ok().and_then(|app| app.id) {
+            driver.set_allowed_apps(vec![id]);
+        }
         let tree = driver.ui_tree(&UiTreeRequest::default()).expect("ui tree");
         let count = count_nodes(&tree);
+        let (stable, fallback) = identity_counts(&tree);
         println!(
-            "ui_tree: {count} nodes, root {:?}/{}",
+            "ui_tree: {count} nodes, root {:?}/{}; {stable} stable ids, {fallback} fallbacks",
             tree.role, tree.platform_role
         );
         assert!(
@@ -1621,6 +1764,19 @@ mod tests {
         );
         assert!(!tree.children.is_empty());
         assert_ne!(tree.platform_role, "Unknown");
+        assert!(tree.id.is_some(), "every walked node gets an id");
+        assert!(stable > 0, "a real accessibility tree exposes stable ids");
+    }
+
+    fn identity_counts(node: &UiNode) -> (usize, usize) {
+        let own = usize::from(!node.id_is_fallback);
+        node.children.iter().fold(
+            (own, usize::from(node.id_is_fallback)),
+            |(stable, fallback), child| {
+                let (child_stable, child_fallback) = identity_counts(child);
+                (stable + child_stable, fallback + child_fallback)
+            },
+        )
     }
 
     #[test]
