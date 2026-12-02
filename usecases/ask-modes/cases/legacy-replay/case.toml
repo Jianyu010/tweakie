@@ -1,0 +1,18 @@
+id = "legacy-replay"
+title = "A conversation stored before modes existed replays single-turn"
+tier = "weekly"
+status = "documented"
+differs_by = "state"
+platforms = ["macos", "windows"]
+backends = ["any"]
+budget_minutes = 3
+notes = """
+The runner starts every case from a fresh conversation and has no way to seed a stored one: it
+cannot write a history row whose `mode` column is NULL and then resume that conversation, so the
+replay path (NULL reads as never chosen, a single-turn answer follows) never runs end to end. The
+runtime covers it in unit tests over Schema v2 and the legacy import. Unblocks when the runner can
+seed a stored conversation and continue it.
+"""
+
+[setup]
+recent_activity = false

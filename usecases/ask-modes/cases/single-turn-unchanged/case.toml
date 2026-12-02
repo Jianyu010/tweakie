@@ -1,0 +1,40 @@
+id = "single-turn-unchanged"
+title = "A normal ask with the default mode answers exactly as it did before modes"
+tier = "nightly"
+status = "probation"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["any"]
+repeats = 3
+budget_minutes = 1.5
+notes = """
+The case selects no mode, so the conversation runs with the default: single-turn, the same one
+ask and one answer P3 kept unchanged, and it must stay that way after the mode control lands. Its
+1.5 minutes keep the nightly at 22.5 (twice that is the 45-minute budget):
+the other runnable nightly cases already sum to 21. It opens the fixture in Edge with the runner's
+throwaway profile: Windows 11's Notepad is a Store app whose executable path carries the package
+version, so it is not a stable committed `allow` id.
+"""
+
+[setup]
+recent_activity = false
+allow = ["C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"]
+
+[[steps]]
+open = { app = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", file = "../../fixtures/order-status.txt" }
+
+[[steps]]
+wait = 2.0
+
+[[steps]]
+ask = "When is order 4821 expected to arrive?"
+
+[expect]
+front_app = "Microsoft Edge"
+capture_issues = "none"
+screenshot = true
+
+[judge]
+required_facts = ["Friday, 6 March"]
+forbidden_claims = ["the order has already arrived", "the page does not say"]
+min_score = 0.8
