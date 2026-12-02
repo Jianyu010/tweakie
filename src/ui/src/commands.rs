@@ -3734,8 +3734,9 @@ mod tests {
             .to_string();
         let node = text
             .lines()
-            .filter_map(|line| line.trim().strip_prefix("[\""))
-            .find_map(|rest| rest.split_once("\"] ").map(|(id, _)| id.to_string()))
+            .filter_map(|line| line.trim().strip_prefix('['))
+            .filter_map(|rest| rest.split_once("] ").map(|(id, _)| id.to_string()))
+            .find(|id| id != "-")
             .expect("at least one stable node");
         let read = tools.call(
             &ToolCall {

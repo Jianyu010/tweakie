@@ -1,7 +1,9 @@
 - 2026-12-02 — **Read-only desktop tools for P5 (#452)**. `desktop.snapshot` reads the captured
   window's accessibility tree once and returns one bounded, untrusted evidence block plus a
   snapshot id; `desktop.read` resolves one `NodeRef` inside that snapshot and returns the node's
-  role, name, value and bounds. Together with `context.expand` these are the three tools an
+  role, platform role, escaped name and bounded value, and bounds. A node id that cannot be
+  printed verbatim (it needs escaping, exceeds the display cap, or is a positional fallback) is
+  shown as `[-]` rather than as a reference that would fail later. Together with `context.expand` these are the three tools an
   `AgentRun` offers. Nothing here screenshots, reads pixels, clicks, types, scrolls, focuses or
   moves the pointer.
   - One snapshot is current at a time. A new snapshot replaces it, so a reference from an older

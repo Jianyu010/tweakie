@@ -18,7 +18,7 @@ use contracts::{
 use driver::{CapturePolicy, DriverError, Exclusion, OsDriver, UiNode, UiTreeRequest, WindowId};
 use model_call::api::AgentToolSpec;
 
-use crate::harness::tool_dispatch::{ContextExpand, ToolDispatchPort};
+use crate::harness::tool_dispatch::{CONTEXT_EXPAND, ContextExpand, ToolDispatchPort};
 
 /// The process and window an ask captured. The tools never read another window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,9 +53,9 @@ pub fn desktop_snapshot_spec() -> AgentToolSpec {
     AgentToolSpec {
         name: DESKTOP_SNAPSHOT.into(),
         description: "Read the captured window's accessibility tree. Returns one snapshot id \
-                      and one line per element: a line starting with [\"id\"] can be read with \
-                      desktop.read; [-] means the node has no stable identity. Read-only: it \
-                      never screenshots, focuses or moves the pointer."
+                      and one line per element: a line starting with [id] can be read with \
+                      desktop.read; [-] means the node has no addressable identity. Read-only: \
+                      it never screenshots, focuses or moves the pointer."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
@@ -104,8 +104,10 @@ pub struct DesktopTools {
     policy: CapturePolicy,
     binding: Option<DesktopBinding>,
     /// Only this snapshot is resolvable. A new snapshot replaces it, so an older reference is
-    /// expired rather than mapped onto the new tree.
-    current: Mutex<Option<UiSnapshot>>,
+    /// expired rather than mapped onto the new tree. An `Arc` lets a read clone the pointer
+    /// instead of the whole tree, and release the lock before validating the binding (P5 review
+    /// F4).
+    current: Mutex<Option<Arc<UiSnapshot>>>,
 }
 
 impl DesktopTools {
@@ -192,7 +194,7 @@ impl DesktopTools {
         *self
             .current
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(snapshot);
+            .unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(snapshot));
         ToolResult {
             id: call.id.clone(),
             bundle: ContextBundle {
@@ -269,9 +271,11 @@ impl DesktopTools {
                 );
             }
         };
-        let (text, value_truncated) = render_node(node);
+        // The shared renderer escapes and caps provider text exactly like the tree renderer, so
+        // a name or value can never break the line or fill the result (P5 review F1).
+        let (text, text_truncated) = protocols::api::render_node_detail(node, MAX_NODE_TEXT_CHARS);
         let mut issues = Vec::new();
-        if value_truncated {
+        if text_truncated {
             issues.push(Issue::new(
                 IssueKind::Downgraded,
                 "the node text was capped; read again after the content changes",
@@ -282,7 +286,7 @@ impl DesktopTools {
             snapshot.root.name.as_deref(),
             text,
             EvidenceHandle(format!("node:{}#{}", snapshot.id.0, reference.node.0)),
-            value_truncated,
+            text_truncated,
         );
         ToolResult {
             id: call.id.clone(),
@@ -389,6 +393,12 @@ impl ToolDispatchPort for DesktopTools {
             TweakieTool::Expand { .. } => self.expand.call(call, cancel),
             TweakieTool::DesktopSnapshot { scope } => self.snapshot(call, cancel, *scope),
             TweakieTool::DesktopRead { reference } => self.read(call, cancel, reference),
+            // A malformed `context.expand` is still a context-expand call: its dispatcher has the
+            // tailored "arguments did not parse" note, which must not be replaced by the generic
+            // "not one Tweakie offers" (P5 review F2).
+            TweakieTool::Unknown { name, .. } if name == CONTEXT_EXPAND => {
+                self.expand.call(call, cancel)
+            }
             TweakieTool::Unknown { name, .. }
                 if name == DESKTOP_SNAPSHOT || name == DESKTOP_READ =>
             {
@@ -452,37 +462,8 @@ fn matching_nodes<'a>(root: &'a UiNode, id: &str) -> Vec<&'a UiNode> {
     found
 }
 
-fn render_node(node: &UiNode) -> (String, bool) {
-    let mut text = format!("role: {:?} ({})\n", node.role, node.platform_role);
-    if let Some(name) = node.name.as_deref().filter(|name| !name.trim().is_empty()) {
-        text.push_str(&format!("name: {name}\n"));
-    }
-    let mut truncated = false;
-    if let Some(value) = node.value.as_deref().filter(|value| !value.is_empty()) {
-        let (value, clipped) = clip(value, MAX_NODE_TEXT_CHARS);
-        truncated |= clipped;
-        text.push_str(&format!("value: {value}\n"));
-    }
-    if let Some(bounds) = node.bounds {
-        text.push_str(&format!(
-            "bounds: {:.2},{:.2} {:.2}x{:.2}\n",
-            bounds.x, bounds.y, bounds.width, bounds.height
-        ));
-    }
-    text.push_str(if node.focused { "focused\n" } else { "" });
-    text.push_str(if node.enabled { "" } else { "disabled\n" });
-    (text, truncated)
-}
-
 /// The bounded value an open-ended control may expose.
 const MAX_NODE_TEXT_CHARS: usize = 4_096;
-
-fn clip(text: &str, max_chars: usize) -> (String, bool) {
-    if text.chars().count() <= max_chars {
-        return (text.to_owned(), false);
-    }
-    (text.chars().take(max_chars).collect(), true)
-}
 
 fn evidence(
     tool: &'static str,
@@ -792,7 +773,7 @@ mod tests {
         assert_eq!(request.expected_window, Some(WINDOW));
         assert_eq!(request.expected_started_at, Some(1_000));
         assert!(
-            text(&taken).contains("[\"uia-rt:1.1\"] Button \"Save\""),
+            text(&taken).contains("[uia-rt:1.1] Button \"Save\""),
             "{}",
             text(&taken)
         );
@@ -806,10 +787,70 @@ mod tests {
         let read = read(&tools, &id, "uia-rt:1.1");
         assert!(read.issues.is_empty(), "{:?}", read.issues);
         assert!(text(&read).contains("role: Button"), "{}", text(&read));
-        assert!(text(&read).contains("name: Save"), "{}", text(&read));
+        assert!(
+            text(&read).contains("platform: \"Test\""),
+            "{}",
+            text(&read)
+        );
+        assert!(text(&read).contains("name: \"Save\""), "{}", text(&read));
         // Read-only: no action and no second tree walk.
         assert_eq!(fake.performed.load(Ordering::Relaxed), 0);
         assert_eq!(fake.reads.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_read_escapes_and_caps_provider_text() {
+        let mut root = node(UiRole::Window, "Notes", "uia-rt:1.0", false);
+        let mut button = node(UiRole::Button, "line\nbreak", "uia-rt:9.9", false);
+        button.platform_role = "P".repeat(400);
+        button.value = Some("v".repeat(MAX_NODE_TEXT_CHARS + 100));
+        root.children = vec![button];
+        let fake = std::sync::Arc::new(Fake::new(root));
+        let tools = tools(&fake);
+
+        let id = snapshot_id(&snapshot(&tools));
+        let read = read(&tools, &id, "uia-rt:9.9");
+        let text = text(&read);
+
+        // The name is escaped, so it stays on its own line and cannot forge another field.
+        assert!(text.contains("name: \"line\\nbreak\""), "{text}");
+        assert!(
+            text.lines().any(|line| line.starts_with("platform: \"")),
+            "{text}"
+        );
+        assert!(text.contains('…'), "long fields are clipped: {text}");
+        let value_line = text
+            .lines()
+            .find(|line| line.starts_with("value: "))
+            .expect("value line");
+        assert!(value_line.ends_with("…\""), "{value_line}");
+        assert!(
+            value_line.chars().count() <= MAX_NODE_TEXT_CHARS + 10,
+            "the value is bounded: {} chars",
+            value_line.chars().count()
+        );
+        assert_eq!(read.issues[0].kind, IssueKind::Downgraded);
+    }
+
+    #[test]
+    fn a_malformed_context_expand_keeps_its_tailored_note() {
+        let fake = std::sync::Arc::new(Fake::new(tree()));
+        let tools = tools(&fake);
+
+        let result = call(
+            &tools,
+            TweakieTool::Unknown {
+                name: CONTEXT_EXPAND.into(),
+                input: "{not json".into(),
+            },
+        );
+
+        assert_eq!(result.issues[0].kind, IssueKind::Failed);
+        assert!(
+            result.issues[0].message.contains("did not parse"),
+            "{:?}",
+            result.issues[0]
+        );
     }
 
     #[test]
