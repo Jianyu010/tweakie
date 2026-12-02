@@ -7,7 +7,8 @@
 - 证据边界：逐文件读代码；**未运行** `cargo test` / `make check` / `make check-mac`；未核对第三方参考实现的现状；构建、测试与真机运行时行为不在本文证据内。
 - 施工状态：P0–P6 的**施工细节**以 [`P0-P6-施工清单-2026-12-01.md`](P0-P6-施工清单-2026-12-01.md) 与七份阶段详单为准；本文保留事实、公理与决策背景。两者冲突时以详单为准。
 - 2026-12-02 修订：P4（Job 车道）已 Deferred，P5（只读 CUA）提前为下一阶段。本文 P4 的排期、验收和决策段落保留为设计参考，不再作为施工依据；P5 不再依赖 P4 gate。
-- 2026-12-02 完成：P5 已合并（#451/PR #454 身份，#452/PR #455 只读工具），出口 gate 满足；下一阶段为 P6，待 ADR-0004 接受。
+- 2026-12-02 完成：P5 已合并（#451/PR #454 身份，#452/PR #455 只读工具），出口 gate 满足。
+- 2026-12-02 接受：ADR-0004 已接受（后端中立；URL + API key 为主路径，Claude Code MCP 后置）；下一阶段为 P6。
 
 ---
 
@@ -62,7 +63,7 @@
 | F7 | 身份与写面缺失 | `UiNode` 只有 `role/platform_role/name/value/bounds/focused/enabled/truncated/children`；`ActionTarget` 只有 `Evidence/AxPath/Point`；`ActionOutcome` 无“已派发但未知”；`perform` 全仓无实现 | P5 身份、P6 动作 |
 | F8 | Guard/引擎/工具全是桩 | `guard::check` 一律 `Unsupported`；`engines::invoke`/`tweaker::act` 返回 `Unsupported`；`model-call/src/tools.rs` 仅注释 | P6 之前不暴露 `act` |
 | F9 | 像素面已变窄，文本面是主证据 | `FramePolicy::NoFrames` 是默认；正文环 400 字 × 6 段，只在稳定切换时采样；`#417` 删除 deny list 与 `AppClass`，`CapturePolicy` 携带 `app_excluded` | 验证走读回，不走截图；策略接 allowlist 决策布尔 |
-| F10 | ADR 状态落后于代码 | ADR-0011 仍 `Proposed`（已有 #415 amendment）；ADR-0004 `Proposed`；ADR-0010 `Accepted` 但仍引用已删除的 `AppClass::Visual` | P0 修 ADR；P1 后接受 0011；P6 前接受 0004 |
+| F10 | ADR 状态落后于代码 | ADR-0011 仍 `Proposed`（已有 #415 amendment）；ADR-0004 已于 2026-12-02 接受；ADR-0010 `Accepted` 但仍引用已删除的 `AppClass::Visual` | P0 修 ADR；P1 后接受 0011；P6 前接受 0004（已满足） |
 
 ### 1.3 未核实
 
@@ -500,7 +501,7 @@ loop:
 
 **目标**：一个 `act`，一个策略，一个回执；默认安静，动作可验证。
 
-**前置（缺一不可）**：ADR-0004 被接受；Guard 已建；`tool_support == TweakieTools`；动作权限与 mode 是两个独立决定。
+**前置（缺一不可）**：ADR-0004 被接受（已满足 2026-12-02）；Guard 已建；`tool_support == TweakieTools`；动作权限与 mode 是两个独立决定。
 
 **改动**
 

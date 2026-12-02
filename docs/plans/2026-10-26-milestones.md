@@ -83,7 +83,7 @@ The core exists (#107): ranking, dedupe, budget.
 
 ### M5 · Commander: Engines: week of 2026-11-23
 
-- [ ] Accept ADR-0004 first. It changes invariant 7.
+- [x] Accept ADR-0004 first (accepted 2026-12-02; it changes invariant 7).
 - [ ] Guard: per-app grants, confirmation for irreversible actions, the e-stop and the audit log.
 - [ ] Tweaker: the router over one or two borrowed engines (spec §10: licences), the inline and
       background executors, and the verifier.
