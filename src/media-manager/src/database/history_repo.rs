@@ -1,5 +1,6 @@
 //! SQL for the history domain: conversations, their turns, the FTS index and erasure.
 
+use contracts::ModelMode;
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
@@ -9,11 +10,12 @@ use crate::history::{Conversation, ConversationQuery, ConversationTurn, HistoryE
 /// The largest page a query may ask for, so one search cannot load the whole history.
 pub(crate) const MAX_QUERY_LIMIT: usize = 500;
 
-/// Every conversation, newest first, plus how many rows had an unusable id.
+/// Every conversation, newest first, plus how many rows had an unusable id and how many had
+/// an answer mode this build does not recognise (read back as "never chosen").
 pub(crate) fn load_all(
     conn: &Connection,
     limit: usize,
-) -> rusqlite::Result<(Vec<Conversation>, usize)> {
+) -> rusqlite::Result<(Vec<Conversation>, usize, usize)> {
     let mut statement =
         conn.prepare("SELECT id FROM conversations ORDER BY updated_at DESC, id ASC LIMIT ?1")?;
     let ids: Vec<String> = statement
@@ -23,13 +25,19 @@ pub(crate) fn load_all(
 
     let mut conversations = Vec::with_capacity(ids.len());
     let mut skipped = 0;
+    let mut unknown_modes = 0;
     for id in ids {
         match load_one(conn, &id)? {
-            Some(conversation) => conversations.push(conversation),
+            Some((conversation, mode_unknown)) => {
+                if mode_unknown {
+                    unknown_modes += 1;
+                }
+                conversations.push(conversation);
+            }
             None => skipped += 1,
         }
     }
-    Ok((conversations, skipped))
+    Ok((conversations, skipped, unknown_modes))
 }
 
 /// The conversations matching `query`, newest or most relevant first, plus skipped rows.
@@ -37,7 +45,7 @@ pub(crate) fn search(
     conn: &Connection,
     query: &ConversationQuery,
     default_limit: usize,
-) -> rusqlite::Result<(Vec<Conversation>, usize)> {
+) -> rusqlite::Result<(Vec<Conversation>, usize, usize)> {
     let limit = match query.limit {
         0 => default_limit,
         requested => requested.min(MAX_QUERY_LIMIT),
@@ -92,13 +100,19 @@ pub(crate) fn search(
 
     let mut conversations = Vec::with_capacity(ids.len());
     let mut skipped = 0;
+    let mut unknown_modes = 0;
     for id in ids {
         match load_one(conn, &id)? {
-            Some(conversation) => conversations.push(conversation),
+            Some((conversation, mode_unknown)) => {
+                if mode_unknown {
+                    unknown_modes += 1;
+                }
+                conversations.push(conversation);
+            }
             None => skipped += 1,
         }
     }
-    Ok((conversations, skipped))
+    Ok((conversations, skipped, unknown_modes))
 }
 
 /// Inserts or replaces one conversation and trims the store to `max` conversations.
@@ -137,14 +151,38 @@ pub(crate) fn save_one(conn: &Connection, conversation: &Conversation) -> rusqli
         ),
         None => None,
     };
+    let mode = conversation.mode.map(mode_text);
+    // The two wire names this build reads, so the CASE below can name them without a second
+    // copy of the vocabulary.
+    let known = [
+        mode_text(ModelMode::SingleTurn),
+        mode_text(ModelMode::AgentLoop),
+    ];
 
     conn.execute(
-        "INSERT INTO conversations (id, allowed_apps, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4)
+        // `NULL` means "never chosen". Written over a value this build reads, it clears the
+        // choice — the only deliberate reset. Written over a name this build does not
+        // recognise (a newer build wrote it; it loaded as `None` and was reported), it keeps
+        // the stored value, so a re-save cannot erase what this build cannot read.
+        "INSERT INTO conversations (id, allowed_apps, mode, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(id) DO UPDATE SET
              allowed_apps = excluded.allowed_apps,
+             mode = CASE
+                 WHEN excluded.mode IS NULL AND conversations.mode NOT IN (?6, ?7)
+                 THEN conversations.mode
+                 ELSE excluded.mode
+             END,
              updated_at = excluded.updated_at",
-        params![id, allowed_apps, created_at, updated_at],
+        params![
+            id,
+            allowed_apps,
+            mode,
+            created_at,
+            updated_at,
+            known[0],
+            known[1]
+        ],
     )?;
     conn.execute("DELETE FROM turns WHERE conversation_id = ?1", [&id])?;
 
@@ -273,15 +311,35 @@ pub(crate) fn ids(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<Strin
         .collect()
 }
 
-fn load_one(conn: &Connection, id: &str) -> rusqlite::Result<Option<Conversation>> {
-    let row: Option<(String, Option<String>)> = conn
+/// The stored wire name of a mode. It is `ModelMode`'s serde kebab-case name (ADR-0011).
+fn mode_text(mode: ModelMode) -> &'static str {
+    match mode {
+        ModelMode::SingleTurn => "single-turn",
+        ModelMode::AgentLoop => "agent-loop",
+    }
+}
+
+/// A stored mode, when this build knows it. An unrecognised string is not guessed at: the
+/// conversation loads as "never chosen" and the caller reports the row. The legacy JSON import
+/// uses the same table, so both storage paths reject the same names.
+pub(crate) fn parse_mode(text: &str) -> Option<ModelMode> {
+    match text {
+        "single-turn" => Some(ModelMode::SingleTurn),
+        "agent-loop" => Some(ModelMode::AgentLoop),
+        _ => None,
+    }
+}
+
+/// One conversation and whether its stored mode was unrecognised.
+fn load_one(conn: &Connection, id: &str) -> rusqlite::Result<Option<(Conversation, bool)>> {
+    let row: Option<(String, Option<String>, Option<String>)> = conn
         .query_row(
-            "SELECT id, allowed_apps FROM conversations WHERE id = ?1",
+            "SELECT id, allowed_apps, mode FROM conversations WHERE id = ?1",
             [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let Some((id, allowed_apps)) = row else {
+    let Some((id, allowed_apps, mode)) = row else {
         return Ok(None);
     };
     let Ok(uuid) = Uuid::parse_str(&id) else {
@@ -290,16 +348,27 @@ fn load_one(conn: &Connection, id: &str) -> rusqlite::Result<Option<Conversation
     let allowed_apps = allowed_apps
         .as_deref()
         .and_then(|json| serde_json::from_str(json).ok());
+    let (mode, mode_unknown) = match mode.as_deref() {
+        None => (None, false),
+        Some(text) => match parse_mode(text) {
+            Some(mode) => (Some(mode), false),
+            None => (None, true),
+        },
+    };
     let Some(turns) = load_turns(conn, &id)? else {
         // One unreadable turn makes the whole conversation unreadable; the caller counts it
         // as skipped instead of failing the page.
         return Ok(None);
     };
-    Ok(Some(Conversation {
-        id: uuid,
-        turns,
-        allowed_apps,
-    }))
+    Ok(Some((
+        Conversation {
+            id: uuid,
+            turns,
+            allowed_apps,
+            mode,
+        },
+        mode_unknown,
+    )))
 }
 
 fn load_turns(conn: &Connection, id: &str) -> rusqlite::Result<Option<Vec<ConversationTurn>>> {
