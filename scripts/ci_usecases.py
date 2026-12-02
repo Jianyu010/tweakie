@@ -37,7 +37,13 @@ UC = re.compile(r"^UC-\d{3}$")
 TIERS = ["nightly", "weekly", "biweekly"]
 CASE_STATUS = {"documented", "probation", "active", "quarantined", "retired"}
 SCENARIO_STATUS = {"active", "retired"}
-FAMILIES = {"read-screen", "recent-activity", "compiled-context", "context-quality"}
+FAMILIES = {
+    "read-screen",
+    "recent-activity",
+    "compiled-context",
+    "context-quality",
+    "ask-modes",
+}
 # Families whose directory holds `usecase eval` fixtures instead of runner cases: the family
 # `scenario.toml` is still the header (title/goal/owner/status), but the cases table is replaced
 # by a table of `fixtures/<scenario>/scenario.json` manifests (#407).

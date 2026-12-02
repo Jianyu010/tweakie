@@ -1,0 +1,18 @@
+id = "agent-loop-tool"
+title = "Step by step runs several rounds and uses a Tweakie tool"
+tier = "weekly"
+status = "documented"
+differs_by = "state"
+platforms = ["macos", "windows"]
+backends = ["anthropic-api"]
+budget_minutes = 5
+notes = """
+The runner cannot set a case's mode: `case.toml` has no `[setup] mode` key, and `run.rs` always
+sends one `ask` in the default single-turn shape. It also has no multi-round arm: nothing in it
+drives an `AgentRun` turn with the tool dispatcher, so even a step-by-step case could not observe
+a second round or a tool call. Unblocks when the runner can set the mode per case and run at least
+one tool round, then assert the round and tool-call counts from `RunUsage`.
+"""
+
+[setup]
+recent_activity = false

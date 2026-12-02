@@ -1,0 +1,15 @@
+id = "ask-modes"
+title = "The answer mode changes how many rounds run, never what a tool may do"
+goal = """
+The answer mode is a per-conversation choice: answer directly, or work step by step with
+Tweakie's tools on a backend that can run them. A new conversation starts from the stored
+default, a conversation already under way keeps the mode it used, a conversation stored before
+the choice existed replays single-turn, and a backend that cannot run the loop disables it with a
+reason. The mode itself grants no permission: which tools may run still follows the allowlist and
+policy (#391, #425).
+"""
+family = "ask-modes"
+feature_issue = 425
+owner = "@tong493"
+status = "active"
+floor = "nightly"
