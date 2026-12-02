@@ -76,13 +76,16 @@ Updated 2026-12-01. This page is mutable current guidance, not a history log.
 Wave 2B/2C and feature streams (#193–#197, #205–#210):
 
 - **P0–P6 execution plan (#425, #426)**: the design is in
-  `docs/plans/2026-12-01-p0-p6/`; P0 decisions were recorded 2026-12-01. The first batch is
-  #426 (docs), #427–#429 (P1: `plan_request`, streaming `open_agent`, retire `explicit_ask`) and
-  #430–#432 (P2: bounded `AgentRun`, provider tool use, UI pump). P1 is zero-behavior; P2 is
-  user-invisible but does include the UI pump behind `ASK_MODE = SingleTurn`, plus internal and
-  use-case validation. The user-facing mode control is P3, the Job lane is P4,
-  read-only CUA is P5, and `act` is P6 behind ADR-0004. This entry changes documentation only;
-  production behavior is unchanged.
+  `docs/plans/2026-12-01-p0-p6/`; P0 decisions were recorded 2026-12-01. P1 (#427–#429:
+  `plan_request`, streaming `open_agent`, retire `explicit_ask`) and P2 (#430–#432: bounded
+  `AgentRun`, provider tool use, UI pump) are merged as of 2026-12-02; the UI pump still runs
+  `ASK_MODE = SingleTurn`. P3 is in flight as #440–#444: per-conversation answer modes,
+  capability gating and cost display. Its user-facing labels are "直接回答 / 分步作答" (Answer
+  directly / Work step by step): the mode selects the execution shape (one call vs the bounded
+  multi-round tool loop) and never grants permission — which tools exist and what each may do is
+  decided by the tool set and policy, with P6's `act` behind its own Guard. The old "先查再答"
+  label is rejected because the loop will later carry writes. The Job lane is P4, read-only CUA
+  is P5, and `act` is P6 behind ADR-0004.
 
 - **Proactive look host** (#403, #405): `ambient-rt::look_host` composes the schedule, interval
   digest, ledger and bubble gate behind a `Judge` port. `poll` is the cheap local check
