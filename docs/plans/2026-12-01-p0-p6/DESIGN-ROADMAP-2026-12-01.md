@@ -6,6 +6,7 @@
 - 输入：`CUA-MODES.md`、`HARNESS-AND-CUA-NEXT.md`、`REFERENCE-PROJECTS.md`、`REANALYSIS-2026-11-30.md`、`ROUTER-FIRST-STEP-2026-11-30.md`、`REVIEW-2026-11-30.md`
 - 证据边界：逐文件读代码；**未运行** `cargo test` / `make check` / `make check-mac`；未核对第三方参考实现的现状；构建、测试与真机运行时行为不在本文证据内。
 - 施工状态：P0–P6 的**施工细节**以 [`P0-P6-施工清单-2026-12-01.md`](P0-P6-施工清单-2026-12-01.md) 与七份阶段详单为准；本文保留事实、公理与决策背景。两者冲突时以详单为准。
+- 2026-12-02 修订：P4（Job 车道）已 Deferred，P5（只读 CUA）提前为下一阶段。本文 P4 的排期、验收和决策段落保留为设计参考，不再作为施工依据；P5 不再依赖 P4 gate。
 
 ---
 
@@ -27,8 +28,8 @@
 | **P1** | 接缝 | 无（零行为变化） | `plan_request` + `open_agent` + 流式端口；拆 `explicit_ask`/`run_one_shot`；保留 Core/Theme/Worker/ambient seed |
 | **P2** | 能力与回路 | 能力先内部/usecase | `AgentRun`、`ToolDispatchPort`、`context.expand`、provider tool use；UI 仍 `SingleTurn` |
 | **P3** | 模式面 | 有（按会话选择） | 能力门控的 mode 控件、持久化、`ask-modes` usecase；主动气泡沿用 Expand |
-| **P4** | Job | 有（后台产物） | Job 车道、进度、产物、通知 |
-| **P5** | 只读 CUA | 有（看得到、点不到） | `UiNode` 身份、snapshot/ref、只读桌面工具 |
+| **P4** | Job（Deferred） | 无 | 设计保留：Job 车道、进度、产物、通知；不进入当前序列 |
+| **P5** | 只读 CUA（下一阶段） | 有（看得到、点不到） | `UiNode` 身份、snapshot/ref、只读桌面工具 |
 | **P6** | act | 有（授权后操作） | Guard、引擎、`ActionReceipt`、M2 quiet 首个写动作 |
 
 > **排期前提**：这是 Commander/CUA 这条弧线的设计路线，不是要求停掉 Observer 工作。若近期优先级仍是 recen­t-activity、隐私、多显示器、#4 compiler 与 evaluation，P0 可以只作为决策与文档工作并行推进，P1 的代码施工等 Observer 里程碑清空后再开始。
@@ -455,6 +456,8 @@ loop:
 **不做什么**：不把 mode 当作 act 授权；不提供“每次都多步”的无能力默认。
 
 ### P4 · Job
+
+> **2026-12-02：Deferred。** 用户可见的 Job 车道已撤出当前序列；以下保留为设计分析与参考，不执行。P5 不再依赖 P4 gate。
 
 **目标**：后台跑完、留下产物、温柔通知；复用 `AgentRun`，不写第二个回路。
 

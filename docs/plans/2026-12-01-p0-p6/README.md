@@ -2,11 +2,14 @@
 
 [Documentation updates](../../UPDATES.md)
 
-- Status: Proposed; P0 decisions recorded 2026-12-01
+- Status: Proposed; P0 decisions recorded 2026-12-01; P4 deferred 2026-12-02; P5 is next
 - Source RFC: [#210](https://github.com/Jianyu010/tweakie/issues/210) (Stream 6: Workflow Management & Multi-Step Execution)
 - Tracking issue: [#425](https://github.com/Jianyu010/tweakie/issues/425)
 - First batch: [#426](https://github.com/Jianyu010/tweakie/issues/426) (docs), [#427](https://github.com/Jianyu010/tweakie/issues/427)–[#432](https://github.com/Jianyu010/tweakie/issues/432) (P1–P2)
 - Code baseline: `main` at `07d92c6`; the plan changes documentation only.
+- 2026-12-02 revision: P4 (Job lane) is Deferred. A single-attention chat does not need a parallel
+  background-question queue; its runtime pieces return only when a real long task or background
+  exclusive CUA exists. P4 is no longer a gate for P5.
 
 This plan turns RFC #210 into a sequence that keeps each phase independently reviewable and revertible. It deliberately does **not** make the user-facing mode switch, Job lane, CUA or `act` part of P1 or P2.
 
@@ -32,12 +35,14 @@ This plan turns RFC #210 into a sequence that keeps each phase independently rev
 | [P1 — the seam](P1-接缝-2026-12-01.md) | `plan_request`, `open_agent`, streaming port and retirement of `explicit_ask`. |
 | [P2 — the bounded loop](P2-多轮回路-2026-12-01.md) | `AgentRun`, `context.expand`, provider tool use and per-round accounting. |
 | [P3 — the mode surface](P3-模式面-2026-12-01.md) | Per-conversation mode, capability gating, persistence and proactive handoff. |
-| [P4 — the Job lane](P4-Job车道-2026-12-01.md) | Background work, artifacts, progress, cancellation and completion bubbles. |
+| [P4 — the Job lane](P4-Job车道-2026-12-01.md) | **Deferred 2026-12-02**: background answer jobs are out of the current sequence; the design is retained as reference. |
 | [P5 — read-only CUA](P5-只读CUA-2026-12-01.md) | Node identity, `desktop.snapshot` / `desktop.read`, staleness rules. |
 | [P6 — guarded act](P6-act-2026-12-01.md) | `ActionReceipt`, Guard, engine ladder, confirmation, e-stop and audit. |
 
 ## Order
 
-P1 → P2 → P3 is the answer-mode path. P4 and P5 may be designed in parallel after P2, but not merged in parallel with a failing predecessor gate. P6 starts only after P5 and after ADR-0004 is accepted.
+P1 → P2 → P3 → P5 is the current path. P4 (the Job lane) is deferred as of 2026-12-02 and is not a
+gate for P5; its runtime capabilities return only when a real long task or background exclusive CUA
+exists. P6 starts only after P5 and after ADR-0004 is accepted.
 
 Every child PR states `Part of #210` and `Part of #425`, and passes `make check`; macOS evidence is posted by `make check-mac` CI.
