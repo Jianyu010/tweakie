@@ -44,6 +44,47 @@ pub enum SnapshotScope {
     BoundWindow,
 }
 
+/// Every tool name Tweakie offers, in one catalog (#430, #431). The provider declaration, the
+/// parse, the echo, the dispatcher and the policy all read names from here, so no layer keeps
+/// its own copy. Adding a tool adds one variant here and its handler; nothing else matches on a
+/// name string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ToolName {
+    ContextExpand,
+    DesktopSnapshot,
+    DesktopRead,
+}
+
+impl ToolName {
+    /// Every name this build offers, in declaration order.
+    pub const ALL: [Self; 3] = [
+        Self::ContextExpand,
+        Self::DesktopSnapshot,
+        Self::DesktopRead,
+    ];
+
+    /// The name a provider sees on the wire.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ContextExpand => "context.expand",
+            Self::DesktopSnapshot => "desktop.snapshot",
+            Self::DesktopRead => "desktop.read",
+        }
+    }
+
+    /// The catalog entry for a provider-supplied name, if Tweakie offers it.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tool| tool.as_str() == name)
+    }
+}
+
+/// The provider-facing name of `context.expand`.
+pub const CONTEXT_EXPAND: &str = ToolName::ContextExpand.as_str();
+/// The provider-facing name of `desktop.snapshot`.
+pub const DESKTOP_SNAPSHOT: &str = ToolName::DesktopSnapshot.as_str();
+/// The provider-facing name of `desktop.read`.
+pub const DESKTOP_READ: &str = ToolName::DesktopRead.as_str();
+
 /// The typed tool surface (#430). A provider's JSON arguments are parsed into one of these at
 /// the adapter boundary; an unknown name or a malformed argument is a tool error, never a
 /// free-form command.
@@ -62,6 +103,19 @@ pub enum TweakieTool {
     /// name and raw arguments are echoed back unchanged (#431).
     Unknown { name: String, input: String },
     // P6: Act { request: ActionRequest }
+}
+
+impl TweakieTool {
+    /// The name this call travels under: the catalog name for a typed call, or the name the
+    /// provider sent for a call that did not parse.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Expand { .. } => CONTEXT_EXPAND,
+            Self::DesktopSnapshot { .. } => DESKTOP_SNAPSHOT,
+            Self::DesktopRead { .. } => DESKTOP_READ,
+            Self::Unknown { name, .. } => name,
+        }
+    }
 }
 
 /// One tool call the model asked for.
@@ -90,5 +144,51 @@ impl ToolResult {
             issues: vec![issue],
             cached: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_catalog_is_the_only_source_of_tool_names() {
+        assert_eq!(ToolName::ALL.len(), 3);
+        for name in ToolName::ALL {
+            assert_eq!(ToolName::parse(name.as_str()), Some(name));
+        }
+        assert_eq!(ToolName::parse("web.search"), None);
+        assert_eq!(CONTEXT_EXPAND, "context.expand");
+        assert_eq!(DESKTOP_SNAPSHOT, "desktop.snapshot");
+        assert_eq!(DESKTOP_READ, "desktop.read");
+    }
+
+    #[test]
+    fn a_typed_call_echoes_its_catalog_name() {
+        let expand = TweakieTool::Expand {
+            handle: EvidenceHandle("h-1".into()),
+        };
+        assert_eq!(expand.name(), CONTEXT_EXPAND);
+        assert_eq!(
+            ToolName::parse(expand.name()),
+            Some(ToolName::ContextExpand)
+        );
+        let snapshot = TweakieTool::DesktopSnapshot {
+            scope: SnapshotScope::Foreground,
+        };
+        assert_eq!(snapshot.name(), DESKTOP_SNAPSHOT);
+        let read = TweakieTool::DesktopRead {
+            reference: NodeRef {
+                snapshot: crate::SnapshotId("s-1".into()),
+                node: crate::NodeId("n-1".into()),
+            },
+        };
+        assert_eq!(read.name(), DESKTOP_READ);
+        // An unparsed call keeps the provider's own name so the result can echo it.
+        let unknown = TweakieTool::Unknown {
+            name: "web.search".into(),
+            input: "{}".into(),
+        };
+        assert_eq!(unknown.name(), "web.search");
     }
 }

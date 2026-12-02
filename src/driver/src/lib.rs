@@ -36,8 +36,12 @@ use std::time::Duration;
 pub use contracts::NodeId;
 
 mod focus;
+mod snapshot;
 
 pub use focus::{Change, FocusEvents, Observed};
+pub use snapshot::{
+    Expiry, NodeResolution, SnapshotResolver, SnapshotStore, SnapshotTarget, UiSnapshot,
+};
 
 pub type Result<T> = std::result::Result<T, DriverError>;
 

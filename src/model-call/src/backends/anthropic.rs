@@ -24,7 +24,7 @@ use crate::http::{ApiRequest, LineBuffer};
 use crate::model::{ModelConfig, anthropic_endpoint, env_value};
 use crate::prompt::TweakiePrompt;
 use crate::stream::{AnswerStream, Sink};
-use crate::tools::{parse_tool, tool_input, tool_name};
+use crate::tools::{parse_tool, tool_input};
 
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
@@ -150,7 +150,7 @@ impl AnthropicProvider {
                         json!({
                             "type": "tool_use",
                             "id": call.id.0,
-                            "name": tool_name(&call.tool),
+                            "name": call.tool.name(),
                             "input": tool_input(&call.tool),
                         }),
                     );

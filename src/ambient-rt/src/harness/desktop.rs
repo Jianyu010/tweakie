@@ -1,12 +1,12 @@
 //! The read-only desktop tools (P5): `desktop.snapshot` and `desktop.read`.
 //!
-//! One snapshot is current at a time. A node reference is only accepted inside that snapshot,
-//! after the process, window and capture policy still check out. Nothing here clicks, types,
-//! focuses, scrolls, moves a pointer or reads a pixel: the only OS read is the accessibility
-//! tree through the driver's existing `ui_tree` seam.
+//! One snapshot is current at a time, held in the driver's [`SnapshotStore`]. A node reference
+//! is only accepted inside that snapshot, after the process, window and capture policy still
+//! check out. Nothing here clicks, types, focuses, scrolls, moves a pointer or reads a pixel:
+//! the only OS read is the accessibility tree through the driver's existing `ui_tree` seam.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use common::Cancel;
@@ -15,10 +15,15 @@ use contracts::{
     Issue, IssueKind, NodeRef, Provenance, Redaction, RedactionStatus, SideEffect, SnapshotId,
     SnapshotScope, Tier, ToolCall, ToolResult, Trust, TweakieTool,
 };
-use driver::{CapturePolicy, DriverError, Exclusion, OsDriver, UiNode, UiTreeRequest, WindowId};
+use driver::{
+    CapturePolicy, DriverError, Exclusion, NodeResolution, OsDriver, SnapshotResolver,
+    SnapshotStore, UiNode, UiSnapshot, UiTreeRequest, WindowId,
+};
 use model_call::api::AgentToolSpec;
 
-use crate::harness::tool_dispatch::{CONTEXT_EXPAND, ContextExpand, ToolDispatchPort};
+use crate::harness::tool_dispatch::ToolDispatchPort;
+
+pub use contracts::{DESKTOP_READ, DESKTOP_SNAPSHOT};
 
 /// The process and window an ask captured. The tools never read another window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,22 +36,6 @@ pub struct DesktopBinding {
     /// The process creation stamp sampled with the capture, where the platform reports one.
     pub started_at: Option<u64>,
 }
-
-/// One accessibility-tree read, cached until the next snapshot.
-#[derive(Debug, Clone, PartialEq)]
-pub struct UiSnapshot {
-    pub id: SnapshotId,
-    pub window: Option<WindowId>,
-    pub pid: u32,
-    pub started_at: Option<u64>,
-    pub captured_at: SystemTime,
-    pub root: UiNode,
-    pub truncated: bool,
-    pub issues: Vec<Issue>,
-}
-
-pub const DESKTOP_SNAPSHOT: &str = "desktop.snapshot";
-pub const DESKTOP_READ: &str = "desktop.read";
 
 /// The provider-facing declaration of `desktop.snapshot`.
 pub fn desktop_snapshot_spec() -> AgentToolSpec {
@@ -97,32 +86,32 @@ pub fn tool_specs() -> Vec<AgentToolSpec> {
     ]
 }
 
-/// `context.expand`, `desktop.snapshot` and `desktop.read` over one ask.
+/// `desktop.snapshot` and `desktop.read` over one ask.
+///
+/// It owns no expansion and no route table: [`crate::harness::tool_host::ToolHost`] dispatches
+/// every call by its catalog name, so this handler sees only its own typed calls. The snapshot
+/// store is shared with the host (P6's `act` resolves against the same store).
 pub struct DesktopTools {
-    expand: ContextExpand,
     driver: Arc<dyn OsDriver>,
     policy: CapturePolicy,
     binding: Option<DesktopBinding>,
     /// Only this snapshot is resolvable. A new snapshot replaces it, so an older reference is
-    /// expired rather than mapped onto the new tree. An `Arc` lets a read clone the pointer
-    /// instead of the whole tree, and release the lock before validating the binding (P5 review
-    /// F4).
-    current: Mutex<Option<Arc<UiSnapshot>>>,
+    /// expired rather than mapped onto the new tree.
+    snapshots: Arc<SnapshotStore>,
 }
 
 impl DesktopTools {
     pub fn new(
-        expand: ContextExpand,
         driver: Arc<dyn OsDriver>,
         policy: CapturePolicy,
         binding: Option<DesktopBinding>,
+        snapshots: Arc<SnapshotStore>,
     ) -> Self {
         Self {
-            expand,
             driver,
             policy,
             binding,
-            current: Mutex::new(None),
+            snapshots,
         }
     }
 
@@ -149,7 +138,7 @@ impl DesktopTools {
                 ),
             );
         }
-        if let Err(issue) = self.check_binding(binding, "desktop.snapshot") {
+        if let Err(issue) = self.check_binding(binding, DESKTOP_SNAPSHOT) {
             return ToolResult::failed(call.id.clone(), issue);
         }
         let request = UiTreeRequest {
@@ -191,10 +180,7 @@ impl DesktopTools {
             truncated: tree_truncated,
             issues: issues.clone(),
         };
-        *self
-            .current
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(snapshot));
+        self.snapshots.replace(snapshot);
         ToolResult {
             id: call.id.clone(),
             bundle: ContextBundle {
@@ -210,57 +196,15 @@ impl DesktopTools {
         if cancel.is_cancelled() {
             return cancelled(call);
         }
-        let snapshot = self
-            .current
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        let Some(snapshot) = snapshot else {
-            return ToolResult::failed(
-                call.id.clone(),
-                Issue::new(
-                    IssueKind::Expired,
-                    "no snapshot is current; take a new desktop.snapshot",
-                ),
-            );
-        };
-        if snapshot.id != reference.snapshot {
-            return ToolResult::failed(
-                call.id.clone(),
-                Issue::new(
-                    IssueKind::Expired,
-                    "the reference belongs to an expired snapshot; take a new desktop.snapshot",
-                ),
-            );
-        }
-        let Some(binding) = &self.binding else {
-            return ToolResult::failed(
-                call.id.clone(),
-                Issue::new(
-                    IssueKind::PermissionDenied,
-                    "this conversation has no live capture binding",
-                ),
-            );
-        };
-        if let Err(issue) = self.check_binding(binding, "desktop.read") {
-            return ToolResult::failed(call.id.clone(), issue);
-        }
-        if let Err(issue) = self.check_foreground(binding, "desktop.read") {
-            return ToolResult::failed(call.id.clone(), issue);
-        }
-        let matches = matching_nodes(&snapshot.root, &reference.node.0);
-        let node = match matches.as_slice() {
-            [] => {
+        let (snapshot, node_id) = match self.snapshots.resolve(reference) {
+            NodeResolution::Found { snapshot, node } => (snapshot, node),
+            NodeResolution::Expired(expiry) => {
                 return ToolResult::failed(
                     call.id.clone(),
-                    Issue::new(
-                        IssueKind::Expired,
-                        "the node is not in the current snapshot; take a new desktop.snapshot",
-                    ),
+                    Issue::new(IssueKind::Expired, expiry_note(expiry)),
                 );
             }
-            [node] if !node.id_is_fallback => *node,
-            _ => {
+            NodeResolution::Ambiguous => {
                 return ToolResult::failed(
                     call.id.clone(),
                     Issue::new(
@@ -271,6 +215,31 @@ impl DesktopTools {
                 );
             }
         };
+        let Some(node) = snapshot.node(&node_id) else {
+            // `resolve` guarantees the node exists; fail closed if that rule ever changes.
+            return ToolResult::failed(
+                call.id.clone(),
+                Issue::new(
+                    IssueKind::Expired,
+                    "the node is not in the current snapshot; take a new desktop.snapshot",
+                ),
+            );
+        };
+        let Some(binding) = &self.binding else {
+            return ToolResult::failed(
+                call.id.clone(),
+                Issue::new(
+                    IssueKind::PermissionDenied,
+                    "this conversation has no live capture binding",
+                ),
+            );
+        };
+        if let Err(issue) = self.check_binding(binding, DESKTOP_READ) {
+            return ToolResult::failed(call.id.clone(), issue);
+        }
+        if let Err(issue) = self.check_foreground(binding, DESKTOP_READ) {
+            return ToolResult::failed(call.id.clone(), issue);
+        }
         // The shared renderer escapes and caps provider text exactly like the tree renderer, so
         // a name or value can never break the line or fill the result (P5 review F1).
         let (text, text_truncated) = protocols::api::render_node_detail(node, MAX_NODE_TEXT_CHARS);
@@ -390,34 +359,16 @@ impl DesktopTools {
 impl ToolDispatchPort for DesktopTools {
     fn call(&self, call: &ToolCall, cancel: &Cancel) -> ToolResult {
         match &call.tool {
-            TweakieTool::Expand { .. } => self.expand.call(call, cancel),
             TweakieTool::DesktopSnapshot { scope } => self.snapshot(call, cancel, *scope),
             TweakieTool::DesktopRead { reference } => self.read(call, cancel, reference),
-            // A malformed `context.expand` is still a context-expand call: its dispatcher has the
-            // tailored "arguments did not parse" note, which must not be replaced by the generic
-            // "not one Tweakie offers" (P5 review F2).
-            TweakieTool::Unknown { name, .. } if name == CONTEXT_EXPAND => {
-                self.expand.call(call, cancel)
-            }
-            TweakieTool::Unknown { name, .. }
-                if name == DESKTOP_SNAPSHOT || name == DESKTOP_READ =>
-            {
-                ToolResult::failed(
-                    call.id.clone(),
-                    Issue::new(
-                        IssueKind::Failed,
-                        format!(
-                            "the call to `{name}` was not run: its arguments did not parse or \
-                             were incomplete"
-                        ),
-                    ),
-                )
-            }
-            TweakieTool::Unknown { name, .. } => ToolResult::failed(
+            // `ToolHost` routes by the catalog name before dispatch, so this handler never
+            // receives another tool (or a malformed one) in production. A direct caller gets a
+            // note instead of an untyped run.
+            _ => ToolResult::failed(
                 call.id.clone(),
                 Issue::new(
                     IssueKind::Unsupported,
-                    format!("the tool `{name}` is not one Tweakie offers"),
+                    "the desktop read dispatcher runs only desktop.snapshot and desktop.read",
                 ),
             ),
         }
@@ -450,16 +401,17 @@ fn any_truncated(node: &UiNode) -> bool {
     node.truncated || node.children.iter().any(any_truncated)
 }
 
-fn matching_nodes<'a>(root: &'a UiNode, id: &str) -> Vec<&'a UiNode> {
-    let mut found = Vec::new();
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if node.id.as_ref().is_some_and(|own| own.0 == id) {
-            found.push(node);
+/// The note for a reference that no longer resolves, keeping the P5 wording per reason.
+fn expiry_note(expiry: driver::Expiry) -> &'static str {
+    match expiry {
+        driver::Expiry::NoSnapshot => "no snapshot is current; take a new desktop.snapshot",
+        driver::Expiry::AnotherSnapshot => {
+            "the reference belongs to an expired snapshot; take a new desktop.snapshot"
         }
-        stack.extend(node.children.iter());
+        driver::Expiry::MissingNode => {
+            "the node is not in the current snapshot; take a new desktop.snapshot"
+        }
     }
-    found
 }
 
 /// The bounded value an open-ended control may expose.
@@ -512,15 +464,15 @@ fn issue_from(error: DriverError) -> Issue {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use contracts::{TargetModel, ToolCallId};
+    use contracts::ToolCallId;
     use driver::{
         CursorPosition, FocusedApp, HotKey, HotKeyCallback, HotKeyId, InputAction, PauseReason,
         Permission, PermissionStatus, Platform, ProcessIdentity, Screenshot, ScreenshotRequest,
         UiRole,
     };
-    use media_manager::api::EvidenceCache;
 
     use super::*;
 
@@ -701,13 +653,12 @@ mod tests {
 
     fn tools(fake: &std::sync::Arc<Fake>) -> DesktopTools {
         fake.policy.set(vec![APP.into()]);
-        let expand = ContextExpand {
-            cache: std::sync::Arc::new(EvidenceCache::new()),
-            budget: Budget::default(),
-            target: TargetModel::default(),
-            supports_images: false,
-        };
-        DesktopTools::new(expand, fake.clone(), fake.policy.clone(), Some(binding()))
+        DesktopTools::new(
+            fake.clone(),
+            fake.policy.clone(),
+            Some(binding()),
+            std::sync::Arc::new(SnapshotStore::new()),
+        )
     }
 
     fn call(tools: &DesktopTools, tool: TweakieTool) -> ToolResult {
@@ -833,27 +784,6 @@ mod tests {
     }
 
     #[test]
-    fn a_malformed_context_expand_keeps_its_tailored_note() {
-        let fake = std::sync::Arc::new(Fake::new(tree()));
-        let tools = tools(&fake);
-
-        let result = call(
-            &tools,
-            TweakieTool::Unknown {
-                name: CONTEXT_EXPAND.into(),
-                input: "{not json".into(),
-            },
-        );
-
-        assert_eq!(result.issues[0].kind, IssueKind::Failed);
-        assert!(
-            result.issues[0].message.contains("did not parse"),
-            "{:?}",
-            result.issues[0]
-        );
-    }
-
-    #[test]
     fn an_older_or_unknown_reference_is_expired_not_remapped() {
         let fake = std::sync::Arc::new(Fake::new(tree()));
         let tools = tools(&fake);
@@ -917,13 +847,12 @@ mod tests {
     fn the_policy_and_a_missing_binding_refuse_the_tools() {
         let fake = std::sync::Arc::new(Fake::new(tree()));
         fake.policy.set(vec![APP.into()]);
-        let expand = ContextExpand {
-            cache: std::sync::Arc::new(EvidenceCache::new()),
-            budget: Budget::default(),
-            target: TargetModel::default(),
-            supports_images: false,
-        };
-        let unbound = DesktopTools::new(expand, fake.clone(), fake.policy.clone(), None);
+        let unbound = DesktopTools::new(
+            fake.clone(),
+            fake.policy.clone(),
+            None,
+            std::sync::Arc::new(SnapshotStore::new()),
+        );
         assert_eq!(
             snapshot(&unbound).issues[0].kind,
             IssueKind::PermissionDenied
@@ -931,15 +860,10 @@ mod tests {
 
         let denied_fake = std::sync::Arc::new(Fake::new(tree()));
         let denied = DesktopTools::new(
-            ContextExpand {
-                cache: std::sync::Arc::new(EvidenceCache::new()),
-                budget: Budget::default(),
-                target: TargetModel::default(),
-                supports_images: false,
-            },
             denied_fake.clone(),
             denied_fake.policy.clone(),
             Some(binding()),
+            std::sync::Arc::new(SnapshotStore::new()),
         );
         assert_eq!(
             snapshot(&denied).issues[0].kind,
@@ -974,15 +898,10 @@ mod tests {
         let fake = std::sync::Arc::new(Fake::new(tree()));
         fake.policy.set(vec![APP.into()]);
         let tools = DesktopTools::new(
-            ContextExpand {
-                cache: std::sync::Arc::new(EvidenceCache::new()),
-                budget: Budget::default(),
-                target: TargetModel::default(),
-                supports_images: false,
-            },
             fake.clone(),
             fake.policy.clone(),
             Some(unbound_window),
+            std::sync::Arc::new(SnapshotStore::new()),
         );
         let bounded = call(
             &tools,

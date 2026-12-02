@@ -1,18 +1,8 @@
 //! The Tweakie tool surface (#53, #431): the parse from a provider's call into the typed
-//! contracts surface, and the name/arguments a provider sends to declare or echo one.
-//! `context.expand` is the only tool built so far; `context.hunt` and `act` follow in P5/P6.
+//! contracts surface, and the arguments a provider sends to declare or echo one. Names come
+//! from the `ToolName` catalog in `contracts`; `context.hunt` and `act` follow in P6.
 
-use contracts::{EvidenceHandle, NodeRef, SnapshotScope, TweakieTool};
-
-/// The name a provider sees for a call.
-pub(crate) fn tool_name(tool: &TweakieTool) -> &str {
-    match tool {
-        TweakieTool::Expand { .. } => "context.expand",
-        TweakieTool::DesktopSnapshot { .. } => "desktop.snapshot",
-        TweakieTool::DesktopRead { .. } => "desktop.read",
-        TweakieTool::Unknown { name, .. } => name,
-    }
-}
+use contracts::{EvidenceHandle, NodeRef, SnapshotScope, ToolName, TweakieTool};
 
 /// The arguments a provider sees for a call.
 pub(crate) fn tool_input(tool: &TweakieTool) -> serde_json::Value {
@@ -46,23 +36,27 @@ pub(crate) fn parse_tool(name: &str, input: &serde_json::Value) -> TweakieTool {
         name: name.to_owned(),
         input: input.to_string(),
     };
-    match name {
-        "context.expand" => match input.get("handle").and_then(|value| value.as_str()) {
-            Some(handle) => TweakieTool::Expand {
-                handle: EvidenceHandle(handle.into()),
-            },
-            None => unknown(),
-        },
-        "desktop.snapshot" => match input.get("scope").and_then(|value| value.as_str()) {
-            Some("foreground") => TweakieTool::DesktopSnapshot {
-                scope: SnapshotScope::Foreground,
-            },
-            Some("bound-window") => TweakieTool::DesktopSnapshot {
-                scope: SnapshotScope::BoundWindow,
-            },
-            _ => unknown(),
-        },
-        "desktop.read" => match (
+    match ToolName::parse(name) {
+        Some(ToolName::ContextExpand) => {
+            match input.get("handle").and_then(|value| value.as_str()) {
+                Some(handle) => TweakieTool::Expand {
+                    handle: EvidenceHandle(handle.into()),
+                },
+                None => unknown(),
+            }
+        }
+        Some(ToolName::DesktopSnapshot) => {
+            match input.get("scope").and_then(|value| value.as_str()) {
+                Some("foreground") => TweakieTool::DesktopSnapshot {
+                    scope: SnapshotScope::Foreground,
+                },
+                Some("bound-window") => TweakieTool::DesktopSnapshot {
+                    scope: SnapshotScope::BoundWindow,
+                },
+                _ => unknown(),
+            }
+        }
+        Some(ToolName::DesktopRead) => match (
             input.get("snapshot").and_then(|value| value.as_str()),
             input.get("node").and_then(|value| value.as_str()),
         ) {
@@ -78,7 +72,7 @@ pub(crate) fn parse_tool(name: &str, input: &serde_json::Value) -> TweakieTool {
             }
             _ => unknown(),
         },
-        _ => unknown(),
+        None => unknown(),
     }
 }
 
@@ -95,7 +89,7 @@ mod tests {
                 handle: EvidenceHandle("h-1".into())
             }
         );
-        assert_eq!(tool_name(&tool), "context.expand");
+        assert_eq!(tool.name(), "context.expand");
         assert_eq!(tool_input(&tool), serde_json::json!({ "handle": "h-1" }));
     }
 
@@ -111,7 +105,7 @@ mod tests {
                 scope: SnapshotScope::BoundWindow
             }
         );
-        assert_eq!(tool_name(&snapshot), "desktop.snapshot");
+        assert_eq!(snapshot.name(), "desktop.snapshot");
         assert_eq!(
             tool_input(&snapshot),
             serde_json::json!({ "scope": "bound-window" })
@@ -169,7 +163,7 @@ mod tests {
             }
         );
         // Echoed unchanged, so the provider can match the call it made.
-        assert_eq!(tool_name(&unknown), "web.search");
+        assert_eq!(unknown.name(), "web.search");
         assert_eq!(tool_input(&unknown), serde_json::json!({ "q": "x" }));
 
         let malformed = parse_tool("context.expand", &serde_json::json!({ "h": 1 }));

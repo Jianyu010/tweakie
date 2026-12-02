@@ -18,12 +18,13 @@ pub use crate::harness::context_engine::{
     AssembledContext, ContextEngine, UNTRUSTED_CLOSE, UNTRUSTED_OPEN,
 };
 pub use crate::harness::desktop::{
-    DESKTOP_READ, DESKTOP_SNAPSHOT, DesktopBinding, DesktopTools, UiSnapshot, desktop_read_spec,
+    DESKTOP_READ, DESKTOP_SNAPSHOT, DesktopBinding, DesktopTools, desktop_read_spec,
     desktop_snapshot_spec, tool_specs,
 };
 pub use crate::harness::tool_dispatch::{
     CONTEXT_EXPAND, ContextExpand, ToolDispatchPort, ToolPolicyPort, context_expand_spec,
 };
+pub use crate::harness::tool_host::ToolHost;
 pub use crate::harness::workflow_management::{
     AmbientAnalysis, AmbientTask, FlowOutcome, MetadataPort, WorkflowManagement,
 };
@@ -62,3 +63,4 @@ pub use crate::working_set::{
 };
 pub use common::Cancel;
 pub use contracts::{ModelCallOrigin, ModelMode};
+pub use driver::UiSnapshot;

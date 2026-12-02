@@ -44,6 +44,7 @@ This plan turns RFC #210 into a sequence that keeps each phase independently rev
 P1 → P2 → P3 → P5 is complete as of 2026-12-02. P4 (the Job lane) is deferred and is not a gate
 for P5; its runtime capabilities return only when a real long task or background exclusive CUA
 exists. ADR-0004 was accepted on 2026-12-02 with URL + API-key providers as the primary path, so
-P6 orders the API tool-definition path first and defers the Claude Code MCP bridge.
+P6 orders the API tool-definition path first and defers the Claude Code MCP bridge. P6's first
+slice, the tool-dispatch prep (#460), is merged as of 2026-12-02.
 
 Every child PR states `Part of #210` and `Part of #425`, and passes `make check`; macOS evidence is posted by `make check-mac` CI.
