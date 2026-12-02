@@ -141,7 +141,7 @@
 | Mode | SingleTurn / AgentLoop | 同一 lane 内跑几轮 | 恒单轮 |
 | Permission | 只读 / 允许操作 | 是否允许 `act` 改用户状态 | 不存在 |
 
-`act` 落地后必须拆成两个决定：**多步** 与 **允许操作**。选了“先查再答”不等于授权改文档。
+`act` 落地后必须拆成两个决定：**多步** 与 **允许操作**。选了“分步作答”不等于授权改文档：模式只选执行形状，工具能做什么由工具策略决定。
 
 ### A3 · 回路是纯状态机，由边缘泵动
 
@@ -154,7 +154,7 @@
 ### A4 · 能力先于控件
 
 - `tool_support` 三态：`Unsupported` / `BackendOnly` / `TweakieTools`。
-- 只有 `TweakieTools` 才提供“先查再答”。
+- 只有 `TweakieTools` 才提供“分步作答”（能力判断，不是权限判断）。
 - `BackendOnly` 显示“该后端只能用它自己的工具”，不提供假开关。
 - `Unsupported` 显示真实原因。
 
@@ -438,14 +438,14 @@ loop:
 
 ### P3 · 模式面
 
-**目标**：只在能力可用时，让用户按会话选择“直接回答 / 先查再答”。
+**目标**：只在能力可用时，让用户按会话选择“直接回答 / 分步作答”。
 
 **改动**
 
 - `PanelState` 加 `mode`、`mode_available`、`mode_reason`、`rounds`、`tool_calls`（纯展示，Serialize only）。
 - `Conversation.mode: Option<ModelMode>`：`None` = 旧会话，按单次回放；**绝不静默续多步**。
 - Settings 默认值 + 面板按会话覆盖；切换只影响后续提问，已答轮次不改写。
-- 文案：“直接回答 / 先查再答”；不用 Quick/Deep/Harness；“允许操作”是 P6 的独立控件。
+- 文案：“直接回答 / 分步作答”（描述执行形状，不描述能力）；不用 Quick/Deep/Harness；模式不授予权限，“允许操作”是 P6 的独立控件。
 - 成本：显示本问总调用数与总 token，不只显示上一次调用。
 - 不可用时：禁用 + 真实原因（无 Tweakie 工具后端 / 后端只有自带工具 / 回路未建）。
 - usecase：`usecases/ask-modes/agent-loop`（#391 承诺过、至今没建）。
@@ -571,7 +571,7 @@ loop:
 | 应用自激活 | M2 动作把应用前置 | 用户正在打字被打断 | 回执 `foreground_changed`；标记 activation-prone |
 | 剪贴板泄密 | 把剪贴板写进日志/历史 | 隐私事故 | 不记录内容；保存/恢复；按动作授权 |
 | 工具正文进历史 | 把 trace 全文落盘 | 历史膨胀、隐私面扩大 | 历史只存问答与描述 |
-| Quick/Deep/Harness 上界面 | 把内部轴当用户选项 | 术语冲突、误导 | 用“直接回答/先查再答” |
+| Quick/Deep/Harness 上界面 | 把内部轴当用户选项 | 术语冲突、误导 | 用“直接回答/分步作答”（执行形状，不承诺读写） |
 
 ---
 
