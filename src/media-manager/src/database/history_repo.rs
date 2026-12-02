@@ -154,11 +154,14 @@ pub(crate) fn save_one(conn: &Connection, conversation: &Conversation) -> rusqli
     let mode = conversation.mode.map(mode_text);
 
     conn.execute(
+        // `NULL` means "never chosen", not "clear the choice". Keeping a stored value when the
+        // caller has none means a build that does not recognise a mode written by a newer build
+        // (it loads as `None`, reported) does not erase it when the conversation is saved again.
         "INSERT INTO conversations (id, allowed_apps, mode, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(id) DO UPDATE SET
              allowed_apps = excluded.allowed_apps,
-             mode = excluded.mode,
+             mode = COALESCE(excluded.mode, conversations.mode),
              updated_at = excluded.updated_at",
         params![id, allowed_apps, mode, created_at, updated_at],
     )?;

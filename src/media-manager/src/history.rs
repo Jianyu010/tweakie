@@ -1427,12 +1427,13 @@ mod tests {
             .unwrap();
         }
 
-        let (store, issues) = ConversationStore::open_with_issues(&path);
+        let (mut store, issues) = ConversationStore::open_with_issues(&path);
 
         let unknown = store
             .conversations()
             .iter()
             .find(|c| c.id == never.id)
+            .cloned()
             .unwrap();
         assert_eq!(
             unknown.mode, None,
@@ -1444,6 +1445,24 @@ mod tests {
                 .any(|issue| issue.kind == IssueKind::Downgraded
                     && issue.message.contains("unrecognised answer mode")),
             "the unknown row is reported: {issues:?}"
+        );
+
+        // Saving the conversation must not destroy a value this build does not understand:
+        // `None` is "never chosen", not "clear the choice", so a newer build's mode survives.
+        store.save(&unknown).unwrap();
+        drop(store);
+        let kept: Option<String> = rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT mode FROM conversations WHERE id = ?1",
+                [never.id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            kept.as_deref(),
+            Some("turbo"),
+            "an unrecognised stored mode is preserved, not overwritten with NULL"
         );
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
