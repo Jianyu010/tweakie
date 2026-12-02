@@ -24,7 +24,7 @@ impl Schema {
     /// reinterprets the other.
     pub(crate) fn version(self) -> i64 {
         match self {
-            Self::History => 1,
+            Self::History => 2,
             Self::Media => 2,
             Self::Usage => 1,
         }
@@ -33,7 +33,7 @@ impl Schema {
     /// Whether this build knows how to upgrade `from` to [`Self::version`]. An unknown
     /// intermediate version is left untouched rather than guessed at (ADR-0007).
     pub(crate) fn can_migrate(self, from: i64) -> bool {
-        matches!((self, from), (Self::Media, 1))
+        matches!((self, from), (Self::History, 1) | (Self::Media, 1))
     }
 }
 
@@ -42,6 +42,9 @@ impl Schema {
 /// exactly as it was.
 pub(crate) fn migrate(conn: &Connection, schema: Schema, from: i64) -> rusqlite::Result<()> {
     match (schema, from) {
+        // v2 adds the conversation's answer mode (#440). Every existing row reads back as
+        // "never chosen", which replays as a single-turn answer.
+        (Schema::History, 1) => conn.execute_batch(HISTORY_V2_MODE),
         // v2 adds the content-addressed artifact index (#220); the metadata tables and their
         // FTS triggers are unchanged.
         (Schema::Media, 1) => conn.execute_batch(ARTIFACTS),
@@ -66,6 +69,7 @@ fn apply_history(conn: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS conversations (
             id           TEXT PRIMARY KEY NOT NULL,
             allowed_apps TEXT,
+            mode         TEXT,
             created_at   INTEGER NOT NULL,
             updated_at   INTEGER NOT NULL
         );
@@ -143,6 +147,10 @@ fn apply_usage(conn: &Connection) -> rusqlite::Result<()> {
         ",
     )
 }
+
+/// History v1 → v2: a conversation remembers the answer mode the user picked. `NULL` is
+/// "never chosen" and replays as a single-turn answer.
+const HISTORY_V2_MODE: &str = "ALTER TABLE conversations ADD COLUMN mode TEXT";
 
 /// The artifact index: one row per logical name, pointing at a content-addressed object under
 /// `base/media/objects/`. Several names may share one object (dedup), while `name` stays unique

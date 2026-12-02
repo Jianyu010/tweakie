@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use contracts::{Issue, IssueKind};
+use contracts::{Issue, IssueKind, ModelMode};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -39,6 +39,10 @@ pub struct Conversation {
     /// Stable app ids whose content may be replayed. `None` is legacy and is never resumed (#177).
     #[serde(default)]
     pub allowed_apps: Option<Vec<String>>,
+    /// The answer mode this conversation was last set to. `None` is "never chosen" — a legacy
+    /// row or JSON — and always replays as [`ModelMode::SingleTurn`], never as `AgentLoop`.
+    #[serde(default)]
+    pub mode: Option<ModelMode>,
 }
 
 impl Default for Conversation {
@@ -47,6 +51,7 @@ impl Default for Conversation {
             id: Uuid::new_v4(),
             turns: Vec::new(),
             allowed_apps: None,
+            mode: None,
         }
     }
 }
@@ -199,15 +204,8 @@ impl ConversationStore {
             .db
             .with_connection(|conn| history_repo::search(conn, query, Self::DEFAULT_QUERY_LIMIT))
         {
-            Ok((conversations, skipped)) => {
-                let mut issues = Vec::new();
-                if skipped > 0 {
-                    issues.push(Issue::new(
-                        IssueKind::Failed,
-                        format!("{skipped} stored conversations could not be read"),
-                    ));
-                }
-                (conversations, issues)
+            Ok((conversations, skipped, unknown_modes)) => {
+                (conversations, read_issues(skipped, unknown_modes))
             }
             Err(issue) => (Vec::new(), vec![issue]),
         }
@@ -293,16 +291,9 @@ impl ConversationStore {
             .db
             .with_connection(|conn| history_repo::load_all(conn, Self::MAX_CONVERSATIONS))
         {
-            Ok((conversations, skipped)) => {
+            Ok((conversations, skipped, unknown_modes)) => {
                 self.conversations = conversations;
-                if skipped > 0 {
-                    vec![Issue::new(
-                        IssueKind::Failed,
-                        format!("{skipped} stored conversations could not be read"),
-                    )]
-                } else {
-                    Vec::new()
-                }
+                read_issues(skipped, unknown_modes)
             }
             Err(issue) => {
                 self.conversations.clear();
@@ -438,6 +429,29 @@ fn rejected_legacy(legacy: &Path) -> PathBuf {
     legacy.with_extension("json.rejected")
 }
 
+/// What reading the store reported: rows it skipped, and rows whose stored answer mode this
+/// build does not recognise. The latter still load, as "never chosen" (single turn); they are
+/// reported rather than guessed.
+fn read_issues(skipped: usize, unknown_modes: usize) -> Vec<Issue> {
+    let mut issues = Vec::new();
+    if skipped > 0 {
+        issues.push(Issue::new(
+            IssueKind::Failed,
+            format!("{skipped} stored conversations could not be read"),
+        ));
+    }
+    if unknown_modes > 0 {
+        issues.push(Issue::new(
+            IssueKind::Downgraded,
+            format!(
+                "{unknown_modes} stored conversations have an unrecognised answer mode; they \
+                 replay as single-turn answers"
+            ),
+        ));
+    }
+    issues
+}
+
 /// Whether `path` names the SQLite store or a legacy JSON file; returns the store path and the
 /// sibling legacy path to look for.
 fn store_paths(path: &Path) -> (PathBuf, Option<PathBuf>) {
@@ -570,6 +584,13 @@ mod tests {
         let parsed: Vec<Conversation> = serde_json::from_str(json).unwrap();
         assert_eq!(parsed[0].turns[0].context_description, "app: Notes");
         assert_eq!(parsed[0].allowed_apps, None);
+        assert_eq!(parsed[0].mode, None, "a legacy JSON row is never chosen");
+        let mut with_mode = parsed[0].clone();
+        with_mode.mode = Some(ModelMode::AgentLoop);
+        let json = serde_json::to_string(&with_mode).unwrap();
+        assert!(json.contains(r#""mode":"agent-loop""#), "{json}");
+        let back: Conversation = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.mode, Some(ModelMode::AgentLoop));
         let back = serde_json::to_string(&parsed).unwrap();
         assert!(back.contains(r#""askedAt":"2026-05-01T10:20:30Z""#));
         assert!(back.contains(r#""contextDescription":"app: Notes""#));
@@ -1252,6 +1273,178 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, 99, "the file is left as the newer build wrote it");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    /// The history schema before #440, written exactly as v1 stored it, so the migration test
+    /// does not depend on a current build's ability to reshape its own tables.
+    const V1_HISTORY_SCHEMA: &str = "
+        CREATE TABLE conversations (
+            id           TEXT PRIMARY KEY NOT NULL,
+            allowed_apps TEXT,
+            created_at   INTEGER NOT NULL,
+            updated_at   INTEGER NOT NULL
+        );
+
+        CREATE TABLE turns (
+            turn_id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id     TEXT NOT NULL
+                                REFERENCES conversations(id) ON DELETE CASCADE,
+            position            INTEGER NOT NULL,
+            question            TEXT NOT NULL,
+            answer              TEXT NOT NULL,
+            context_description TEXT NOT NULL,
+            asked_at            INTEGER NOT NULL,
+            UNIQUE(conversation_id, position)
+        );
+
+        CREATE INDEX turns_by_time ON turns(asked_at);
+        CREATE INDEX turns_by_conversation ON turns(conversation_id, position);
+
+        CREATE VIRTUAL TABLE turns_fts USING fts5(
+            question, answer, context_description,
+            content='turns', content_rowid='turn_id', tokenize='unicode61'
+        );
+
+        CREATE TRIGGER turns_ai AFTER INSERT ON turns BEGIN
+            INSERT INTO turns_fts(rowid, question, answer, context_description)
+            VALUES (new.turn_id, new.question, new.answer, new.context_description);
+        END;
+
+        CREATE TRIGGER turns_ad AFTER DELETE ON turns BEGIN
+            INSERT INTO turns_fts(turns_fts, rowid, question, answer, context_description)
+            VALUES ('delete', old.turn_id, old.question, old.answer, old.context_description);
+        END;
+
+        CREATE TRIGGER turns_au AFTER UPDATE ON turns BEGIN
+            INSERT INTO turns_fts(turns_fts, rowid, question, answer, context_description)
+            VALUES ('delete', old.turn_id, old.question, old.answer, old.context_description);
+            INSERT INTO turns_fts(rowid, question, answer, context_description)
+            VALUES (new.turn_id, new.question, new.answer, new.context_description);
+        END;
+    ";
+
+    #[test]
+    fn a_v1_store_migrates_to_v2_with_rows_and_turns_intact() {
+        let path = temp_store_path("sqlite3");
+        let id = Uuid::new_v4().to_string();
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(V1_HISTORY_SCHEMA).unwrap();
+            conn.execute(
+                "INSERT INTO conversations (id, allowed_apps, created_at, updated_at)
+                 VALUES (?1, NULL, 1000, 2000)",
+                [&id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO turns (conversation_id, position, question, answer,
+                                    context_description, asked_at)
+                 VALUES (?1, 0, 'asked before modes', 'an answer', 'app: Preview', 1000)",
+                [&id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO turns (conversation_id, position, question, answer,
+                                    context_description, asked_at)
+                 VALUES (?1, 1, 'and again', 'another answer', 'app: Preview', 2000)",
+                [&id],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 1i64).unwrap();
+        }
+
+        let (mut store, issues) = ConversationStore::open_with_issues(&path);
+
+        assert!(issues.is_empty(), "{issues:?}");
+        let loaded = &store.conversations()[0];
+        assert_eq!(
+            loaded.turns.len(),
+            2,
+            "every v1 turn survives the migration"
+        );
+        assert_eq!(loaded.turns[0].question, "asked before modes");
+        assert_eq!(loaded.mode, None, "a v1 row replays as never chosen");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        let mode: Option<String> = conn
+            .query_row(
+                "SELECT mode FROM conversations WHERE id = ?1",
+                [&id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(mode, None, "the added column starts empty");
+        drop(conn);
+
+        // The migrated store writes and reads the new column.
+        let mut updated = loaded.clone();
+        updated.mode = Some(ModelMode::AgentLoop);
+        store.save(&updated).unwrap();
+        drop(store);
+        assert_eq!(
+            ConversationStore::open(&path).conversations()[0].mode,
+            Some(ModelMode::AgentLoop)
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn every_mode_round_trips_and_an_unknown_one_reads_back_as_never_chosen() {
+        let path = temp_store_path("sqlite3");
+        let mut store = ConversationStore::open(&path);
+        let never = conversation("never chosen", T0 + Duration::from_secs(1));
+        let mut direct = conversation("direct", T0 + Duration::from_secs(2));
+        direct.mode = Some(ModelMode::SingleTurn);
+        let mut stepwise = conversation("stepwise", T0 + Duration::from_secs(3));
+        stepwise.mode = Some(ModelMode::AgentLoop);
+        for stored in [&never, &direct, &stepwise] {
+            store.save(stored).unwrap();
+        }
+
+        let reloaded = ConversationStore::open(&path);
+        let modes: Vec<_> = reloaded.conversations().iter().map(|c| c.mode).collect();
+        assert_eq!(
+            modes,
+            [
+                Some(ModelMode::AgentLoop),
+                Some(ModelMode::SingleTurn),
+                None
+            ],
+            "each stored mode reads back unchanged"
+        );
+        drop(reloaded);
+
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute(
+                "UPDATE conversations SET mode = 'turbo' WHERE id = ?1",
+                [never.id.to_string()],
+            )
+            .unwrap();
+        }
+
+        let (store, issues) = ConversationStore::open_with_issues(&path);
+
+        let unknown = store
+            .conversations()
+            .iter()
+            .find(|c| c.id == never.id)
+            .unwrap();
+        assert_eq!(
+            unknown.mode, None,
+            "an unrecognised value is not guessed at"
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Downgraded
+                    && issue.message.contains("unrecognised answer mode")),
+            "the unknown row is reported: {issues:?}"
+        );
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 }
