@@ -29,6 +29,9 @@ const WALK_BUDGET: Duration = Duration::from_secs(8);
 /// the reader would drop anyway; a text area's AXValue can be the whole document (#240 review).
 const MAX_NAME_CHARS: usize = 160;
 const MAX_VALUE_CHARS: usize = 320;
+/// A provider-supplied identifier is embedded in every node id; cap it like a name so one huge
+/// value cannot inflate the whole tree's identity strings.
+const MAX_ID_CHARS: usize = 160;
 
 /// The subrole macOS gives a password field; its AXValue must never be read.
 const SECURE_TEXT_FIELD_SUBROLE: &str = "AXSecureTextField";
@@ -365,20 +368,27 @@ fn read_node(
 }
 
 /// The element's platform identity, when AX exposes one. `AXIdentifier` is the primary name;
-/// `AXDOMIdentifier` covers web content. No identifier leaves the node unaddressable, and the walk
-/// then assigns a marked positional fallback.
+/// `AXDOMIdentifier` covers web content and is only read when there is no native identifier, so
+/// the common case costs one attribute read per node. No identifier leaves the node
+/// unaddressable, and the walk then assigns a marked positional fallback.
 fn stable_node_id(element: &AXUIElement) -> Option<NodeId> {
-    let identifier = string(element, "AXIdentifier").ok().flatten();
-    let dom_identifier = string(element, "AXDOMIdentifier").ok().flatten();
-    ax_node_id(identifier.as_deref(), dom_identifier.as_deref())
+    let identifier = string(element, "AXIdentifier")
+        .ok()
+        .flatten()
+        .filter(|value| !value.trim().is_empty());
+    let identifier = match identifier {
+        Some(identifier) => Some(identifier),
+        None => string(element, "AXDOMIdentifier").ok().flatten(),
+    };
+    ax_node_id(identifier.as_deref())
 }
 
-fn ax_node_id(identifier: Option<&str>, dom_identifier: Option<&str>) -> Option<NodeId> {
-    let identifier = [identifier, dom_identifier]
-        .into_iter()
-        .flatten()
-        .find(|value| !value.trim().is_empty())?;
-    Some(NodeId(format!("ax:{identifier}")))
+fn ax_node_id(identifier: Option<&str>) -> Option<NodeId> {
+    let identifier = identifier.filter(|value| !value.trim().is_empty())?;
+    Some(NodeId(format!(
+        "ax:{}",
+        clip(identifier.trim(), MAX_ID_CHARS)
+    )))
 }
 
 /// Fill one node's reference id. A stable id is kept only if no earlier node claimed it; otherwise
@@ -505,20 +515,18 @@ mod tests {
     }
 
     #[test]
-    fn node_id_prefers_ax_identifier_then_dom_identifier() {
+    fn node_id_uses_a_bounded_identifier_and_rejects_an_empty_one() {
         assert_eq!(
-            ax_node_id(Some("save-button"), Some("dom-save")),
+            ax_node_id(Some("save-button")),
             Some(NodeId("ax:save-button".into()))
         );
-        assert_eq!(
-            ax_node_id(Some("  "), Some("dom-save")),
-            Some(NodeId("ax:dom-save".into()))
-        );
-        assert_eq!(
-            ax_node_id(None, Some("dom-save")),
-            Some(NodeId("ax:dom-save".into()))
-        );
-        assert_eq!(ax_node_id(None, None), None);
+        assert_eq!(ax_node_id(Some("  ")), None);
+        assert_eq!(ax_node_id(None), None);
+        let long = "x".repeat(MAX_ID_CHARS + 50);
+        let id = ax_node_id(Some(&long)).expect("bounded id");
+        // The ellipsis marks a clipped identifier; the result is still bounded.
+        assert_eq!(id.0.chars().count(), "ax:".len() + MAX_ID_CHARS + 1);
+        assert!(id.0.ends_with('…'));
     }
 
     #[test]

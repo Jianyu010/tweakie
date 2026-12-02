@@ -71,6 +71,9 @@ const MAX_TREE_NODES: u32 = 4_000;
 const MAX_OFFSCREEN_SCAN: u32 = 256;
 const MAX_NODE_NAME_CHARS: usize = 512;
 const MAX_NODE_VALUE_CHARS: usize = 2_048;
+/// A provider-supplied `AutomationId` is embedded in every node id; cap it like a name so one
+/// huge value cannot inflate the whole tree's identity strings.
+const MAX_ID_CHARS: usize = 160;
 /// Chromium builds its accessibility tree on the first UI Automation query; give it three tries.
 const BROWSER_URL_ATTEMPTS: [(usize, u64); 3] = [(0, 0), (1, 200), (2, 400)];
 const MAX_VALUE_CHARS: usize = 8192;
@@ -1178,13 +1181,16 @@ fn node_from(element: &IUIAutomationElement, display: Option<RECT>) -> UiNode {
             .ok()
             .and_then(|rect| normalize_rect(rect, display))
     });
-    let automation_id = non_empty(property(unsafe { element.CurrentAutomationId() }));
-    let id = stable_node_id(
-        runtime_id(element),
-        automation_id,
-        &platform_role,
-        name.as_deref(),
-    );
+    // The runtime id is the strongest identity, so the AutomationId is only read when it is
+    // missing: an extra cross-process property read per node is not free on a large tree.
+    let id = match runtime_id(element) {
+        Some(runtime) => Some(NodeId(runtime)),
+        None => stable_node_id(
+            Some(property(unsafe { element.CurrentAutomationId() })),
+            &platform_role,
+            name.as_deref(),
+        ),
+    };
     UiNode {
         role,
         platform_role,
@@ -1201,19 +1207,19 @@ fn node_from(element: &IUIAutomationElement, display: Option<RECT>) -> UiNode {
     }
 }
 
-/// The element's platform identity, strongest first. UIA `RuntimeId` is unique in the window's
-/// lifetime; an `AutomationId` plus role and accessible name is the next best stable name; no
-/// usable value leaves the node unaddressable (the walk assigns a marked positional fallback).
+/// The element's fallback platform identity when UIA reports no `RuntimeId`: an `AutomationId`
+/// plus role and accessible name. No usable value leaves the node unaddressable (the walk
+/// assigns a marked positional fallback). The id is capped like the name, so a provider cannot
+/// inflate every identity string with one huge value.
 fn stable_node_id(
-    runtime: Option<String>,
     automation_id: Option<String>,
     platform_role: &str,
     name: Option<&str>,
 ) -> Option<NodeId> {
-    if let Some(runtime) = runtime {
-        return Some(NodeId(runtime));
-    }
-    let automation = automation_id.filter(|id| !id.trim().is_empty())?;
+    let automation = non_empty(bounded(
+        automation_id.as_deref().unwrap_or_default(),
+        MAX_ID_CHARS,
+    ))?;
     Some(NodeId(format!(
         "uia-auto:{automation}|{platform_role}|{}",
         name.unwrap_or_default()
@@ -1696,22 +1702,20 @@ mod tests {
     }
 
     #[test]
-    fn stable_node_id_prefers_runtime_then_automation() {
+    fn stable_node_id_uses_a_bounded_automation_id_and_rejects_an_empty_one() {
         assert_eq!(
-            stable_node_id(
-                Some("uia-rt:1.2".into()),
-                Some("Save".into()),
-                "Button",
-                Some("Save")
-            ),
-            Some(NodeId("uia-rt:1.2".into()))
-        );
-        assert_eq!(
-            stable_node_id(None, Some("Save".into()), "Button", Some("Save")),
+            stable_node_id(Some("Save".into()), "Button", Some("Save")),
             Some(NodeId("uia-auto:Save|Button|Save".into()))
         );
-        assert_eq!(stable_node_id(None, Some("  ".into()), "Group", None), None);
-        assert_eq!(stable_node_id(None, None, "Group", None), None);
+        assert_eq!(stable_node_id(Some("  ".into()), "Group", None), None);
+        assert_eq!(stable_node_id(None, "Group", None), None);
+        let long = "x".repeat(MAX_ID_CHARS + 50);
+        let id = stable_node_id(Some(long), "Button", None).expect("bounded id");
+        // Only the automation id is capped; the role and name are already bounded by the walk.
+        assert_eq!(
+            id.0.chars().count(),
+            "uia-auto:|Button|".len() + MAX_ID_CHARS
+        );
     }
 
     #[test]
