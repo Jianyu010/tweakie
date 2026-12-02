@@ -50,9 +50,9 @@ tools either way.
 The governed-acting invariant now reads: "**Agents act only through Tweakie's `act` tool, behind
 Guard** (ADR-0004). A backend gets no file, command or computer-use tools of its own; providers
 receive only Tweakie's tool definitions. URL + API-key providers are the primary path. The Claude
-Code provider remains a supported backend and keeps its restrictions: `WebSearch`, `WebFetch` and
-Tweakie's read-only tools only (it is never offered `act`), no user settings and no session
-persistence."
+Code provider remains a supported backend and keeps its restrictions: its own `WebSearch` and
+`WebFetch` only, plus Tweakie's read-only tools once its deferred MCP bridge exists; it is never
+offered `act`, has no user settings and keeps no session persistence."
 
 ## Consequences
 
