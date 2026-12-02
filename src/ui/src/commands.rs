@@ -69,10 +69,12 @@ struct ReadOnlyTools;
 
 impl ToolPolicyPort for ReadOnlyTools {
     fn allow(&self, call: &ToolCall, _budget: Budget) -> Result<(), Issue> {
-        // Every catalog tool is read-only today. When P6 adds `act`, it is refused here until
-        // this policy is replaced by Guard.
+        // Every catalog tool is read-only today. The match is exhaustive on purpose: when P6
+        // adds `act`, this policy must answer for it instead of silently allowing a write.
         match ToolName::parse(call.tool.name()) {
-            Some(_) => Ok(()),
+            Some(ToolName::ContextExpand | ToolName::DesktopSnapshot | ToolName::DesktopRead) => {
+                Ok(())
+            }
             None => Err(Issue::new(
                 IssueKind::Unsupported,
                 format!("the tool `{}` is not one Tweakie offers", call.tool.name()),
