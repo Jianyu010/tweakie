@@ -254,8 +254,11 @@ fn line_for(node: &UiNode, include_ids: bool) -> Option<String> {
 fn snapshot_id_text(id: &str) -> Option<String> {
     let mut out = String::with_capacity(id.len());
     for character in id.chars() {
+        // `char::escape_debug` escapes for a char literal, so it leaves a double quote alone
+        // even though `str::escape_debug`, used by the quoting path, would escape it. Reject the
+        // quote explicitly so an id is never printed in a form a reader could mis-copy.
         let escaped: String = character.escape_debug().collect();
-        if escaped != character.to_string() || matches!(character, '[' | ']') {
+        if escaped != character.to_string() || matches!(character, '[' | ']' | '"') {
             return None;
         }
         out.push(character);
