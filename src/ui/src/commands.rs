@@ -4,14 +4,14 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
-    AgentRun, AgentSessionPort, BubbleOutcome, CONTEXT_EXPAND, Cancel, CancelReason, Consent,
-    ContextEngine, ContextExpand, DESKTOP_READ, DESKTOP_SNAPSHOT, DesktopTools, HuntInput, Lane,
-    ModelMode, ModelRouter, PanelState, RunLimits, RunState, RunStep, Session, ToolDispatchPort,
-    ToolPolicyPort, UsageTotals, fallback, hour_start, hunt, tool_specs,
+    AgentRun, AgentSessionPort, BubbleOutcome, Cancel, CancelReason, Consent, ContextEngine,
+    ContextExpand, HuntInput, Lane, ModelMode, ModelRouter, PanelState, RunLimits, RunState,
+    RunStep, Session, ToolDispatchPort, ToolHost, ToolPolicyPort, UsageTotals, fallback,
+    hour_start, hunt, tool_specs,
 };
 use contracts::{
     Budget, ContextBundle, EvidenceContent, ImageConsent, Issue, IssueKind, TargetModel, ToolCall,
-    ToolResult, TweakieTool, UsageMode, UsageOutcome, UsageTrigger,
+    ToolName, ToolResult, UsageMode, UsageOutcome, UsageTrigger,
 };
 use driver::{Permission, PermissionState};
 use media_manager::api::EvidenceCachePort;
@@ -69,18 +69,15 @@ struct ReadOnlyTools;
 
 impl ToolPolicyPort for ReadOnlyTools {
     fn allow(&self, call: &ToolCall, _budget: Budget) -> Result<(), Issue> {
-        match &call.tool {
-            TweakieTool::Expand { .. }
-            | TweakieTool::DesktopSnapshot { .. }
-            | TweakieTool::DesktopRead { .. } => Ok(()),
-            TweakieTool::Unknown { name, .. }
-                if name == CONTEXT_EXPAND || name == DESKTOP_SNAPSHOT || name == DESKTOP_READ =>
-            {
+        // Every catalog tool is read-only today. The match is exhaustive on purpose: when P6
+        // adds `act`, this policy must answer for it instead of silently allowing a write.
+        match ToolName::parse(call.tool.name()) {
+            Some(ToolName::ContextExpand | ToolName::DesktopSnapshot | ToolName::DesktopRead) => {
                 Ok(())
             }
-            TweakieTool::Unknown { name, .. } => Err(Issue::new(
+            None => Err(Issue::new(
                 IssueKind::Unsupported,
-                format!("the tool `{name}` is not one Tweakie offers"),
+                format!("the tool `{}` is not one Tweakie offers", call.tool.name()),
             )),
         }
     }
@@ -629,7 +626,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             target,
             supports_images,
         };
-        let tools = DesktopTools::new(
+        let tools = ToolHost::new(
             expand,
             state.driver.clone(),
             state.driver.capture_policy(),
@@ -3176,7 +3173,8 @@ pub fn request_permission(state: State<'_, App>, id: String) -> Result<(), Strin
 
 #[cfg(test)]
 mod tests {
-    use contracts::{AttentionTail, Frame, FrameTier, TailKind};
+    use ambient_rt::api::CONTEXT_EXPAND;
+    use contracts::{AttentionTail, Frame, FrameTier, TailKind, TweakieTool};
 
     use super::*;
 
@@ -3693,7 +3691,7 @@ mod tests {
             target: TargetModel::default(),
             supports_images: false,
         };
-        let tools = DesktopTools::new(
+        let tools = ToolHost::new(
             expand,
             driver.clone(),
             driver.capture_policy(),

@@ -26,8 +26,8 @@ pub trait ToolPolicyPort: Send + Sync {
     fn allow(&self, call: &ToolCall, budget: Budget) -> Result<(), Issue>;
 }
 
-/// The name the model sees for the one tool Tweakie offers today (#430).
-pub const CONTEXT_EXPAND: &str = "context.expand";
+/// The model-facing name of `context.expand`, from the shared catalog (#430).
+pub use contracts::CONTEXT_EXPAND;
 
 /// The provider-facing declaration of `context.expand`.
 pub fn context_expand_spec() -> AgentToolSpec {
@@ -55,45 +55,16 @@ pub struct ContextExpand {
 
 impl ToolDispatchPort for ContextExpand {
     fn call(&self, call: &ToolCall, cancel: &Cancel) -> ToolResult {
-        // A new variant forces its dispatch to be written here. The desktop reads are offered by
-        // `DesktopTools`, which routes `context.expand` to this type, so they are never a valid
-        // call here. An unknown call is answered, not run: the model gets an error result it can
-        // correct.
-        let handle = match &call.tool {
-            TweakieTool::Expand { handle } => handle,
-            TweakieTool::DesktopSnapshot { .. } | TweakieTool::DesktopRead { .. } => {
-                return ToolResult::failed(
-                    call.id.clone(),
-                    Issue::new(
-                        IssueKind::Unsupported,
-                        "the desktop read tools are not run by the context-expand dispatcher",
-                    ),
-                );
-            }
-            // An offered tool with unusable arguments is a different mistake from a tool that
-            // does not exist, and the note says which: the model can retry the first (#431
-            // review F1). `Unknown` is never executed either way.
-            TweakieTool::Unknown { name, .. } if name == CONTEXT_EXPAND => {
-                return ToolResult::failed(
-                    call.id.clone(),
-                    Issue::new(
-                        IssueKind::Failed,
-                        format!(
-                            "the call to `{CONTEXT_EXPAND}` was not run: its arguments did not \
-                             parse or did not contain a string `handle`"
-                        ),
-                    ),
-                );
-            }
-            TweakieTool::Unknown { name, .. } => {
-                return ToolResult::failed(
-                    call.id.clone(),
-                    Issue::new(
-                        IssueKind::Unsupported,
-                        format!("the tool `{name}` is not one Tweakie offers"),
-                    ),
-                );
-            }
+        // `ToolHost` routes by the catalog name, so this handler sees only its own typed call in
+        // production; a malformed or foreign call is answered here instead of run.
+        let TweakieTool::Expand { handle } = &call.tool else {
+            return ToolResult::failed(
+                call.id.clone(),
+                Issue::new(
+                    IssueKind::Unsupported,
+                    "the context-expand dispatcher runs only context.expand",
+                ),
+            );
         };
         if cancel.is_cancelled() {
             return ToolResult::failed(
@@ -295,28 +266,23 @@ mod tests {
         assert!(outcome.bundle.evidence.is_empty());
         assert_eq!(outcome.issues.len(), 1);
         assert_eq!(outcome.issues[0].kind, IssueKind::Unsupported);
-        assert!(outcome.issues[0].message.contains("web.search"));
         assert!(!outcome.cached);
     }
 
     #[test]
-    fn an_offered_tool_with_bad_arguments_is_told_what_was_wrong() {
-        // `context.expand` with a non-string handle parses to `Unknown`, but the note must not
-        // claim the tool does not exist (#431 review F1).
+    fn the_handler_runs_only_its_own_typed_call() {
+        // `ToolHost` routes and explains malformed or unoffered calls (see its tests); the
+        // handler itself never runs a call of another shape.
         let cache = Arc::new(EvidenceCache::new());
-        let call = ToolCall {
+        let desktop = ToolCall {
             id: ToolCallId("call-3".into()),
-            tool: TweakieTool::Unknown {
-                name: CONTEXT_EXPAND.into(),
-                input: r#"{"h":1}"#.into(),
+            tool: TweakieTool::DesktopSnapshot {
+                scope: contracts::SnapshotScope::Foreground,
             },
         };
-        let outcome = expander(cache, true).call(&call, &Cancel::default());
+        let outcome = expander(cache, true).call(&desktop, &Cancel::default());
         assert!(outcome.bundle.evidence.is_empty());
-        assert_eq!(outcome.issues.len(), 1);
-        assert_eq!(outcome.issues[0].kind, IssueKind::Failed);
-        assert!(outcome.issues[0].message.contains("handle"));
-        assert!(!outcome.issues[0].message.contains("not one Tweakie offers"));
+        assert_eq!(outcome.issues[0].kind, IssueKind::Unsupported);
         assert!(!outcome.cached);
     }
 

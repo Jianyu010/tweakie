@@ -61,7 +61,8 @@ pub use router::{
     ModelCallOrigin, ModelMode, ModelRouteKind, RouteDecision, RoutingEvidence, ThemeSessionId,
 };
 pub use tool::{
-    SideEffect, SnapshotScope, ToolCall, ToolCallId, ToolManifest, ToolResult, TweakieTool,
+    CONTEXT_EXPAND, DESKTOP_READ, DESKTOP_SNAPSHOT, SideEffect, SnapshotScope, ToolCall,
+    ToolCallId, ToolManifest, ToolName, ToolResult, TweakieTool,
 };
 pub use trace::TraceEvent;
 pub use usage::{UsageBucket, UsageMode, UsageOutcome, UsageRecord, UsageTrigger};

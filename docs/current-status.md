@@ -94,8 +94,9 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   macOS runtime evidence comes from the Mac CI job. ADR-0004 was accepted on 2026-12-02 with a
   backend-neutral reading: URL + API-key providers are the primary path and receive Tweakie's
   tool definitions natively; the Claude Code provider stays read-only, and its MCP bridge is
-  deferred. P6 `act` is next; its first slice is the tool-dispatch prep (one tool catalog,
-  per-tool handlers, a snapshot-resolver port) before Guard and the first quiet engine.
+  deferred. P6 `act` is next; its first slice, the tool-dispatch prep (one `ToolName` catalog,
+  `ToolHost` routing per-tool handlers, and the driver's `SnapshotResolver` over a
+  `SnapshotStore`), is merged as of 2026-12-02 (#460). Guard and the first quiet engine follow.
 
 - **Proactive look host** (#403, #405): `ambient-rt::look_host` composes the schedule, interval
   digest, ledger and bubble gate behind a `Judge` port. `poll` is the cheap local check
