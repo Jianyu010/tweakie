@@ -3,25 +3,26 @@ title = "A normal ask with the default mode answers exactly as it did before mod
 tier = "nightly"
 status = "probation"
 differs_by = "state"
-platforms = ["windows"]
+platforms = ["macos"]
 backends = ["any"]
-repeats = 3
+repeats = 1
 budget_minutes = 1.5
 notes = """
 The case selects no mode, so the conversation runs with the default: single-turn, the same one
-ask and one answer P3 kept unchanged, and it must stay that way after the mode control lands. Its
-1.5 minutes keep the nightly at 22.5 (twice that is the 45-minute budget):
-the other runnable nightly cases already sum to 21. It opens the fixture in Edge with the runner's
-throwaway profile: Windows 11's Notepad is a Store app whose executable path carries the package
-version, so it is not a stable committed `allow` id.
+ask and one answer P3 kept unchanged, and it must stay that way after the mode control lands. It
+opens a plain text file in TextEdit, like the other nightly cases, so the documented macOS nightly
+actually runs it. Its 1.5 minutes bring the nightly to the 45-minute cap: the other runnable
+nightly cases already sum to 21. The runner cannot assert a selected mode or a round count yet
+(see `agent-loop-tool`), so this case is the answer baseline, not a guard on which mode ran;
+`repeats = 1` keeps a case with a 90-second wall from repeating in broader tiers.
 """
 
 [setup]
 recent_activity = false
-allow = ["C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"]
+allow = ["com.apple.TextEdit"]
 
 [[steps]]
-open = { app = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", file = "../../fixtures/order-status.txt" }
+open = { app = "TextEdit", file = "../../fixtures/order-status.txt" }
 
 [[steps]]
 wait = 2.0
@@ -30,7 +31,7 @@ wait = 2.0
 ask = "When is order 4821 expected to arrive?"
 
 [expect]
-front_app = "Microsoft Edge"
+front_app = "TextEdit"
 capture_issues = "none"
 screenshot = true
 
