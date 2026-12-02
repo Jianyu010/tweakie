@@ -1,6 +1,6 @@
 # Current status
 
-Updated 2026-12-01. This page is mutable current guidance, not a history log.
+Updated 2026-12-02. This page is mutable current guidance, not a history log.
 
 ## What is accepted and built on `main` today
 
@@ -78,14 +78,18 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
 - **P0–P6 execution plan (#425, #426)**: the design is in
   `docs/plans/2026-12-01-p0-p6/`; P0 decisions were recorded 2026-12-01. P1 (#427–#429:
   `plan_request`, streaming `open_agent`, retire `explicit_ask`) and P2 (#430–#432: bounded
-  `AgentRun`, provider tool use, UI pump) are merged as of 2026-12-02; the UI pump still runs
-  `ASK_MODE = SingleTurn`. P3 is in flight as #440–#444: per-conversation answer modes,
-  capability gating and cost display. Its user-facing labels are "直接回答 / 分步作答" (Answer
-  directly / Work step by step): the mode selects the execution shape (one call vs the bounded
-  multi-round tool loop) and never grants permission — which tools exist and what each may do is
-  decided by the tool set and policy, with P6's `act` behind its own Guard. The old "先查再答"
-  label is rejected because the loop will later carry writes. The Job lane is P4, read-only CUA
-  is P5, and `act` is P6 behind ADR-0004.
+  `AgentRun`, provider tool use, UI pump) are merged as of 2026-12-02. P3 (#440–#444) is merged
+  as of 2026-12-02, except #443 remains open pending the first macOS nightly pass of the
+  ask-modes case; the panel's per-conversation answer modes, capability gating and cost display
+  are in. Its user-facing labels are "直接回答 / 分步作答" (Answer directly / Work step by step):
+  the mode selects the execution shape (one call vs the bounded multi-round tool loop) and never
+  grants permission — which tools exist and what each may do is decided by the tool set and
+  policy, with P6's `act` behind its own Guard. The old "先查再答" label is rejected because the
+  loop will later carry writes. **P4 (Job lane) was deferred on 2026-12-02**: a single-attention
+  chat does not need a parallel background-question queue; its design is retained as reference
+  and its runtime pieces return only when a real long task or background exclusive CUA exists.
+  P5 (read-only CUA: node identity, `desktop.snapshot` / `desktop.read`, staleness rules) is
+  next; P6 `act` remains behind ADR-0004.
 
 - **Proactive look host** (#403, #405): `ambient-rt::look_host` composes the schedule, interval
   digest, ledger and bubble gate behind a `Judge` port. `poll` is the cheap local check
