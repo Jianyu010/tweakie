@@ -1,8 +1,11 @@
 # ADR-0004: Agents act only through Tweakie's `act` tool, behind Guard
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-10-22
-- Rewords (on acceptance): AGENTS.md §4 invariant 7 ("The Claude Code provider is read-only")
+- Accepted: 2026-12-02
+- Canonical invariant text: `docs/protocols/invariants-and-privacy.md` §7. AGENTS.md no longer
+  carries the invariant list after the #211 documentation governance change, so the ADR no
+  longer rewords it.
 - Spec: `docs/specs/2026-10-22-layered-architecture.md` (issue #50)
 
 ## Context
@@ -35,12 +38,21 @@ computer-use loops). The question is *where* the agent gets that power:
 - Hunting stays read-only by construction: Hunter cannot depend on the engines crate, and hunt
   tools may go no further than the `MutatesShadowView` side-effect class.
 - The Claude Code provider keeps every other restriction it has today: no user settings, no hooks,
-  no session persistence.
+  no session persistence, and it is never offered `act`.
 
-On acceptance, invariant 7 becomes: "**Agents act only through Tweakie's `act` tool, behind
-Guard** (ADR-0004). A backend gets no file, command or computer-use tools of its own; the Claude
-Code provider allows only `WebSearch`, `WebFetch` and Tweakie's tools, with no user settings and
-no session persistence."
+### Acceptance note (2026-12-02)
+
+Accepted with the backend-neutral reading below. URL + API-key providers are the primary path;
+their tool definitions travel as native tool declarations, so they need no MCP bridge. The Claude
+Code MCP bridge is deferred until that path is stable. No backend gets raw OS, file or command
+tools either way.
+
+The governed-acting invariant now reads: "Untrusted screen text is sanitized and XML-fenced;
+agents act only through Tweakie's `act` tool behind Guard, and no backend gets raw OS, file or
+command tools. URL + API-key providers are the primary path; the Claude Code provider stays
+read-only." The Claude Code provider keeps only its own `WebSearch`/`WebFetch` (and Tweakie's
+read-only tools once its deferred MCP bridge exists); it is never offered `act`, has no user
+settings and keeps no session persistence.
 
 ## Consequences
 
@@ -48,8 +60,9 @@ no session persistence."
   agent is connected.
 - Prompt injection from captured content cannot act on its own: an action still needs a grant, and
   an irreversible one needs the user's yes.
-- Tweakie must ship an MCP or tool bridge for each backend (Claude Code's MCP config, the Messages
-  API tool definitions), and keep it in step with each vendor's tool format.
+- Tweakie must expose its tools through each backend's own format. URL + API-key providers
+  receive Tweakie's tool definitions natively (the primary path); a Claude Code MCP bridge is
+  deferred until that path is stable. Each bridge must stay in step with the vendor's tool format.
 - Some vendor capabilities (their own computer use, their own sandboxes) are only reachable as a
   delegated engine behind Guard, not natively; that is slower to wire up but keeps the policy local.
 - Until the Tweaker is built, `act` does not exist and invariant 7 keeps holding as it is.

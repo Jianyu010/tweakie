@@ -2,7 +2,7 @@
 
 [Documentation updates](../../UPDATES.md)
 
-- Status: Proposed; P0 decisions recorded 2026-12-01; P4 deferred 2026-12-02; P5 complete 2026-12-02; P6 next, pending ADR-0004
+- Status: Proposed; P0 decisions recorded 2026-12-01; P4 deferred 2026-12-02; P5 complete 2026-12-02; ADR-0004 accepted 2026-12-02; P6 next (API-first)
 - Source RFC: [#210](https://github.com/Jianyu010/tweakie/issues/210) (Stream 6: Workflow Management & Multi-Step Execution)
 - Tracking issue: [#425](https://github.com/Jianyu010/tweakie/issues/425)
 - First batch: [#426](https://github.com/Jianyu010/tweakie/issues/426) (docs), [#427](https://github.com/Jianyu010/tweakie/issues/427)–[#432](https://github.com/Jianyu010/tweakie/issues/432) (P1–P2)
@@ -43,6 +43,7 @@ This plan turns RFC #210 into a sequence that keeps each phase independently rev
 
 P1 → P2 → P3 → P5 is complete as of 2026-12-02. P4 (the Job lane) is deferred and is not a gate
 for P5; its runtime capabilities return only when a real long task or background exclusive CUA
-exists. P6 is next and starts only after ADR-0004 is accepted; the ADR is still Proposed.
+exists. ADR-0004 was accepted on 2026-12-02 with URL + API-key providers as the primary path, so
+P6 orders the API tool-definition path first and defers the Claude Code MCP bridge.
 
 Every child PR states `Part of #210` and `Part of #425`, and passes `make check`; macOS evidence is posted by `make check-mac` CI.

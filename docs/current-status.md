@@ -91,8 +91,11 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   P5 (read-only CUA: node identity, `desktop.snapshot` / `desktop.read`, staleness rules) is
   merged as of 2026-12-02 (#451 + PR #454 identity; #452 + PR #455 tools). Its gate is met:
   stale/ambiguous identity is covered by unit tests and one live Windows snapshot + read ran;
-  macOS runtime evidence comes from the Mac CI job. P6 `act` is next and starts only after
-  ADR-0004 is accepted; the ADR is still Proposed.
+  macOS runtime evidence comes from the Mac CI job. ADR-0004 was accepted on 2026-12-02 with a
+  backend-neutral reading: URL + API-key providers are the primary path and receive Tweakie's
+  tool definitions natively; the Claude Code provider stays read-only, and its MCP bridge is
+  deferred. P6 `act` is next; its first slice is the tool-dispatch prep (one tool catalog,
+  per-tool handlers, a snapshot-resolver port) before Guard and the first quiet engine.
 
 - **Proactive look host** (#403, #405): `ambient-rt::look_host` composes the schedule, interval
   digest, ledger and bubble gate behind a `Judge` port. `poll` is the cheap local check
@@ -215,7 +218,8 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   (#253): `MediaErase::App` removes metadata only and saved artifact objects remain, and an
   app-scoped erasure surface must state that before it runs.
 - **Stream 4 (#208)**: `rules` hot-reload/validation and `guard` enforcement (grants, budgets,
-  confirmation tickets, audit log; [ADR-0004](adr/0004-agents-act-only-through-tweakie.md) remains `Proposed`).
+  confirmation tickets, audit log; [ADR-0004](adr/0004-agents-act-only-through-tweakie.md)
+  accepted 2026-12-02).
 - **Stream 5 (#209, #194)**: Isolated `probe` subsystem over loopback TCP (length-prefixed JSON)
   and `Harness` Context Engine.
 - **Stream 6 (#210, #196, #197)**: `ThemeRouter`, `WorkerRouter`, `TweakieCore`, `ModelRouter`, and DAG
@@ -223,7 +227,6 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
 
 ## Open questions (ask, do not guess)
 
-- **Accepting ADR-0004**: changes read-only invariant 7 to Guard-gated action execution.
 - **Spec open questions**: see `docs/specs/2026-10-22-layered-architecture.md` §10.
 - **Label taxonomy**: `area/*` label manifest values (#27).
 - **Storage economics**: retention and compression thresholds for blob storage and attention ring buffers.
