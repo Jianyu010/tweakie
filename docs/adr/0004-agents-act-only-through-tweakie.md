@@ -38,7 +38,7 @@ computer-use loops). The question is *where* the agent gets that power:
 - Hunting stays read-only by construction: Hunter cannot depend on the engines crate, and hunt
   tools may go no further than the `MutatesShadowView` side-effect class.
 - The Claude Code provider keeps every other restriction it has today: no user settings, no hooks,
-  no session persistence.
+  no session persistence, and it is never offered `act`.
 
 ### Acceptance note (2026-12-02)
 
@@ -51,7 +51,8 @@ The governed-acting invariant now reads: "**Agents act only through Tweakie's `a
 Guard** (ADR-0004). A backend gets no file, command or computer-use tools of its own; providers
 receive only Tweakie's tool definitions. URL + API-key providers are the primary path. The Claude
 Code provider remains a supported backend and keeps its restrictions: `WebSearch`, `WebFetch` and
-Tweakie's tools only, no user settings and no session persistence."
+Tweakie's read-only tools only (it is never offered `act`), no user settings and no session
+persistence."
 
 ## Consequences
 
