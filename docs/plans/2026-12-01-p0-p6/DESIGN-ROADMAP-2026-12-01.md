@@ -7,6 +7,7 @@
 - 证据边界：逐文件读代码；**未运行** `cargo test` / `make check` / `make check-mac`；未核对第三方参考实现的现状；构建、测试与真机运行时行为不在本文证据内。
 - 施工状态：P0–P6 的**施工细节**以 [`P0-P6-施工清单-2026-12-01.md`](P0-P6-施工清单-2026-12-01.md) 与七份阶段详单为准；本文保留事实、公理与决策背景。两者冲突时以详单为准。
 - 2026-12-02 修订：P4（Job 车道）已 Deferred，P5（只读 CUA）提前为下一阶段。本文 P4 的排期、验收和决策段落保留为设计参考，不再作为施工依据；P5 不再依赖 P4 gate。
+- 2026-12-02 完成：P5 已合并（#451/PR #454 身份，#452/PR #455 只读工具），出口 gate 满足；下一阶段为 P6，待 ADR-0004 接受。
 
 ---
 
@@ -29,7 +30,7 @@
 | **P2** | 能力与回路 | 能力先内部/usecase | `AgentRun`、`ToolDispatchPort`、`context.expand`、provider tool use；UI 仍 `SingleTurn` |
 | **P3** | 模式面 | 有（按会话选择） | 能力门控的 mode 控件、持久化、`ask-modes` usecase；主动气泡沿用 Expand |
 | **P4** | Job（Deferred） | 无 | 设计保留：Job 车道、进度、产物、通知；不进入当前序列 |
-| **P5** | 只读 CUA（下一阶段） | 有（看得到、点不到） | `UiNode` 身份、snapshot/ref、只读桌面工具 |
+| **P5** | 只读 CUA（已完成 2026-12-02） | 有（看得到、点不到） | `UiNode` 身份、snapshot/ref、只读桌面工具 |
 | **P6** | act | 有（授权后操作） | Guard、引擎、`ActionReceipt`、M2 quiet 首个写动作 |
 
 > **排期前提**：这是 Commander/CUA 这条弧线的设计路线，不是要求停掉 Observer 工作。若近期优先级仍是 recen­t-activity、隐私、多显示器、#4 compiler 与 evaluation，P0 可以只作为决策与文档工作并行推进，P1 的代码施工等 Observer 里程碑清空后再开始。
