@@ -823,7 +823,6 @@ pub fn new_conversation(app: AppHandle, state: State<'_, App>) {
     // The text ring describes the pages before one look; a new conversation starts with none.
     state.recorder.clear_spans();
     lock(&state.session).new_conversation();
-    state.apply_new_conversation_mode();
     // The cat stops showing the previous answer's activity with the conversation that produced it.
     lock(&state.companion).set_chat_activity(None);
     emit_panel(&app);
@@ -888,8 +887,13 @@ pub fn set_mode(app: AppHandle, state: State<'_, App>, mode: ModelMode) -> Resul
         })?;
     }
     // The store holds the choice now (or there are no turns to keep); the live session takes it
-    // so the next submit reads it.
-    lock(&state.session).set_mode(mode);
+    // so the next submit reads it. Only the conversation it was cloned from may take it: a
+    // policy reset can replace the session without `policy_change` (#442 review F2).
+    let mut session = lock(&state.session);
+    if session.conversation().id == conversation.id {
+        session.set_mode(mode);
+    }
+    drop(session);
     drop(change);
     emit_panel(&app);
     Ok(())
@@ -911,7 +915,7 @@ pub fn set_default_mode(state: State<'_, App>, mode: ModelMode) -> Result<(), St
         lock(&state.settings).default_mode = previous;
         return Err(error);
     }
-    lock(&state.session).set_default_mode(mode);
+    state.apply_effective_default_mode();
     Ok(())
 }
 

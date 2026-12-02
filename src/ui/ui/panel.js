@@ -75,6 +75,9 @@ let modeError = null;
 /** @param {PanelState} next */
 function render(next) {
   state = next;
+  // A refusal explains the last attempt, not this view: any re-render (a state push, reopening
+  // the panel, entering or leaving History) answers it (#442 review F3).
+  modeError = null;
   // The backend has answered the submit with a pending/busy/failed state; its own fields now
   // decide whether suggestions are hidden.
   submitPending = false;
@@ -599,9 +602,11 @@ async function chooseMode(mode) {
     // The command emits a fresh panel state on success, which re-renders both buttons.
     await invoke("set_mode", { mode });
   } catch (error) {
-    // A refusal changes nothing: the buttons keep the stored mode and the hint says why.
+    // A refusal changes nothing: the buttons keep the stored mode and the hint says why. The
+    // taller warning can need more room than the fixed chatbox had (#442 review F3).
     modeError = typeof error === "string" ? error : String(error);
     updateMode();
+    fit();
   }
 }
 

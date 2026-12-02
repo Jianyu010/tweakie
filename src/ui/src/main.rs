@@ -402,6 +402,10 @@ impl App {
         *lock(&self.judge) = judge;
         *lock(&self.provider) = provider;
         *lock(&self.proxy) = proxy;
+        // The provider decides whether step-by-step is available, so the session's default is
+        // re-clamped after every rebuild: a policy reset starts its conversation through
+        // `Session::new_conversation`, which reads this default (#442 review F1).
+        self.apply_effective_default_mode();
     }
 
     /// The panel's notes and snapshot, taken together under one session lock: the run the notes
@@ -437,19 +441,19 @@ impl App {
         snapshot
     }
 
-    /// A conversation that was just started uses the saved default mode, degraded to a direct
-    /// answer when the connected agent cannot run Tweakie's tool loop. The conversation's own
-    /// mode is what `set_mode` controls afterwards; an unusable choice is never carried into a
-    /// new conversation (it could only be persisted and then degrade every answer).
-    pub fn apply_new_conversation_mode(&self) {
+    /// Writes the Settings default into the session, degraded to a direct answer when the
+    /// connected agent cannot run Tweakie's tool loop. Every new conversation — including one a
+    /// policy reset starts — therefore begins usable; a conversation's own stored mode is never
+    /// rewritten (an agent that changes later still degrades at submit).
+    pub fn apply_effective_default_mode(&self) {
         let (agent_loop_available, _) = self.agent_loop_status();
-        let mut session = lock(&self.session);
-        let mode = if agent_loop_available {
-            session.default_mode()
+        let stored = lock(&self.settings).default_mode;
+        let effective = if agent_loop_available {
+            stored
         } else {
             ModelMode::SingleTurn
         };
-        session.set_mode(mode);
+        lock(&self.session).set_default_mode(effective);
     }
 
     /// Whether the connected provider can run Tweakie's tool loop, with the display reason when
@@ -969,9 +973,8 @@ fn open_ask(app: AppHandle, open: AskOpen) {
         if let AskOpen::Bubble(remark) = &open {
             lock(&state.session).resume_from_bubble(remark, &observation);
         }
-        // Either path starts a new conversation: it takes the saved default mode, while the
-        // proactive look that raised a bubble stayed single-turn.
-        state.apply_new_conversation_mode();
+        // Either path starts a new conversation, which takes the session's effective default
+        // mode; the proactive look that raised a bubble stayed single-turn.
         // The readers are started now, before the panel appears: at submit the panel is
         // frontmost and a second look would be refused (spec §3.0).
         if !refused && !state.readers.is_empty() {
@@ -3547,11 +3550,8 @@ fn main() {
             let handle = app.handle();
             build_tray(handle)?;
             let state = handle.state::<App>();
+            // Also installs the effective default mode for new conversations (ADR-0011).
             state.reload_provider();
-            // New conversations start from the saved default (ADR-0011); the chatbox control
-            // changes one conversation's own mode afterwards.
-            let default_mode = lock(&state.settings).default_mode;
-            lock(&state.session).set_default_mode(default_mode);
             state.apply_allowed_apps();
             // Recording turned on before the note existed: show it once, since macOS repeats
             // its screen-access prompt.
