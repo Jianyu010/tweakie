@@ -47,11 +47,6 @@ pub fn abort_task(state: &App) {
     }
 }
 
-/// The execution shape this caller asks for. Static by design: the router never infers it
-/// (ADR-0011). The visible control is a follow-up; today the default preserves existing
-/// behavior.
-const ASK_MODE: ModelMode = ModelMode::SingleTurn;
-
 /// The UI's streaming adapter: `ModelRouter::open_agent` opens the lane and the provider owns
 /// the stream. `commands.rs` never calls `provider.ask` directly, so the router stays the one
 /// execution seam.
@@ -293,6 +288,11 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
     }) else {
         return;
     };
+    // The execution shape is this conversation's static choice, read once per submit: a switch
+    // during the answer affects only the next question (ADR-0011, P3 §4.2). `None` replays as
+    // single-turn; the router validates the pair and `AgentRun` degrades a provider that cannot
+    // run Tweakie's tools with a visible note.
+    let mode = lock(&state.session).mode();
     // A stale return tail from an abandoned submit must not keep recording. Do this only after
     // `begin` accepted the question: a second submit while one is running must not cancel the
     // first one's tail.
@@ -576,11 +576,12 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         {
             return;
         }
-        // ADR-0011: the execution shape is the caller's static choice. The router validates it
-        // and reports a degradation where the answer's other notes go; with `ASK_MODE` this is
-        // a no-op today, and a future `AgentLoop` request cannot be silently downgraded. The
-        // request is moved, so the image filter above reaches the provider exactly as planned.
-        // Planning stays outside `policy_change`: it reads only rules and the request.
+        // ADR-0011: the execution shape is the caller's static choice, read once before this
+        // task started. The router validates it and reports a degradation where the answer's
+        // notes go; a provider that cannot run Tweakie's tools is degraded by `AgentRun` with a
+        // visible note. The request is moved, so the image filter above reaches the provider
+        // exactly as planned. Planning stays outside `policy_change`: it reads only rules and
+        // the request.
         let router = ModelRouter::new(
             lock(&state.rules).clone(),
             ContextEngine::new(TargetModel {
@@ -588,7 +589,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 ..TargetModel::default()
             }),
         );
-        let mut plan = router.plan_request(request, ASK_MODE, None, 0);
+        let mut plan = router.plan_request(request, mode, None, 0);
         // The run owns the request: every round re-sends the question, bundle and history, as
         // the provider APIs are stateless (#431). The plan itself stays for each opening.
         let Some(initial) = plan.request.take() else {
@@ -605,7 +606,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         };
         let (mut agent, mut steps) = AgentRun::start(
             initial,
-            ASK_MODE,
+            mode,
             provider.tool_support(),
             target,
             RunLimits::from_budget(plan.budget),
@@ -822,9 +823,96 @@ pub fn new_conversation(app: AppHandle, state: State<'_, App>) {
     // The text ring describes the pages before one look; a new conversation starts with none.
     state.recorder.clear_spans();
     lock(&state.session).new_conversation();
+    state.apply_new_conversation_mode();
     // The cat stops showing the previous answer's activity with the conversation that produced it.
     lock(&state.companion).set_chat_activity(None);
     emit_panel(&app);
+}
+
+/// Why a mode choice is refused, if it is. The loop needs a provider that can run Tweakie's
+/// tools — a capability, never a permission — and a read-only past conversation never changes.
+fn mode_refusal(mode: ModelMode, agent_loop_available: bool, read_only: bool) -> Option<String> {
+    if mode == ModelMode::AgentLoop && !agent_loop_available {
+        return Some(tr(
+            "panel.mode.refused-unavailable",
+            "This agent cannot run Tweakie's tools; step-by-step stays off.",
+        ));
+    }
+    if read_only {
+        return Some(tr(
+            "panel.mode.refused-read-only",
+            "This conversation is read-only.",
+        ));
+    }
+    None
+}
+
+/// The chatbox's answer-mode control. Switching to the loop is refused unless the connected
+/// provider can run Tweakie's tools: the mode is a capability choice, never a permission, and
+/// the tools a round may use are still decided by the tool list and policy. A read-only
+/// conversation never changes. The choice is saved at once when the conversation has turns; an
+/// empty conversation keeps it in memory only (the store does not keep turn-less rows).
+#[tauri::command]
+pub fn set_mode(app: AppHandle, state: State<'_, App>, mode: ModelMode) -> Result<(), String> {
+    let (agent_loop_available, _) = state.agent_loop_status();
+    if let Some(refusal) = mode_refusal(
+        mode,
+        agent_loop_available,
+        lock(&state.session).is_read_only(),
+    ) {
+        return Err(refusal);
+    }
+    // Serialized with Settings and a finishing turn, so the save below carries the same policy
+    // binding and turns a finished answer would.
+    let change = lock(&state.policy_change);
+    let (mut conversation, read_only) = {
+        let session = lock(&state.session);
+        (session.conversation().clone(), session.is_read_only())
+    };
+    // A view that turned read-only after the check above must not be written either: the user
+    // can no longer send to it.
+    if let Some(refusal) = mode_refusal(mode, agent_loop_available, read_only) {
+        return Err(refusal);
+    }
+    conversation.mode = Some(mode);
+    if !conversation.turns.is_empty() {
+        conversation.allowed_apps = Some(current_allowlist(&state));
+        lock(&state.store).save(&conversation).map_err(|error| {
+            fill(
+                &tr(
+                    "panel.mode.save-failed",
+                    "Could not save the answer mode: {error}",
+                ),
+                &[("error", &error.to_string())],
+            )
+        })?;
+    }
+    // The store holds the choice now (or there are no turns to keep); the live session takes it
+    // so the next submit reads it.
+    lock(&state.session).set_mode(mode);
+    drop(change);
+    emit_panel(&app);
+    Ok(())
+}
+
+/// The answer mode a new conversation starts with. Only conversations started from now on read
+/// it; a resumed one keeps its stored mode (ADR-0011). Like `set_mode`, the loop is refused while
+/// the connected agent cannot run Tweakie's tools: an unusable default would only degrade every
+/// new answer.
+#[tauri::command]
+pub fn set_default_mode(state: State<'_, App>, mode: ModelMode) -> Result<(), String> {
+    let (agent_loop_available, _) = state.agent_loop_status();
+    if let Some(refusal) = mode_refusal(mode, agent_loop_available, false) {
+        return Err(refusal);
+    }
+    let previous = lock(&state.settings).default_mode;
+    lock(&state.settings).default_mode = mode;
+    if let Err(error) = state.save_settings() {
+        lock(&state.settings).default_mode = previous;
+        return Err(error);
+    }
+    lock(&state.session).set_default_mode(mode);
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -1081,6 +1169,12 @@ pub struct SettingsState {
     hotkey: HotKeyPreset,
     hotkeys: Vec<Choice>,
     hotkey_note: Option<String>,
+    /// The answer mode a new conversation starts with (ADR-0011).
+    default_mode: ModelMode,
+    /// Whether the connected agent can run Tweakie's tool loop, and why not; the Model page
+    /// disables the step-by-step option with the reason.
+    agent_loop_available: bool,
+    agent_loop_reason: Option<String>,
     record_activity: bool,
     /// Whether page text joins the recent-activity memory (`settings.json`, default on).
     remember_text: bool,
@@ -1164,6 +1258,7 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
         AgentChoice::ClaudeCode | AgentChoice::ClaudeCodeApiKey => false,
     };
     let statuses = state.driver.permissions();
+    let (agent_loop_available, agent_loop_reason) = state.agent_loop_status();
     SettingsState {
         language: settings.language,
         active_language: crate::i18n::current().tag(),
@@ -1192,6 +1287,9 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
             })
             .collect(),
         hotkey_note: lock(&state.hotkey_note).clone(),
+        default_mode: settings.default_mode,
+        agent_loop_available,
+        agent_loop_reason,
         record_activity: settings.record_activity && state.can_record(),
         remember_text: settings.remember_text,
         event_retention_secs,
@@ -3063,6 +3161,19 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn the_loop_is_refused_without_a_tool_capable_agent_or_in_a_read_only_view() {
+        // The direct answer is always available; a read-only past conversation is not changeable.
+        assert!(mode_refusal(ModelMode::SingleTurn, false, false).is_none());
+        assert!(mode_refusal(ModelMode::SingleTurn, true, false).is_none());
+        assert!(mode_refusal(ModelMode::SingleTurn, true, true).is_some());
+        // The loop needs an agent that runs Tweakie's tools; a read-only view refuses either.
+        assert!(mode_refusal(ModelMode::AgentLoop, true, false).is_none());
+        assert!(mode_refusal(ModelMode::AgentLoop, false, false).is_some());
+        assert!(mode_refusal(ModelMode::AgentLoop, true, true).is_some());
+        assert!(mode_refusal(ModelMode::AgentLoop, false, true).is_some());
+    }
+
     fn named(id: &str, label: &str) -> AllowedApp {
         AllowedApp {
             id: id.into(),
@@ -3244,6 +3355,9 @@ mod tests {
             hotkey: HotKeyPreset::CtrlOptT,
             hotkeys: Vec::new(),
             hotkey_note: None,
+            default_mode: ModelMode::AgentLoop,
+            agent_loop_available: false,
+            agent_loop_reason: Some("No tool protocol.".into()),
             record_activity: false,
             remember_text: true,
             event_retention_secs: 1_800,
@@ -3269,6 +3383,9 @@ mod tests {
         assert_eq!(json["supportsImages"], false);
         assert_eq!(json["apiKeySaved"], true);
         assert_eq!(json["keyFromEnv"], false);
+        assert_eq!(json["defaultMode"], "agent-loop");
+        assert_eq!(json["agentLoopAvailable"], false);
+        assert_eq!(json["agentLoopReason"], "No tool protocol.");
         assert_eq!(json["proactive"]["enabled"], false);
         assert!(json["proactive"]["estimatedTokensPerHour"].is_number());
         assert_eq!(json["proactiveConsent"], "unasked");

@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use contracts::ModelMode;
 use driver::{HotKey, Key, Modifiers};
 use model_call::api::{AgentChoice, ModelConfig};
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,10 @@ pub struct Settings {
     /// Base URL, model id and image support for the API choices. Shared by both API providers.
     pub model: ModelConfig,
     pub hotkey: HotKeyPreset,
+    /// The execution shape a new conversation starts with. Existing conversations keep their
+    /// own stored mode; an old conversation with no mode replays single-turn (ADR-0011).
+    #[serde(default = "single_turn", deserialize_with = "lenient_mode")]
+    pub default_mode: ModelMode,
     /// Keep the in-memory buffer of recent activity (ADR-0003). Off until the user turns it on.
     pub record_activity: bool,
     /// Keep the text of pages that stayed still beside the screens (spec §2.2). On by default:
@@ -48,6 +53,7 @@ impl Default for Settings {
             agent: None,
             model: ModelConfig::default(),
             hotkey: HotKeyPreset::default(),
+            default_mode: ModelMode::SingleTurn,
             record_activity: false,
             // Remembering page text is on unless the file says otherwise: a settings file from
             // before this switch existed must keep the behaviour it had.
@@ -57,6 +63,26 @@ impl Default for Settings {
             allowed_apps: Vec::new(),
         }
     }
+}
+
+/// The serde default for [`Settings::default_mode`]; a file written before the field existed
+/// keeps the behaviour it had.
+fn single_turn() -> ModelMode {
+    ModelMode::SingleTurn
+}
+
+/// Reads a stored default mode without letting one unknown name (written by a newer build)
+/// discard every other setting: it falls back to the direct answer, exactly as a conversation
+/// that never chose replays (ADR-0011).
+fn lenient_mode<'de, D>(deserializer: D) -> Result<ModelMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let stored = serde_json::Value::deserialize(deserializer)?;
+    Ok(match stored.as_str() {
+        Some("agent-loop") => ModelMode::AgentLoop,
+        _ => ModelMode::SingleTurn,
+    })
 }
 
 /// One app the user explicitly allows. The stable id is the only matching key; the label is
@@ -384,6 +410,7 @@ mod tests {
                 supports_images: false,
             },
             hotkey: HotKeyPreset::OptBacktick,
+            default_mode: ModelMode::AgentLoop,
             record_activity: true,
             remember_text: false,
             record_notice_shown: true,
@@ -399,6 +426,7 @@ mod tests {
         assert!(raw.contains(r#""language": "zh-Hans""#), "{raw}");
         assert!(raw.contains(r#""agent": "anthropic-api""#), "{raw}");
         assert!(raw.contains(r#""supportsImages": false"#), "{raw}");
+        assert!(raw.contains(r#""defaultMode": "agent-loop""#), "{raw}");
         assert!(raw.contains(r#""recordActivity": true"#), "{raw}");
         assert!(raw.contains(r#""rememberText": false"#), "{raw}");
         assert!(!raw.contains("companionEnabled"), "{raw}");
@@ -420,6 +448,21 @@ mod tests {
         );
         assert!(!settings.record_notice_shown);
         assert!(settings.allowed_apps.is_empty());
+    }
+
+    #[test]
+    fn the_default_mode_defaults_and_ignores_an_unknown_name() {
+        let settings: Settings = serde_json::from_str(r#"{"agent":"anthropic-api"}"#).unwrap();
+        assert_eq!(settings.default_mode, ModelMode::SingleTurn);
+        let settings: Settings =
+            serde_json::from_str(r#"{"defaultMode":"agent-loop","rememberText":false}"#).unwrap();
+        assert_eq!(settings.default_mode, ModelMode::AgentLoop);
+        assert!(!settings.remember_text);
+        // One newer build's name must not discard the rest of the file.
+        let settings: Settings =
+            serde_json::from_str(r#"{"defaultMode":"turbo","rememberText":false}"#).unwrap();
+        assert_eq!(settings.default_mode, ModelMode::SingleTurn);
+        assert!(!settings.remember_text);
     }
 
     #[test]

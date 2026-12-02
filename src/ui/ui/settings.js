@@ -22,7 +22,8 @@ const UI = SettingsUI;
  *   agent: string, agents: Choice[], provider: string | null,
  *   baseUrl: string | null, model: string | null, supportsImages: boolean,
  *   apiKeySaved: boolean, keyFromEnv: boolean, secretNote: string | null, hotkey: string, hotkeys: Choice[],
- *   hotkeyNote: string | null, recordActivity: boolean, rememberText: boolean,
+ *   hotkeyNote: string | null, defaultMode: string, agentLoopAvailable: boolean,
+ *   agentLoopReason: string | null, recordActivity: boolean, rememberText: boolean,
  *   eventRetentionSecs: number, recordSupported: boolean,
  *   allowedApps: AllowedApp[], staleApps: string[], permissions: PermissionRow[],
  *   platform: string, rulesNote: string | null, appAccessNote: string | null,
@@ -71,6 +72,7 @@ const recordActivity = /** @type {HTMLInputElement} */ ($("record-activity"));
 const rememberText = /** @type {HTMLInputElement} */ ($("remember-text"));
 const appFilter = /** @type {HTMLInputElement} */ ($("app-filter"));
 const languageSelect = /** @type {HTMLSelectElement} */ ($("language"));
+const defaultModeSelect = /** @type {HTMLSelectElement} */ ($("default-mode"));
 /** @type {AllowedApp[]} */
 let allowedApps = [];
 /** @type {string[]} */
@@ -115,6 +117,8 @@ let advancedForms = [];
 let languageControl = null;
 /** @type {any} */
 let agentControl = null;
+/** @type {any} */
+let defaultModeControl = null;
 /** @type {any} */
 let recordControl = null;
 /** @type {any} */
@@ -405,6 +409,15 @@ async function refresh() {
   if (!s.recordSupported && currentPage === "activity") showPage("model");
   $("claude-code").hidden = s.agent !== "claude-code";
   $("api").hidden = !isApiAgent(s.agent);
+  // The default mode is a capability too: the loop needs an agent that runs Tweakie's tools.
+  const stepOption = /** @type {HTMLOptionElement | null} */ (
+    defaultModeSelect.querySelector('option[value="agent-loop"]')
+  );
+  if (stepOption) stepOption.disabled = !s.agentLoopAvailable;
+  defaultModeControl?.refresh(s.defaultMode ?? "single-turn");
+  const modeNote = $("default-mode-note");
+  modeNote.hidden = s.agentLoopAvailable;
+  modeNote.textContent = s.agentLoopAvailable ? "" : (s.agentLoopReason ?? "");
   keySaved = s.apiKeySaved;
   if (isApiAgent(s.agent)) {
     modelForm?.refresh(s);
@@ -1741,6 +1754,14 @@ languageControl = UI.instant({
     $("relaunch-row").hidden
       ? t("settings.general.saved", "Language saved.")
       : t("settings.general.saved-needs-relaunch", "Language saved. Relaunch Tweakie to apply it."),
+});
+
+defaultModeControl = UI.instant({
+  control: defaultModeSelect,
+  run: (mode) => invoke("set_default_mode", { mode }),
+  after: () => refresh(),
+  status: $("default-mode-status"),
+  saved: () => t("settings.model.default-mode.saved", "New conversations will use this mode."),
 });
 
 agentControl = UI.instant({

@@ -21,9 +21,12 @@ const { listen } = TAURI.event;
  * @typedef {{ question: string, answer: string }} Turn
  * @typedef {{ inputTokens: number | null, outputTokens: number | null, hourCalls: number,
  *   hourTokens: number }} Usage
+ * @typedef {{ rounds: number, toolCalls: number, inputTokens: number, outputTokens: number }} RunUsage
  * @typedef {{ context: ContextSummary, notes: string[], turns: Turn[], pending: string | null,
  *   answer: string, status: string | null, error: string | null, busy: boolean,
- *   readOnly: boolean, vision: boolean, reading: boolean, usage: Usage | null }} PanelState
+ *   readOnly: boolean, vision: boolean, reading: boolean, usage: Usage | null,
+ *   mode: string, agentLoopAvailable: boolean, agentLoopReason: string | null,
+ *   runUsage: RunUsage | null }} PanelState
  * @typedef {{ id: string, title: string, turns: number, updatedAt: number | null }} HistoryItem
  */
 
@@ -48,6 +51,10 @@ const sendBtn = /** @type {HTMLButtonElement} */ ($("send-btn"));
 const sendIcon = $("send-icon");
 const stopIcon = $("stop-icon");
 const live = $("live");
+const modeRow = $("mode-row");
+const modeDirect = /** @type {HTMLButtonElement} */ ($("mode-direct"));
+const modeSteps = /** @type {HTMLButtonElement} */ ($("mode-steps"));
+const modeHint = $("mode-hint");
 
 /** @type {PanelState | null} */
 let state = null;
@@ -61,6 +68,9 @@ let wasReadOnly = false;
 /** @type {string | null} */
 let lastError = null;
 let detailsKey = "";
+/** Why the last mode switch was refused; the panel state does not carry a refusal. */
+/** @type {string | null} */
+let modeError = null;
 
 /** @param {PanelState} next */
 function render(next) {
@@ -106,6 +116,7 @@ function render(next) {
 
   updateStatus(context, notes);
   renderSuggestions(context);
+  updateMode();
   updateComposer();
   panel.setAttribute("aria-busy", String(Boolean(next.busy)));
   announce(next);
@@ -258,7 +269,14 @@ function updateStatus(/** @type {ContextSummary} */ c, /** @type {string[]} */ n
   );
   statusBtn.setAttribute("aria-expanded", String(detailsOpen));
 
-  const key = JSON.stringify([c, notes, state?.vision === true, state?.reading === true, state?.usage]);
+  const key = JSON.stringify([
+    c,
+    notes,
+    state?.vision === true,
+    state?.reading === true,
+    state?.usage,
+    state?.runUsage,
+  ]);
   if (key === detailsKey) return;
   detailsKey = key;
   buildDetails(c, notes);
@@ -375,31 +393,48 @@ function buildDetails(c, notes) {
     ),
   );
 
-  // Counts only, never content: this is what the last real model call cost.
-  if (state?.usage) {
+  // Counts only, never content: what this answer cost and what the last real call cost.
+  if (state?.usage || state?.runUsage) {
     group(t("panel.details.usage", "Usage"));
+    const run = state.runUsage;
+    if (run) {
+      const rounds = tn("panel.details.run-rounds", run.rounds, "1 round", `${run.rounds} rounds`);
+      const calls = tn(
+        "panel.details.run-tool-calls",
+        run.toolCalls,
+        "1 tool call",
+        `${run.toolCalls} tool calls`,
+      );
+      const tokens = tf(t("panel.details.run-tokens", "{input} in / {output} out tokens"), {
+        input: run.inputTokens.toLocaleString(I18N_LOCALE),
+        output: run.outputTokens.toLocaleString(I18N_LOCALE),
+      });
+      add(t("panel.details.this-answer", "This answer"), `${rounds} · ${calls} · ${tokens}`);
+    }
     const usage = state.usage;
-    if (usage.inputTokens != null && usage.outputTokens != null) {
+    if (usage) {
+      if (usage.inputTokens != null && usage.outputTokens != null) {
+        add(
+          t("panel.details.last-call", "Last call"),
+          tf(t("panel.details.in-out", "{input} in · {output} out"), {
+            input: usage.inputTokens.toLocaleString(I18N_LOCALE),
+            output: usage.outputTokens.toLocaleString(I18N_LOCALE),
+          }),
+        );
+      }
       add(
-        t("panel.details.last-call", "Last call"),
-        tf(t("panel.details.in-out", "{input} in · {output} out"), {
-          input: usage.inputTokens.toLocaleString(I18N_LOCALE),
-          output: usage.outputTokens.toLocaleString(I18N_LOCALE),
-        }),
+        t("panel.details.this-hour", "This hour"),
+        tf(
+          tn(
+            "panel.details.hour",
+            usage.hourCalls,
+            `${usage.hourCalls.toLocaleString(I18N_LOCALE)} call · ${usage.hourTokens.toLocaleString(I18N_LOCALE)} tokens`,
+            `${usage.hourCalls.toLocaleString(I18N_LOCALE)} calls · ${usage.hourTokens.toLocaleString(I18N_LOCALE)} tokens`,
+          ),
+          { tokens: usage.hourTokens.toLocaleString(I18N_LOCALE) },
+        ),
       );
     }
-    add(
-      t("panel.details.this-hour", "This hour"),
-      tf(
-        tn(
-          "panel.details.hour",
-          usage.hourCalls,
-          `${usage.hourCalls.toLocaleString(I18N_LOCALE)} call · ${usage.hourTokens.toLocaleString(I18N_LOCALE)} tokens`,
-          `${usage.hourCalls.toLocaleString(I18N_LOCALE)} calls · ${usage.hourTokens.toLocaleString(I18N_LOCALE)} tokens`,
-        ),
-        { tokens: usage.hourTokens.toLocaleString(I18N_LOCALE) },
-      ),
-    );
   }
   contextList.replaceChildren(...rows);
 
@@ -517,6 +552,57 @@ function updateComposer() {
   suggestions.hidden = !quiet;
   // Typing or sending can hide/show the chip row; the card must shrink or grow with it.
   if (wasHidden !== suggestions.hidden) fit();
+}
+
+/**
+ * The answer-mode control. The two labels name the execution shape; the loop is a capability the
+ * connected agent either has or does not, and the mode itself never grants a tool permission.
+ * A read-only past conversation has no control at all.
+ */
+function updateMode() {
+  const readOnly = state?.readOnly === true;
+  modeRow.hidden = showingHistory || readOnly;
+  if (modeRow.hidden) {
+    modeHint.hidden = true;
+    return;
+  }
+  const available = state?.agentLoopAvailable === true;
+  const mode = state?.mode === "agent-loop" ? "agent-loop" : "single-turn";
+  modeDirect.setAttribute("aria-pressed", String(mode === "single-turn"));
+  modeSteps.setAttribute("aria-pressed", String(mode === "agent-loop"));
+  modeSteps.disabled = !available;
+  modeSteps.title = available ? "" : (state?.agentLoopReason ?? "");
+  let hint = modeError;
+  let kind = modeError ? "warn" : "";
+  if (!hint) {
+    if (available) {
+      hint = t(
+        "panel.mode.hint",
+        "Step by step runs several model calls with Tweakie's tools. The mode itself grants no permission.",
+      );
+    } else {
+      hint =
+        state?.agentLoopReason ??
+        t("panel.mode.unavailable", "Step-by-step is unavailable with this agent.");
+      kind = "warn";
+    }
+  }
+  modeHint.className = kind ? `mode-hint ${kind}` : "mode-hint";
+  modeHint.textContent = hint;
+  modeHint.hidden = hint === "";
+}
+
+/** @param {string} mode */
+async function chooseMode(mode) {
+  if (!state || state.readOnly === true || state.mode === mode) return;
+  try {
+    // The command emits a fresh panel state on success, which re-renders both buttons.
+    await invoke("set_mode", { mode });
+  } catch (error) {
+    // A refusal changes nothing: the buttons keep the stored mode and the hint says why.
+    modeError = typeof error === "string" ? error : String(error);
+    updateMode();
+  }
 }
 
 /** Focuses the composer, or the status capsule when a read-only conversation disabled it. */
@@ -717,6 +803,8 @@ $("new-btn").title = t(
   navigator.userAgent.includes("Mac OS") ? "New conversation (⌘N)" : "New conversation (Ctrl+N)",
 );
 $("new-btn").onclick = newConversation;
+modeDirect.onclick = () => chooseMode("single-turn");
+modeSteps.onclick = () => chooseMode("agent-loop");
 $("history-btn").onclick = () => {
   if (showingHistory) {
     showingHistory = false;
@@ -742,7 +830,11 @@ document.addEventListener("pointerdown", (e) => {
   setDetails(false);
 });
 
-listen("panel-state", (/** @type {{ payload: PanelState }} */ e) => render(e.payload));
+listen("panel-state", (/** @type {{ payload: PanelState }} */ e) => {
+  // A fresh state answers the last refusal, or supersedes it with the stored truth.
+  modeError = null;
+  render(e.payload);
+});
 // Attendance only: a click, key or wheel in the card keeps the cat settled for a short grace.
 // No content is sent; the backend only timestamps the event.
 let lastActivitySent = 0;
@@ -767,6 +859,7 @@ listen("panel-opened", (/** @type {{ payload: { prefill?: string | null, side?: 
   justStopped = false;
   lastBusy = false;
   lastError = null;
+  modeError = null;
   live.textContent = "";
   // `panel-state` is emitted before this event; re-render so a history view from the previous
   // open cannot survive into the new conversation.
