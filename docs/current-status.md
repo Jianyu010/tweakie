@@ -89,7 +89,10 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   chat does not need a parallel background-question queue; its design is retained as reference
   and its runtime pieces return only when a real long task or background exclusive CUA exists.
   P5 (read-only CUA: node identity, `desktop.snapshot` / `desktop.read`, staleness rules) is
-  next; P6 `act` remains behind ADR-0004.
+  merged as of 2026-12-02 (#451 + PR #454 identity; #452 + PR #455 tools). Its gate is met:
+  stale/ambiguous identity is covered by unit tests and one live Windows snapshot + read ran;
+  macOS runtime evidence comes from the Mac CI job. P6 `act` is next and starts only after
+  ADR-0004 is accepted; the ADR is still Proposed.
 
 - **Proactive look host** (#403, #405): `ambient-rt::look_host` composes the schedule, interval
   digest, ledger and bubble gate behind a `Judge` port. `poll` is the cheap local check
