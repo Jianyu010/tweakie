@@ -12,6 +12,7 @@ common.workspace = true
 contracts.workspace = true
 rules.workspace = true
 driver.workspace = true
+protocols.workspace = true
 probe.workspace = true
 recorder.workspace = true
 media-manager.workspace = true

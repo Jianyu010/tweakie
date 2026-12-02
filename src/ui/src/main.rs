@@ -20,9 +20,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
-    AnalysisResult, BubbleOutcome, Cancel, Consent, InteractionKind, Ledger, LookHost, LookInput,
-    LookSignals, ModelCallOrigin, ModelMode, ModelRouter, PanelState, Poll, PostTail, Session,
-    Tails, WindowFrame, current_body_hash, focus_started_at, system_proxy,
+    AnalysisResult, BubbleOutcome, Cancel, Consent, DesktopBinding, InteractionKind, Ledger,
+    LookHost, LookInput, LookSignals, ModelCallOrigin, ModelMode, ModelRouter, PanelState, Poll,
+    PostTail, Session, Tails, WindowFrame, current_body_hash, focus_started_at, system_proxy,
 };
 use contracts::{AttentionTail, ModelRouteKind, OutputGrade, ScreenRect};
 use driver::{DisplayId, DriverError, HotKeyId, InputEvent, OsDriver};
@@ -973,6 +973,15 @@ fn open_ask(app: AppHandle, open: AskOpen) {
         if let AskOpen::Bubble(remark) = &open {
             lock(&state.session).resume_from_bubble(remark, &observation);
         }
+        // The desktop tools may read only the app and window this ask captured, and only while
+        // the binding still validates. A refused capture has no live handle, so it sets none.
+        let desktop = reader_context.live.as_ref().map(|live| DesktopBinding {
+            app_id: live.app_id.clone(),
+            pid: live.pid,
+            window: live.window,
+            started_at: live.process_started_at,
+        });
+        lock(&state.session).set_desktop_binding(desktop);
         // Either path starts a new conversation, which takes the session's effective default
         // mode; the proactive look that raised a bubble stayed single-turn.
         // The readers are started now, before the panel appears: at submit the panel is

@@ -53,6 +53,7 @@ dependencies = [
  "media-manager",
  "model-call",
  "probe",
+ "protocols",
  "recorder",
  "rules",
  "serde",

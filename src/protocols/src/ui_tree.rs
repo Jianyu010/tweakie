@@ -21,6 +21,8 @@ pub(crate) const MAX_TEXT_CHARS: usize = 20_000;
 /// Per-name and per-value caps: a provider-supplied string never fills the block on its own.
 const MAX_NAME_CHARS: usize = 160;
 const MAX_VALUE_CHARS: usize = 320;
+/// An identity is echoed for `desktop.read`; a provider-supplied automation id is capped too.
+const MAX_ID_CHARS: usize = 160;
 
 /// Appended when the character cap stops the walk, leaving the result within [`MAX_TEXT_CHARS`].
 const TRUNCATED: &str = "… ui tree truncated";
@@ -110,6 +112,15 @@ pub(crate) fn render_text(root: &UiNode) -> (String, bool) {
     (rendered.text, rendered.truncated)
 }
 
+/// Render a tree for `desktop.snapshot` (P5): the reader's bounded text plus each node's stable
+/// identity, so the model can name a node in `desktop.read`. A node with no stable identity is
+/// printed `[-]` and must not be referenced. The identity is escaped and capped like any other
+/// provider-supplied string.
+pub fn render_snapshot_tree(root: &UiNode) -> (String, bool) {
+    let rendered = render_with(root, true);
+    (rendered.text, rendered.truncated)
+}
+
 /// The rendered block, and whether the character cap stopped the walk before the tree ended.
 struct Rendered {
     text: String,
@@ -118,10 +129,14 @@ struct Rendered {
 
 /// Render the tree one line per element, children indented two spaces, within the cap.
 fn render(root: &UiNode) -> Rendered {
+    render_with(root, false)
+}
+
+fn render_with(root: &UiNode, include_ids: bool) -> Rendered {
     let mut text = String::new();
     let mut chars = 0;
     let mut truncated = false;
-    write_node(root, 0, &mut text, &mut chars, &mut truncated);
+    write_node(root, 0, &mut text, &mut chars, &mut truncated, include_ids);
     if truncated {
         text.push_str(TRUNCATED);
         text.push('\n');
@@ -135,11 +150,12 @@ fn write_node(
     out: &mut String,
     chars: &mut usize,
     truncated: &mut bool,
+    include_ids: bool,
 ) {
     if *truncated {
         return;
     }
-    if let Some(line) = line_for(node) {
+    if let Some(line) = line_for(node, include_ids) {
         let indent = "  ".repeat(depth);
         let line_chars = indent.chars().count() + line.chars().count() + 1;
         let limit = MAX_TEXT_CHARS - TRUNCATED.chars().count() - 1;
@@ -153,7 +169,7 @@ fn write_node(
         *chars += line_chars;
     }
     for child in &node.children {
-        write_node(child, depth + 1, out, chars, truncated);
+        write_node(child, depth + 1, out, chars, truncated, include_ids);
         if *truncated {
             return;
         }
@@ -162,7 +178,7 @@ fn write_node(
 
 /// One element as a line, or `None` for a leaf that carries nothing a model could use (an
 /// unnamed icon, a spacer pane).
-fn line_for(node: &UiNode) -> Option<String> {
+fn line_for(node: &UiNode, include_ids: bool) -> Option<String> {
     let name = node
         .name
         .as_deref()
@@ -185,7 +201,20 @@ fn line_for(node: &UiNode) -> Option<String> {
         return None;
     }
 
-    let mut line = format!("{:?}", node.role);
+    let mut line = String::new();
+    if include_ids {
+        match node.id.as_ref().filter(|_| !node.id_is_fallback) {
+            Some(id) => {
+                line.push('[');
+                line.push_str(&quoted(&id.0, MAX_ID_CHARS));
+                line.push_str("] ");
+            }
+            // A positional fallback or a missing id is shown as unreadable, never as a usable
+            // reference: `desktop.read` refuses it.
+            None => line.push_str("[-] "),
+        }
+    }
+    line.push_str(&format!("{:?}", node.role));
     if node.role == UiRole::Unknown && !node.platform_role.is_empty() {
         line.push(' ');
         line.push_str(&quoted(&node.platform_role, MAX_NAME_CHARS));
@@ -314,6 +343,26 @@ mod tests {
             render(&without).text,
             "identity is for references, not for the reader's evidence text"
         );
+    }
+
+    #[test]
+    fn snapshot_text_shows_stable_ids_and_marks_unreadable_nodes() {
+        let mut root = node(UiRole::Window, "Notes");
+        root.id = Some(NodeId("uia-rt:1.2".into()));
+        let mut stable = node(UiRole::Button, "Save");
+        stable.id = Some(NodeId("uia-rt:1.3".into()));
+        let mut fallback = node(UiRole::StaticText, "Line 1");
+        fallback.id = Some(NodeId("position:r/1".into()));
+        fallback.id_is_fallback = true;
+        root.children = vec![stable, fallback];
+
+        let (text, truncated) = render_snapshot_tree(&root);
+        assert!(!truncated);
+        assert!(text.contains("[\"uia-rt:1.2\"] Window \"Notes\""), "{text}");
+        assert!(text.contains("[\"uia-rt:1.3\"] Button \"Save\""), "{text}");
+        assert!(text.contains("[-] StaticText \"Line 1\""), "{text}");
+        // The reader's own text stays identity-free.
+        assert!(!render(&root).text.contains("uia-rt"));
     }
 
     #[test]

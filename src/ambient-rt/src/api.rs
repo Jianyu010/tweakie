@@ -17,6 +17,10 @@ pub use crate::harness::agent_run::{
 pub use crate::harness::context_engine::{
     AssembledContext, ContextEngine, UNTRUSTED_CLOSE, UNTRUSTED_OPEN,
 };
+pub use crate::harness::desktop::{
+    DESKTOP_READ, DESKTOP_SNAPSHOT, DesktopBinding, DesktopTools, UiSnapshot, desktop_read_spec,
+    desktop_snapshot_spec, tool_specs,
+};
 pub use crate::harness::tool_dispatch::{
     CONTEXT_EXPAND, ContextExpand, ToolDispatchPort, ToolPolicyPort, context_expand_spec,
 };
