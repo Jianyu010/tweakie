@@ -71,7 +71,7 @@ pub enum ModelCallOrigin {
 pub enum ModelMode {
     /// One model call: today's streamed ask, or the ambient one-shot.
     SingleTurn,
-    /// A bounded multi-round tool loop; not built yet.
+    /// A bounded multi-round tool loop, when the provider can run Tweakie's tools.
     AgentLoop,
 }
 

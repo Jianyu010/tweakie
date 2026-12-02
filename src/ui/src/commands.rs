@@ -171,7 +171,14 @@ fn apply_run_step(
                 eprintln!("tweakie: usage ledger: {}", issue.message);
             }
         }
-        RunStep::ToolCall(call) => *pending_tool = Some(call),
+        RunStep::ToolCall(call) => {
+            // Count the call the model asked for, even if policy refuses it: the cost line is
+            // about what the run did, not only what it was allowed to do.
+            if !lock(&state.session).note_tool_call(run) {
+                return StepOutcome::Finished;
+            }
+            *pending_tool = Some(call);
+        }
         // The closed tool set travels in the next round's notice; nothing to apply here.
         RunStep::Finalize { .. } => {}
         RunStep::Done => {
@@ -693,6 +700,12 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 emit_panel(&handle);
                 return;
             }
+            // A cancel, a new conversation or a resume can land while the previous step
+            // decodes. Do not open a stream for a run that no longer owns the session (#441
+            // review F1).
+            if !lock(&state.session).owns_run(run) {
+                return;
+            }
             // The router owns the execution seam: it validates the plan and opens the round.
             let open = match router.open_agent(&plan, round, &port) {
                 Ok(open) => open,
@@ -725,6 +738,10 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 }
                 return;
             };
+            // Count the round now that its stream is open, so one that fails or reports no
+            // usage still appears in the panel's cost line, while a zero budget or a port
+            // failure never reports a round that was not sent (#441 review F2).
+            lock(&state.session).note_round(run, round_index);
             drop(send);
             emit_panel(&handle);
             while let Some(item) = stream.next().await {

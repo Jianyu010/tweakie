@@ -170,15 +170,15 @@ impl AgentRun {
                 ToolSupport::BackendOnly => {
                     steps.push(RunStep::Issue(Issue::new(
                         IssueKind::Unsupported,
-                        "this provider's tools are its own; the Tweakie tool loop is not \
-                         available, answering single-turn",
+                        "this provider's tools are its own; it cannot run Tweakie's tool loop, \
+                         answering single-turn",
                     )));
                     run.degrade_single_turn(1);
                 }
                 ToolSupport::Unsupported => {
                     steps.push(RunStep::Issue(Issue::new(
                         IssueKind::Unsupported,
-                        "the agent loop is not built for this provider; answering single-turn",
+                        "this provider cannot run Tweakie's tool loop; answering single-turn",
                     )));
                     run.degrade_single_turn(1);
                 }

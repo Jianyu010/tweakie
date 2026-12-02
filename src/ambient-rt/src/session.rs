@@ -7,7 +7,7 @@ use std::time::{Instant, SystemTime};
 
 use contracts::{
     AttentionClip, AttentionTail, ContextBundle, ContextPacket, ContextPayload, ContextSummary,
-    ImagePart, TailKind, UsageMode, UsageOutcome, UsageRecord, UsageTrigger,
+    ImagePart, ModelMode, TailKind, UsageMode, UsageOutcome, UsageRecord, UsageTrigger,
 };
 use media_manager::api::{Conversation, ConversationTurn};
 use model_call::api::{AgentOutput, AskRequest};
@@ -36,6 +36,9 @@ pub struct Session {
     /// it becomes `ContextBundle::return_tail` of this turn's request (#4, slice D).
     return_tail: Option<AttentionTail>,
     conversation: Conversation,
+    /// The answer mode a new conversation starts with, from Settings. `None` conversations
+    /// (legacy rows) still replay as `SingleTurn`; this never rewrites an existing choice.
+    default_mode: ModelMode,
     /// The previous finished turn's description and the facts the next turn's diff compares,
     /// kept in memory only: a new conversation or a resume clears it (#4, slice F).
     baseline: Option<DiffBaseline>,
@@ -66,6 +69,10 @@ pub struct Session {
     /// replayed round never bills twice (#432). A provider error that reported no usage occupies
     /// its own round, so a later round's error is still counted.
     usage_charged_rounds: HashSet<u32>,
+    /// This run's rounds, tool calls and tokens for the panel's cost line. Counts only, never
+    /// content. Reset when a new run starts; a finished or failed run's counts stay visible
+    /// until then, so the user can see what the answer cost (P3 §6).
+    run_usage: Option<RunUsage>,
 }
 
 impl Default for Session {
@@ -100,6 +107,28 @@ pub struct PanelState {
     /// The most recent charged call and this hour's totals, when the ledger has any. Display
     /// only: the page shows what one real call cost.
     pub usage: Option<UsageSummary>,
+    /// The effective mode of this conversation: the user's stored choice, or `SingleTurn` for
+    /// a conversation that never chose. Display and submission both read it.
+    pub mode: ModelMode,
+    /// Whether the configured provider can run Tweakie's tool loop (`ToolSupport::TweakieTools`).
+    /// A capability, not a permission. The session does not own provider configuration, so the
+    /// app fills this like `vision`.
+    pub agent_loop_available: bool,
+    /// Why the loop is unavailable, for display beside a disabled control. The app fills it.
+    pub agent_loop_reason: Option<String>,
+    /// This run's rounds, tool calls and tokens, when a run has started. Counts only.
+    pub run_usage: Option<RunUsage>,
+}
+
+/// The cost of one ask: how many rounds, how many tool calls, and the tokens they reported.
+/// Counts only — no question, title, URL or tool result content.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunUsage {
+    pub rounds: u32,
+    pub tool_calls: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
 }
 
 /// The panel's one-line usage facts: the last call's tokens and the current hour's totals.
@@ -140,6 +169,7 @@ impl Session {
             look_image: None,
             return_tail: None,
             conversation: Conversation::default(),
+            default_mode: ModelMode::SingleTurn,
             baseline: None,
             pending: None,
             answer: String::new(),
@@ -153,6 +183,7 @@ impl Session {
             usage_model: None,
             usage_facts: (0, 0),
             usage_charged_rounds: HashSet::new(),
+            run_usage: None,
         }
     }
 
@@ -263,8 +294,44 @@ impl Session {
         self.run
     }
 
+    /// The conversation as it stands, for the app to persist (e.g. after a mode change).
+    pub fn conversation(&self) -> &Conversation {
+        &self.conversation
+    }
+
+    /// The mode this conversation runs with. A conversation that never chose (a legacy row or
+    /// JSON) answers single-turn; it is never auto-upgraded (ADR-0011).
+    pub fn mode(&self) -> ModelMode {
+        self.conversation.mode.unwrap_or(ModelMode::SingleTurn)
+    }
+
+    /// Records the user's mode choice for this conversation; only the next submission reads it.
+    /// A read-only view never changes. Returns whether it was recorded.
+    pub fn set_mode(&mut self, mode: ModelMode) -> bool {
+        if self.read_only {
+            return false;
+        }
+        self.conversation.mode = Some(mode);
+        true
+    }
+
+    /// The mode a new conversation starts with, from Settings.
+    pub fn default_mode(&self) -> ModelMode {
+        self.default_mode
+    }
+
+    /// Sets the mode future conversations start with. Resumed conversations keep their stored
+    /// mode; this never rewrites an existing choice.
+    pub fn set_default_mode(&mut self, mode: ModelMode) {
+        self.default_mode = mode;
+    }
+
     pub fn new_conversation(&mut self) {
-        self.resume(Conversation::default());
+        let mode = self.default_mode;
+        self.resume(Conversation {
+            mode: Some(mode),
+            ..Conversation::default()
+        });
     }
 
     /// Drops everything captured under a previous app-access policy, including replayed turns.
@@ -292,6 +359,8 @@ impl Session {
         // A resumed conversation has no in-memory base (the baseline is never written to disk),
         // and a new one has none either: the first turn sends the full text (#4, slice F).
         self.baseline = None;
+        // The previous conversation's run cost must not be shown against this one.
+        self.run_usage = None;
         self.clear_pending();
     }
 
@@ -315,8 +384,10 @@ impl Session {
         } else {
             observation
         };
+        let mode = self.default_mode;
         self.resume(Conversation {
             turns: vec![ConversationTurn::new("", remark, observation)],
+            mode: Some(mode),
             ..Conversation::default()
         });
     }
@@ -433,6 +504,8 @@ impl Session {
         self.last_charge = Some(Instant::now());
         self.usage_facts = (0, 0);
         self.usage_charged_rounds.clear();
+        // A fresh run starts with fresh counts; the previous answer's cost is not inherited.
+        self.run_usage = Some(RunUsage::default());
         Some(self.run)
     }
 
@@ -494,6 +567,11 @@ impl Session {
         if !self.usage_charged_rounds.insert(round) {
             return false;
         }
+        if let Some(usage) = self.run_usage.as_mut() {
+            usage.rounds = usage.rounds.max(round + 1);
+            usage.input_tokens += input_tokens;
+            usage.output_tokens += output_tokens;
+        }
         let outcome = if self.answer.trim().is_empty() {
             UsageOutcome::Silent
         } else {
@@ -521,6 +599,36 @@ impl Session {
         true
     }
 
+    /// Whether run `run` still owns the session: no cancel, new conversation or resume since it
+    /// began, so a caller can stop before sending work for an abandoned run.
+    pub fn owns_run(&self, run: u64) -> bool {
+        run == self.run && self.busy
+    }
+
+    /// Counts round `round` of run `run` for the panel's cost line once its stream is open, so a
+    /// round that fails or reports no usage still appears. Returns whether it counted.
+    pub fn note_round(&mut self, run: u64, round: u32) -> bool {
+        if run != self.run || !self.busy {
+            return false;
+        }
+        if let Some(usage) = self.run_usage.as_mut() {
+            usage.rounds = usage.rounds.max(round + 1);
+        }
+        true
+    }
+
+    /// Counts one tool call the model asked for in run `run`. Counts only; the call itself is
+    /// executed by the caller (the UI pump, #432). Returns whether it counted.
+    pub fn note_tool_call(&mut self, run: u64) -> bool {
+        if run != self.run || !self.busy {
+            return false;
+        }
+        if let Some(usage) = self.run_usage.as_mut() {
+            usage.tool_calls += 1;
+        }
+        true
+    }
+
     /// Charges a model call that ended in a provider error. Counts one error and no tokens:
     /// the provider did not report usage, so any spend before the failure is unknown. Returns
     /// whether a record was added; a round that already charged usage or an error, or a run no
@@ -532,6 +640,9 @@ impl Session {
         }
         if !self.usage_charged_rounds.insert(round) {
             return false;
+        }
+        if let Some(usage) = self.run_usage.as_mut() {
+            usage.rounds = usage.rounds.max(round + 1);
         }
         let now = Instant::now();
         let latency_ms = self.last_charge.take().map_or(0, |started| {
@@ -631,6 +742,12 @@ impl Session {
                     hour_tokens: totals.tokens,
                 })
             },
+            mode: self.mode(),
+            // The session does not own provider configuration; `App::panel_snapshot` fills
+            // availability and its reason, as it does for `vision`.
+            agent_loop_available: false,
+            agent_loop_reason: None,
+            run_usage: self.run_usage,
         }
     }
 }
@@ -1312,8 +1429,100 @@ mod tests {
         assert_eq!(value["context"]["screenshot"], false);
         assert_eq!(value["readOnly"], false);
         assert_eq!(value["vision"], false);
+        assert_eq!(value["mode"], "single-turn");
+        assert_eq!(value["agentLoopAvailable"], false);
+        assert!(value["agentLoopReason"].is_null());
+        assert!(value["runUsage"].is_null());
         assert!(value["context"]["issues"].is_array());
         assert!(value.get("read_only").is_none(), "the page reads camelCase");
+    }
+
+    #[test]
+    fn a_conversation_that_never_chose_replays_single_turn_and_keeps_its_choice() {
+        let mut s = session();
+        assert_eq!(s.mode(), ModelMode::SingleTurn);
+
+        // A legacy conversation (None) is never auto-upgraded, even when new conversations
+        // default to the loop.
+        s.set_default_mode(ModelMode::AgentLoop);
+        s.resume(Conversation::default());
+        assert_eq!(s.mode(), ModelMode::SingleTurn);
+
+        // New conversations start at the configured default.
+        s.new_conversation();
+        assert_eq!(s.conversation().mode, Some(ModelMode::AgentLoop));
+        // A bubble with an empty remark opens a new conversation too.
+        s.resume_from_bubble("", "");
+        assert_eq!(s.conversation().mode, Some(ModelMode::AgentLoop));
+
+        // A resumed conversation keeps the mode it was saved with, whatever the default is.
+        let stored = Conversation {
+            mode: Some(ModelMode::SingleTurn),
+            ..Conversation::default()
+        };
+        s.resume(stored);
+        assert_eq!(s.mode(), ModelMode::SingleTurn);
+
+        // The user's choice is recorded for this conversation.
+        assert!(s.set_mode(ModelMode::AgentLoop));
+        assert_eq!(s.conversation().mode, Some(ModelMode::AgentLoop));
+        assert_eq!(s.snapshot(Vec::new()).mode, ModelMode::AgentLoop);
+
+        // A read-only view never changes.
+        s.resume_read_only(Conversation::default());
+        assert!(!s.set_mode(ModelMode::AgentLoop));
+        assert_eq!(s.mode(), ModelMode::SingleTurn);
+    }
+
+    #[test]
+    fn only_the_live_run_owns_the_session() {
+        let mut s = session();
+        let run = s.begin("Why?").expect("a run starts");
+        assert!(s.owns_run(run));
+        assert!(!s.owns_run(run + 1));
+
+        // A newer conversation takes the session, so the old run stops owning it.
+        s.new_conversation();
+        assert!(!s.owns_run(run));
+    }
+
+    #[test]
+    fn the_panel_shows_the_runs_rounds_tool_calls_and_tokens() {
+        let mut s = session();
+        let run = s.begin("Why?").unwrap();
+
+        s.note_round(run, 0);
+        s.apply(run, AgentOutput::Text("Looking.".into()));
+        assert!(s.charge_round(run, 0, 100, 10));
+        s.note_round(run, 1);
+        assert!(s.note_tool_call(run));
+        assert!(s.charge_round(run, 1, 200, 20));
+
+        let counted = RunUsage {
+            rounds: 2,
+            tool_calls: 1,
+            input_tokens: 300,
+            output_tokens: 30,
+        };
+        assert_eq!(s.snapshot(Vec::new()).run_usage, Some(counted));
+        let value = serde_json::to_value(s.snapshot(Vec::new())).unwrap();
+        assert_eq!(value["runUsage"]["rounds"], 2);
+        assert_eq!(value["runUsage"]["toolCalls"], 1);
+        assert_eq!(value["runUsage"]["inputTokens"], 300);
+        assert!(value.get("run_usage").is_none(), "the page reads camelCase");
+
+        // The finished answer keeps its cost visible until the next run starts.
+        s.finish(run);
+        assert_eq!(s.snapshot(Vec::new()).run_usage, Some(counted));
+
+        // A new run starts at zero; a provider error counts its round without tokens, so a
+        // failed call is not reported as no round at all.
+        let next = s.begin("And?").unwrap();
+        assert_eq!(s.snapshot(Vec::new()).run_usage, Some(RunUsage::default()));
+        assert!(s.charge_provider_error(next, 1));
+        let failed = s.snapshot(Vec::new()).run_usage.unwrap();
+        assert_eq!(failed.rounds, 2);
+        assert_eq!((failed.input_tokens, failed.output_tokens), (0, 0));
     }
 
     #[test]
