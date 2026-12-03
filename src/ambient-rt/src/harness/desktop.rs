@@ -452,14 +452,7 @@ fn evidence(
 }
 
 fn issue_from(error: DriverError) -> Issue {
-    let kind = match &error {
-        DriverError::Unsupported { .. } => IssueKind::Unsupported,
-        DriverError::PermissionDenied(_) => IssueKind::PermissionDenied,
-        DriverError::Expired { .. } => IssueKind::Expired,
-        DriverError::Skipped { .. } => IssueKind::Downgraded,
-        DriverError::HotKeyTaken(_) | DriverError::Os { .. } => IssueKind::Failed,
-    };
-    Issue::new(kind, error.to_string())
+    error.issue()
 }
 
 #[cfg(test)]

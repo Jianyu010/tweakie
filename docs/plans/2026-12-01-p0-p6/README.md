@@ -2,7 +2,7 @@
 
 [Documentation updates](../../UPDATES.md)
 
-- Status: Proposed; P0 decisions recorded 2026-12-01; P4 deferred 2026-12-02; P5 complete 2026-12-02; ADR-0004 accepted 2026-12-02; P6 in progress (API-first; Guard merged 2026-12-03)
+- Status: Proposed; P0 decisions recorded 2026-12-01; P4 deferred 2026-12-02; P5 complete 2026-12-02; ADR-0004 accepted 2026-12-02; P6 in progress (API-first; Guard and the quiet node engine merged 2026-12-03)
 - Source RFC: [#210](https://github.com/Jianyu010/tweakie/issues/210) (Stream 6: Workflow Management & Multi-Step Execution)
 - Tracking issue: [#425](https://github.com/Jianyu010/tweakie/issues/425)
 - First batch: [#426](https://github.com/Jianyu010/tweakie/issues/426) (docs), [#427](https://github.com/Jianyu010/tweakie/issues/427)–[#432](https://github.com/Jianyu010/tweakie/issues/432) (P1–P2)

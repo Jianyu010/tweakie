@@ -10,7 +10,8 @@ use std::ptr::{self, NonNull};
 use std::time::{Duration, Instant};
 
 use driver::{
-    DisplayId, DriverError, NodeId, Permission, Rect, Result, UiNode, UiRole, UiTreeRequest,
+    DisplayId, DriverError, NodeAction, NodeActionResult, NodeId, Permission, Rect, Result, UiNode,
+    UiRole, UiTreeRequest,
 };
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{
@@ -497,6 +498,200 @@ fn role_from(role: &str) -> UiRole {
         "AXGroup" | "AXScrollArea" | "AXSplitter" | "AXToolbar" | "AXTabGroup" => UiRole::Group,
         "AXWebArea" | "AXDocument" => UiRole::Document,
         _ => UiRole::Unknown,
+    }
+}
+
+// ---- quiet node actions (P6) -----------------------------------------------------------
+
+/// Locating a node for an action gets a short budget like the Windows engine; a large or slow
+/// app yields a refusal instead of a stall.
+const ACTION_WALK_BUDGET: Duration = Duration::from_secs(3);
+const MAX_ACTION_NODES: u32 = 4_000;
+/// The re-read value a set-value action reports back; the caller only compares it.
+const MAX_ACTION_VALUE_CHARS: usize = 2_048;
+
+/// What locating the referenced node found.
+enum Located {
+    One(CFRetained<AXUIElement>),
+    None,
+    /// A repeated identifier matches more than one node; acting on either would guess.
+    Many,
+    /// The bounded walk ran out of nodes or time before covering the window.
+    Truncated,
+}
+
+/// One quiet action on a node of the app's focused window. The node is located by the identity
+/// the snapshot emitted, never by position; a positional fallback identity, a node that
+/// disappeared, a disabled or secure field, or a missing action is refused. `AXPress` and the
+/// `AXValue` attribute act through AX, so nothing focuses the control or touches the pointer.
+pub fn act_on_node(pid: u32, id: &str, action: &NodeAction) -> Result<NodeActionResult> {
+    if !id.starts_with("ax:") {
+        return Err(DriverError::Expired {
+            operation: "act_on_node",
+            message: "the node has no stable accessibility identity".into(),
+        });
+    }
+    let Ok(pid) = i32::try_from(pid) else {
+        return Err(DriverError::Os {
+            operation: "act_on_node",
+            message: "the process id is out of range".into(),
+        });
+    };
+    let app = application(pid);
+    let Some(window) = focused_window(&app)? else {
+        return Err(DriverError::Expired {
+            operation: "act_on_node",
+            message: "the app has no focused window".into(),
+        });
+    };
+    let element = match locate(&window, id) {
+        Located::One(element) => element,
+        Located::None => {
+            return Err(DriverError::Expired {
+                operation: "act_on_node",
+                message: "the node is no longer in the app's focused window".into(),
+            });
+        }
+        Located::Many => {
+            return Err(DriverError::Os {
+                operation: "act_on_node",
+                message:
+                    "the node's identity matches more than one element, so it was not acted on"
+                        .into(),
+            });
+        }
+        Located::Truncated => {
+            return Err(DriverError::Os {
+                operation: "act_on_node",
+                message: "the window is too large to locate the node safely; take a fresh snapshot"
+                    .into(),
+            });
+        }
+    };
+    // Most elements omit AXEnabled when enabled; only an explicit false disables one.
+    if boolean(&element, "AXEnabled") == Some(false) {
+        return Err(DriverError::Os {
+            operation: "act_on_node",
+            message: "the node is disabled".into(),
+        });
+    }
+    if secure_text_field(&element) == Some(true) {
+        return Err(DriverError::Os {
+            operation: "act_on_node",
+            message: "the node is a secure text field".into(),
+        });
+    }
+    match action {
+        NodeAction::Invoke => {
+            let press = CFString::from_static_str("AXPress");
+            // SAFETY: performs the element's press action; AX decides whether it can.
+            let result = unsafe { element.perform_action(&press) };
+            match result {
+                AXError::Success => Ok(NodeActionResult {
+                    dispatched: true,
+                    observed_value: None,
+                }),
+                AXError::APIDisabled => {
+                    Err(DriverError::PermissionDenied(Permission::Accessibility))
+                }
+                AXError::ActionUnsupported => Err(DriverError::Os {
+                    operation: "act_on_node",
+                    message: "the node does not offer the press action".into(),
+                }),
+                AXError::CannotComplete => Err(DriverError::Os {
+                    operation: "act_on_node",
+                    message: "the app did not respond to the press".into(),
+                }),
+                other => Err(DriverError::Os {
+                    operation: "act_on_node",
+                    message: format!("the node refused the press: {other:?}"),
+                }),
+            }
+        }
+        NodeAction::SetValue(value) => {
+            let attribute_name = CFString::from_static_str("AXValue");
+            let text = CFString::from_str(value);
+            // SAFETY: sets the element's value attribute; it does not focus or type.
+            let result = unsafe { element.set_attribute_value(&attribute_name, &text) };
+            match result {
+                AXError::Success => {}
+                AXError::APIDisabled => {
+                    return Err(DriverError::PermissionDenied(Permission::Accessibility));
+                }
+                AXError::AttributeUnsupported | AXError::NoValue => {
+                    return Err(DriverError::Os {
+                        operation: "act_on_node",
+                        message: "the node has no value to set".into(),
+                    });
+                }
+                AXError::CannotComplete => {
+                    return Err(DriverError::Os {
+                        operation: "act_on_node",
+                        message: "the app did not respond to the value".into(),
+                    });
+                }
+                other => {
+                    return Err(DriverError::Os {
+                        operation: "act_on_node",
+                        message: format!("the node refused the value: {other:?}"),
+                    });
+                }
+            }
+            // One bounded re-read; an absent observation is not evidence of failure.
+            let observed = string(&element, "AXValue")
+                .ok()
+                .flatten()
+                .map(|value| clip(&value, MAX_ACTION_VALUE_CHARS))
+                .filter(|value| !value.is_empty());
+            Ok(NodeActionResult {
+                dispatched: true,
+                observed_value: observed,
+            })
+        }
+    }
+}
+
+/// Walk the app's focused window for the identity the snapshot emitted. The first match is kept
+/// and the walk continues only to prove uniqueness: a repeated identifier is refused, and a
+/// truncated walk is refused because uniqueness could not be shown.
+fn locate(root: &AXUIElement, id: &str) -> Located {
+    let deadline = Instant::now() + ACTION_WALK_BUDGET;
+    let mut remaining = MAX_ACTION_NODES;
+    let mut stack: Vec<CFRetained<AXUIElement>> = vec![root.clone()];
+    let mut found: Option<CFRetained<AXUIElement>> = None;
+    while let Some(element) = stack.pop() {
+        // SAFETY: valid element; an unsupported timeout only leaves the previous value.
+        unsafe { element.set_messaging_timeout(MESSAGING_TIMEOUT_SECS) };
+        if stable_node_id(&element).is_some_and(|own| own.0 == id) {
+            if found.is_some() {
+                return Located::Many;
+            }
+            found = Some(element.clone());
+        }
+        if remaining == 0 || Instant::now() >= deadline {
+            return Located::Truncated;
+        }
+        remaining -= 1;
+        if let Some(children) = children(&element) {
+            for index in 0..children.count() {
+                // SAFETY: `index` is below `children.count()`; every AXChildren value is an
+                // AXUIElement. Retaining it before the array is released keeps it alive.
+                let raw = unsafe { children.value_at_index(index) };
+                let Some(raw) = NonNull::new(raw.cast_mut().cast::<CFType>()) else {
+                    continue;
+                };
+                // SAFETY: the array holds a +1 reference; take our own before it can be released.
+                let value = unsafe { CFRetained::retain(raw) };
+                let Ok(child) = value.downcast::<AXUIElement>() else {
+                    continue;
+                };
+                stack.push(child);
+            }
+        }
+    }
+    match found {
+        Some(element) => Located::One(element),
+        None => Located::None,
     }
 }
 

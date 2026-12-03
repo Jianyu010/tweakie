@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{EvidenceHandle, Issue};
+use crate::{EvidenceHandle, Issue, NodeRef};
 
 /// What the agent asks Tweakie's `act` tool to do (ADR-0004). The Tweaker's normalizer turns it
 /// into the engine-neutral form its router reads.
@@ -16,6 +16,10 @@ pub struct ActionRequest {
 #[serde(rename_all = "kebab-case")]
 pub enum ActionTarget {
     Evidence(EvidenceHandle),
+    /// A P5 snapshot reference: the snapshot and stable node id the model read. The acting path
+    /// re-resolves it first, so a reference to another or an old read expires instead of being
+    /// mapped onto the current tree.
+    Node(NodeRef),
     /// An accessibility path.
     AxPath(String),
     /// Fractions (0..=1) of the display, origin top-left.
@@ -92,6 +96,44 @@ pub enum ActionOutcome {
     NotDone(Issue),
 }
 
+/// The effects one action may have had, derived cheaply by the engine rather than sampled from
+/// pixels. A quiet accessibility action changes no focus, cursor, clipboard or window by design.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActionEffects {
+    pub focus_changed: bool,
+    pub cursor_moved: bool,
+    pub clipboard_changed: bool,
+    pub windows_changed: bool,
+    pub text_changed: bool,
+}
+
+/// What one engine call did, as the UI shows it. `dispatched` and `verified` stay separate: an
+/// accepted call whose effect was not observed is dispatched but not verified, never "done".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActionReceipt {
+    /// The engine ladder rung that handled the call.
+    pub rung: String,
+    pub mode: ActMode,
+    pub target: Option<ActionTarget>,
+    /// The engine was asked to act and the OS accepted the call.
+    pub dispatched: bool,
+    /// A verifier observed the intended effect, not merely "no error".
+    pub verified: bool,
+    #[serde(default)]
+    pub effects: ActionEffects,
+    #[serde(default)]
+    pub issues: Vec<Issue>,
+}
+
+/// One action's outcome plus the receipt. The UI receives this; the model only ever receives a
+/// ticket-free summary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActionReport {
+    pub outcome: ActionOutcome,
+    pub receipt: ActionReceipt,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,5 +187,50 @@ mod tests {
         assert_eq!(edited.grants[0].mode, None);
         assert_eq!(edited.budget.per_session, 5);
         assert_eq!(edited.budget.per_hour, 0);
+    }
+
+    #[test]
+    fn a_node_target_round_trips_as_its_snapshot_and_node() {
+        use crate::{NodeId, SnapshotId};
+
+        let target = ActionTarget::Node(NodeRef {
+            snapshot: SnapshotId("s-1".into()),
+            node: NodeId("uia-rt:1.2".into()),
+        });
+        let json = serde_json::to_string(&target).unwrap();
+        assert_eq!(json, r#"{"node":{"snapshot":"s-1","node":"uia-rt:1.2"}}"#);
+        assert_eq!(serde_json::from_str::<ActionTarget>(&json).unwrap(), target);
+    }
+
+    #[test]
+    fn a_receipt_keeps_dispatch_and_verification_separate() {
+        let receipt = ActionReceipt {
+            rung: "uia".into(),
+            mode: ActMode::Background,
+            target: None,
+            dispatched: true,
+            verified: false,
+            effects: ActionEffects::default(),
+            issues: Vec::new(),
+        };
+        let report = ActionReport {
+            outcome: ActionOutcome::Done {
+                rung: "uia".into(),
+                verified: false,
+            },
+            receipt,
+        };
+        let json = serde_json::to_string(&report).unwrap();
+        let back: ActionReport = serde_json::from_str(&json).unwrap();
+        assert!(back.receipt.dispatched);
+        assert!(!back.receipt.verified);
+        assert_eq!(back.receipt.effects, ActionEffects::default());
+        assert_eq!(
+            back.outcome,
+            ActionOutcome::Done {
+                rung: "uia".into(),
+                verified: false
+            }
+        );
     }
 }

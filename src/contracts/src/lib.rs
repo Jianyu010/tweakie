@@ -21,8 +21,8 @@ mod trace;
 mod usage;
 
 pub use action::{
-    ActMode, ActionBudget, ActionGrant, ActionOutcome, ActionPolicy, ActionRequest, ActionTarget,
-    ConfirmTicket,
+    ActMode, ActionBudget, ActionEffects, ActionGrant, ActionOutcome, ActionPolicy, ActionReceipt,
+    ActionReport, ActionRequest, ActionTarget, ConfirmTicket,
 };
 pub use attention::{
     AttentionClip, AttentionEvent, AttentionEventKind, AttentionReport, AttentionTail, CursorCrop,

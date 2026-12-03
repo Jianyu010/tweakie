@@ -36,9 +36,9 @@ use std::time::Duration;
 use driver::{
     CapturePolicy, CaretRequest, CursorPosition, DisplayId, DriverError, FocusCallback, FocusedApp,
     GeometryCallback, HotKey, HotKeyCallback, HotKeyId, InputAction, InputEventCallback,
-    MotionCallback, OsDriver, PauseReason, Permission, PermissionStatus, Platform, ProcessIdentity,
-    Rect, Result, Screenshot, ScreenshotRequest, SystemProxy, TextCaret, UiNode, UiTreeRequest,
-    VisibleWindow, WatchId, WindowId,
+    MotionCallback, NodeActionRequest, NodeActionResult, OsDriver, PauseReason, Permission,
+    PermissionStatus, Platform, ProcessIdentity, Rect, Result, Screenshot, ScreenshotRequest,
+    SystemProxy, TextCaret, UiNode, UiTreeRequest, VisibleWindow, WatchId, WindowId,
 };
 
 #[derive(Debug)]
@@ -216,6 +216,31 @@ impl OsDriver for WindowsDriver {
     // v0 ask flow; can stay unsupported until the action ladder (issue #17).
     fn perform(&self, _action: &InputAction) -> Result<()> {
         Err(todo("perform"))
+    }
+
+    // Quiet UIA action on a node from the snapshot (P6). The window must still exist and still
+    // belong to the app the snapshot was read under; the worker then finds the element by the
+    // identity the snapshot emitted and uses InvokePattern / ValuePattern, so nothing focuses,
+    // clicks or types. A node action needs the snapshot's window binding.
+    fn act_on_node(&self, request: &NodeActionRequest) -> Result<NodeActionResult> {
+        let Some(window) = request.expected_window else {
+            return Err(DriverError::Expired {
+                operation: "act_on_node",
+                message: "the snapshot was not bound to a window".into(),
+            });
+        };
+        if !process::window_alive(window, request.expected_pid) {
+            return Err(DriverError::Expired {
+                operation: "act_on_node",
+                message: "the window the snapshot was read under is gone".into(),
+            });
+        }
+        self.uia.act_on_node(
+            request.reference.clone(),
+            request.expected_pid,
+            window.0 as isize,
+            request.action.clone(),
+        )
     }
 
     // RegisterHotKey on a hidden message-only window owned by a driver thread that pumps

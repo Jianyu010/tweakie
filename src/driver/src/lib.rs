@@ -32,8 +32,9 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 /// Node identity is a boundary value (`contracts`), re-exported because it is a field of
-/// [`UiNode`]; platform drivers build it without another dependency edge.
-pub use contracts::NodeId;
+/// [`UiNode`] and the address a quiet action names; platform drivers build it without another
+/// dependency edge.
+pub use contracts::{NodeId, NodeRef};
 
 mod focus;
 mod snapshot;
@@ -227,6 +228,15 @@ pub trait OsDriver: Send + Sync {
     /// Perform one input action. Policy checks happen before this call, not inside drivers.
     fn perform(&self, action: &InputAction) -> Result<()>;
 
+    /// Perform one quiet accessibility action on a node from the current snapshot (P6). The
+    /// driver finds the node by the stable identity the snapshot emitted — never by position —
+    /// and activates it through the platform pattern, without focusing, moving the pointer,
+    /// clicking or writing the clipboard. A node whose identity does not resolve in the bound
+    /// window is refused rather than approximated. The default reports `Unsupported`.
+    fn act_on_node(&self, _request: &NodeActionRequest) -> Result<NodeActionResult> {
+        Err(DriverError::unsupported("act_on_node", self.platform()))
+    }
+
     // ---- hotkey ------------------------------------------------------------------------
 
     /// Register a system-wide hotkey. `on_press` runs on a driver-owned thread each time it is
@@ -393,6 +403,19 @@ impl DriverError {
             operation,
             platform,
         }
+    }
+
+    /// The user-visible note for this failure. Both the tool layer and the action engines turn a
+    /// driver error into one `Issue`, so the kind mapping lives here once.
+    pub fn issue(self) -> contracts::Issue {
+        let kind = match &self {
+            Self::Unsupported { .. } => contracts::IssueKind::Unsupported,
+            Self::PermissionDenied(_) => contracts::IssueKind::PermissionDenied,
+            Self::Expired { .. } => contracts::IssueKind::Expired,
+            Self::Skipped { .. } => contracts::IssueKind::Downgraded,
+            Self::HotKeyTaken(_) | Self::Os { .. } => contracts::IssueKind::Failed,
+        };
+        contracts::Issue::new(kind, self.to_string())
     }
 }
 
@@ -911,6 +934,37 @@ pub enum MouseButton {
     Left,
     Right,
     Middle,
+}
+
+// ---- quiet node actions (P6) -----------------------------------------------------------
+
+/// What to do to one accessibility node through its platform pattern.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeAction {
+    /// Activate the node (UI Automation InvokePattern, AX `AXPress`).
+    Invoke,
+    /// Set the node's value (UI Automation ValuePattern, AX `AXValue`).
+    SetValue(String),
+}
+
+/// One quiet action on a node of the current snapshot. The expected process and window are the
+/// ones the snapshot was read under: a focus change between the read and the act refuses the
+/// call instead of acting on whatever is foreground now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeActionRequest {
+    pub reference: NodeRef,
+    pub expected_pid: u32,
+    pub expected_window: Option<WindowId>,
+    pub action: NodeAction,
+}
+
+/// What the platform accepted and observed. `dispatched` means the OS accepted the call;
+/// `observed_value` is a bounded re-read of the node's value afterwards, when the pattern
+/// exposes one. An absent observation is not evidence of failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeActionResult {
+    pub dispatched: bool,
+    pub observed_value: Option<String>,
 }
 
 // ---- hotkey types ----------------------------------------------------------------------

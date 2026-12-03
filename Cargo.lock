@@ -921,6 +921,8 @@ name = "engines"
 version = "0.1.0"
 dependencies = [
  "contracts",
+ "driver",
+ "serde_json",
 ]
 
 [[package]]
