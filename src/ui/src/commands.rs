@@ -357,6 +357,9 @@ pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
     let Some(pending) = lock(&state.pending_action).take() else {
         return;
     };
+    // The card belongs to this conversation; if a newer one replaces it while the action runs,
+    // the outcome must not be drawn into that conversation.
+    let conversation = lock(&state.session).conversation().id;
     // The buttons are spent the moment the user clicks; keep the row visible while the action
     // runs so the card does not jump, but without the ticket — the card must not offer a second
     // confirmation or carry the ticket in the panel state longer than the click.
@@ -382,6 +385,11 @@ pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
             )),
         };
         let state = app.state::<App>();
+        if lock(&state.session).conversation().id != conversation {
+            // The conversation that offered the action is gone; the card went with it, and this
+            // outcome is not shown in the new one.
+            return;
+        }
         *lock(&state.last_action) = Some(ActionView {
             outcome: Some(outcome),
             ticket: None,
@@ -812,20 +820,24 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                         // action becomes the card's Confirm/Dismiss; anything else is shown as
                         // its outcome. The model's result holds a ticket-free summary.
                         if let Some(offer) = tools.take_action_offer() {
-                            match &offer.report.outcome {
-                                ActionOutcome::NeedsConfirmation(_) => {
-                                    let engines = tools.engines();
-                                    let gate = tools.action_gate();
-                                    *lock(&state.pending_action) = Some(PendingAction {
-                                        offer,
-                                        engines,
-                                        gate,
-                                    });
-                                    *lock(&state.last_action) = None;
-                                }
-                                _ => {
-                                    *lock(&state.pending_action) = None;
-                                    *lock(&state.last_action) = Some(settled_view(&offer));
+                            // A conversation that replaced this run while the call ran owns no
+                            // card from it.
+                            if lock(&state.session).owns_run(run) {
+                                match &offer.report.outcome {
+                                    ActionOutcome::NeedsConfirmation(_) => {
+                                        let engines = tools.engines();
+                                        let gate = tools.action_gate();
+                                        *lock(&state.pending_action) = Some(PendingAction {
+                                            offer,
+                                            engines,
+                                            gate,
+                                        });
+                                        *lock(&state.last_action) = None;
+                                    }
+                                    _ => {
+                                        *lock(&state.pending_action) = None;
+                                        *lock(&state.last_action) = Some(settled_view(&offer));
+                                    }
                                 }
                             }
                         }
