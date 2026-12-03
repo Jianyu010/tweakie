@@ -13,6 +13,7 @@ use crate::audit;
 use crate::budgets::Usage;
 use crate::confirm::{TicketBook, ticket_fingerprint};
 use crate::grants;
+pub use crate::store::{AuditLog, PolicyStore};
 
 /// What Guard decides about one subject.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +87,17 @@ impl Guard {
             estop: Mutex::new(()),
             book: Mutex::new(Book::default()),
         }
+    }
+
+    /// The policy Guard is currently reading. Display only: the gate re-reads it on every call.
+    pub fn policy(&self) -> ActionPolicy {
+        self.policy.policy()
+    }
+
+    /// Whether the e-stop is set, from the runtime flag or the persisted policy. Display only:
+    /// the gate re-reads both on every call.
+    pub fn stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst) || self.policy.policy().stopped
     }
 
     /// May `subject` run now? `Allow` spends one action; `NeedsConfirmation` issues a ticket and

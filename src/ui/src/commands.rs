@@ -414,6 +414,45 @@ pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
     });
 }
 
+/// The tray's stop/resume title follows the gate, so the one item always names what a click
+/// does next.
+fn refresh_action_item(state: &App) {
+    let stopped = state.guard.stopped();
+    if let Some(item) = state.action_item.get() {
+        let _ = item.set_text(if stopped {
+            tr("tray.actions-resume", "Resume actions")
+        } else {
+            tr("tray.actions-stop", "Stop actions")
+        });
+    }
+}
+
+/// The e-stop and its explicit resume, from the panel, the tray or the shortcut. Stopping sets
+/// the runtime flag and the persisted policy, drops a pending confirmation and is audited by
+/// Guard; resuming clears both and is audited. An action already inside the engine cannot be
+/// recalled, but every later check refuses while the stop holds.
+pub fn set_actions_stopped(app: &AppHandle, stopped: bool) -> Result<(), String> {
+    let state = app.state::<App>();
+    let result = if stopped {
+        state.guard.stop()
+    } else {
+        state.guard.resume()
+    };
+    if stopped {
+        // A stopping action's ticket must not stay on screen; Guard has also dropped it.
+        clear_action(&state);
+    }
+    refresh_action_item(&state);
+    emit_panel(app);
+    result.map_err(|issue| issue.message)
+}
+
+/// The panel's e-stop button: the same switch as the tray item and the shortcut.
+#[tauri::command]
+pub fn set_action_estop(app: AppHandle, stopped: bool) -> Result<(), String> {
+    set_actions_stopped(&app, stopped)
+}
+
 /// The panel's Dismiss: the offered action never runs. The card records that the user said no
 /// until the next ask.
 #[tauri::command]

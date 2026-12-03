@@ -25,12 +25,10 @@ use ambient_rt::api::{
     ModelMode, ModelRouter, PanelState, Poll, PostTail, Session, Tails, WindowFrame,
     current_body_hash, focus_started_at, system_proxy,
 };
-use contracts::{
-    ActionPolicy, AttentionTail, Issue, ModelRouteKind, OutputGrade, ScreenRect, TraceEvent,
-};
-use driver::{DisplayId, DriverError, HotKeyId, InputEvent, OsDriver};
+use contracts::{AttentionTail, ModelRouteKind, OutputGrade, ScreenRect};
+use driver::{DisplayId, DriverError, HotKey, HotKeyId, InputEvent, Key, Modifiers, OsDriver};
 use engines::api::Engines;
-use guard::api::{ActionPolicyPort, AuditPort, Guard};
+use guard::api::{AuditLog, Guard, PolicyStore};
 use media_manager::api::{
     Conversation, ConversationStore, EvidenceCache, MediaManager, UsageStore,
 };
@@ -132,30 +130,6 @@ pub struct ActionState {
 
 /// The action policy of this build: default deny until the settings wiring lands (the next P6
 /// slice). Guard still owns the e-stop, budgets and single-use tickets in memory.
-struct SessionActions(Mutex<ActionPolicy>);
-
-impl ActionPolicyPort for SessionActions {
-    fn policy(&self) -> ActionPolicy {
-        lock(&self.0).clone()
-    }
-
-    fn set_stopped(&self, stopped: bool) -> Result<(), Issue> {
-        lock(&self.0).stopped = stopped;
-        Ok(())
-    }
-}
-
-/// The in-memory audit. Persistence lands with the policy wiring; nothing here is read back.
-#[derive(Default)]
-struct MemoryAudit(Mutex<Vec<TraceEvent>>);
-
-impl AuditPort for MemoryAudit {
-    fn append(&self, event: TraceEvent) -> Result<(), Issue> {
-        lock(&self.0).push(event);
-        Ok(())
-    }
-}
-
 /// App-wide state, managed by Tauri.
 pub struct App {
     pub driver: Arc<dyn OsDriver>,
@@ -235,6 +209,13 @@ pub struct App {
     hotkey_id: Mutex<Option<HotKeyId>>,
     /// Why the hotkey is not registered, shown in the panel and Settings.
     pub hotkey_note: Mutex<Option<String>>,
+    /// The action e-stop's fixed shortcut, registered beside the ask hotkey.
+    estop_id: Mutex<Option<HotKeyId>>,
+    /// Why the action policy could not be read or the e-stop shortcut could not be registered.
+    /// Shown in the panel's notes; a failed policy read means every action is refused.
+    pub guard_note: Mutex<Option<String>>,
+    /// The tray's stop/resume item, so its title follows the gate.
+    action_item: OnceLock<MenuItem<Wry>>,
     ask_item: OnceLock<MenuItem<Wry>>,
     record_item: OnceLock<CheckMenuItem<Wry>>,
     /// The tray's proactive switch (#420). Enabled only while recording is on, and its check
@@ -514,12 +495,17 @@ impl App {
         let reading = lock(&self.reader_job)
             .as_ref()
             .is_some_and(|job| !job.is_finished());
+        // Read the gate before the session lock: the action card's controls and the e-stop
+        // button describe the same state, and a tool dispatch takes the guard without the
+        // session, so this order never deadlocks.
+        let actions_stopped = self.guard.stopped();
         let session = lock(&self.session);
         let mut snapshot = session.snapshot(self.panel_notes_for(session.run_id()));
         snapshot.vision = vision;
         snapshot.reading = reading;
         snapshot.agent_loop_available = agent_loop_available;
         snapshot.agent_loop_reason = agent_loop_reason;
+        snapshot.actions_stopped = actions_stopped;
         snapshot.action = self.action_view();
         snapshot
     }
@@ -601,6 +587,12 @@ impl App {
                 )
             })
             .collect();
+        if let Some(note) = lock(&self.guard_note).as_ref() {
+            notes.push(fill(
+                &tr("panel.guard-note", "Actions are unavailable: {note}"),
+                &[("note", note)],
+            ));
+        }
         for slot in [&self.hunt_notes, &self.hunt_trace] {
             if let Some((_, lines)) = lock(slot).as_ref().filter(|(owner, _)| *owner == run) {
                 notes.extend(lines.iter().cloned());
@@ -754,6 +746,48 @@ impl App {
             let _ = tray.set_tooltip(Some(&tooltip));
             #[cfg(target_os = "macos")]
             let _ = tray.set_title(on.then_some("●"));
+        }
+    }
+
+    /// Registers the fixed action e-stop shortcut (Ctrl+Alt+Esc; ⌃⌥Esc on macOS). A failure is
+    /// a note: the tray item and the panel button reach the same switch. The shortcut always
+    /// stops; resuming is explicit from the tray or the panel.
+    pub fn register_estop_hotkey(&self, app: &AppHandle) -> Option<String> {
+        if let Some(id) = lock(&self.estop_id).take() {
+            let _ = self.driver.unregister_hotkey(id);
+        }
+        let shortcut = HotKey {
+            key: Key::Escape,
+            modifiers: Modifiers {
+                control: true,
+                alt: true,
+                ..Default::default()
+            },
+        };
+        let handle = app.clone();
+        let callback = Arc::new(move || {
+            let handle = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(note) = commands::set_actions_stopped(&handle, true) {
+                    eprintln!("tweakie: {note}");
+                }
+            });
+        });
+        match self.driver.register_hotkey(shortcut, callback) {
+            Ok(id) => {
+                *lock(&self.estop_id) = Some(id);
+                None
+            }
+            Err(error) => Some(fill(
+                &tr(
+                    "hotkey.estop-failed",
+                    "Action e-stop shortcut {shortcut}: {error}",
+                ),
+                &[
+                    ("shortcut", &shortcut.to_string()),
+                    ("error", &error.to_string()),
+                ],
+            )),
         }
     }
 
@@ -3365,6 +3399,18 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         lock(&state.gate).rules().enabled,
         None::<&str>,
     )?;
+    // The action e-stop and its explicit resume: one item whose title follows the gate.
+    let actions_item = MenuItem::with_id(
+        app,
+        "actions",
+        if state.guard.stopped() {
+            tr("tray.actions-resume", "Resume actions")
+        } else {
+            tr("tray.actions-stop", "Stop actions")
+        },
+        true,
+        None::<&str>,
+    )?;
     let settings_item = MenuItem::with_id(
         app,
         "settings",
@@ -3387,11 +3433,13 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         items.push(&proactive_item);
     }
     items.extend([
+        &actions_item as &dyn tauri::menu::IsMenuItem<Wry>,
         &settings_item as &dyn tauri::menu::IsMenuItem<Wry>,
         &separator,
         &quit_item,
     ]);
     let menu = Menu::with_items(app, &items)?;
+    let _ = state.action_item.set(actions_item);
     let _ = state.ask_item.set(ask_item);
     let _ = state.record_item.set(record_item);
     let _ = state.proactive_item.set(proactive_item);
@@ -3444,6 +3492,14 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                     state.sync_tray(app, state.recording_wanted());
                 }
             }
+            "actions" => {
+                let state = app.state::<App>();
+                // One item toggles: a stopped gate resumes, an open gate stops.
+                let stopped = !state.guard.stopped();
+                if let Err(note) = commands::set_actions_stopped(app, stopped) {
+                    eprintln!("tweakie: {note}");
+                }
+            }
             "settings" => {
                 open_settings(app);
             }
@@ -3466,6 +3522,7 @@ fn main() {
             commands::cancel,
             commands::confirm_action,
             commands::dismiss_action,
+            commands::set_action_estop,
             commands::close_panel,
             commands::new_conversation,
             commands::set_mode,
@@ -3602,6 +3659,12 @@ fn main() {
                 eprintln!("tweakie: usage ledger: {}", issue.message);
             }
             let media_base = data_dir.join("Tweakie");
+            // Guard owns its persisted policy and audit (data ownership). A missing policy file
+            // is the default-deny policy; an unreadable one fails closed and is reported in the
+            // panel notes.
+            let guard_base = media_base.join("guard");
+            let (policy_store, guard_note) = PolicyStore::open(guard_base.join("policy.json"));
+            let audit_log = AuditLog::open(guard_base.join("audit.jsonl"));
             let first_launch = settings.agent.is_none();
             // The text ring and the event window are the `[proactive]` table's numbers, not a
             // second copy in the Recorder: apply the loaded file at startup (spec §2.6, §5.1).
@@ -3640,8 +3703,8 @@ fn main() {
                 store: Mutex::new(ConversationStore::open(history_path)),
                 session: Mutex::new(Session::with_ledger(ledger)),
                 guard: Arc::new(Guard::new(
-                    Arc::new(SessionActions(Mutex::new(ActionPolicy::default()))),
-                    Arc::new(MemoryAudit::default()),
+                    Arc::new(policy_store),
+                    Arc::new(audit_log),
                 )),
                 action: Mutex::new(ActionState::default()),
                 evidence_cache: Arc::new(EvidenceCache::new()),
@@ -3661,6 +3724,9 @@ fn main() {
                 policy_change: Mutex::new(()),
                 hotkey_id: Mutex::new(None),
                 hotkey_note: Mutex::new(None),
+                estop_id: Mutex::new(None),
+                guard_note: Mutex::new(guard_note.map(|issue| issue.message)),
+                action_item: OnceLock::new(),
                 ask_item: OnceLock::new(),
                 record_item: OnceLock::new(),
                 proactive_item: OnceLock::new(),
@@ -3689,6 +3755,15 @@ fn main() {
                 let _ = state.save_settings();
             }
             state.apply_recording(handle);
+            if let Some(note) = state.register_estop_hotkey(handle) {
+                eprintln!("tweakie: {note}");
+                let mut slot = lock(&state.guard_note);
+                let previous = slot.take();
+                *slot = Some(match previous {
+                    Some(previous) => format!("{previous}; {note}"),
+                    None => note,
+                });
+            }
             if let Some(note) = state.register_hotkey(handle) {
                 eprintln!("tweakie: {note}");
             }

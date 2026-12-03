@@ -125,6 +125,9 @@ pub struct PanelState {
     /// The action card: a pending confirmation or the last action's ticket-free outcome. The
     /// app fills it; the session does not own the action policy.
     pub action: Option<ActionView>,
+    /// Whether the action e-stop is set, from the runtime flag or the persisted policy. The
+    /// panel shows the stopped state and offers the explicit resume on this. The app fills it.
+    pub actions_stopped: bool,
 }
 
 /// One action as the panel's card shows it. It names the app, the verb and a structural target
@@ -807,8 +810,9 @@ impl Session {
             agent_loop_available: false,
             agent_loop_reason: None,
             run_usage: self.run_usage,
-            // The session does not own the action policy; `App::panel_snapshot` fills it.
+            // The session does not own the action policy; `App::panel_snapshot` fills these.
             action: None,
+            actions_stopped: false,
         }
     }
 }
