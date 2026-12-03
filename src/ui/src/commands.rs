@@ -1,7 +1,6 @@
 //! Commands the panel and Settings pages call.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
@@ -346,11 +345,13 @@ fn settled_view(offer: &ActionOffer) -> ActionView {
 /// (including one the hotkey, tray or a bubble opens) or a resume drops a pending confirmation
 /// with it, so an offer can never be confirmed against a snapshot from a replaced conversation.
 pub(crate) fn clear_action(state: &App) {
-    // Bumped before the clear: a confirmed action finishing right now compares the epoch it was
-    // clicked under and must not draw its outcome into the conversation after this.
-    state.action_epoch.fetch_add(1, Ordering::SeqCst);
-    lock(&state.pending_action).take();
-    lock(&state.last_action).take();
+    // One critical section: a worker that captured the epoch before this and writes afterwards
+    // sees the new value while holding the same lock, so no write can slip between the bump and
+    // the clear and resurrect the card.
+    let mut action = lock(&state.action);
+    action.epoch += 1;
+    action.pending = None;
+    action.last = None;
 }
 
 /// The panel's Confirm: runs the offered action through the same registry with the ticket Guard
@@ -358,19 +359,24 @@ pub(crate) fn clear_action(state: &App) {
 /// the card and — like the confirmation itself — never enters the model's context.
 #[tauri::command]
 pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
-    let Some(pending) = lock(&state.pending_action).take() else {
-        return;
+    let (pending, epoch) = {
+        // Taking the card and capturing its generation in one critical section: a clear before
+        // this leaves nothing to take, and a clear after it bumps the epoch the outcome is
+        // compared against.
+        let mut action = lock(&state.action);
+        let Some(pending) = action.pending.take() else {
+            return;
+        };
+        // The buttons are spent the moment the user clicks; keep the row visible while the
+        // action runs so the card does not jump, but without the ticket — the card must not
+        // offer a second confirmation or carry the ticket in the panel state longer than the
+        // click.
+        action.last = Some(ActionView {
+            ticket: None,
+            ..action_view_of(&pending.offer)
+        });
+        (pending, action.epoch)
     };
-    // The card belongs to this generation; a new ask, cancel, conversation or resume bumps the
-    // epoch by clearing it, and the outcome must not be drawn after that.
-    let epoch = state.action_epoch.load(Ordering::SeqCst);
-    // The buttons are spent the moment the user clicks; keep the row visible while the action
-    // runs so the card does not jump, but without the ticket — the card must not offer a second
-    // confirmation or carry the ticket in the panel state longer than the click.
-    *lock(&state.last_action) = Some(ActionView {
-        ticket: None,
-        ..action_view_of(&pending.offer)
-    });
     emit_panel(&app);
     tauri::async_runtime::spawn_blocking(move || {
         // The card may have waited on screen while the user was elsewhere: the app, process,
@@ -389,16 +395,21 @@ pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
             )),
         };
         let state = app.state::<App>();
-        if state.action_epoch.load(Ordering::SeqCst) != epoch {
-            // The card was dropped while the action ran (a new ask, a cancel, a new
-            // conversation or a resume); this outcome is not shown after that.
-            return;
+        {
+            // Compare and write under the same lock the clear uses, so an outcome finishing as
+            // the card is dropped cannot draw itself into the conversation after it.
+            let mut action = lock(&state.action);
+            if action.epoch != epoch {
+                // The card was dropped while the action ran (a new ask, a cancel, a new
+                // conversation or a resume); this outcome is not shown after that.
+                return;
+            }
+            action.last = Some(ActionView {
+                outcome: Some(outcome),
+                ticket: None,
+                ..action_view_of(&pending.offer)
+            });
         }
-        *lock(&state.last_action) = Some(ActionView {
-            outcome: Some(outcome),
-            ticket: None,
-            ..action_view_of(&pending.offer)
-        });
         emit_panel(&app);
     });
 }
@@ -407,14 +418,16 @@ pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
 /// until the next ask.
 #[tauri::command]
 pub fn dismiss_action(app: AppHandle, state: State<'_, App>) {
-    let Some(pending) = lock(&state.pending_action).take() else {
+    let mut action = lock(&state.action);
+    let Some(pending) = action.pending.take() else {
         return;
     };
-    *lock(&state.last_action) = Some(ActionView {
+    action.last = Some(ActionView {
         outcome: Some(ActionOutcomeView::Dismissed),
         ticket: None,
         ..action_view_of(&pending.offer)
     });
+    drop(action);
     emit_panel(&app);
 }
 
@@ -817,7 +830,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 // read, and the dispatcher is not called (P2 §7.1). `context.expand` only reads
                 // this ask's cache and is bounded, so the default token suffices; P6's Guard
                 // brings the cancellation channel with the side-effecting tools (#432 review F2).
-                let action_epoch = state.action_epoch.load(Ordering::SeqCst);
+                let action_epoch = lock(&state.action).epoch;
                 let result = match policy.allow(&call, plan.budget) {
                     Ok(()) => {
                         let result = tools.call(&call, &Cancel::default());
@@ -826,24 +839,28 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                         // its outcome. The model's result holds a ticket-free summary.
                         if let Some(offer) = tools.take_action_offer() {
                             // A conversation that replaced this run, or a cancel that dropped
-                            // the card, while the call ran leaves no card here.
-                            if lock(&state.session).owns_run(run)
-                                && state.action_epoch.load(Ordering::SeqCst) == action_epoch
-                            {
-                                match &offer.report.outcome {
-                                    ActionOutcome::NeedsConfirmation(_) => {
-                                        let engines = tools.engines();
-                                        let gate = tools.action_gate();
-                                        *lock(&state.pending_action) = Some(PendingAction {
-                                            offer,
-                                            engines,
-                                            gate,
-                                        });
-                                        *lock(&state.last_action) = None;
-                                    }
-                                    _ => {
-                                        *lock(&state.pending_action) = None;
-                                        *lock(&state.last_action) = Some(settled_view(&offer));
+                            // the card, while the call ran leaves no card here. The generation
+                            // is compared and the card written under the same lock a clear
+                            // takes, so a clear landing after the run check still wins.
+                            let owns = lock(&state.session).owns_run(run);
+                            if owns {
+                                let mut action = lock(&state.action);
+                                if action.epoch == action_epoch {
+                                    match &offer.report.outcome {
+                                        ActionOutcome::NeedsConfirmation(_) => {
+                                            let engines = tools.engines();
+                                            let gate = tools.action_gate();
+                                            action.pending = Some(PendingAction {
+                                                offer,
+                                                engines,
+                                                gate,
+                                            });
+                                            action.last = None;
+                                        }
+                                        _ => {
+                                            action.pending = None;
+                                            action.last = Some(settled_view(&offer));
+                                        }
                                     }
                                 }
                             }

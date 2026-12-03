@@ -15,7 +15,7 @@ mod settings;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -119,6 +119,17 @@ pub struct PendingAction {
     pub gate: ActionGate,
 }
 
+/// The panel's action card and the generation it belongs to, under one lock. A clear (a new ask,
+/// a cancel, a new conversation or a resume) and an outcome write therefore cannot interleave: a
+/// worker that captured `epoch` before the clear sees the new value and drops its write.
+#[derive(Default)]
+pub struct ActionState {
+    pub pending: Option<PendingAction>,
+    pub last: Option<ActionView>,
+    /// Bumped whenever the card is dropped.
+    pub epoch: u64,
+}
+
 /// The action policy of this build: default deny until the settings wiring lands (the next P6
 /// slice). Guard still owns the e-stop, budgets and single-use tickets in memory.
 struct SessionActions(Mutex<ActionPolicy>);
@@ -181,14 +192,9 @@ pub struct App {
     /// The one action-policy gate (P6, ADR-0004). Every `act` invoke passes it inside the
     /// engine registry; the default policy grants nothing.
     pub guard: Arc<Guard>,
-    /// The action waiting for the user's confirmation and the registry that offered it.
-    pub pending_action: Mutex<Option<PendingAction>>,
-    /// The last confirmed or dismissed action's card, shown until the next ask or action.
-    pub last_action: Mutex<Option<ActionView>>,
-    /// Bumped whenever the action card is dropped (a new ask, cancel, new conversation or
-    /// resume). A confirmed action runs on a worker; its outcome is drawn only if the card it
-    /// belonged to was not dropped while it ran.
-    pub action_epoch: AtomicU64,
+    /// The action card: a pending confirmation, the last outcome, and the generation both
+    /// belong to.
+    pub action: Mutex<ActionState>,
     /// The full items behind this conversation's drill-down handles (#4, slice E). Memory only,
     /// and cleared whenever the panel starts a new conversation or resumes another.
     pub evidence_cache: Arc<EvidenceCache>,
@@ -497,10 +503,11 @@ impl App {
     /// The panel's action card: a pending confirmation first, else the last outcome. The ticket
     /// is present only while the action waits.
     fn action_view(&self) -> Option<ActionView> {
-        if let Some(pending) = lock(&self.pending_action).as_ref() {
+        let action = lock(&self.action);
+        if let Some(pending) = &action.pending {
             return Some(commands::action_view_of(&pending.offer));
         }
-        lock(&self.last_action).clone()
+        action.last.clone()
     }
 
     /// Writes the Settings default into the session, degraded to a direct answer when the
@@ -3602,9 +3609,7 @@ fn main() {
                     Arc::new(SessionActions(Mutex::new(ActionPolicy::default()))),
                     Arc::new(MemoryAudit::default()),
                 )),
-                pending_action: Mutex::new(None),
-                last_action: Mutex::new(None),
-                action_epoch: AtomicU64::new(0),
+                action: Mutex::new(ActionState::default()),
                 evidence_cache: Arc::new(EvidenceCache::new()),
                 media: Arc::new(Mutex::new(MediaManager::new(media_base))),
                 readers,
