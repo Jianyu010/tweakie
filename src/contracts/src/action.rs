@@ -40,6 +40,46 @@ pub enum ActMode {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ConfirmTicket(pub String);
 
+/// The user's standing permission for one app's actions (P6, ADR-0004). `app` is the stable id
+/// the capture allowlist uses (bundle id on macOS, executable path on Windows), never a display
+/// name.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActionGrant {
+    pub app: String,
+    /// The verbs this grant covers. A verb not named here is denied.
+    pub verbs: Vec<String>,
+    /// `None` grants only `ActMode::Inline`; `Some(mode)` grants exactly that mode. A
+    /// `Background` grant never silently accepts an `Inline` request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ActMode>,
+}
+
+/// How many actions Guard allows before it refuses (P6). Zero means none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActionBudget {
+    pub per_session: u32,
+    pub per_hour: u32,
+}
+
+/// The local action policy Guard reads (P6). It is a projection of the existing primitives (the
+/// capture allowlist's stable ids, budgets, confirmation and the e-stop), not a new configuration
+/// language. The default grants nothing.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActionPolicy {
+    pub grants: Vec<ActionGrant>,
+    pub budget: ActionBudget,
+    /// Verbs that always need a fresh ticket, even when a grant covers them.
+    #[serde(default)]
+    pub irreversible: Vec<String>,
+    /// The persisted e-stop. Guard refuses every action while this or its runtime flag is set,
+    /// so a restart cannot clear the stop.
+    #[serde(default)]
+    pub stopped: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ActionOutcome {
@@ -50,4 +90,60 @@ pub enum ActionOutcome {
     NeedsConfirmation(ConfirmTicket),
     /// Nothing changed, and why.
     NotDone(Issue),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_policy_grants_nothing() {
+        let policy = ActionPolicy::default();
+        assert!(policy.grants.is_empty());
+        assert_eq!(policy.budget, ActionBudget::default());
+        assert_eq!(policy.budget.per_session, 0);
+        assert_eq!(policy.budget.per_hour, 0);
+        assert!(!policy.stopped);
+    }
+
+    #[test]
+    fn a_grant_without_a_mode_leaves_it_out_and_round_trips() {
+        let policy = ActionPolicy {
+            grants: vec![ActionGrant {
+                app: "com.apple.TextEdit".into(),
+                verbs: vec!["click".into(), "type".into()],
+                mode: None,
+            }],
+            budget: ActionBudget {
+                per_session: 3,
+                per_hour: 10,
+            },
+            irreversible: vec!["delete".into()],
+            stopped: false,
+        };
+        let json = serde_json::to_string(&policy).unwrap();
+        assert!(!json.contains("\"mode\""), "{json}");
+        assert_eq!(serde_json::from_str::<ActionPolicy>(&json).unwrap(), policy);
+    }
+
+    #[test]
+    fn a_partial_stored_policy_stays_default_deny() {
+        let partial: ActionPolicy = serde_json::from_str(r#"{"stopped":true}"#).unwrap();
+        assert!(partial.stopped);
+        assert!(partial.grants.is_empty());
+        assert_eq!(partial.budget.per_session, 0);
+        assert_eq!(partial.budget.per_hour, 0);
+
+        // A hand-edited budget or grant missing fields loads with the missing parts at their
+        // default (zero budget, empty verb list), never as an error and never as an allowance.
+        let edited: ActionPolicy = serde_json::from_str(
+            r#"{"grants":[{"app":"com.example"}],"budget":{"per_session":5}}"#,
+        )
+        .unwrap();
+        assert_eq!(edited.grants.len(), 1);
+        assert!(edited.grants[0].verbs.is_empty());
+        assert_eq!(edited.grants[0].mode, None);
+        assert_eq!(edited.budget.per_session, 5);
+        assert_eq!(edited.budget.per_hour, 0);
+    }
 }

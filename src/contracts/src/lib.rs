@@ -20,7 +20,10 @@ mod tool;
 mod trace;
 mod usage;
 
-pub use action::{ActMode, ActionOutcome, ActionRequest, ActionTarget, ConfirmTicket};
+pub use action::{
+    ActMode, ActionBudget, ActionGrant, ActionOutcome, ActionPolicy, ActionRequest, ActionTarget,
+    ConfirmTicket,
+};
 pub use attention::{
     AttentionClip, AttentionEvent, AttentionEventKind, AttentionReport, AttentionTail, CursorCrop,
     FocusHypothesis, FocusTarget, Frame, FrameTier, TailKind,
