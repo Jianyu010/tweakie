@@ -1,7 +1,7 @@
 //! Confirmation tickets: single use, bound to one action, and short-lived.
 
 use std::collections::HashMap;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant};
 
 use contracts::{ActMode, ActionRequest, ConfirmTicket, Issue, IssueKind};
 
@@ -25,7 +25,7 @@ pub(crate) fn ticket_fingerprint(app: &str, mode: ActMode, request: &ActionReque
 #[derive(Debug)]
 struct Pending {
     fingerprint: String,
-    expires_at: SystemTime,
+    expires_at: Instant,
 }
 
 #[derive(Debug, Default)]
@@ -33,11 +33,11 @@ pub(crate) struct TicketBook {
     pending: HashMap<ConfirmTicket, Pending>,
     /// Used tickets are kept until their expiry, so a replay is told it was already used rather
     /// than reported as unknown.
-    used: HashMap<ConfirmTicket, SystemTime>,
+    used: HashMap<ConfirmTicket, Instant>,
 }
 
 impl TicketBook {
-    pub(crate) fn prune(&mut self, now: SystemTime) {
+    pub(crate) fn prune(&mut self, now: Instant) {
         self.pending.retain(|_, pending| pending.expires_at > now);
         self.used.retain(|_, expires_at| *expires_at > now);
     }
@@ -50,7 +50,7 @@ impl TicketBook {
 
     /// A fresh unguessable ticket, so a model cannot forge one even knowing the action it asked
     /// for. Nothing is spent here.
-    pub(crate) fn issue(&mut self, fingerprint: String, now: SystemTime) -> ConfirmTicket {
+    pub(crate) fn issue(&mut self, fingerprint: String, now: Instant) -> ConfirmTicket {
         let ticket = ConfirmTicket(uuid::Uuid::new_v4().to_string());
         self.pending.insert(
             ticket.clone(),
@@ -69,7 +69,7 @@ impl TicketBook {
         &mut self,
         ticket: &ConfirmTicket,
         fingerprint: &str,
-        now: SystemTime,
+        now: Instant,
     ) -> Result<(), Issue> {
         if self.used.contains_key(ticket) {
             return Err(Issue::new(
@@ -120,7 +120,7 @@ mod tests {
         let delete = request("delete", serde_json::json!({ "item": "note" }));
         let click_print = ticket_fingerprint("app", ActMode::Inline, &click);
         let mut book = TicketBook::default();
-        let now = SystemTime::UNIX_EPOCH;
+        let now = Instant::now();
         let ticket = book.issue(click_print.clone(), now);
         let wrong = book
             .consume(
@@ -139,7 +139,7 @@ mod tests {
         let action = request("click", serde_json::json!({}));
         let print = ticket_fingerprint("app", ActMode::Inline, &action);
         let mut book = TicketBook::default();
-        let now = SystemTime::UNIX_EPOCH;
+        let now = Instant::now();
         let ticket = book.issue(print.clone(), now);
         book.consume(&ticket, &print, now).unwrap();
         let replayed = book.consume(&ticket, &print, now).unwrap_err();
@@ -161,11 +161,7 @@ mod tests {
         let print = ticket_fingerprint("app", ActMode::Inline, &action);
         let mut book = TicketBook::default();
         let issue = book
-            .consume(
-                &ConfirmTicket("made-up".into()),
-                &print,
-                SystemTime::UNIX_EPOCH,
-            )
+            .consume(&ConfirmTicket("made-up".into()), &print, Instant::now())
             .unwrap_err();
         assert!(issue.message.contains("unknown or expired"));
     }

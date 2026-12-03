@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use contracts::{
     ActMode, ActionPolicy, ActionRequest, ConfirmTicket, Issue, IssueKind, ToolManifest, TraceEvent,
@@ -66,6 +66,8 @@ pub struct Guard {
     policy: Arc<dyn ActionPolicyPort>,
     audit: Arc<dyn AuditPort>,
     stop: AtomicBool,
+    /// Serializes stop and resume, so a stop racing a resume cannot be overwritten by it.
+    estop: Mutex<()>,
     /// Budget counters and tickets share one lock: consuming a ticket and spending its budget
     /// is one atomic step, and concurrent confirms cannot both succeed.
     book: Mutex<Book>,
@@ -77,6 +79,7 @@ impl Guard {
             policy,
             audit,
             stop: AtomicBool::new(false),
+            estop: Mutex::new(()),
             book: Mutex::new(Book::default()),
         }
     }
@@ -117,42 +120,64 @@ impl Guard {
 
     /// The e-stop: set the runtime flag, cancel outstanding confirmations, persist the stop and
     /// audit it. The stop holds even when a step fails, and the first failure is reported.
+    /// Serialized with `resume`, so a resume cannot overwrite a newer stop.
     pub fn stop(&self) -> Result<(), Issue> {
-        self.stop.store(true, Ordering::SeqCst);
-        // A confirmation issued before the stop must not survive it: the user stopped the
-        // actions the ticket was meant to drive.
-        self.book().tickets.clear_pending();
+        let _estop = self.estop();
+        {
+            // The flag and the pending-ticket clear happen under the book lock, which `check`
+            // takes before it spends or issues anything.
+            let mut book = self.book();
+            self.stop.store(true, Ordering::SeqCst);
+            book.tickets.clear_pending();
+        }
         let persisted = self.policy.set_stopped(true);
         let audited = self.audit_event("the action e-stop is set");
         persisted.and(audited)
     }
 
     /// The user's explicit resume. The lift is audited before anything changes and the runtime
-    /// flag opens last, so a failed audit or a failed persisted clear leaves the e-stop set; a
-    /// failed clear is itself audited when the log still accepts lines.
+    /// flag opens last, under the book lock, so a failed audit or a failed persisted clear
+    /// leaves the e-stop set; a failed clear is itself audited when the log still accepts lines.
     pub fn resume(&self) -> Result<(), Issue> {
+        let _estop = self.estop();
         self.audit_event("the action e-stop clear is requested")?;
         if let Err(issue) = self.policy.set_stopped(false) {
             let _ = self.audit_event("the action e-stop stays set: the clear could not be stored");
             return Err(issue);
         }
-        self.stop.store(false, Ordering::SeqCst);
+        {
+            let _book = self.book();
+            self.stop.store(false, Ordering::SeqCst);
+        }
         Ok(())
     }
 
     fn check_at(&self, subject: Subject<'_>, now: SystemTime) -> Result<GuardVerdict, Issue> {
+        self.check_at_instant(subject, now, Instant::now())
+    }
+
+    fn check_at_instant(
+        &self,
+        subject: Subject<'_>,
+        now: SystemTime,
+        ticket_now: Instant,
+    ) -> Result<GuardVerdict, Issue> {
         let policy = self.policy.policy();
         self.refuse_while_stopped(&policy)?;
         let (request, app, mode) = action_parts(subject)?;
         grants::authorize(&policy, app, &request.verb, mode)?;
         let mut book = self.book();
+        // The e-stop is re-read under the book lock: `stop` sets its flag and clears pending
+        // tickets under this lock, so a stop that landed after the fast-path read above cannot
+        // be spent through, and a ticket issued here cannot outlive it.
+        self.refuse_while_stopped(&self.policy.policy())?;
         book.usage.begin_hour(now);
         book.usage.check(&policy.budget)?;
         if policy.irreversible.iter().any(|verb| verb == &request.verb) {
-            book.tickets.prune(now);
+            book.tickets.prune(ticket_now);
             let ticket = book
                 .tickets
-                .issue(ticket_fingerprint(app, mode, request), now);
+                .issue(ticket_fingerprint(app, mode, request), ticket_now);
             return Ok(GuardVerdict::NeedsConfirmation(ticket));
         }
         book.usage.spend();
@@ -165,16 +190,27 @@ impl Guard {
         ticket: &ConfirmTicket,
         now: SystemTime,
     ) -> Result<GuardVerdict, Issue> {
+        self.check_confirmed_at_instant(subject, ticket, now, Instant::now())
+    }
+
+    fn check_confirmed_at_instant(
+        &self,
+        subject: Subject<'_>,
+        ticket: &ConfirmTicket,
+        now: SystemTime,
+        ticket_now: Instant,
+    ) -> Result<GuardVerdict, Issue> {
         let policy = self.policy.policy();
         self.refuse_while_stopped(&policy)?;
         let (request, app, mode) = action_parts(subject)?;
         grants::authorize(&policy, app, &request.verb, mode)?;
         let mut book = self.book();
+        self.refuse_while_stopped(&self.policy.policy())?;
         book.usage.begin_hour(now);
         book.usage.check(&policy.budget)?;
-        book.tickets.prune(now);
+        book.tickets.prune(ticket_now);
         book.tickets
-            .consume(ticket, &ticket_fingerprint(app, mode, request), now)?;
+            .consume(ticket, &ticket_fingerprint(app, mode, request), ticket_now)?;
         book.usage.spend();
         Ok(GuardVerdict::Allow)
     }
@@ -191,6 +227,12 @@ impl Guard {
 
     fn audit_event(&self, message: &str) -> Result<(), Issue> {
         self.audit.append(audit::event(message))
+    }
+
+    fn estop(&self) -> MutexGuard<'_, ()> {
+        self.estop
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn book(&self) -> MutexGuard<'_, Book> {
@@ -212,7 +254,7 @@ fn action_parts(subject: Subject<'_>) -> Result<(&ActionRequest, &str, ActMode),
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::time::{Duration, Instant, UNIX_EPOCH};
 
     use super::*;
     use crate::budgets::Usage;
@@ -437,17 +479,19 @@ mod tests {
     fn an_expired_ticket_is_refused_and_spends_nothing() {
         let (guard, _, _) = guard(policy(&["delete", "click"], budget(1, 1)));
         let request = delete_request("note");
+        let base = Instant::now();
         let GuardVerdict::NeedsConfirmation(ticket) = guard
-            .check_at(action(&request, ActMode::Inline), t0())
+            .check_at_instant(action(&request, ActMode::Inline), t0(), base)
             .unwrap()
         else {
             panic!("an irreversible verb must need confirmation");
         };
         let expired = guard
-            .check_confirmed_at(
+            .check_confirmed_at_instant(
                 action(&request, ActMode::Inline),
                 &ticket,
-                t0() + crate::confirm::TICKET_TTL + Duration::from_secs(1),
+                t0(),
+                base + crate::confirm::TICKET_TTL + Duration::from_secs(1),
             )
             .unwrap_err();
         assert_eq!(expired.kind, IssueKind::PermissionDenied);
@@ -669,6 +713,45 @@ mod tests {
         };
         let issue = guard.check(Subject::Tool(&manifest)).unwrap_err();
         assert_eq!(issue.kind, IssueKind::Unsupported);
+    }
+
+    /// A policy that turns stopped on its second read, standing in for a `stop()` that lands
+    /// between `check`'s fast-path read and its read under the book lock.
+    struct StopBetweenPolicy {
+        calls: std::sync::atomic::AtomicUsize,
+        policy: Mutex<ActionPolicy>,
+    }
+
+    impl ActionPolicyPort for StopBetweenPolicy {
+        fn policy(&self) -> ActionPolicy {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut policy = self.policy.lock().unwrap().clone();
+            if call >= 1 {
+                policy.stopped = true;
+            }
+            policy
+        }
+
+        fn set_stopped(&self, stopped: bool) -> Result<(), Issue> {
+            self.policy.lock().unwrap().stopped = stopped;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_stop_that_lands_between_the_reads_refuses_the_check() {
+        let staged = policy(&["click"], budget(5, 5));
+        let port = Arc::new(StopBetweenPolicy {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            policy: Mutex::new(staged),
+        });
+        let guard = Guard::new(port, Arc::new(TestAudit::default()));
+        let request = click_request();
+        let refused = guard
+            .check_at(action(&request, ActMode::Inline), t0())
+            .unwrap_err();
+        assert_eq!(refused.kind, IssueKind::PermissionDenied);
+        assert!(refused.message.contains("e-stop"));
     }
 
     #[test]
