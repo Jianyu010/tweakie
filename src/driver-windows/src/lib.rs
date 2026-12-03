@@ -219,9 +219,10 @@ impl OsDriver for WindowsDriver {
     }
 
     // Quiet UIA action on a node from the snapshot (P6). The window must still exist and still
-    // belong to the app the snapshot was read under; the worker then finds the element by the
-    // identity the snapshot emitted and uses InvokePattern / ValuePattern, so nothing focuses,
-    // clicks or types. A node action needs the snapshot's window binding.
+    // belong to the app the snapshot was read under, the app must still pass the capture policy,
+    // and the session must be usable; the worker then finds the element by the identity the
+    // snapshot emitted and uses InvokePattern / ValuePattern, so nothing focuses, clicks or
+    // types. A node action needs the snapshot's window binding.
     fn act_on_node(&self, request: &NodeActionRequest) -> Result<NodeActionResult> {
         let Some(window) = request.expected_window else {
             return Err(DriverError::Expired {
@@ -233,6 +234,26 @@ impl OsDriver for WindowsDriver {
             return Err(DriverError::Expired {
                 operation: "act_on_node",
                 message: "the window the snapshot was read under is gone".into(),
+            });
+        }
+        if let Some(reason) = pause::pause()? {
+            return Err(DriverError::Skipped {
+                operation: "act_on_node",
+                message: format!("the session is paused ({reason:?})"),
+            });
+        }
+        let (_, path) = process::window_app(windows::Win32::Foundation::HWND(
+            window.0 as usize as *mut core::ffi::c_void,
+        ));
+        let id = path.map(|path| path.to_string_lossy().into_owned());
+        if self
+            .policy
+            .exclusion_parts(id.as_deref(), Some(request.expected_pid))
+            != driver::Exclusion::Allowed
+        {
+            return Err(DriverError::Os {
+                operation: "act_on_node",
+                message: "the app is not in the capture allowlist".into(),
             });
         }
         self.uia.act_on_node(

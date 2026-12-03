@@ -30,7 +30,7 @@ use driver::{
     read_source,
 };
 use objc2::rc::autoreleasepool;
-use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
+use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
 use objc2_application_services::{AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt};
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFString};
 use objc2_core_graphics::CGRequestScreenCaptureAccess;
@@ -474,6 +474,31 @@ impl OsDriver for MacDriver {
                     operation: "act_on_node",
                     message: "the app's front window changed after the snapshot; take a fresh one"
                         .into(),
+                });
+            }
+            if let Some(reason) = input::pause()? {
+                return Err(DriverError::Skipped {
+                    operation: "act_on_node",
+                    message: format!("the session is paused ({reason:?})"),
+                });
+            }
+            // The app the snapshot was read under must still pass the capture policy; a deny
+            // that arrived after the snapshot stops the action, and an unknown bundle id fails
+            // closed like the read path.
+            let id = NSRunningApplication::runningApplicationWithProcessIdentifier(
+                request.expected_pid as i32,
+            )
+            .and_then(|app| app.bundleIdentifier())
+            .map(|id| id.to_string())
+            .filter(|id| !id.trim().is_empty());
+            if self
+                .policy
+                .exclusion_parts(id.as_deref(), Some(request.expected_pid))
+                != Exclusion::Allowed
+            {
+                return Err(DriverError::Os {
+                    operation: "act_on_node",
+                    message: "the app is not in the capture allowlist".into(),
                 });
             }
             ax::act_on_node(

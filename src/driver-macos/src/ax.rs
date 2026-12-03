@@ -514,8 +514,6 @@ const MAX_ACTION_VALUE_CHARS: usize = 2_048;
 enum Located {
     One(CFRetained<AXUIElement>),
     None,
-    /// A repeated identifier matches more than one node; acting on either would guess.
-    Many,
     /// The bounded walk ran out of nodes or time before covering the window.
     Truncated,
 }
@@ -552,14 +550,6 @@ pub fn act_on_node(pid: u32, id: &str, action: &NodeAction) -> Result<NodeAction
                 message: "the node is no longer in the app's focused window".into(),
             });
         }
-        Located::Many => {
-            return Err(DriverError::Os {
-                operation: "act_on_node",
-                message:
-                    "the node's identity matches more than one element, so it was not acted on"
-                        .into(),
-            });
-        }
         Located::Truncated => {
             return Err(DriverError::Os {
                 operation: "act_on_node",
@@ -575,11 +565,22 @@ pub fn act_on_node(pid: u32, id: &str, action: &NodeAction) -> Result<NodeAction
             message: "the node is disabled".into(),
         });
     }
-    if secure_text_field(&element) == Some(true) {
-        return Err(DriverError::Os {
-            operation: "act_on_node",
-            message: "the node is a secure text field".into(),
-        });
+    // Fail closed like the read path: only a field proven ordinary may be acted on. A secure
+    // field is never pressed or written, and an unreadable subrole proves nothing.
+    match secure_text_field(&element) {
+        Some(false) => {}
+        Some(true) => {
+            return Err(DriverError::Os {
+                operation: "act_on_node",
+                message: "the node is a secure text field".into(),
+            });
+        }
+        None => {
+            return Err(DriverError::Os {
+                operation: "act_on_node",
+                message: "the node's subrole could not be read, so it was not acted on".into(),
+            });
+        }
     }
     match action {
         NodeAction::Invoke => {
@@ -637,12 +638,13 @@ pub fn act_on_node(pid: u32, id: &str, action: &NodeAction) -> Result<NodeAction
                     });
                 }
             }
-            // One bounded re-read; an absent observation is not evidence of failure.
+            // One bounded re-read; an absent observation is not evidence of failure. An empty
+            // string is a real observation (the app cleared the value), so only a failed read is
+            // `None`.
             let observed = string(&element, "AXValue")
                 .ok()
                 .flatten()
-                .map(|value| clip(&value, MAX_ACTION_VALUE_CHARS))
-                .filter(|value| !value.is_empty());
+                .map(|value| clip(&value, MAX_ACTION_VALUE_CHARS));
             Ok(NodeActionResult {
                 dispatched: true,
                 observed_value: observed,
@@ -651,29 +653,58 @@ pub fn act_on_node(pid: u32, id: &str, action: &NodeAction) -> Result<NodeAction
     }
 }
 
-/// Walk the app's focused window for the identity the snapshot emitted. The first match is kept
-/// and the walk continues only to prove uniqueness: a repeated identifier is refused, and a
-/// truncated walk is refused because uniqueness could not be shown.
+/// Walk the app's focused window in the same order as `ui_tree` — pre-order, children in index
+/// order — and return the node the snapshot labelled with `id`. The snapshot gives an identifier
+/// to its first occurrence and a positional fallback to later duplicates, so only the first
+/// occurrence here can own it; a positional fallback is never mapped by position.
 fn locate(root: &CFRetained<AXUIElement>, id: &str) -> Located {
-    let deadline = Instant::now() + ACTION_WALK_BUDGET;
-    let mut remaining = MAX_ACTION_NODES;
-    let mut stack: Vec<CFRetained<AXUIElement>> = vec![root.clone()];
-    let mut found: Option<CFRetained<AXUIElement>> = None;
-    while let Some(element) = stack.pop() {
+    let mut walk = Locate {
+        target: id,
+        used: HashSet::new(),
+        remaining: MAX_ACTION_NODES,
+        deadline: Instant::now() + ACTION_WALK_BUDGET,
+    };
+    match walk.node(root) {
+        Search::Found(element) => Located::One(element),
+        Search::NotFound => Located::None,
+        Search::Truncated => Located::Truncated,
+    }
+}
+
+enum Search {
+    Found(CFRetained<AXUIElement>),
+    NotFound,
+    Truncated,
+}
+
+struct Locate<'a> {
+    target: &'a str,
+    /// Identifiers already claimed in this walk, mirroring `Walk::used_ids`.
+    used: HashSet<String>,
+    remaining: u32,
+    deadline: Instant,
+}
+
+impl Locate<'_> {
+    fn node(&mut self, element: &CFRetained<AXUIElement>) -> Search {
+        if self.remaining == 0 || Instant::now() >= self.deadline {
+            return Search::Truncated;
+        }
+        self.remaining -= 1;
         // SAFETY: valid element; an unsupported timeout only leaves the previous value.
         unsafe { element.set_messaging_timeout(MESSAGING_TIMEOUT_SECS) };
-        if stable_node_id(&element).is_some_and(|own| own.0 == id) {
-            if found.is_some() {
-                return Located::Many;
+        if let Some(identity) = stable_node_id(element) {
+            // Only the first node to compute an identifier owns it; a duplicate is a positional
+            // fallback in the snapshot and must not steal the first occurrence's id.
+            if self.used.insert(identity.0.clone()) && identity.0 == self.target {
+                return Search::Found(element.clone());
             }
-            found = Some(element.clone());
         }
-        if remaining == 0 || Instant::now() >= deadline {
-            return Located::Truncated;
-        }
-        remaining -= 1;
-        if let Some(children) = children(&element) {
+        if let Some(children) = children(element) {
             for index in 0..children.count() {
+                if self.remaining == 0 || Instant::now() >= self.deadline {
+                    return Search::Truncated;
+                }
                 // SAFETY: `index` is below `children.count()`; every AXChildren value is an
                 // AXUIElement. Retaining it before the array is released keeps it alive.
                 let raw = unsafe { children.value_at_index(index) };
@@ -685,13 +716,13 @@ fn locate(root: &CFRetained<AXUIElement>, id: &str) -> Located {
                 let Ok(child) = value.downcast::<AXUIElement>() else {
                     continue;
                 };
-                stack.push(child);
+                match self.node(&child) {
+                    Search::NotFound => {}
+                    outcome => return outcome,
+                }
             }
         }
-    }
-    match found {
-        Some(element) => Located::One(element),
-        None => Located::None,
+        Search::NotFound
     }
 }
 

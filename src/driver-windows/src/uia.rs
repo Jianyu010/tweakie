@@ -1067,9 +1067,6 @@ fn expired(operation: &'static str, message: &str) -> DriverError {
 enum Located {
     One(IUIAutomationElement),
     None,
-    /// A stable-but-not-unique identity (AutomationId) matches more than one node; acting on
-    /// either would guess, so the caller refuses.
-    Many,
     /// The bounded walk ran out of nodes or time before covering the window.
     Truncated,
 }
@@ -1122,12 +1119,6 @@ fn node_action(
             return Err(expired(
                 "act_on_node",
                 "the node is no longer in the bound window",
-            ));
-        }
-        Located::Many => {
-            return Err(os(
-                "act_on_node",
-                "the node's identity matches more than one element, so it was not acted on".into(),
             ));
         }
         Located::Truncated => {
@@ -1194,10 +1185,11 @@ fn node_action(
                     format!("the node refused the value: {error}"),
                 )
             })?;
-            // SAFETY: one bounded re-read of the value; no state is changed.
+            // SAFETY: one bounded re-read of the value; no state is changed. An empty string is a
+            // real observation (the provider cleared the value), so only a failed read is `None`.
             let observed = unsafe { pattern.CurrentValue() }
                 .ok()
-                .and_then(|value| non_empty(bounded(&value.to_string(), MAX_ACTION_VALUE_CHARS)));
+                .map(|value| bounded(&value.to_string(), MAX_ACTION_VALUE_CHARS));
             Ok(NodeActionResult {
                 dispatched: true,
                 observed_value: observed,
@@ -1206,9 +1198,11 @@ fn node_action(
     }
 }
 
-/// Walk the window's control view for the node identity the snapshot emitted. A runtime id is
-/// unique, so the first match is the node; an AutomationId-based identity must match exactly one
-/// node. A positional fallback is never mapped by position.
+/// Walk the window's control view in the same order as `ui_tree` — pre-order, children in index
+/// order, offscreen elements skipped — and return the node the snapshot labelled with `id`.
+/// `ui_tree` gives a stable id to the first node that computes it and a positional fallback to
+/// later duplicates, so the first occurrence here whose identity equals `id` is that node. A
+/// positional fallback is never mapped by position.
 fn locate(
     root: &IUIAutomationElement,
     condition: &IUIAutomationCondition,
@@ -1217,48 +1211,24 @@ fn locate(
     let Some(runtime) = identity_kind(id) else {
         return Ok(Located::None);
     };
-    let deadline = Instant::now() + NODE_ACTION_WALK_BUDGET;
-    let mut remaining = MAX_TREE_NODES;
-    let mut stack = vec![root.clone()];
-    let mut found: Option<IUIAutomationElement> = None;
-    while let Some(element) = stack.pop() {
-        if matches_identity(&element, id, runtime) {
-            match &found {
-                Some(_) if !runtime => return Ok(Located::Many),
-                Some(_) => {}
-                None => {
-                    found = Some(element.clone());
-                    if runtime {
-                        return Ok(Located::One(element));
-                    }
-                }
-            }
-        }
-        if remaining == 0 || Instant::now() >= deadline {
-            return Ok(Located::Truncated);
-        }
-        remaining -= 1;
-        // SAFETY: reads the element's direct children; no state is changed.
-        let Ok(children) = (unsafe { element.FindAll(TreeScope_Children, condition) }) else {
-            continue;
-        };
-        let count = unsafe { children.Length() }.unwrap_or(0);
-        let scan = children_to_scan(count, remaining);
-        for index in 0..scan {
-            if let Ok(child) = unsafe { children.GetElement(index) } {
-                stack.push(child);
-            }
-        }
-    }
-    Ok(match found {
-        Some(element) => Located::One(element),
-        None => Located::None,
+    let mut walk = Locate {
+        condition,
+        target: id,
+        runtime,
+        used: HashSet::new(),
+        remaining: MAX_TREE_NODES,
+        deadline: Instant::now() + NODE_ACTION_WALK_BUDGET,
+    };
+    Ok(match walk.node(root) {
+        Search::Found(element) => Located::One(element),
+        Search::NotFound => Located::None,
+        Search::Truncated => Located::Truncated,
     })
 }
 
-/// Whether an identity the snapshot emitted can be re-located: `Some(true)` for a runtime id
-/// (unique), `Some(false)` for an AutomationId-derived id (must match exactly one node), `None`
-/// for a positional fallback, which is never mapped by position.
+/// Whether an identity the snapshot emitted can be re-located: `Some(true)` for a runtime id,
+/// `Some(false)` for an AutomationId-derived id, `None` for a positional fallback, which is never
+/// mapped by position.
 fn identity_kind(id: &str) -> Option<bool> {
     if id.starts_with("uia-rt:") {
         Some(true)
@@ -1269,16 +1239,75 @@ fn identity_kind(id: &str) -> Option<bool> {
     }
 }
 
-fn matches_identity(element: &IUIAutomationElement, id: &str, runtime: bool) -> bool {
+enum Search {
+    Found(IUIAutomationElement),
+    NotFound,
+    Truncated,
+}
+
+struct Locate<'a> {
+    condition: &'a IUIAutomationCondition,
+    target: &'a str,
+    runtime: bool,
+    /// Stable ids already claimed in this walk, mirroring `Walk::used_ids`.
+    used: HashSet<String>,
+    remaining: u32,
+    deadline: Instant,
+}
+
+impl Locate<'_> {
+    fn node(&mut self, element: &IUIAutomationElement) -> Search {
+        if self.remaining == 0 || Instant::now() >= self.deadline {
+            return Search::Truncated;
+        }
+        self.remaining -= 1;
+        if let Some(identity) = platform_identity(element, self.runtime) {
+            // Only the first node to compute an identity owns it; a duplicate is a positional
+            // fallback in the snapshot and must not steal the first occurrence's id.
+            if self.used.insert(identity.clone()) && identity == self.target {
+                return Search::Found(element.clone());
+            }
+        }
+        // SAFETY: reads the element's direct children; no state is changed.
+        let Ok(children) = (unsafe { element.FindAll(TreeScope_Children, self.condition) }) else {
+            return Search::NotFound;
+        };
+        let count = unsafe { children.Length() }.unwrap_or(0);
+        for index in 0..children_to_scan(count, self.remaining) {
+            if self.remaining == 0 || Instant::now() >= self.deadline {
+                return Search::Truncated;
+            }
+            let Ok(child) = (unsafe { children.GetElement(index) }) else {
+                continue;
+            };
+            // `ui_tree` skips offscreen elements, so they were never labelled either.
+            if unsafe { child.CurrentIsOffscreen() }.is_ok_and(|offscreen| offscreen.as_bool()) {
+                continue;
+            }
+            match self.node(&child) {
+                Search::NotFound => {}
+                outcome => return outcome,
+            }
+        }
+        Search::NotFound
+    }
+}
+
+/// The identity `ui_tree` would emit for this element. A runtime id wins; when the snapshot
+/// emitted an AutomationId identity, a node that has a runtime id was labelled with that id
+/// instead and cannot own the AutomationId identity.
+fn platform_identity(element: &IUIAutomationElement, runtime: bool) -> Option<String> {
+    let runtime_id = runtime_id(element);
     if runtime {
-        return runtime_id(element).is_some_and(|own| own == id);
+        return runtime_id.filter(|id| id.starts_with("uia-rt:"));
+    }
+    if runtime_id.is_some() {
+        return None;
     }
     let control_type = unsafe { element.CurrentControlType() }
         .map(|kind| kind.0)
         .ok();
-    let Some((_, platform_role)) = control_type.map(classify) else {
-        return false;
-    };
+    let (_, platform_role) = control_type.map(classify)?;
     let name = non_empty(bounded(
         &property(unsafe { element.CurrentName() }),
         MAX_NODE_NAME_CHARS,
@@ -1288,7 +1317,7 @@ fn matches_identity(element: &IUIAutomationElement, id: &str, runtime: bool) -> 
         &platform_role,
         name.as_deref(),
     )
-    .is_some_and(|own| own.0 == id)
+    .map(|id| id.0)
 }
 
 // ---- UI tree ---------------------------------------------------------------------------
