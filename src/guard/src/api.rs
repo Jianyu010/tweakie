@@ -127,13 +127,13 @@ impl Guard {
         persisted.and(audited)
     }
 
-    /// The user's explicit resume. The persisted stop is cleared first; the runtime stop opens
-    /// only after the lift is audited. Any failure before that restores the persisted stop and
-    /// leaves the e-stop set, so a failed resume never opens a safety control.
+    /// The user's explicit resume. The lift is audited before anything changes and the runtime
+    /// flag opens last, so a failed audit or a failed persisted clear leaves the e-stop set; a
+    /// failed clear is itself audited when the log still accepts lines.
     pub fn resume(&self) -> Result<(), Issue> {
-        self.policy.set_stopped(false)?;
-        if let Err(issue) = self.audit_event("the action e-stop is cleared") {
-            let _ = self.policy.set_stopped(true);
+        self.audit_event("the action e-stop clear is requested")?;
+        if let Err(issue) = self.policy.set_stopped(false) {
+            let _ = self.audit_event("the action e-stop stays set: the clear could not be stored");
             return Err(issue);
         }
         self.stop.store(false, Ordering::SeqCst);
@@ -577,12 +577,12 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert!(events.iter().all(|event| event.source == "guard"));
         assert!(events[0].message.contains("set"));
-        assert!(events[1].message.contains("cleared"));
+        assert!(events[1].message.contains("clear"));
     }
 
     #[test]
     fn a_resume_that_cannot_persist_stays_stopped() {
-        let (guard, policy_port, _) = guard(policy(&["click"], budget(5, 5)));
+        let (guard, policy_port, audit) = guard(policy(&["click"], budget(5, 5)));
         guard.stop().unwrap();
         policy_port.fail_persist.store(true, Ordering::SeqCst);
         assert!(guard.resume().is_err());
@@ -593,6 +593,16 @@ mod tests {
                 .unwrap_err()
                 .kind,
             IssueKind::PermissionDenied
+        );
+        // The failed clear is audited, and the persisted stop is untouched by the failed write.
+        assert!(policy_port.policy.lock().unwrap().stopped);
+        assert!(
+            audit
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event.message.contains("stays set"))
         );
     }
 
