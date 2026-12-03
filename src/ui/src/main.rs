@@ -872,6 +872,9 @@ fn open_ask(app: AppHandle, open: AskOpen) {
         // A new ask starts a new conversation: no tail from the previous one carries over.
         let policy_revision = state.driver.capture_policy_revision();
         state.cancel_tails();
+        // The conversation is being replaced: stop its tools before the capture below, so a pump
+        // that is still running cannot dispatch an act for the old ask meanwhile.
+        state.cancel_tools();
         lock(&state.hunt_notes).take();
         lock(&state.hunt_trace).take();
         // Capture before any Tweakie UI appears, so we see what the user saw. The Probe's entry
@@ -990,8 +993,6 @@ fn open_ask(app: AppHandle, open: AskOpen) {
                 }
             };
         commands::abort_task(&state);
-        // The previous ask is over; its tools must not dispatch for it any more.
-        state.cancel_tools();
         // An ask carries at most one image: the screen the user is on now. The recorder's earlier
         // screens and the previous turn's tail frames stay out of the request (their text and
         // events remain), so `image-consent` governs every image the model can receive.
@@ -3245,9 +3246,9 @@ fn start_companion_loop(app: AppHandle) {
 pub fn hide_panel(app: &AppHandle) {
     let state = app.state::<App>();
     state.cancel_tails();
+    state.cancel_tools();
     commands::abort_task(&state);
     lock(&state.session).cancel();
-    state.cancel_tools();
     // Closing ends the ask, so a pending confirmation goes with it exactly as the cancel command
     // clears it.
     commands::clear_action(&state);
