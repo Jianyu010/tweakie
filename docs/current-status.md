@@ -96,7 +96,12 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   tool definitions natively; the Claude Code provider stays read-only, and its MCP bridge is
   deferred. P6 `act` is next; its first slice, the tool-dispatch prep (one `ToolName` catalog,
   `ToolHost` routing per-tool handlers, and the driver's `SnapshotResolver` over a
-  `SnapshotStore`), is merged as of 2026-12-02 (#460). Guard and the first quiet engine follow.
+  `SnapshotStore`), is merged as of 2026-12-02 (#460). The second slice, Guard, is merged as of
+  2026-12-03 (#462): `contracts::ActionPolicy` and a working `guard::Guard` with grants,
+  session/hour budgets, single-use 60-second confirmation tickets bound to the action, the
+  e-stop from either the runtime flag or the persisted policy, and a fail-closed audit. Nothing
+  calls it yet, and the default policy grants nothing, so the read-only surface is unchanged.
+  The first quiet engine and the `act` tool follow, then the UI confirmation card and e-stop.
 
 - **Proactive look host** (#403, #405): `ambient-rt::look_host` composes the schedule, interval
   digest, ledger and bubble gate behind a `Judge` port. `poll` is the cheap local check

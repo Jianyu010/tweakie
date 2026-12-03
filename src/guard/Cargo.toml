@@ -1,6 +1,6 @@
 [package]
 name = "guard"
-description = "L1 Guard: per-app and per-capability grants, budgets, confirmation and the audit log (facade only)."
+description = "L1 Guard: per-app grants, budgets, confirmation tickets, the e-stop and the audit log."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 contracts.workspace = true
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
 
 [lints]
 workspace = true

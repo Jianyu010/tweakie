@@ -1,1 +1,193 @@
-//! Confirmation for irreversible actions and the e-stop. Not built yet (#53).
+//! Confirmation tickets: single use, bound to one action, and short-lived.
+
+use std::collections::HashMap;
+use std::time::{Duration, SystemTime};
+
+use contracts::{ActMode, ActionRequest, ConfirmTicket, Issue, IssueKind};
+
+/// How long a ticket stays good: long enough to read the confirmation card, short enough that a
+/// stale yes cannot drive a later action.
+pub(crate) const TICKET_TTL: Duration = Duration::from_secs(60);
+
+/// Everything a ticket is bound to, in one canonical string. No hashing: equality on the
+/// canonical form cannot collide.
+pub(crate) fn ticket_fingerprint(app: &str, mode: ActMode, request: &ActionRequest) -> String {
+    serde_json::json!({
+        "app": app,
+        "mode": mode,
+        "verb": request.verb,
+        "target": request.target,
+        "args": request.args,
+    })
+    .to_string()
+}
+
+#[derive(Debug)]
+struct Pending {
+    fingerprint: String,
+    expires_at: SystemTime,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TicketBook {
+    pending: HashMap<ConfirmTicket, Pending>,
+    /// Used tickets are kept until their expiry, so a replay is told it was already used rather
+    /// than reported as unknown.
+    used: HashMap<ConfirmTicket, SystemTime>,
+}
+
+impl TicketBook {
+    pub(crate) fn prune(&mut self, now: SystemTime) {
+        self.pending.retain(|_, pending| pending.expires_at > now);
+        self.used.retain(|_, expires_at| *expires_at > now);
+    }
+
+    /// A fresh unguessable ticket, so a model cannot forge one even knowing the action it asked
+    /// for. Nothing is spent here.
+    pub(crate) fn issue(&mut self, fingerprint: String, now: SystemTime) -> ConfirmTicket {
+        let ticket = ConfirmTicket(uuid::Uuid::new_v4().to_string());
+        self.pending.insert(
+            ticket.clone(),
+            Pending {
+                fingerprint,
+                expires_at: now + TICKET_TTL,
+            },
+        );
+        ticket
+    }
+
+    /// Consumes `ticket` for exactly this action: it must be pending, unexpired and bound to
+    /// `fingerprint`. A wrong-fingerprint ticket stays pending, so the right confirmation can
+    /// still happen; any successful consume makes replay impossible.
+    pub(crate) fn consume(
+        &mut self,
+        ticket: &ConfirmTicket,
+        fingerprint: &str,
+        now: SystemTime,
+    ) -> Result<(), Issue> {
+        if self.used.contains_key(ticket) {
+            return Err(Issue::new(
+                IssueKind::PermissionDenied,
+                "the confirmation ticket was already used",
+            ));
+        }
+        let Some(pending) = self.pending.get(ticket) else {
+            return Err(Issue::new(
+                IssueKind::PermissionDenied,
+                "the confirmation ticket is unknown or expired",
+            ));
+        };
+        if pending.expires_at <= now {
+            return Err(Issue::new(
+                IssueKind::PermissionDenied,
+                "the confirmation ticket has expired",
+            ));
+        }
+        if pending.fingerprint != fingerprint {
+            return Err(Issue::new(
+                IssueKind::PermissionDenied,
+                "the confirmation ticket belongs to another action",
+            ));
+        }
+        let expires_at = pending.expires_at;
+        self.pending.remove(ticket);
+        self.used.insert(ticket.clone(), expires_at);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(verb: &str, args: serde_json::Value) -> ActionRequest {
+        ActionRequest {
+            verb: verb.into(),
+            target: None,
+            args,
+        }
+    }
+
+    #[test]
+    fn a_ticket_is_bound_to_exactly_one_action() {
+        let click = request("click", serde_json::json!({ "button": "left" }));
+        let delete = request("delete", serde_json::json!({ "item": "note" }));
+        let click_print = ticket_fingerprint("app", ActMode::Inline, &click);
+        let mut book = TicketBook::default();
+        let now = SystemTime::UNIX_EPOCH;
+        let ticket = book.issue(click_print.clone(), now);
+        let wrong = book
+            .consume(
+                &ticket,
+                &ticket_fingerprint("app", ActMode::Inline, &delete),
+                now,
+            )
+            .unwrap_err();
+        assert_eq!(wrong.kind, IssueKind::PermissionDenied);
+        // The wrong attempt did not spend the ticket.
+        book.consume(&ticket, &click_print, now).unwrap();
+    }
+
+    #[test]
+    fn a_ticket_works_once_and_not_after_it_expires() {
+        let action = request("click", serde_json::json!({}));
+        let print = ticket_fingerprint("app", ActMode::Inline, &action);
+        let mut book = TicketBook::default();
+        let now = SystemTime::UNIX_EPOCH;
+        let ticket = book.issue(print.clone(), now);
+        book.consume(&ticket, &print, now).unwrap();
+        let replayed = book.consume(&ticket, &print, now).unwrap_err();
+        assert!(replayed.message.contains("already used"));
+
+        let later = now + TICKET_TTL + Duration::from_secs(1);
+        let ticket = book.issue(print.clone(), later);
+        book.prune(later + TICKET_TTL + Duration::from_secs(1));
+        let expired = book
+            .consume(&ticket, &print, later + TICKET_TTL + Duration::from_secs(1))
+            .unwrap_err();
+        assert_eq!(expired.kind, IssueKind::PermissionDenied);
+        assert!(expired.message.contains("expired"));
+    }
+
+    #[test]
+    fn a_random_ticket_is_refused() {
+        let action = request("click", serde_json::json!({}));
+        let print = ticket_fingerprint("app", ActMode::Inline, &action);
+        let mut book = TicketBook::default();
+        let issue = book
+            .consume(
+                &ConfirmTicket("made-up".into()),
+                &print,
+                SystemTime::UNIX_EPOCH,
+            )
+            .unwrap_err();
+        assert!(issue.message.contains("unknown or expired"));
+    }
+
+    #[test]
+    fn a_fingerprint_sees_app_mode_and_arguments() {
+        let action = request("click", serde_json::json!({ "x": 1 }));
+        let base = ticket_fingerprint("app-a", ActMode::Inline, &action);
+        assert_ne!(base, ticket_fingerprint("app-b", ActMode::Inline, &action));
+        assert_ne!(
+            base,
+            ticket_fingerprint("app-a", ActMode::Background, &action)
+        );
+        assert_ne!(
+            base,
+            ticket_fingerprint(
+                "app-a",
+                ActMode::Inline,
+                &request("click", serde_json::json!({ "x": 2 }))
+            )
+        );
+        assert_eq!(
+            base,
+            ticket_fingerprint(
+                "app-a",
+                ActMode::Inline,
+                &request("click", serde_json::json!({ "x": 1 }))
+            )
+        );
+    }
+}

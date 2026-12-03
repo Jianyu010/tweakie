@@ -1,45 +1,647 @@
 //! The facade: everything other crates may use from `guard`.
 
-use contracts::{ActionRequest, Issue, ToolManifest, TraceEvent};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-/// What a registry asks Guard about before an invoke.
+use std::time::SystemTime;
+
+use contracts::{
+    ActMode, ActionPolicy, ActionRequest, ConfirmTicket, Issue, IssueKind, ToolManifest, TraceEvent,
+};
+
+use crate::audit;
+use crate::budgets::Usage;
+use crate::confirm::{TicketBook, ticket_fingerprint};
+use crate::grants;
+
+/// What Guard decides about one subject.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuardVerdict {
+    /// The action may run now; one action has been spent from the budget.
+    Allow,
+    /// An irreversible action: the user must confirm this ticket in the panel. Nothing is spent
+    /// until the confirmed retry.
+    NeedsConfirmation(ConfirmTicket),
+}
+
+/// What a caller asks Guard about.
 #[derive(Debug, Clone, Copy)]
 pub enum Subject<'a> {
+    /// A tool manifest a registry is about to offer. Not gated in P6: tool-manifest policy is
+    /// not designed, so asking stays refused rather than silently allowed.
     Tool(&'a ToolManifest),
-    Action(&'a ActionRequest),
+    /// An action about to run. The caller resolves the stable app id from the target and passes
+    /// the mode it will use; Guard performs no I/O and never reads `args`.
+    Action {
+        request: &'a ActionRequest,
+        app: &'a str,
+        mode: ActMode,
+    },
+}
+
+/// The local policy Guard reads, and the one write it needs: persisting the e-stop.
+pub trait ActionPolicyPort: Send + Sync {
+    fn policy(&self) -> ActionPolicy;
+
+    /// Persists the e-stop flag, so a restart agrees with the runtime. An implementation that
+    /// cannot persist returns an issue; `stop` has still taken effect in this process.
+    fn set_stopped(&self, stopped: bool) -> Result<(), Issue>;
+}
+
+/// The append-only audit log. Guard only appends; where the lines are kept is the port's
+/// business.
+pub trait AuditPort: Send + Sync {
+    fn append(&self, event: TraceEvent) -> Result<(), Issue>;
 }
 
 #[derive(Debug, Default)]
-pub struct Guard;
+struct Book {
+    usage: Usage,
+    tickets: TicketBook,
+}
+
+/// The one policy gate every action invoke passes (P6, ADR-0004). The default policy grants
+/// nothing, so an unconfigured Guard refuses every action.
+pub struct Guard {
+    policy: Arc<dyn ActionPolicyPort>,
+    audit: Arc<dyn AuditPort>,
+    stop: AtomicBool,
+    /// Budget counters and tickets share one lock: consuming a ticket and spending its budget
+    /// is one atomic step, and concurrent confirms cannot both succeed.
+    book: Mutex<Book>,
+}
 
 impl Guard {
-    /// `Ok` when `subject` may run now. Until grants exist every check is refused with an
-    /// `Unsupported` issue, so nothing runs behind an unbuilt Guard.
-    pub fn check(&self, subject: Subject<'_>) -> Result<(), Issue> {
-        let _ = subject;
-        Err(Issue::unsupported("guard.check"))
+    pub fn new(policy: Arc<dyn ActionPolicyPort>, audit: Arc<dyn AuditPort>) -> Self {
+        Self {
+            policy,
+            audit,
+            stop: AtomicBool::new(false),
+            book: Mutex::new(Book::default()),
+        }
     }
 
-    /// Appends `event` to the audit log.
+    /// May `subject` run now? `Allow` spends one action; `NeedsConfirmation` issues a ticket and
+    /// spends nothing until the confirmed retry.
+    pub fn check(&self, subject: Subject<'_>) -> Result<GuardVerdict, Issue> {
+        self.check_at(subject, SystemTime::now())
+    }
+
+    /// The runtime-only retry after the user confirmed a ticket. The model-facing `act` tool
+    /// never receives a ticket and never calls this path.
+    pub fn check_confirmed(
+        &self,
+        subject: Subject<'_>,
+        ticket: &ConfirmTicket,
+    ) -> Result<GuardVerdict, Issue> {
+        self.check_confirmed_at(subject, ticket, SystemTime::now())
+    }
+
+    /// Appends the will-act line. An audit that cannot write refuses the dispatch (fail closed),
+    /// and an e-stop set since `check` also refuses here.
+    pub fn preflight(&self, event: &TraceEvent) -> Result<(), Issue> {
+        self.refuse_while_stopped(&self.policy.policy())?;
+        self.audit.append(event.clone())
+    }
+
+    /// Appends the result line. A failure here cannot undo an action that already ran; the
+    /// caller must surface it rather than pretend nothing happened.
     pub fn record(&self, event: &TraceEvent) -> Result<(), Issue> {
-        let _ = event;
-        Err(Issue::unsupported("guard.record"))
+        self.audit.append(event.clone())
+    }
+
+    /// Ends the session's share of the budget; the hour counter keeps following the hour epoch.
+    pub fn reset_session(&self) {
+        self.book().usage.reset_session();
+    }
+
+    /// The e-stop: set the runtime flag, persist it and audit it. The stop holds even when a
+    /// step fails, and the first failure is reported.
+    pub fn stop(&self) -> Result<(), Issue> {
+        self.stop.store(true, Ordering::SeqCst);
+        let persisted = self.policy.set_stopped(true);
+        let audited = self.audit_event("the action e-stop is set");
+        persisted.and(audited)
+    }
+
+    /// The user's explicit resume: clear the persisted stop first, so a restart agrees. If it
+    /// cannot be persisted the runtime stop stays, failing closed.
+    pub fn resume(&self) -> Result<(), Issue> {
+        self.policy.set_stopped(false)?;
+        self.stop.store(false, Ordering::SeqCst);
+        self.audit_event("the action e-stop is cleared")
+    }
+
+    fn check_at(&self, subject: Subject<'_>, now: SystemTime) -> Result<GuardVerdict, Issue> {
+        let policy = self.policy.policy();
+        self.refuse_while_stopped(&policy)?;
+        let (request, app, mode) = action_parts(subject)?;
+        grants::authorize(&policy, app, &request.verb, mode)?;
+        let mut book = self.book();
+        book.usage.begin_hour(now);
+        book.usage.check(&policy.budget)?;
+        if policy.irreversible.iter().any(|verb| verb == &request.verb) {
+            book.tickets.prune(now);
+            let ticket = book
+                .tickets
+                .issue(ticket_fingerprint(app, mode, request), now);
+            return Ok(GuardVerdict::NeedsConfirmation(ticket));
+        }
+        book.usage.spend();
+        Ok(GuardVerdict::Allow)
+    }
+
+    fn check_confirmed_at(
+        &self,
+        subject: Subject<'_>,
+        ticket: &ConfirmTicket,
+        now: SystemTime,
+    ) -> Result<GuardVerdict, Issue> {
+        let policy = self.policy.policy();
+        self.refuse_while_stopped(&policy)?;
+        let (request, app, mode) = action_parts(subject)?;
+        grants::authorize(&policy, app, &request.verb, mode)?;
+        let mut book = self.book();
+        book.usage.begin_hour(now);
+        book.usage.check(&policy.budget)?;
+        book.tickets.prune(now);
+        book.tickets
+            .consume(ticket, &ticket_fingerprint(app, mode, request), now)?;
+        book.usage.spend();
+        Ok(GuardVerdict::Allow)
+    }
+
+    fn refuse_while_stopped(&self, policy: &ActionPolicy) -> Result<(), Issue> {
+        if self.stop.load(Ordering::SeqCst) || policy.stopped {
+            return Err(Issue::new(
+                IssueKind::PermissionDenied,
+                "the action e-stop is set",
+            ));
+        }
+        Ok(())
+    }
+
+    fn audit_event(&self, message: &str) -> Result<(), Issue> {
+        self.audit.append(audit::event(message))
+    }
+
+    fn book(&self) -> MutexGuard<'_, Book> {
+        self.book
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+fn action_parts(subject: Subject<'_>) -> Result<(&ActionRequest, &str, ActMode), Issue> {
+    match subject {
+        Subject::Action { request, app, mode } => Ok((request, app, mode)),
+        Subject::Tool(_) => Err(Issue::new(
+            IssueKind::Unsupported,
+            "guard does not gate tool manifests yet; P6 checks actions",
+        )),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use contracts::IssueKind;
+    use std::time::{Duration, UNIX_EPOCH};
 
-    #[test]
-    fn refuses_everything_until_built() {
-        let request = ActionRequest {
+    use super::*;
+    use crate::budgets::Usage;
+
+    struct TestPolicy {
+        policy: Mutex<ActionPolicy>,
+        fail_persist: AtomicBool,
+        persisted: Mutex<Vec<bool>>,
+    }
+
+    impl TestPolicy {
+        fn new(policy: ActionPolicy) -> Self {
+            Self {
+                policy: Mutex::new(policy),
+                fail_persist: AtomicBool::new(false),
+                persisted: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn take_persisted(&self) -> Vec<bool> {
+            std::mem::take(&mut *self.persisted.lock().unwrap())
+        }
+    }
+
+    impl ActionPolicyPort for TestPolicy {
+        fn policy(&self) -> ActionPolicy {
+            self.policy.lock().unwrap().clone()
+        }
+
+        fn set_stopped(&self, stopped: bool) -> Result<(), Issue> {
+            if self.fail_persist.load(Ordering::SeqCst) {
+                return Err(Issue::new(IssueKind::Failed, "policy could not be written"));
+            }
+            self.policy.lock().unwrap().stopped = stopped;
+            self.persisted.lock().unwrap().push(stopped);
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct TestAudit {
+        events: Mutex<Vec<TraceEvent>>,
+        fail: AtomicBool,
+    }
+
+    impl AuditPort for TestAudit {
+        fn append(&self, event: TraceEvent) -> Result<(), Issue> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(Issue::new(IssueKind::Failed, "the audit log is unwritable"));
+            }
+            self.events.lock().unwrap().push(event);
+            Ok(())
+        }
+    }
+
+    fn t0() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(100_000)
+    }
+
+    fn click_request() -> ActionRequest {
+        ActionRequest {
             verb: "click".into(),
             target: None,
-            args: Default::default(),
+            args: serde_json::json!({ "button": "left" }),
+        }
+    }
+
+    fn delete_request(item: &str) -> ActionRequest {
+        ActionRequest {
+            verb: "delete".into(),
+            target: None,
+            args: serde_json::json!({ "item": item }),
+        }
+    }
+
+    fn grant(verbs: &[&str]) -> contracts::ActionGrant {
+        contracts::ActionGrant {
+            app: "com.apple.TextEdit".into(),
+            verbs: verbs.iter().map(|verb| (*verb).into()).collect(),
+            mode: None,
+        }
+    }
+
+    fn policy(verbs: &[&str], budget: contracts::ActionBudget) -> ActionPolicy {
+        ActionPolicy {
+            grants: vec![grant(verbs)],
+            budget,
+            irreversible: vec!["delete".into()],
+            stopped: false,
+        }
+    }
+
+    fn budget(per_session: u32, per_hour: u32) -> contracts::ActionBudget {
+        contracts::ActionBudget {
+            per_session,
+            per_hour,
+        }
+    }
+
+    fn guard(policy: ActionPolicy) -> (Guard, Arc<TestPolicy>, Arc<TestAudit>) {
+        let policy_port = Arc::new(TestPolicy::new(policy));
+        let audit = Arc::new(TestAudit::default());
+        (
+            Guard::new(policy_port.clone(), audit.clone()),
+            policy_port,
+            audit,
+        )
+    }
+
+    fn action<'a>(request: &'a ActionRequest, mode: ActMode) -> Subject<'a> {
+        Subject::Action {
+            request,
+            app: "com.apple.TextEdit",
+            mode,
+        }
+    }
+
+    #[test]
+    fn the_default_policy_refuses_every_action() {
+        let (guard, _, _) = guard(ActionPolicy::default());
+        let request = click_request();
+        let refused = guard.check_at(action(&request, ActMode::Inline), t0());
+        let issue = refused.unwrap_err();
+        assert_eq!(issue.kind, IssueKind::PermissionDenied);
+        assert!(issue.message.contains("no action grant"));
+    }
+
+    #[test]
+    fn a_mode_outside_the_grant_is_refused() {
+        let (guard, _, _) = guard(policy(&["click"], budget(5, 5)));
+        let request = click_request();
+        let issue = guard
+            .check_at(action(&request, ActMode::Background), t0())
+            .unwrap_err();
+        assert_eq!(issue.kind, IssueKind::PermissionDenied);
+        assert!(issue.message.contains("background"));
+        assert_eq!(
+            guard
+                .check_at(action(&request, ActMode::Inline), t0())
+                .unwrap(),
+            GuardVerdict::Allow
+        );
+    }
+
+    #[test]
+    fn an_allowed_action_spends_one_from_each_budget() {
+        let (guard, _, _) = guard(policy(&["click"], budget(2, 1)));
+        let request = click_request();
+        assert_eq!(
+            guard
+                .check_at(action(&request, ActMode::Inline), t0())
+                .unwrap(),
+            GuardVerdict::Allow
+        );
+        let spent = guard
+            .check_at(action(&request, ActMode::Inline), t0())
+            .unwrap_err();
+        assert_eq!(spent.kind, IssueKind::OverBudget);
+        // The next hour lifts the hourly limit; the session still has one action left.
+        assert_eq!(
+            guard
+                .check_at(
+                    action(&request, ActMode::Inline),
+                    t0() + Duration::from_secs(3_600)
+                )
+                .unwrap(),
+            GuardVerdict::Allow
+        );
+        let session_spent = guard
+            .check_at(
+                action(&request, ActMode::Inline),
+                t0() + Duration::from_secs(7_200),
+            )
+            .unwrap_err();
+        assert_eq!(session_spent.kind, IssueKind::OverBudget);
+    }
+
+    #[test]
+    fn an_irreversible_verb_issues_a_ticket_and_spends_nothing_yet() {
+        let (guard, _, _) = guard(policy(&["delete"], budget(1, 1)));
+        let request = delete_request("note");
+        let GuardVerdict::NeedsConfirmation(ticket) = guard
+            .check_at(action(&request, ActMode::Inline), t0())
+            .unwrap()
+        else {
+            panic!("an irreversible verb must need confirmation");
         };
-        let refused = Guard.check(Subject::Action(&request)).unwrap_err();
-        assert_eq!(refused.kind, IssueKind::Unsupported);
+        // The ticket did not spend the one action.
+        assert_eq!(
+            guard
+                .check_confirmed_at(action(&request, ActMode::Inline), &ticket, t0())
+                .unwrap(),
+            GuardVerdict::Allow
+        );
+        let budget_spent = guard
+            .check_at(action(&request, ActMode::Inline), t0())
+            .unwrap_err();
+        assert_eq!(budget_spent.kind, IssueKind::OverBudget);
+    }
+
+    #[test]
+    fn a_confirmed_ticket_works_once() {
+        let (guard, _, _) = guard(policy(&["delete"], budget(5, 5)));
+        let request = delete_request("note");
+        let GuardVerdict::NeedsConfirmation(ticket) = guard
+            .check_at(action(&request, ActMode::Inline), t0())
+            .unwrap()
+        else {
+            panic!("an irreversible verb must need confirmation");
+        };
+        guard
+            .check_confirmed_at(action(&request, ActMode::Inline), &ticket, t0())
+            .unwrap();
+        let replay = guard
+            .check_confirmed_at(action(&request, ActMode::Inline), &ticket, t0())
+            .unwrap_err();
+        assert_eq!(replay.kind, IssueKind::PermissionDenied);
+        assert!(replay.message.contains("already used"));
+    }
+
+    #[test]
+    fn an_expired_ticket_is_refused_and_spends_nothing() {
+        let (guard, _, _) = guard(policy(&["delete", "click"], budget(1, 1)));
+        let request = delete_request("note");
+        let GuardVerdict::NeedsConfirmation(ticket) = guard
+            .check_at(action(&request, ActMode::Inline), t0())
+            .unwrap()
+        else {
+            panic!("an irreversible verb must need confirmation");
+        };
+        let expired = guard
+            .check_confirmed_at(
+                action(&request, ActMode::Inline),
+                &ticket,
+                t0() + crate::confirm::TICKET_TTL + Duration::from_secs(1),
+            )
+            .unwrap_err();
+        assert_eq!(expired.kind, IssueKind::PermissionDenied);
+        // The budget is intact: a different allowed action still runs.
+        assert_eq!(
+            guard
+                .check_at(action(&click_request(), ActMode::Inline), t0())
+                .unwrap(),
+            GuardVerdict::Allow
+        );
+    }
+
+    #[test]
+    fn a_ticket_cannot_be_reused_for_other_arguments() {
+        let (guard, _, _) = guard(policy(&["delete"], budget(5, 5)));
+        let original = delete_request("note-a");
+        let other = delete_request("note-b");
+        let GuardVerdict::NeedsConfirmation(ticket) = guard
+            .check_at(action(&original, ActMode::Inline), t0())
+            .unwrap()
+        else {
+            panic!("an irreversible verb must need confirmation");
+        };
+        let wrong = guard
+            .check_confirmed_at(action(&other, ActMode::Inline), &ticket, t0())
+            .unwrap_err();
+        assert!(wrong.message.contains("another action"));
+        // The ticket is still good for the action the user actually confirmed.
+        guard
+            .check_confirmed_at(action(&original, ActMode::Inline), &ticket, t0())
+            .unwrap();
+    }
+
+    #[test]
+    fn the_confirmed_path_cannot_bypass_the_budget() {
+        let (guard, _, _) = guard(policy(&["delete", "click"], budget(1, 1)));
+        let request = delete_request("note");
+        let GuardVerdict::NeedsConfirmation(ticket) = guard
+            .check_at(action(&request, ActMode::Inline), t0())
+            .unwrap()
+        else {
+            panic!("an irreversible verb must need confirmation");
+        };
+        // Another action spends the session budget while the card is up.
+        assert_eq!(
+            guard
+                .check_at(action(&click_request(), ActMode::Inline), t0())
+                .unwrap(),
+            GuardVerdict::Allow
+        );
+        let over = guard
+            .check_confirmed_at(action(&request, ActMode::Inline), &ticket, t0())
+            .unwrap_err();
+        assert_eq!(over.kind, IssueKind::OverBudget);
+    }
+
+    #[test]
+    fn only_one_of_two_concurrent_confirms_succeeds() {
+        let (guard, _, _) = guard(policy(&["delete"], budget(5, 5)));
+        let guard = Arc::new(guard);
+        let request = delete_request("note");
+        let GuardVerdict::NeedsConfirmation(ticket) = guard
+            .check_at(action(&request, ActMode::Inline), t0())
+            .unwrap()
+        else {
+            panic!("an irreversible verb must need confirmation");
+        };
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let guard = Arc::clone(&guard);
+                    let ticket = ticket.clone();
+                    let request = &request;
+                    scope.spawn(move || {
+                        guard.check_confirmed_at(action(request, ActMode::Inline), &ticket, t0())
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let allowed = results.iter().filter(|result| result.is_ok()).count();
+        assert_eq!(allowed, 1, "{results:?}");
+    }
+
+    #[test]
+    fn the_e_stop_refuses_from_either_source() {
+        let (guard, policy_port, _) = guard(policy(&["click"], budget(5, 5)));
+        let request = click_request();
+        // The persisted flag alone (e.g. restored after a restart).
+        policy_port.policy.lock().unwrap().stopped = true;
+        let persisted = guard
+            .check_at(action(&request, ActMode::Inline), t0())
+            .unwrap_err();
+        assert_eq!(persisted.kind, IssueKind::PermissionDenied);
+        assert!(persisted.message.contains("e-stop"));
+        policy_port.policy.lock().unwrap().stopped = false;
+
+        // The runtime stop alone.
+        guard.stop().unwrap();
+        assert_eq!(
+            guard
+                .check_at(action(&request, ActMode::Inline), t0())
+                .unwrap_err()
+                .kind,
+            IssueKind::PermissionDenied
+        );
+        assert!(guard.preflight(&audit::event("will act")).is_err());
+        guard.resume().unwrap();
+        assert_eq!(
+            guard
+                .check_at(action(&request, ActMode::Inline), t0())
+                .unwrap(),
+            GuardVerdict::Allow
+        );
+    }
+
+    #[test]
+    fn stop_and_resume_persist_and_are_audited() {
+        let (guard, policy_port, audit) = guard(policy(&["click"], budget(5, 5)));
+        guard.stop().unwrap();
+        guard.resume().unwrap();
+        assert_eq!(policy_port.take_persisted(), vec![true, false]);
+        let events = audit.events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|event| event.source == "guard"));
+        assert!(events[0].message.contains("set"));
+        assert!(events[1].message.contains("cleared"));
+    }
+
+    #[test]
+    fn a_resume_that_cannot_persist_stays_stopped() {
+        let (guard, policy_port, _) = guard(policy(&["click"], budget(5, 5)));
+        guard.stop().unwrap();
+        policy_port.fail_persist.store(true, Ordering::SeqCst);
+        assert!(guard.resume().is_err());
+        let request = click_request();
+        assert_eq!(
+            guard
+                .check_at(action(&request, ActMode::Inline), t0())
+                .unwrap_err()
+                .kind,
+            IssueKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn an_unwritable_audit_fails_preflight_closed() {
+        let (guard, _, audit) = guard(policy(&["click"], budget(5, 5)));
+        let event = audit::event("will click");
+        guard.preflight(&event).unwrap();
+        assert_eq!(audit.events.lock().unwrap().len(), 1);
+
+        audit.fail.store(true, Ordering::SeqCst);
+        assert!(guard.preflight(&event).is_err());
+        assert!(guard.record(&event).is_err());
+    }
+
+    #[test]
+    fn tool_subjects_stay_refused() {
+        let (guard, _, _) = guard(ActionPolicy::default());
+        let manifest = ToolManifest {
+            name: "act".into(),
+            description: "x".into(),
+            input_schema: serde_json::json!({}),
+            tier: contracts::Tier::UiTree,
+            side_effect: contracts::SideEffect::Mutates,
+        };
+        let issue = guard.check(Subject::Tool(&manifest)).unwrap_err();
+        assert_eq!(issue.kind, IssueKind::Unsupported);
+    }
+
+    #[test]
+    fn reset_session_clears_the_session_budget_only() {
+        let (guard, _, _) = guard(policy(&["click"], budget(2, 3)));
+        let request = click_request();
+        guard
+            .check_at(action(&request, ActMode::Inline), t0())
+            .unwrap();
+        guard.reset_session();
+        // The session has two again...
+        guard
+            .check_at(action(&request, ActMode::Inline), t0())
+            .unwrap();
+        guard
+            .check_at(action(&request, ActMode::Inline), t0())
+            .unwrap();
+        // ...but the hour's three are spent.
+        let over = guard
+            .check_at(action(&request, ActMode::Inline), t0())
+            .unwrap_err();
+        assert_eq!(over.kind, IssueKind::OverBudget);
+    }
+
+    #[test]
+    fn the_hour_counter_is_utc_hours() {
+        assert_eq!(Usage::hour_of(t0()), 100_000 / 3_600);
+        assert_eq!(
+            Usage::hour_of(t0() + Duration::from_secs(3_600)),
+            100_000 / 3_600 + 1
+        );
     }
 }
