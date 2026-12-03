@@ -115,21 +115,29 @@ impl Guard {
         self.book().usage.reset_session();
     }
 
-    /// The e-stop: set the runtime flag, persist it and audit it. The stop holds even when a
-    /// step fails, and the first failure is reported.
+    /// The e-stop: set the runtime flag, cancel outstanding confirmations, persist the stop and
+    /// audit it. The stop holds even when a step fails, and the first failure is reported.
     pub fn stop(&self) -> Result<(), Issue> {
         self.stop.store(true, Ordering::SeqCst);
+        // A confirmation issued before the stop must not survive it: the user stopped the
+        // actions the ticket was meant to drive.
+        self.book().tickets.clear_pending();
         let persisted = self.policy.set_stopped(true);
         let audited = self.audit_event("the action e-stop is set");
         persisted.and(audited)
     }
 
-    /// The user's explicit resume: clear the persisted stop first, so a restart agrees. If it
-    /// cannot be persisted the runtime stop stays, failing closed.
+    /// The user's explicit resume. The persisted stop is cleared first; the runtime stop opens
+    /// only after the lift is audited. Any failure before that restores the persisted stop and
+    /// leaves the e-stop set, so a failed resume never opens a safety control.
     pub fn resume(&self) -> Result<(), Issue> {
         self.policy.set_stopped(false)?;
+        if let Err(issue) = self.audit_event("the action e-stop is cleared") {
+            let _ = self.policy.set_stopped(true);
+            return Err(issue);
+        }
         self.stop.store(false, Ordering::SeqCst);
-        self.audit_event("the action e-stop is cleared")
+        Ok(())
     }
 
     fn check_at(&self, subject: Subject<'_>, now: SystemTime) -> Result<GuardVerdict, Issue> {
@@ -586,6 +594,45 @@ mod tests {
                 .kind,
             IssueKind::PermissionDenied
         );
+    }
+
+    #[test]
+    fn a_resume_that_cannot_be_audited_stays_stopped() {
+        let (guard, policy_port, audit) = guard(policy(&["click"], budget(5, 5)));
+        guard.stop().unwrap();
+        audit.fail.store(true, Ordering::SeqCst);
+        assert!(guard.resume().is_err());
+        // Neither stop source opened: the runtime flag stayed set, and the persisted stop was
+        // restored so a restart also stays stopped.
+        let request = click_request();
+        assert_eq!(
+            guard
+                .check_at(action(&request, ActMode::Inline), t0())
+                .unwrap_err()
+                .kind,
+            IssueKind::PermissionDenied
+        );
+        assert!(policy_port.policy.lock().unwrap().stopped);
+    }
+
+    #[test]
+    fn the_e_stop_cancels_outstanding_tickets() {
+        let (guard, _, _) = guard(policy(&["delete"], budget(5, 5)));
+        let request = delete_request("note");
+        let GuardVerdict::NeedsConfirmation(ticket) = guard
+            .check_at(action(&request, ActMode::Inline), t0())
+            .unwrap()
+        else {
+            panic!("an irreversible verb must need confirmation");
+        };
+        guard.stop().unwrap();
+        guard.resume().unwrap();
+        // The pre-stop ticket died with the e-stop, even though it is still within its TTL.
+        let cancelled = guard
+            .check_confirmed_at(action(&request, ActMode::Inline), &ticket, t0())
+            .unwrap_err();
+        assert_eq!(cancelled.kind, IssueKind::PermissionDenied);
+        assert!(cancelled.message.contains("unknown or expired"));
     }
 
     #[test]

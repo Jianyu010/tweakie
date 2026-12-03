@@ -21,11 +21,13 @@ impl Usage {
             .unwrap_or(0)
     }
 
-    /// Moves to `now`'s hour, clearing the hourly count when the hour changed. The session
-    /// count is untouched.
+    /// Moves to `now`'s hour, clearing the hourly count when the hour advanced. The session
+    /// count is untouched. A backward clock step (manual change, NTP, VM restore) keeps the
+    /// count: granting a fresh hour there would let `per_hour` be exceeded within the same real
+    /// hour.
     pub(crate) fn begin_hour(&mut self, now: SystemTime) {
         let hour = Self::hour_of(now);
-        if hour != self.hour_epoch {
+        if hour > self.hour_epoch {
             self.hour_epoch = hour;
             self.hour_actions = 0;
         }
@@ -121,6 +123,26 @@ mod tests {
         assert_eq!(usage.hour_actions, 0);
         assert!(usage.check(&budget).is_ok());
         assert_eq!(usage.session_actions, 1);
+    }
+
+    #[test]
+    fn a_backward_clock_step_does_not_grant_a_fresh_hour() {
+        let mut usage = Usage::default();
+        let budget = ActionBudget {
+            per_session: 10,
+            per_hour: 1,
+        };
+        usage.begin_hour(at(2 * SECS_PER_HOUR + 10));
+        usage.spend();
+        assert!(usage.check(&budget).is_err());
+        // The clock moves back an hour: the count stays, so the hour cannot be exceeded.
+        usage.begin_hour(at(SECS_PER_HOUR + 10));
+        assert_eq!(usage.hour_actions, 1);
+        assert!(usage.check(&budget).is_err());
+        // The next real hour rolls over.
+        usage.begin_hour(at(3 * SECS_PER_HOUR + 20));
+        assert_eq!(usage.hour_actions, 0);
+        assert!(usage.check(&budget).is_ok());
     }
 
     #[test]

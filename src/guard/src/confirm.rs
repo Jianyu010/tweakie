@@ -42,6 +42,12 @@ impl TicketBook {
         self.used.retain(|_, expires_at| *expires_at > now);
     }
 
+    /// Cancels every outstanding confirmation. Used tickets stay until their expiry so a replay
+    /// is still recognised as such.
+    pub(crate) fn clear_pending(&mut self) {
+        self.pending.clear();
+    }
+
     /// A fresh unguessable ticket, so a model cannot forge one even knowing the action it asked
     /// for. Nothing is spent here.
     pub(crate) fn issue(&mut self, fingerprint: String, now: SystemTime) -> ConfirmTicket {

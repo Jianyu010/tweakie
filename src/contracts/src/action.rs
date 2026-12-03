@@ -43,7 +43,8 @@ pub struct ConfirmTicket(pub String);
 /// The user's standing permission for one app's actions (P6, ADR-0004). `app` is the stable id
 /// the capture allowlist uses (bundle id on macOS, executable path on Windows), never a display
 /// name.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ActionGrant {
     pub app: String,
     /// The verbs this grant covers. A verb not named here is denied.
@@ -56,6 +57,7 @@ pub struct ActionGrant {
 
 /// How many actions Guard allows before it refuses (P6). Zero means none.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ActionBudget {
     pub per_session: u32,
     pub per_hour: u32,
@@ -131,5 +133,17 @@ mod tests {
         assert!(partial.grants.is_empty());
         assert_eq!(partial.budget.per_session, 0);
         assert_eq!(partial.budget.per_hour, 0);
+
+        // A hand-edited budget or grant missing fields loads with the missing parts at their
+        // default (zero budget, empty verb list), never as an error and never as an allowance.
+        let edited: ActionPolicy = serde_json::from_str(
+            r#"{"grants":[{"app":"com.example"}],"budget":{"per_session":5}}"#,
+        )
+        .unwrap();
+        assert_eq!(edited.grants.len(), 1);
+        assert!(edited.grants[0].verbs.is_empty());
+        assert_eq!(edited.grants[0].mode, None);
+        assert_eq!(edited.budget.per_session, 5);
+        assert_eq!(edited.budget.per_hour, 0);
     }
 }
