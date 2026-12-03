@@ -40,13 +40,10 @@ impl QuietNodeEngine {
         }
     }
 
-    /// Whether a bounded re-read confirms the requested value. The driver reads at most
-    /// [`driver::ACTION_VALUE_READ_CAP`] characters verbatim, so a longer request is confirmed by
-    /// an exact prefix at the cap; a shorter observation is the whole value and must match.
-    fn confirms(value: &str, observed: &str) -> bool {
-        if observed == value {
-            return true;
-        }
+    /// Whether the observation is the requested value's prefix at the read cap. The driver never
+    /// reads past [`driver::ACTION_VALUE_READ_CAP`], so this cannot verify a longer value — the
+    /// tail is unobserved — but it explains why an applied write is reported unverified.
+    fn is_capped_prefix(value: &str, observed: &str) -> bool {
         let cap = driver::ACTION_VALUE_READ_CAP;
         value.chars().count() > cap && observed == value.chars().take(cap).collect::<String>()
     }
@@ -142,14 +139,24 @@ impl ActionEngine for QuietNodeEngine {
             Err(error) => not_done(error.issue()),
             Ok(result) => {
                 let verified = match (&action, &result.observed_value) {
-                    (NodeAction::SetValue(value), Some(observed)) => {
-                        Self::confirms(value, observed)
-                    }
+                    (NodeAction::SetValue(value), Some(observed)) => observed == value,
                     _ => false,
                 };
                 let mut effects = ActionEffects::default();
                 if verified {
                     effects.text_changed = true;
+                }
+                let mut issues = Vec::new();
+                if let (NodeAction::SetValue(value), Some(observed)) =
+                    (&action, &result.observed_value)
+                    && !verified
+                    && Self::is_capped_prefix(value, observed)
+                {
+                    issues.push(Issue::new(
+                        IssueKind::Downgraded,
+                        "the value is longer than the re-read cap, so only its prefix was \
+                         observed; the write is reported unverified",
+                    ));
                 }
                 ActionReport {
                     outcome: ActionOutcome::Done {
@@ -163,7 +170,7 @@ impl ActionEngine for QuietNodeEngine {
                         dispatched: result.dispatched,
                         verified,
                         effects,
-                        issues: Vec::new(),
+                        issues,
                     },
                 }
             }
@@ -471,9 +478,9 @@ mod tests {
     }
 
     #[test]
-    fn a_value_longer_than_the_read_cap_verifies_on_its_capped_prefix() {
-        // The driver reads back at most the cap, so a longer value can only be confirmed by the
-        // exact prefix it did read; reporting it unverified would deny an applied write.
+    fn a_value_longer_than_the_read_cap_is_dispatched_but_only_explained() {
+        // The re-read stops at the cap, so a matching prefix cannot prove the tail was applied;
+        // the write stays unverified with a note rather than a guess in either direction.
         let value = "a".repeat(driver::ACTION_VALUE_READ_CAP + 10);
         let observed = "a".repeat(driver::ACTION_VALUE_READ_CAP);
         let engine = QuietNodeEngine::new(
@@ -491,12 +498,16 @@ mod tests {
             report.outcome,
             ActionOutcome::Done {
                 rung: "uia".into(),
-                verified: true
+                verified: false
             }
         );
-        assert!(report.receipt.effects.text_changed);
+        assert!(report.receipt.dispatched);
+        assert!(!report.receipt.effects.text_changed);
+        assert_eq!(report.receipt.issues.len(), 1);
+        assert_eq!(report.receipt.issues[0].kind, IssueKind::Downgraded);
 
-        // A shorter observation is the whole value and still must match exactly.
+        // A short observation is the whole value: it never matches a longer request, and it is
+        // not a capped prefix, so no note is added.
         let engine = QuietNodeEngine::new(
             Arc::new(FakeDriver::observed("a".repeat(10))),
             Arc::new(FakeSnapshots(found())),
@@ -510,6 +521,7 @@ mod tests {
                 ..
             }
         ));
+        assert!(report.receipt.issues.is_empty());
     }
 
     #[test]
