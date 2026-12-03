@@ -481,6 +481,10 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
     *lock(&state.return_tail_cancel) = Some((run, tail_cancel.clone()));
     let hunt_cancel = Cancel::default();
     *lock(&state.hunt_cancel) = Some((run, hunt_cancel.clone()));
+    // The token this run's tool calls observe: a cancel, close, reset or newer ask cancels it,
+    // so the one dispatch that can write cannot start after the ask has ended.
+    let tool_cancel = Cancel::default();
+    *lock(&state.tool_cancel) = Some((run, tool_cancel.clone()));
     // The look's reader read (spec §3.0). Taking the slot stops its completion update from
     // racing this ask's payload; the hunt joins it on its own worker instead of reading again,
     // which the frontmost panel would refuse.
@@ -823,6 +827,8 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                     drop(send);
                     agent.cancel(CancelReason::PolicyChanged);
                     lock(&state.session).reject_for_policy_change(&asked_for_error);
+                    // The conversation was replaced; a card from the old one goes with it.
+                    clear_action(&state);
                     emit_panel(&handle);
                     return;
                 }
@@ -831,9 +837,12 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 // this ask's cache and is bounded, so the default token suffices; P6's Guard
                 // brings the cancellation channel with the side-effecting tools (#432 review F2).
                 let action_epoch = lock(&state.action).epoch;
+                // The run's own token: cancelled by a stop, a close, a reset or a newer ask, so a
+                // tool that had not started refuses instead of acting after the ask ended.
+                let tool_cancel = state.tool_cancel_for(run);
                 let result = match policy.allow(&call, plan.budget) {
                     Ok(()) => {
-                        let result = tools.call(&call, &Cancel::default());
+                        let result = tools.call(&call, &tool_cancel);
                         // The full report, with the ticket, goes to the panel only. A waiting
                         // action becomes the card's Confirm/Dismiss; anything else is shown as
                         // its outcome. The model's result holds a ticket-free summary.

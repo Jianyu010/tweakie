@@ -222,6 +222,8 @@ pub struct App {
     policy_change: Mutex<()>,
     /// The run and token that stop the hunt still running for it (#4).
     pub hunt_cancel: Mutex<Option<(u64, Cancel)>>,
+    /// The token the current run's tool calls check, cancelled with every ask that ends.
+    pub tool_cancel: Mutex<Option<(u64, Cancel)>>,
     /// Why the last hunt could not gather what it wanted, keyed to its run so notes written
     /// after a new conversation or resume cannot show under another ask.
     pub hunt_notes: Mutex<Option<(u64, Vec<String>)>>,
@@ -370,7 +372,23 @@ impl App {
         self.cancel_return_tail();
         self.cancel_hunt();
         self.cancel_reader_job();
+        if let Some((_, cancel)) = lock(&self.tool_cancel).take() {
+            cancel.cancel();
+        }
         drop(lock(&self.post_tail).take());
+    }
+
+    /// The cancellation token a run's tool calls observe. A run with no token was cancelled or
+    /// replaced, so it gets an already-cancelled one and its tools refuse to dispatch.
+    pub fn tool_cancel_for(&self, run: u64) -> Cancel {
+        match lock(&self.tool_cancel).as_ref() {
+            Some((owner, cancel)) if *owner == run => cancel.clone(),
+            _ => {
+                let cancel = Cancel::default();
+                cancel.cancel();
+                cancel
+            }
+        }
     }
 
     /// Stops the look's reader read. A finished result goes with the slot: the conversation it
@@ -663,6 +681,8 @@ impl App {
             self.cancel_tails();
             self.evidence_cache.clear();
             lock(&self.session).clear_for_policy_change();
+            // A card offered under the revoked policy must not survive the conversation reset.
+            commands::clear_action(self);
         }
     }
 
@@ -3218,6 +3238,9 @@ pub fn hide_panel(app: &AppHandle) {
     state.cancel_tails();
     commands::abort_task(&state);
     lock(&state.session).cancel();
+    // Closing ends the ask, so a pending confirmation goes with it exactly as the cancel command
+    // clears it.
+    commands::clear_action(&state);
     {
         // Same side-then-companion order as `place_chatbox_with`: a placement cannot restore a
         // side after this close has cleared it.
@@ -3620,6 +3643,7 @@ fn main() {
                 post_tail: Mutex::new(None),
                 return_tail_cancel: Mutex::new(None),
                 hunt_cancel: Mutex::new(None),
+                tool_cancel: Mutex::new(None),
                 hunt_notes: Mutex::new(None),
                 hunt_trace: Mutex::new(None),
                 recorder_control: Mutex::new(()),

@@ -250,6 +250,19 @@ impl ToolDispatchPort for ActTools {
                 ),
             );
         };
+        // The snapshot resolve and the gate above are driver calls of their own; a stop that
+        // landed meanwhile must still win over the write itself.
+        if cancel.is_cancelled() {
+            return self.refused(
+                call,
+                request,
+                ActMode::Inline,
+                Issue::new(
+                    IssueKind::Cancelled,
+                    "the run was cancelled before the act ran",
+                ),
+            );
+        }
         // One quiet rung, inline mode: the window the ask captured, never a background window
         // the user did not show Tweakie.
         let report = self.engines.invoke(request, &app, ActMode::Inline);
