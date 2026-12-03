@@ -20,12 +20,17 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
-    AnalysisResult, BubbleOutcome, Cancel, Consent, DesktopBinding, InteractionKind, Ledger,
-    LookHost, LookInput, LookSignals, ModelCallOrigin, ModelMode, ModelRouter, PanelState, Poll,
-    PostTail, Session, Tails, WindowFrame, current_body_hash, focus_started_at, system_proxy,
+    ActionGate, ActionOffer, ActionView, AnalysisResult, BubbleOutcome, Cancel, Consent,
+    DesktopBinding, InteractionKind, Ledger, LookHost, LookInput, LookSignals, ModelCallOrigin,
+    ModelMode, ModelRouter, PanelState, Poll, PostTail, Session, Tails, WindowFrame,
+    current_body_hash, focus_started_at, system_proxy,
 };
-use contracts::{AttentionTail, ModelRouteKind, OutputGrade, ScreenRect};
+use contracts::{
+    ActionPolicy, AttentionTail, Issue, ModelRouteKind, OutputGrade, ScreenRect, TraceEvent,
+};
 use driver::{DisplayId, DriverError, HotKeyId, InputEvent, OsDriver};
+use engines::api::Engines;
+use guard::api::{ActionPolicyPort, AuditPort, Guard};
 use media_manager::api::{
     Conversation, ConversationStore, EvidenceCache, MediaManager, UsageStore,
 };
@@ -104,6 +109,53 @@ fn build_readers(driver: Arc<dyn OsDriver>) -> Arc<ReaderRegistry> {
     ]))
 }
 
+/// The action waiting for the user's confirmation, with the registry that offered it. The
+/// registry holds this run's snapshot store, so the reference the model read still resolves when
+/// the user confirms. UI-only: neither this nor its ticket leaves the process.
+pub struct PendingAction {
+    pub offer: ActionOffer,
+    pub engines: Arc<Engines>,
+    /// Re-checks the capture gates at click time: the confirmation may age on screen.
+    pub gate: ActionGate,
+}
+
+/// The panel's action card and the generation it belongs to, under one lock. A clear (a new ask,
+/// a cancel, a new conversation or a resume) and an outcome write therefore cannot interleave: a
+/// worker that captured `epoch` before the clear sees the new value and drops its write.
+#[derive(Default)]
+pub struct ActionState {
+    pub pending: Option<PendingAction>,
+    pub last: Option<ActionView>,
+    /// Bumped whenever the card is dropped.
+    pub epoch: u64,
+}
+
+/// The action policy of this build: default deny until the settings wiring lands (the next P6
+/// slice). Guard still owns the e-stop, budgets and single-use tickets in memory.
+struct SessionActions(Mutex<ActionPolicy>);
+
+impl ActionPolicyPort for SessionActions {
+    fn policy(&self) -> ActionPolicy {
+        lock(&self.0).clone()
+    }
+
+    fn set_stopped(&self, stopped: bool) -> Result<(), Issue> {
+        lock(&self.0).stopped = stopped;
+        Ok(())
+    }
+}
+
+/// The in-memory audit. Persistence lands with the policy wiring; nothing here is read back.
+#[derive(Default)]
+struct MemoryAudit(Mutex<Vec<TraceEvent>>);
+
+impl AuditPort for MemoryAudit {
+    fn append(&self, event: TraceEvent) -> Result<(), Issue> {
+        lock(&self.0).push(event);
+        Ok(())
+    }
+}
+
 /// App-wide state, managed by Tauri.
 pub struct App {
     pub driver: Arc<dyn OsDriver>,
@@ -137,6 +189,12 @@ pub struct App {
     proxy: Mutex<ProxySettings>,
     pub store: Mutex<ConversationStore>,
     pub session: Mutex<Session>,
+    /// The one action-policy gate (P6, ADR-0004). Every `act` invoke passes it inside the
+    /// engine registry; the default policy grants nothing.
+    pub guard: Arc<Guard>,
+    /// The action card: a pending confirmation, the last outcome, and the generation both
+    /// belong to.
+    pub action: Mutex<ActionState>,
     /// The full items behind this conversation's drill-down handles (#4, slice E). Memory only,
     /// and cleared whenever the panel starts a new conversation or resumes another.
     pub evidence_cache: Arc<EvidenceCache>,
@@ -164,6 +222,8 @@ pub struct App {
     policy_change: Mutex<()>,
     /// The run and token that stop the hunt still running for it (#4).
     pub hunt_cancel: Mutex<Option<(u64, Cancel)>>,
+    /// The token the current run's tool calls check, cancelled with every ask that ends.
+    pub tool_cancel: Mutex<Option<(u64, Cancel)>>,
     /// Why the last hunt could not gather what it wanted, keyed to its run so notes written
     /// after a new conversation or resume cannot show under another ask.
     pub hunt_notes: Mutex<Option<(u64, Vec<String>)>>,
@@ -315,6 +375,28 @@ impl App {
         drop(lock(&self.post_tail).take());
     }
 
+    /// Stops the current run's tools from dispatching. Every path that ends the ask calls this;
+    /// `cancel_tails` deliberately does not, because turning recording off stops the tails without
+    /// ending a run in flight.
+    pub fn cancel_tools(&self) {
+        if let Some((_, cancel)) = lock(&self.tool_cancel).take() {
+            cancel.cancel();
+        }
+    }
+
+    /// The cancellation token a run's tool calls observe. A run with no token was cancelled or
+    /// replaced, so it gets an already-cancelled one and its tools refuse to dispatch.
+    pub fn tool_cancel_for(&self, run: u64) -> Cancel {
+        match lock(&self.tool_cancel).as_ref() {
+            Some((owner, cancel)) if *owner == run => cancel.clone(),
+            _ => {
+                let cancel = Cancel::default();
+                cancel.cancel();
+                cancel
+            }
+        }
+    }
+
     /// Stops the look's reader read. A finished result goes with the slot: the conversation it
     /// described is ending, so the payload it would update is ending too.
     pub fn cancel_reader_job(&self) {
@@ -438,7 +520,18 @@ impl App {
         snapshot.reading = reading;
         snapshot.agent_loop_available = agent_loop_available;
         snapshot.agent_loop_reason = agent_loop_reason;
+        snapshot.action = self.action_view();
         snapshot
+    }
+
+    /// The panel's action card: a pending confirmation first, else the last outcome. The ticket
+    /// is present only while the action waits.
+    fn action_view(&self) -> Option<ActionView> {
+        let action = lock(&self.action);
+        if let Some(pending) = &action.pending {
+            return Some(commands::action_view_of(&pending.offer));
+        }
+        action.last.clone()
     }
 
     /// Writes the Settings default into the session, degraded to a direct answer when the
@@ -592,8 +685,11 @@ impl App {
         self.recorder.set_allowed_apps(allowed);
         if self.driver.capture_policy_revision() != before {
             self.cancel_tails();
+            self.cancel_tools();
             self.evidence_cache.clear();
             lock(&self.session).clear_for_policy_change();
+            // A card offered under the revoked policy must not survive the conversation reset.
+            commands::clear_action(self);
         }
     }
 
@@ -776,6 +872,9 @@ fn open_ask(app: AppHandle, open: AskOpen) {
         // A new ask starts a new conversation: no tail from the previous one carries over.
         let policy_revision = state.driver.capture_policy_revision();
         state.cancel_tails();
+        // The conversation is being replaced: stop its tools before the capture below, so a pump
+        // that is still running cannot dispatch an act for the old ask meanwhile.
+        state.cancel_tools();
         lock(&state.hunt_notes).take();
         lock(&state.hunt_trace).take();
         // Capture before any Tweakie UI appears, so we see what the user saw. The Probe's entry
@@ -911,6 +1010,8 @@ fn open_ask(app: AppHandle, open: AskOpen) {
         let change = lock(&state.policy_change);
         if state.driver.capture_policy_revision() != policy_revision {
             lock(&state.session).clear_for_policy_change();
+            // A card offered under the revoked policy must not survive it.
+            commands::clear_action(&state);
             drop(change);
             show_panel_with_prefill(&app, prefill);
             return;
@@ -970,6 +1071,9 @@ fn open_ask(app: AppHandle, open: AskOpen) {
         // The clip goes with the session: the hunt's Attention step reads it on submit, after the
         // panel is up (#4).
         lock(&state.session).reset_with_payload(context, clip, payload);
+        // This is a new conversation: the previous one's action card — and the confirmation it
+        // still offered — goes with it. `submit` cannot clear an offer the panel was opened over.
+        commands::clear_action(&state);
         if let AskOpen::Bubble(remark) = &open {
             lock(&state.session).resume_from_bubble(remark, &observation);
         }
@@ -3142,8 +3246,12 @@ fn start_companion_loop(app: AppHandle) {
 pub fn hide_panel(app: &AppHandle) {
     let state = app.state::<App>();
     state.cancel_tails();
+    state.cancel_tools();
     commands::abort_task(&state);
     lock(&state.session).cancel();
+    // Closing ends the ask, so a pending confirmation goes with it exactly as the cancel command
+    // clears it.
+    commands::clear_action(&state);
     {
         // Same side-then-companion order as `place_chatbox_with`: a placement cannot restore a
         // side after this close has cleared it.
@@ -3356,6 +3464,8 @@ fn main() {
             commands::panel_state,
             commands::submit,
             commands::cancel,
+            commands::confirm_action,
+            commands::dismiss_action,
             commands::close_panel,
             commands::new_conversation,
             commands::set_mode,
@@ -3529,6 +3639,11 @@ fn main() {
                 proxy: Mutex::new(ProxySettings::default()),
                 store: Mutex::new(ConversationStore::open(history_path)),
                 session: Mutex::new(Session::with_ledger(ledger)),
+                guard: Arc::new(Guard::new(
+                    Arc::new(SessionActions(Mutex::new(ActionPolicy::default()))),
+                    Arc::new(MemoryAudit::default()),
+                )),
+                action: Mutex::new(ActionState::default()),
                 evidence_cache: Arc::new(EvidenceCache::new()),
                 media: Arc::new(Mutex::new(MediaManager::new(media_base))),
                 readers,
@@ -3539,6 +3654,7 @@ fn main() {
                 post_tail: Mutex::new(None),
                 return_tail_cancel: Mutex::new(None),
                 hunt_cancel: Mutex::new(None),
+                tool_cancel: Mutex::new(None),
                 hunt_notes: Mutex::new(None),
                 hunt_trace: Mutex::new(None),
                 recorder_control: Mutex::new(()),

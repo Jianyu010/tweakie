@@ -11,14 +11,16 @@ pub use crate::diff::DiffBaseline;
 pub use crate::digest::{
     Coverage, Episode, IntervalDigest, MAX_EPISODES, MAX_SPANS, SPAN_CHARS, SpanExcerpt, digest,
 };
+pub use crate::harness::act::{ActTools, ActionOffer, act_spec};
 pub use crate::harness::agent_run::{
-    AgentRun, CancelReason, FINAL_ROUND_NOTICE, FinalizeReason, RunLimits, RunState, RunStep,
+    ACTION_NOTICE, AgentRun, CancelReason, FINAL_ROUND_NOTICE, FinalizeReason, RunLimits, RunState,
+    RunStep,
 };
 pub use crate::harness::context_engine::{
     AssembledContext, ContextEngine, UNTRUSTED_CLOSE, UNTRUSTED_OPEN,
 };
 pub use crate::harness::desktop::{
-    DESKTOP_READ, DESKTOP_SNAPSHOT, DesktopBinding, DesktopTools, desktop_read_spec,
+    ActionGate, DESKTOP_READ, DESKTOP_SNAPSHOT, DesktopBinding, DesktopTools, desktop_read_spec,
     desktop_snapshot_spec, tool_specs,
 };
 pub use crate::harness::tool_dispatch::{
@@ -47,7 +49,9 @@ pub use crate::presentation::{
     AnalysisResult, ArbiterOutput, HighlightRequest, PresentationArbiter,
 };
 pub use crate::probe_client::{fetch_into, fetch_media};
-pub use crate::session::{PanelState, Session, TurnView, UsageSummary};
+pub use crate::session::{
+    ActionOutcomeView, ActionView, PanelState, Session, TurnView, UsageSummary,
+};
 pub use crate::tails::{GRACE, PostTail, TAIL_LENGTH, TailSource, Tails, WATCH_LIMIT};
 pub use crate::theme_router::{
     AMBIGUITY_MARGIN, AmbiguityResolver, MAX_STORED_CONTENT_REFS, MatchExplanation, ThemeRouter,

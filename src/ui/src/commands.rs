@@ -4,14 +4,15 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
-    AgentRun, AgentSessionPort, BubbleOutcome, Cancel, CancelReason, Consent, ContextEngine,
-    ContextExpand, HuntInput, Lane, ModelMode, ModelRouter, PanelState, RunLimits, RunState,
-    RunStep, Session, ToolDispatchPort, ToolHost, ToolPolicyPort, UsageTotals, fallback,
-    hour_start, hunt, tool_specs,
+    ActionOffer, ActionOutcomeView, ActionView, AgentRun, AgentSessionPort, BubbleOutcome, Cancel,
+    CancelReason, Consent, ContextEngine, ContextExpand, HuntInput, Lane, ModelMode, ModelRouter,
+    PanelState, RunLimits, RunState, RunStep, Session, ToolDispatchPort, ToolHost, ToolPolicyPort,
+    UsageTotals, fallback, hour_start, hunt, tool_specs,
 };
 use contracts::{
-    Budget, ContextBundle, EvidenceContent, ImageConsent, Issue, IssueKind, TargetModel, ToolCall,
-    ToolName, ToolResult, UsageMode, UsageOutcome, UsageTrigger,
+    ActMode, ActionOutcome, ActionReport, ActionTarget, Budget, ConfirmTicket, ContextBundle,
+    EvidenceContent, ImageConsent, Issue, IssueKind, TargetModel, ToolCall, ToolName, ToolResult,
+    UsageMode, UsageOutcome, UsageTrigger,
 };
 use driver::{Permission, PermissionState};
 use media_manager::api::EvidenceCachePort;
@@ -30,7 +31,7 @@ use crate::settings::{
     AllowedApp, HotKeyPreset, MAX_ALLOWED_APP_CHARS, MAX_ALLOWED_APPS, Settings, looks_like_path,
     normalize_path_id,
 };
-use crate::{App, PANEL, PANEL_WIDTH, lock};
+use crate::{App, PANEL, PANEL_WIDTH, PendingAction, lock};
 
 // ---- panel ---------------------------------------------------------------------------------
 
@@ -60,21 +61,21 @@ impl AgentSessionPort for ProviderAgentPort {
     }
 }
 
-/// The P2/P5 tool permission seam: every offered tool is read-only (the ask's evidence cache or
-/// the captured window's accessibility tree). A genuinely unknown tool is refused before
-/// dispatch; an offered tool whose arguments did not parse is let through so the dispatcher can
-/// say exactly what was wrong (#431 review F1). P6's Guard replaces this implementation; the
-/// pump already asks it before every call (#432).
-struct ReadOnlyTools;
+/// The pre-dispatch catalog check (#432): a call to a name Tweakie does not offer is refused
+/// before dispatch; an offered name is let through, including a malformed one so the dispatcher
+/// can say exactly what was wrong (#431 review F1). `act` is not a permission here — Guard gates
+/// it inside the engine registry, so a granted verb is still required for it to run.
+struct ToolCatalog;
 
-impl ToolPolicyPort for ReadOnlyTools {
+impl ToolPolicyPort for ToolCatalog {
     fn allow(&self, call: &ToolCall, _budget: Budget) -> Result<(), Issue> {
-        // Every catalog tool is read-only today. The match is exhaustive on purpose: when P6
-        // adds `act`, this policy must answer for it instead of silently allowing a write.
         match ToolName::parse(call.tool.name()) {
-            Some(ToolName::ContextExpand | ToolName::DesktopSnapshot | ToolName::DesktopRead) => {
-                Ok(())
-            }
+            Some(
+                ToolName::ContextExpand
+                | ToolName::DesktopSnapshot
+                | ToolName::DesktopRead
+                | ToolName::Act,
+            ) => Ok(()),
             None => Err(Issue::new(
                 IssueKind::Unsupported,
                 format!("the tool `{}` is not one Tweakie offers", call.tool.name()),
@@ -275,6 +276,161 @@ pub fn panel_state(state: State<'_, App>) -> PanelState {
     state.panel_snapshot()
 }
 
+/// A structural description of an action's target for the card. It names the reference the model
+/// read — snapshot and stable node id — never node text, a value or a window title.
+pub(crate) fn target_summary(target: &Option<ActionTarget>) -> String {
+    match target {
+        Some(ActionTarget::Node(reference)) => {
+            format!("{} · {}", reference.snapshot.0, reference.node.0)
+        }
+        Some(ActionTarget::Point { x, y }) => format!("{x:.3}, {y:.3}"),
+        Some(ActionTarget::AxPath(path)) => path.clone(),
+        Some(ActionTarget::Evidence(handle)) => handle.0.clone(),
+        None => String::new(),
+    }
+}
+
+fn action_mode(mode: ActMode) -> String {
+    match mode {
+        ActMode::Inline => "inline".into(),
+        ActMode::Background => "background".into(),
+    }
+}
+
+/// The card for one action. The ticket is present only while the action waits for the user's yes.
+pub(crate) fn action_view_of(offer: &ActionOffer) -> ActionView {
+    ActionView {
+        app: offer.app.clone(),
+        verb: offer.request.verb.clone(),
+        target: target_summary(&offer.request.target),
+        mode: action_mode(offer.mode),
+        ticket: match &offer.report.outcome {
+            ActionOutcome::NeedsConfirmation(ticket) => Some(ticket.0.clone()),
+            _ => None,
+        },
+        outcome: None,
+    }
+}
+
+fn issue_kind(issue: &Issue) -> String {
+    serde_json::to_value(issue.kind)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn action_outcome_view(report: &ActionReport) -> ActionOutcomeView {
+    match &report.outcome {
+        ActionOutcome::Done { rung, verified } => ActionOutcomeView::Done {
+            rung: rung.clone(),
+            dispatched: report.receipt.dispatched,
+            verified: *verified,
+        },
+        ActionOutcome::NeedsConfirmation(_) => ActionOutcomeView::NeedsConfirmation,
+        ActionOutcome::NotDone(issue) => ActionOutcomeView::NotDone {
+            kind: issue_kind(issue),
+            message: issue.message.clone(),
+        },
+    }
+}
+
+/// The card of an action that already ended: granted, refused, or run after a confirmation.
+fn settled_view(offer: &ActionOffer) -> ActionView {
+    let mut view = action_view_of(offer);
+    view.outcome = Some(action_outcome_view(&offer.report));
+    view
+}
+
+/// The action card belongs to the ask that produced it. A new ask, a cancel, a new conversation
+/// (including one the hotkey, tray or a bubble opens) or a resume drops a pending confirmation
+/// with it, so an offer can never be confirmed against a snapshot from a replaced conversation.
+pub(crate) fn clear_action(state: &App) {
+    // One critical section: a worker that captured the epoch before this and writes afterwards
+    // sees the new value while holding the same lock, so no write can slip between the bump and
+    // the clear and resurrect the card.
+    let mut action = lock(&state.action);
+    action.epoch += 1;
+    action.pending = None;
+    action.last = None;
+}
+
+/// The panel's Confirm: runs the offered action through the same registry with the ticket Guard
+/// issued. The ticket is single-use, so a second click cannot run it twice; the outcome replaces
+/// the card and — like the confirmation itself — never enters the model's context.
+#[tauri::command]
+pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
+    let (pending, epoch) = {
+        // Taking the card and capturing its generation in one critical section: a clear before
+        // this leaves nothing to take, and a clear after it bumps the epoch the outcome is
+        // compared against.
+        let mut action = lock(&state.action);
+        let Some(pending) = action.pending.take() else {
+            return;
+        };
+        // The buttons are spent the moment the user clicks; keep the row visible while the
+        // action runs so the card does not jump, but without the ticket — the card must not
+        // offer a second confirmation or carry the ticket in the panel state longer than the
+        // click.
+        action.last = Some(ActionView {
+            ticket: None,
+            ..action_view_of(&pending.offer)
+        });
+        (pending, action.epoch)
+    };
+    emit_panel(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        // The card may have waited on screen while the user was elsewhere: the app, process,
+        // window and capture policy must still allow the action, or the click is answered
+        // without spending the ticket.
+        let outcome = match pending.gate.check() {
+            Err(issue) => ActionOutcomeView::NotDone {
+                kind: issue_kind(&issue),
+                message: issue.message,
+            },
+            Ok(()) => action_outcome_view(&pending.engines.invoke_confirmed(
+                &pending.offer.request,
+                &pending.offer.app,
+                pending.offer.mode,
+                &ConfirmTicket(ticket),
+            )),
+        };
+        let state = app.state::<App>();
+        {
+            // Compare and write under the same lock the clear uses, so an outcome finishing as
+            // the card is dropped cannot draw itself into the conversation after it.
+            let mut action = lock(&state.action);
+            if action.epoch != epoch {
+                // The card was dropped while the action ran (a new ask, a cancel, a new
+                // conversation or a resume); this outcome is not shown after that.
+                return;
+            }
+            action.last = Some(ActionView {
+                outcome: Some(outcome),
+                ticket: None,
+                ..action_view_of(&pending.offer)
+            });
+        }
+        emit_panel(&app);
+    });
+}
+
+/// The panel's Dismiss: the offered action never runs. The card records that the user said no
+/// until the next ask.
+#[tauri::command]
+pub fn dismiss_action(app: AppHandle, state: State<'_, App>) {
+    let mut action = lock(&state.action);
+    let Some(pending) = action.pending.take() else {
+        return;
+    };
+    action.last = Some(ActionView {
+        outcome: Some(ActionOutcomeView::Dismissed),
+        ticket: None,
+        ..action_view_of(&pending.offer)
+    });
+    drop(action);
+    emit_panel(&app);
+}
+
 #[tauri::command]
 pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
     let policy_revision = state.driver.capture_policy_revision();
@@ -292,6 +448,8 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
     }) else {
         return;
     };
+    // The action card describes the previous ask; this one starts with none.
+    clear_action(&state);
     // The execution shape is this conversation's static choice, read once per submit: a switch
     // during the answer affects only the next question (ADR-0011, P3 §4.2). `None` replays as
     // single-turn; the router validates the pair and `AgentRun` degrades a provider that cannot
@@ -323,6 +481,10 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
     *lock(&state.return_tail_cancel) = Some((run, tail_cancel.clone()));
     let hunt_cancel = Cancel::default();
     *lock(&state.hunt_cancel) = Some((run, hunt_cancel.clone()));
+    // The token this run's tool calls observe: a cancel, close, reset or newer ask cancels it,
+    // so the one dispatch that can write cannot start after the ask has ended.
+    let tool_cancel = Cancel::default();
+    *lock(&state.tool_cancel) = Some((run, tool_cancel.clone()));
     // The look's reader read (spec §3.0). Taking the slot stops its completion update from
     // racing this ask's payload; the hunt joins it on its own worker instead of reading again,
     // which the frontmost panel would refuse.
@@ -631,8 +793,9 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             state.driver.clone(),
             state.driver.capture_policy(),
             lock(&state.session).desktop_binding().cloned(),
+            Arc::clone(&state.guard),
         );
-        let policy = ReadOnlyTools;
+        let policy = ToolCatalog;
         let started = std::time::Instant::now();
         let port = ProviderAgentPort {
             provider: provider.clone(),
@@ -663,7 +826,10 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 if state.driver.capture_policy_revision() != policy_revision {
                     drop(send);
                     agent.cancel(CancelReason::PolicyChanged);
+                    state.cancel_tools();
                     lock(&state.session).reject_for_policy_change(&asked_for_error);
+                    // The conversation was replaced; a card from the old one goes with it.
+                    clear_action(&state);
                     emit_panel(&handle);
                     return;
                 }
@@ -671,8 +837,46 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 // read, and the dispatcher is not called (P2 §7.1). `context.expand` only reads
                 // this ask's cache and is bounded, so the default token suffices; P6's Guard
                 // brings the cancellation channel with the side-effecting tools (#432 review F2).
+                let action_epoch = lock(&state.action).epoch;
+                // The run's own token: cancelled by a stop, a close, a reset or a newer ask, so a
+                // tool that had not started refuses instead of acting after the ask ended.
+                let tool_cancel = state.tool_cancel_for(run);
                 let result = match policy.allow(&call, plan.budget) {
-                    Ok(()) => tools.call(&call, &Cancel::default()),
+                    Ok(()) => {
+                        let result = tools.call(&call, &tool_cancel);
+                        // The full report, with the ticket, goes to the panel only. A waiting
+                        // action becomes the card's Confirm/Dismiss; anything else is shown as
+                        // its outcome. The model's result holds a ticket-free summary.
+                        if let Some(offer) = tools.take_action_offer() {
+                            // A conversation that replaced this run, or a cancel that dropped
+                            // the card, while the call ran leaves no card here. The generation
+                            // is compared and the card written under the same lock a clear
+                            // takes, so a clear landing after the run check still wins.
+                            let owns = lock(&state.session).owns_run(run);
+                            if owns {
+                                let mut action = lock(&state.action);
+                                if action.epoch == action_epoch {
+                                    match &offer.report.outcome {
+                                        ActionOutcome::NeedsConfirmation(_) => {
+                                            let engines = tools.engines();
+                                            let gate = tools.action_gate();
+                                            action.pending = Some(PendingAction {
+                                                offer,
+                                                engines,
+                                                gate,
+                                            });
+                                            action.last = None;
+                                        }
+                                        _ => {
+                                            action.pending = None;
+                                            action.last = Some(settled_view(&offer));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        result
+                    }
                     Err(issue) => ToolResult::failed(call.id.clone(), issue),
                 };
                 drop(send);
@@ -810,8 +1014,14 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
 #[tauri::command]
 pub fn cancel(app: AppHandle, state: State<'_, App>) {
     state.cancel_tails();
+    state.cancel_tools();
     abort_task(&state);
+    // The session ends the ask before the card is cleared: a dispatch pump that already passed
+    // its first run check then fails the check after the tool, so the clear cannot be overwritten
+    // by a card written for the cancelled run.
     lock(&state.session).cancel();
+    // A confirmation the cancelled ask was waiting for is no longer offered.
+    clear_action(&state);
     // The aborted task's guard may observe `busy` before `cancel` clears it, so stop the typing
     // animation here as well.
     lock(&state.companion).set_chat_activity(None);
@@ -826,6 +1036,7 @@ pub fn close_panel(app: AppHandle) {
 #[tauri::command]
 pub fn new_conversation(app: AppHandle, state: State<'_, App>) {
     state.cancel_tails();
+    state.cancel_tools();
     abort_task(&state);
     // The previous hunt's notes and trace describe a context this conversation no longer has.
     lock(&state.hunt_notes).take();
@@ -835,6 +1046,9 @@ pub fn new_conversation(app: AppHandle, state: State<'_, App>) {
     // The text ring describes the pages before one look; a new conversation starts with none.
     state.recorder.clear_spans();
     lock(&state.session).new_conversation();
+    // Cleared after the session moved on (as in `submit`), so a dispatch pump still holding the
+    // old run fails its post-tool run check and cannot draw a card after this.
+    clear_action(&state);
     // The cat stops showing the previous answer's activity with the conversation that produced it.
     lock(&state.companion).set_chat_activity(None);
     emit_panel(&app);
@@ -1004,6 +1218,7 @@ pub fn resume(app: AppHandle, state: State<'_, App>, id: String) -> Result<(), S
         &lock(&state.settings).allowed_apps,
     );
     state.cancel_tails();
+    state.cancel_tools();
     abort_task(&state);
     // A resumed conversation brings its own context; the previous hunt's notes do not apply.
     lock(&state.hunt_notes).take();
@@ -1017,6 +1232,9 @@ pub fn resume(app: AppHandle, state: State<'_, App>, id: String) -> Result<(), S
     } else {
         lock(&state.session).resume_read_only(past);
     }
+    // Cleared after the session moved on (as in `submit`), so a dispatch pump still holding the
+    // old run fails its post-tool run check and cannot draw a card after this.
+    clear_action(&state);
     lock(&state.companion).set_chat_activity(None);
     emit_panel(&app);
     Ok(())
@@ -3206,7 +3424,21 @@ mod tests {
                 handle: contracts::EvidenceHandle("h-1".into()),
             },
         };
-        assert!(ReadOnlyTools.allow(&expand, Budget::default()).is_ok());
+        assert!(ToolCatalog.allow(&expand, Budget::default()).is_ok());
+
+        // `act` is dispatched; its permission is Guard's decision inside the registry, not
+        // this catalog check.
+        let act = ToolCall {
+            id: contracts::ToolCallId("call-act".into()),
+            tool: TweakieTool::Act {
+                request: contracts::ActionRequest {
+                    verb: "invoke".into(),
+                    target: None,
+                    args: serde_json::json!({}),
+                },
+            },
+        };
+        assert!(ToolCatalog.allow(&act, Budget::default()).is_ok());
 
         // A declared tool with bad arguments still reaches the dispatcher, which explains the
         // real problem; an unoffered name is refused before dispatch (P2 §7.1).
@@ -3217,11 +3449,7 @@ mod tests {
                 input: r#"{"h":1}"#.into(),
             },
         };
-        assert!(
-            ReadOnlyTools
-                .allow(&bad_arguments, Budget::default())
-                .is_ok()
-        );
+        assert!(ToolCatalog.allow(&bad_arguments, Budget::default()).is_ok());
 
         let unoffered = ToolCall {
             id: contracts::ToolCallId("call-3".into()),
@@ -3230,7 +3458,7 @@ mod tests {
                 input: "{}".into(),
             },
         };
-        let issue = ReadOnlyTools
+        let issue = ToolCatalog
             .allow(&unoffered, Budget::default())
             .expect_err("an unoffered tool is refused");
         assert_eq!(issue.kind, IssueKind::Unsupported);
@@ -3691,6 +3919,22 @@ mod tests {
             target: TargetModel::default(),
             supports_images: false,
         };
+        // Default-deny: this probe only reads, and `act` is never called.
+        struct Deny;
+        impl guard::api::ActionPolicyPort for Deny {
+            fn policy(&self) -> contracts::ActionPolicy {
+                contracts::ActionPolicy::default()
+            }
+            fn set_stopped(&self, _: bool) -> Result<(), Issue> {
+                Ok(())
+            }
+        }
+        struct NoAudit;
+        impl guard::api::AuditPort for NoAudit {
+            fn append(&self, _: contracts::TraceEvent) -> Result<(), Issue> {
+                Ok(())
+            }
+        }
         let tools = ToolHost::new(
             expand,
             driver.clone(),
@@ -3701,6 +3945,10 @@ mod tests {
                 window: app.window,
                 started_at,
             }),
+            Arc::new(guard::api::Guard::new(
+                Arc::new(Deny),
+                Arc::new(NoAudit) as Arc<dyn guard::api::AuditPort>,
+            )),
         );
         let snapshot = tools.call(
             &ToolCall {

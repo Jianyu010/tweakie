@@ -6,7 +6,7 @@ use tokio::task::JoinHandle;
 
 use crate::api::AgentError;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum AgentOutput {
     /// A chunk of the answer.
     Text(String),

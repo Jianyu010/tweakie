@@ -5,19 +5,24 @@
 //! here in one place, so adding a tool means adding a handler beside these — not another route
 //! string in every layer. Nothing in the host acts: P6's `act` joins it behind Guard.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use common::Cancel;
 use contracts::{Issue, IssueKind, ToolCall, ToolName, ToolResult, TweakieTool};
 use driver::{CapturePolicy, OsDriver, SnapshotStore};
+use engines::api::{Engines, QuietNodeEngine, quiet_rung};
+use guard::api::Guard;
 
-use crate::harness::desktop::{DesktopBinding, DesktopTools};
+use crate::harness::act::{ActTools, ActionOffer};
+use crate::harness::desktop::{ActionGate, DesktopBinding, DesktopTools};
 use crate::harness::tool_dispatch::{ContextExpand, ToolDispatchPort};
 
 /// Every handler one run can reach, behind one [`ToolDispatchPort`].
 pub struct ToolHost {
     expand: ContextExpand,
     desktop: DesktopTools,
+    act: ActTools,
+    gate: ActionGate,
 }
 
 impl ToolHost {
@@ -26,14 +31,50 @@ impl ToolHost {
         driver: Arc<dyn OsDriver>,
         policy: CapturePolicy,
         binding: Option<DesktopBinding>,
+        guard: Arc<Guard>,
     ) -> Self {
         // One snapshot store per run: `desktop.snapshot` writes it, `desktop.read` resolves
-        // against it, and P6's `act` will resolve its `ActionTarget::Node` against the same one.
+        // against it, and `act` resolves its `ActionTarget::Node` against the same one, so a
+        // reference the model read is the one the action re-checks.
         let snapshots = Arc::new(SnapshotStore::new());
+        let resolver: Arc<dyn driver::SnapshotResolver> = snapshots.clone();
+        let engines = Arc::new(Engines::new(
+            guard,
+            vec![Box::new(QuietNodeEngine::new(
+                Arc::clone(&driver),
+                resolver,
+                quiet_rung(),
+            ))],
+        ));
+        let gate = ActionGate::new(Arc::clone(&driver), policy.clone(), binding.clone());
+        let act = ActTools::new(
+            engines,
+            gate.clone(),
+            snapshots.clone(),
+            Arc::new(Mutex::new(None)),
+        );
         Self {
             expand,
             desktop: DesktopTools::new(driver, policy, binding, snapshots),
+            act,
+            gate,
         }
+    }
+
+    /// The engine ladder of this run, so the panel can run a confirmed ticket through the same
+    /// registry (and the same snapshot store) that offered it.
+    pub fn engines(&self) -> Arc<Engines> {
+        self.act.engines()
+    }
+
+    /// The capture gates of this run, so the panel can re-check them at confirmation time.
+    pub fn action_gate(&self) -> ActionGate {
+        self.gate.clone()
+    }
+
+    /// The action report waiting for the user's confirmation, for the panel only.
+    pub fn take_action_offer(&self) -> Option<ActionOffer> {
+        self.act.take_offer()
     }
 }
 
@@ -66,6 +107,7 @@ impl ToolDispatchPort for ToolHost {
         match tool {
             ToolName::ContextExpand => self.expand.call(call, cancel),
             ToolName::DesktopSnapshot | ToolName::DesktopRead => self.desktop.call(call, cancel),
+            ToolName::Act => self.act.call(call, cancel),
         }
     }
 }
@@ -81,6 +123,31 @@ mod tests {
 
     use super::*;
 
+    /// The default policy grants nothing, which is what a host with no configured grant has.
+    struct NoPolicy;
+
+    impl guard::api::ActionPolicyPort for NoPolicy {
+        fn policy(&self) -> contracts::ActionPolicy {
+            contracts::ActionPolicy::default()
+        }
+
+        fn set_stopped(&self, _: bool) -> Result<(), Issue> {
+            Ok(())
+        }
+    }
+
+    struct NoAudit;
+
+    impl guard::api::AuditPort for NoAudit {
+        fn append(&self, _: contracts::TraceEvent) -> Result<(), Issue> {
+            Ok(())
+        }
+    }
+
+    fn guard() -> Arc<Guard> {
+        Arc::new(Guard::new(Arc::new(NoPolicy), Arc::new(NoAudit)))
+    }
+
     fn host() -> ToolHost {
         ToolHost::new(
             ContextExpand {
@@ -92,6 +159,7 @@ mod tests {
             Arc::new(driver::UnsupportedDriver),
             CapturePolicy::default(),
             None,
+            guard(),
         )
     }
 
@@ -165,6 +233,32 @@ mod tests {
         );
         assert_eq!(snapshot.issues[0].kind, IssueKind::PermissionDenied);
         assert!(snapshot.issues[0].message.contains("binding"));
+    }
+
+    #[test]
+    fn act_reaches_its_own_handler_and_explains_its_target() {
+        let act = |target| TweakieTool::Act {
+            request: contracts::ActionRequest {
+                verb: "invoke".into(),
+                target,
+                args: serde_json::json!({}),
+            },
+        };
+        // A missing target is the act handler's answer, not "not one Tweakie offers".
+        let result = call(&host(), act(None));
+        assert_eq!(result.issues[0].kind, IssueKind::Unsupported);
+        assert!(result.issues[0].message.contains("node target"));
+        assert!(result.action.is_some(), "an act result carries a summary");
+
+        // A node reference with no snapshot expires before Guard is asked.
+        let result = call(
+            &host(),
+            act(Some(contracts::ActionTarget::Node(contracts::NodeRef {
+                snapshot: contracts::SnapshotId("s-1".into()),
+                node: contracts::NodeId("uia-rt:1.2".into()),
+            }))),
+        );
+        assert_eq!(result.issues[0].kind, IssueKind::Expired);
     }
 
     #[test]

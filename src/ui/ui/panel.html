@@ -181,7 +181,7 @@
     svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
     .icon:focus-visible, .status:focus-visible, .send:focus-visible, .chip:focus-visible,
     .past:focus-visible, .link:focus-visible, #notes-btn:focus-visible,
-    #context-details:focus-visible, .mode-btn:focus-visible {
+    #context-details:focus-visible, .mode-btn:focus-visible, .action-btn:focus-visible {
       outline: 2px solid var(--pet-accent);
       outline-offset: 2px;
     }
@@ -295,6 +295,47 @@
       color: var(--pet-muted);
     }
     .mode-hint.warn { color: var(--warn); }
+
+    /* The action card: what the agent asked for, and — only while it waits — the two answers
+       the user can give. */
+    .action-card {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      padding: 9px 11px;
+      border: 1px solid var(--pet-line);
+      border-radius: 10px;
+      background: var(--pet-sunken);
+      font-size: 12px;
+      line-height: 1.4;
+    }
+    .action-card[hidden], #action-detail[hidden], #action-quiet[hidden],
+    #action-outcome[hidden], #action-buttons[hidden] { display: none; }
+    .action-title { margin: 0; font-size: 12.5px; font-weight: 600; overflow-wrap: anywhere; }
+    .action-detail { margin: 0; color: var(--pet-muted); overflow-wrap: anywhere; }
+    .action-quiet { margin: 0; font-size: 11px; color: var(--pet-muted); }
+    #action-outcome { margin: 0; overflow-wrap: anywhere; }
+    #action-outcome.warn { color: var(--warn); }
+    .action-buttons { display: flex; justify-content: flex-end; gap: 6px; margin-top: 3px; }
+    .action-btn {
+      border: 1px solid var(--pet-line);
+      border-radius: 8px;
+      padding: 3px 10px;
+      background: var(--pet-card);
+      color: var(--pet-ink);
+      font: inherit;
+      font-size: 11.5px;
+      cursor: default;
+    }
+    .action-btn:hover { background: var(--pet-hover); }
+    .action-btn:active { background: var(--pet-pressed); }
+    .action-btn.primary {
+      border-color: transparent;
+      background: var(--pet-accent-text);
+      color: var(--pet-card);
+      font-weight: 600;
+    }
+    .action-btn.primary:hover { filter: brightness(1.06); }
 
     #notes-btn {
       align-self: flex-start;
@@ -436,6 +477,20 @@
         <p id="opening-hint" class="muted"></p>
       </div>
       <div id="transcript" hidden></div>
+    </section>
+
+    <!-- One action the agent asked for (P6). It names the app, the verb and a structural
+         target, never page text; Confirm runs it through Guard with the ticket, Dismiss leaves
+         it unrun. The card clears with the ask that produced it. -->
+    <section id="action-card" class="action-card" hidden aria-live="polite">
+      <p id="action-title" class="action-title"></p>
+      <p id="action-detail" class="action-detail"></p>
+      <p id="action-quiet" class="action-quiet" data-i18n="panel.action.quiet">The quiet engine acts on the control without moving your cursor or focus.</p>
+      <p id="action-outcome" hidden></p>
+      <div id="action-buttons" class="action-buttons" hidden>
+        <button id="action-dismiss" class="action-btn" type="button" data-i18n="panel.action.dismiss">Dismiss</button>
+        <button id="action-confirm" class="action-btn primary" type="button" data-i18n="panel.action.confirm">Confirm</button>
+      </div>
     </section>
 
     <button id="notes-btn" type="button" hidden></button>

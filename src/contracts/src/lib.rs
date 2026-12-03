@@ -22,7 +22,7 @@ mod usage;
 
 pub use action::{
     ActMode, ActionBudget, ActionEffects, ActionGrant, ActionOutcome, ActionPolicy, ActionReceipt,
-    ActionReport, ActionRequest, ActionTarget, ConfirmTicket,
+    ActionReport, ActionRequest, ActionSummary, ActionTarget, ConfirmTicket,
 };
 pub use attention::{
     AttentionClip, AttentionEvent, AttentionEventKind, AttentionReport, AttentionTail, CursorCrop,
@@ -64,7 +64,7 @@ pub use router::{
     ModelCallOrigin, ModelMode, ModelRouteKind, RouteDecision, RoutingEvidence, ThemeSessionId,
 };
 pub use tool::{
-    CONTEXT_EXPAND, DESKTOP_READ, DESKTOP_SNAPSHOT, SideEffect, SnapshotScope, ToolCall,
+    ACT, CONTEXT_EXPAND, DESKTOP_READ, DESKTOP_SNAPSHOT, SideEffect, SnapshotScope, ToolCall,
     ToolCallId, ToolManifest, ToolName, ToolResult, TweakieTool,
 };
 pub use trace::TraceEvent;

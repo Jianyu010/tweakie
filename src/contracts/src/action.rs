@@ -134,6 +134,40 @@ pub struct ActionReport {
     pub receipt: ActionReceipt,
 }
 
+/// The model-facing view of one action: what ran, through which rung, and whether its effect was
+/// observed. It never carries the target, the arguments or the confirmation ticket; a pending
+/// confirmation is reduced to [`Self::needs_confirmation`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActionSummary {
+    pub verb: String,
+    /// The ladder rung that handled the call; `None` when no engine ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rung: Option<String>,
+    pub dispatched: bool,
+    pub verified: bool,
+    #[serde(default)]
+    pub effects: ActionEffects,
+    /// The action is waiting for the user's confirmation in the panel; nothing ran yet.
+    #[serde(default)]
+    pub needs_confirmation: bool,
+}
+
+impl ActionSummary {
+    /// The summary of `report` for `request`. A ticket is mapped to `needs_confirmation` and is
+    /// never copied out.
+    pub fn of(request: &ActionRequest, report: &ActionReport) -> Self {
+        let rung = (!report.receipt.rung.is_empty()).then(|| report.receipt.rung.clone());
+        Self {
+            verb: request.verb.clone(),
+            rung,
+            dispatched: report.receipt.dispatched,
+            verified: report.receipt.verified,
+            effects: report.receipt.effects,
+            needs_confirmation: matches!(report.outcome, ActionOutcome::NeedsConfirmation(_)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,6 +234,36 @@ mod tests {
         let json = serde_json::to_string(&target).unwrap();
         assert_eq!(json, r#"{"node":{"snapshot":"s-1","node":"uia-rt:1.2"}}"#);
         assert_eq!(serde_json::from_str::<ActionTarget>(&json).unwrap(), target);
+    }
+
+    #[test]
+    fn the_summary_never_carries_the_ticket_or_the_arguments() {
+        let request = ActionRequest {
+            verb: "delete".into(),
+            target: Some(ActionTarget::Point { x: 0.5, y: 0.25 }),
+            args: serde_json::json!({ "body": "a secret page body" }),
+        };
+        let report = ActionReport {
+            outcome: ActionOutcome::NeedsConfirmation(ConfirmTicket("t-secret".into())),
+            receipt: ActionReceipt {
+                rung: String::new(),
+                mode: ActMode::Inline,
+                target: request.target.clone(),
+                dispatched: false,
+                verified: false,
+                effects: ActionEffects::default(),
+                issues: Vec::new(),
+            },
+        };
+        let summary = ActionSummary::of(&request, &report);
+        assert!(summary.needs_confirmation);
+        assert!(!summary.dispatched);
+        assert_eq!(summary.verb, "delete");
+        assert_eq!(summary.rung, None);
+        let json = serde_json::to_string(&summary).unwrap();
+        assert!(!json.contains("t-secret"), "{json}");
+        assert!(!json.contains("secret page body"), "{json}");
+        assert!(!json.contains("0.5"), "{json}");
     }
 
     #[test]

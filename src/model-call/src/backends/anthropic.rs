@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
-use contracts::{ContextBundle, IssueKind, ToolCall, ToolCallId, ToolResult};
+use contracts::{ActionSummary, ContextBundle, IssueKind, ToolCall, ToolCallId, ToolResult};
 use futures_util::StreamExt;
 use inference::api::{Backend, DEFAULT_MAX_TOKENS, Inference, InferenceConfig, StructuredAgent};
 use media_manager::api::ConversationTurn;
@@ -171,6 +171,18 @@ impl AnthropicProvider {
                             "text": format!("<tool_notes>\n{}\n</tool_notes>", notes.join("\n")),
                         }));
                     }
+                    // An `act` result carries a ticket-free summary. Its arguments and target are
+                    // never rendered: the model may know what ran and whether it was verified,
+                    // not the page text it acted on or a confirmation ticket.
+                    if let Some(action) = &result.action {
+                        content.push(json!({
+                            "type": "text",
+                            "text": format!(
+                                "<action>\n{}\n</action>",
+                                crate::render::fence_safe(&action_text(action))
+                            ),
+                        }));
+                    }
                     content.extend(image_blocks(&rendered.images));
                     let block = json!({
                         "type": "tool_result",
@@ -291,6 +303,43 @@ fn is_error(result: &ToolResult) -> bool {
         .issues
         .iter()
         .any(|issue| !matches!(issue.kind, IssueKind::Downgraded))
+}
+
+/// The one-line, ticket-free description of an action result. It names the verb, whether it
+/// ran and was verified, and which cheap effects it had; it never names the target or args.
+fn action_text(action: &ActionSummary) -> String {
+    let mut line = if action.needs_confirmation {
+        format!(
+            "action {}: needs the user's confirmation; nothing ran",
+            action.verb
+        )
+    } else if action.dispatched {
+        format!(
+            "action {}: ran via {}; dispatched, verified: {}",
+            action.verb,
+            action.rung.as_deref().unwrap_or("an engine"),
+            if action.verified { "yes" } else { "no" }
+        )
+    } else {
+        format!("action {}: did not run", action.verb)
+    };
+    let effects: Vec<&str> = [
+        ("focus", action.effects.focus_changed),
+        ("cursor", action.effects.cursor_moved),
+        ("clipboard", action.effects.clipboard_changed),
+        ("windows", action.effects.windows_changed),
+        ("text", action.effects.text_changed),
+    ]
+    .into_iter()
+    .filter(|(_, changed)| *changed)
+    .map(|(name, _)| name)
+    .collect();
+    if effects.is_empty() {
+        line.push_str("; no focus, cursor, clipboard, window or text change");
+    } else {
+        line.push_str(&format!("; changed: {}", effects.join(", ")));
+    }
+    line
 }
 
 /// Every image, each after a text block naming it, in the bundle's order.
@@ -1003,6 +1052,7 @@ mod tests {
             bundle: packet(),
             issues: vec![],
             cached: true,
+            action: None,
         };
         let provider = AnthropicProvider::new("k");
         let request = provider.make_round_request(&round(vec![
@@ -1053,6 +1103,7 @@ mod tests {
                 "a higher tier was unavailable",
             )],
             cached: true,
+            action: None,
         };
         let provider = AnthropicProvider::new("k");
         for (result, expected, needle) in [
@@ -1074,6 +1125,57 @@ mod tests {
     }
 
     #[test]
+    fn an_action_result_renders_its_summary_but_never_the_ticket_or_arguments() {
+        use contracts::{ActionRequest, ActionTarget, TweakieTool};
+        let call = ToolCall {
+            id: ToolCallId("toolu_act".into()),
+            tool: TweakieTool::Act {
+                request: ActionRequest {
+                    verb: "delete".into(),
+                    target: Some(ActionTarget::Node(contracts::NodeRef {
+                        snapshot: contracts::SnapshotId("s-1".into()),
+                        node: contracts::NodeId("uia-rt:9.9".into()),
+                    })),
+                    args: serde_json::json!({ "item": "a secret page body" }),
+                },
+            },
+        };
+        let result = ToolResult {
+            id: call.id.clone(),
+            bundle: ContextBundle::default(),
+            issues: Vec::new(),
+            cached: false,
+            action: Some(ActionSummary {
+                verb: "delete".into(),
+                rung: None,
+                dispatched: false,
+                verified: false,
+                effects: contracts::ActionEffects::default(),
+                needs_confirmation: true,
+            }),
+        };
+        let provider = AnthropicProvider::new("k");
+        let request = provider.make_round_request(&round(vec![
+            AgentMessage::AssistantToolCall(call),
+            AgentMessage::ToolResult(result),
+        ]));
+        let messages = request.body["messages"].as_array().unwrap();
+        let tool_result = &messages[2]["content"][0];
+        assert_eq!(tool_result["type"], "tool_result");
+        let blocks = tool_result["content"].as_array().unwrap();
+        let text = blocks
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("needs the user's confirmation"), "{text}");
+        assert!(!text.contains("t-secret"), "{text}");
+        assert!(!text.contains("a secret page body"), "{text}");
+        assert!(!text.contains("uia-rt:9.9"), "{text}");
+        assert_eq!(messages[1]["content"][0]["type"], "tool_use");
+    }
+
+    #[test]
     fn two_tool_results_answer_one_assistant_turn_in_one_user_message() {
         // Parallel calls share one assistant turn, so their results share one user message;
         // consecutive user messages would be rejected by the API (#431 review F6).
@@ -1083,6 +1185,7 @@ mod tests {
                 bundle: ContextBundle::default(),
                 issues: Vec::new(),
                 cached: true,
+                action: None,
             })
         };
         let mut messages = Vec::new();
