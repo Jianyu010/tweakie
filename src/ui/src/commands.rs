@@ -312,6 +312,13 @@ pub(crate) fn action_view_of(offer: &ActionOffer) -> ActionView {
     }
 }
 
+fn issue_kind(issue: &Issue) -> String {
+    serde_json::to_value(issue.kind)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
 fn action_outcome_view(report: &ActionReport) -> ActionOutcomeView {
     match &report.outcome {
         ActionOutcome::Done { rung, verified } => ActionOutcomeView::Done {
@@ -321,10 +328,7 @@ fn action_outcome_view(report: &ActionReport) -> ActionOutcomeView {
         },
         ActionOutcome::NeedsConfirmation(_) => ActionOutcomeView::NeedsConfirmation,
         ActionOutcome::NotDone(issue) => ActionOutcomeView::NotDone {
-            kind: serde_json::to_value(issue.kind)
-                .ok()
-                .and_then(|value| value.as_str().map(str::to_owned))
-                .unwrap_or_default(),
+            kind: issue_kind(issue),
             message: issue.message.clone(),
         },
     }
@@ -362,15 +366,24 @@ pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
     });
     emit_panel(&app);
     tauri::async_runtime::spawn_blocking(move || {
-        let report = pending.engines.invoke_confirmed(
-            &pending.offer.request,
-            &pending.offer.app,
-            pending.offer.mode,
-            &ConfirmTicket(ticket),
-        );
+        // The card may have waited on screen while the user was elsewhere: the app, process,
+        // window and capture policy must still allow the action, or the click is answered
+        // without spending the ticket.
+        let outcome = match pending.gate.check() {
+            Err(issue) => ActionOutcomeView::NotDone {
+                kind: issue_kind(&issue),
+                message: issue.message,
+            },
+            Ok(()) => action_outcome_view(&pending.engines.invoke_confirmed(
+                &pending.offer.request,
+                &pending.offer.app,
+                pending.offer.mode,
+                &ConfirmTicket(ticket),
+            )),
+        };
         let state = app.state::<App>();
         *lock(&state.last_action) = Some(ActionView {
-            outcome: Some(action_outcome_view(&report)),
+            outcome: Some(outcome),
             ticket: None,
             ..action_view_of(&pending.offer)
         });
@@ -802,8 +815,12 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                             match &offer.report.outcome {
                                 ActionOutcome::NeedsConfirmation(_) => {
                                     let engines = tools.engines();
-                                    *lock(&state.pending_action) =
-                                        Some(PendingAction { offer, engines });
+                                    let gate = tools.action_gate();
+                                    *lock(&state.pending_action) = Some(PendingAction {
+                                        offer,
+                                        engines,
+                                        gate,
+                                    });
                                     *lock(&state.last_action) = None;
                                 }
                                 _ => {

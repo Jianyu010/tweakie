@@ -20,10 +20,10 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
-    ActionOffer, ActionView, AnalysisResult, BubbleOutcome, Cancel, Consent, DesktopBinding,
-    InteractionKind, Ledger, LookHost, LookInput, LookSignals, ModelCallOrigin, ModelMode,
-    ModelRouter, PanelState, Poll, PostTail, Session, Tails, WindowFrame, current_body_hash,
-    focus_started_at, system_proxy,
+    ActionGate, ActionOffer, ActionView, AnalysisResult, BubbleOutcome, Cancel, Consent,
+    DesktopBinding, InteractionKind, Ledger, LookHost, LookInput, LookSignals, ModelCallOrigin,
+    ModelMode, ModelRouter, PanelState, Poll, PostTail, Session, Tails, WindowFrame,
+    current_body_hash, focus_started_at, system_proxy,
 };
 use contracts::{
     ActionPolicy, AttentionTail, Issue, ModelRouteKind, OutputGrade, ScreenRect, TraceEvent,
@@ -115,6 +115,8 @@ fn build_readers(driver: Arc<dyn OsDriver>) -> Arc<ReaderRegistry> {
 pub struct PendingAction {
     pub offer: ActionOffer,
     pub engines: Arc<Engines>,
+    /// Re-checks the capture gates at click time: the confirmation may age on screen.
+    pub gate: ActionGate,
 }
 
 /// The action policy of this build: default deny until the settings wiring lands (the next P6

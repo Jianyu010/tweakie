@@ -11,9 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use common::Cancel;
 use contracts::{
-    Budget, CaptureMethod, Confidence, ContextBundle, Evidence, EvidenceContent, EvidenceHandle,
-    Issue, IssueKind, NodeRef, Provenance, Redaction, RedactionStatus, SideEffect, SnapshotId,
-    SnapshotScope, Tier, ToolCall, ToolResult, Trust, TweakieTool,
+    ACT, Budget, CaptureMethod, Confidence, ContextBundle, Evidence, EvidenceContent,
+    EvidenceHandle, Issue, IssueKind, NodeRef, Provenance, Redaction, RedactionStatus, SideEffect,
+    SnapshotId, SnapshotScope, Tier, ToolCall, ToolResult, Trust, TweakieTool,
 };
 use driver::{
     CapturePolicy, DriverError, Exclusion, NodeResolution, OsDriver, SnapshotResolver,
@@ -293,6 +293,55 @@ impl DesktopTools {
         operation: &'static str,
     ) -> Result<(), Issue> {
         check_foreground(&*self.driver, &self.policy, binding, operation)
+    }
+}
+
+/// The capture gates one action must pass, reusable outside a live run. A confirmation may age on
+/// screen while the user is elsewhere, so the panel re-runs the same checks before handing the
+/// ticket to the engine registry: a revoked allowance, a paused capture, a closed window, a
+/// reused pid or another app in front refuses the action at click time too.
+#[derive(Clone)]
+pub struct ActionGate {
+    driver: Arc<dyn OsDriver>,
+    policy: CapturePolicy,
+    binding: Option<DesktopBinding>,
+}
+
+impl ActionGate {
+    pub fn new(
+        driver: Arc<dyn OsDriver>,
+        policy: CapturePolicy,
+        binding: Option<DesktopBinding>,
+    ) -> Self {
+        Self {
+            driver,
+            policy,
+            binding,
+        }
+    }
+
+    /// The stable app id the ask captured, when there is one.
+    pub fn app_id(&self) -> Option<&str> {
+        self.binding
+            .as_ref()
+            .and_then(|binding| binding.app_id.as_deref())
+    }
+
+    pub fn check(&self) -> Result<(), Issue> {
+        let Some(binding) = &self.binding else {
+            return Err(Issue::new(
+                IssueKind::PermissionDenied,
+                "this conversation captured no app to act in",
+            ));
+        };
+        if binding.app_id.is_none() {
+            return Err(Issue::new(
+                IssueKind::PermissionDenied,
+                "this conversation captured no app to act in",
+            ));
+        }
+        check_binding(&*self.driver, &self.policy, binding, ACT)?;
+        check_foreground(&*self.driver, &self.policy, binding, ACT)
     }
 }
 

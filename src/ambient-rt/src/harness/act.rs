@@ -14,11 +14,11 @@ use contracts::{
     ActionSummary, ActionTarget, ContextBundle, Issue, IssueKind, SideEffect, ToolCall, ToolResult,
     TweakieTool,
 };
-use driver::{CapturePolicy, NodeResolution, OsDriver, SnapshotResolver};
+use driver::{NodeResolution, SnapshotResolver};
 use engines::api::Engines;
 use model_call::api::AgentToolSpec;
 
-use crate::harness::desktop::{DesktopBinding, check_binding, check_foreground};
+use crate::harness::desktop::ActionGate;
 use crate::harness::tool_dispatch::ToolDispatchPort;
 
 /// The provider-facing declaration of `act`.
@@ -79,12 +79,9 @@ pub struct ActionOffer {
 /// `act` over one run's engine ladder and snapshot.
 pub struct ActTools {
     engines: Arc<Engines>,
-    driver: Arc<dyn OsDriver>,
-    /// The capture allowlist the ask was taken under; a later revocation refuses the action
-    /// exactly as it refuses a read.
-    policy: CapturePolicy,
-    /// The process and window the ask captured; a display name is not a key and is never used.
-    binding: Option<DesktopBinding>,
+    /// The capture gates the ask was taken under; a later revocation refuses the action exactly
+    /// as it refuses a read, and the panel re-runs the same gate before a confirmation.
+    gate: ActionGate,
     /// The same store the read tools wrote, so the model's node reference resolves here.
     snapshots: Arc<dyn SnapshotResolver>,
     /// The UI-only side channel. One run may act once, so at most one offer is recorded.
@@ -94,17 +91,13 @@ pub struct ActTools {
 impl ActTools {
     pub fn new(
         engines: Arc<Engines>,
-        driver: Arc<dyn OsDriver>,
-        policy: CapturePolicy,
-        binding: Option<DesktopBinding>,
+        gate: ActionGate,
         snapshots: Arc<dyn SnapshotResolver>,
         offer: Arc<Mutex<Option<ActionOffer>>>,
     ) -> Self {
         Self {
             engines,
-            driver,
-            policy,
-            binding,
+            gate,
             snapshots,
             offer,
         }
@@ -133,11 +126,7 @@ impl ActTools {
         let summary = ActionSummary::of(request, &report);
         // The panel records every outcome, so a granted action and a refusal are visible there
         // too; only a confirmation carries a ticket.
-        if let Some(app) = self
-            .binding
-            .as_ref()
-            .and_then(|binding| binding.app_id.clone())
-        {
+        if let Some(app) = self.gate.app_id().map(str::to_owned) {
             *self.offer.lock().unwrap_or_else(|error| error.into_inner()) = Some(ActionOffer {
                 request: request.clone(),
                 app,
@@ -244,40 +233,26 @@ impl ToolDispatchPort for ActTools {
                 );
             }
         }
-        let Some(binding) = &self.binding else {
-            return self.refused(
-                call,
-                request,
-                ActMode::Inline,
-                Issue::new(
-                    IssueKind::PermissionDenied,
-                    "this conversation captured no app to act in",
-                ),
-            );
-        };
-        let Some(app) = &binding.app_id else {
-            return self.refused(
-                call,
-                request,
-                ActMode::Inline,
-                Issue::new(
-                    IssueKind::PermissionDenied,
-                    "this conversation captured no app to act in",
-                ),
-            );
-        };
         // A write runs only where a read would: the same allowlist, pause, process and window
         // checks, and the same foreground rule. A revoked allowance or a locked screen refuses
-        // the action before Guard is asked.
-        if let Err(issue) = check_binding(&*self.driver, &self.policy, binding, ACT) {
+        // the action before Guard is asked; a missing binding has no app to act in.
+        if let Err(issue) = self.gate.check() {
             return self.refused(call, request, ActMode::Inline, issue);
         }
-        if let Err(issue) = check_foreground(&*self.driver, &self.policy, binding, ACT) {
-            return self.refused(call, request, ActMode::Inline, issue);
-        }
+        let Some(app) = self.gate.app_id().map(str::to_owned) else {
+            return self.refused(
+                call,
+                request,
+                ActMode::Inline,
+                Issue::new(
+                    IssueKind::PermissionDenied,
+                    "this conversation captured no app to act in",
+                ),
+            );
+        };
         // One quiet rung, inline mode: the window the ask captured, never a background window
         // the user did not show Tweakie.
-        let report = self.engines.invoke(request, app, ActMode::Inline);
+        let report = self.engines.invoke(request, &app, ActMode::Inline);
         self.report_result(call, request, ActMode::Inline, report)
     }
 }
@@ -290,11 +265,12 @@ mod tests {
         ActionBudget, ActionGrant, ActionPolicy, NodeId, NodeRef, SnapshotId, ToolCallId,
         TraceEvent,
     };
-    use driver::{Expiry, OsDriver, Platform, UiSnapshot};
+    use driver::{CapturePolicy, Expiry, OsDriver, Platform, UiSnapshot};
     use engines::api::quiet_rung;
     use guard::api::{ActionPolicyPort, AuditPort, Guard};
 
     use super::*;
+    use crate::harness::desktop::DesktopBinding;
 
     struct TestPolicy(ActionPolicy);
 
@@ -564,11 +540,10 @@ mod tests {
             foreground: Arc::clone(&control.foreground),
         });
         let snapshots = Arc::new(Fixed(resolution)) as Arc<dyn SnapshotResolver>;
+        let gate = ActionGate::new(Arc::clone(&driver), control.allowlist.clone(), bound);
         let tools = ActTools::new(
-            registry(policy, Arc::clone(&driver), Arc::clone(&snapshots)),
-            driver,
-            control.allowlist.clone(),
-            bound,
+            registry(policy, driver, Arc::clone(&snapshots)),
+            gate,
             snapshots,
             Arc::new(Mutex::new(None)),
         );

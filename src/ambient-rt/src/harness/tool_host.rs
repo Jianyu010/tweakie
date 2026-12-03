@@ -14,7 +14,7 @@ use engines::api::{Engines, QuietNodeEngine, quiet_rung};
 use guard::api::Guard;
 
 use crate::harness::act::{ActTools, ActionOffer};
-use crate::harness::desktop::{DesktopBinding, DesktopTools};
+use crate::harness::desktop::{ActionGate, DesktopBinding, DesktopTools};
 use crate::harness::tool_dispatch::{ContextExpand, ToolDispatchPort};
 
 /// Every handler one run can reach, behind one [`ToolDispatchPort`].
@@ -22,6 +22,7 @@ pub struct ToolHost {
     expand: ContextExpand,
     desktop: DesktopTools,
     act: ActTools,
+    gate: ActionGate,
 }
 
 impl ToolHost {
@@ -45,11 +46,10 @@ impl ToolHost {
                 quiet_rung(),
             ))],
         ));
+        let gate = ActionGate::new(Arc::clone(&driver), policy.clone(), binding.clone());
         let act = ActTools::new(
             engines,
-            Arc::clone(&driver),
-            policy.clone(),
-            binding.clone(),
+            gate.clone(),
             snapshots.clone(),
             Arc::new(Mutex::new(None)),
         );
@@ -57,6 +57,7 @@ impl ToolHost {
             expand,
             desktop: DesktopTools::new(driver, policy, binding, snapshots),
             act,
+            gate,
         }
     }
 
@@ -64,6 +65,11 @@ impl ToolHost {
     /// registry (and the same snapshot store) that offered it.
     pub fn engines(&self) -> Arc<Engines> {
         self.act.engines()
+    }
+
+    /// The capture gates of this run, so the panel can re-check them at confirmation time.
+    pub fn action_gate(&self) -> ActionGate {
+        self.gate.clone()
     }
 
     /// The action report waiting for the user's confirmation, for the panel only.
