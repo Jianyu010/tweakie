@@ -20,8 +20,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use driver::{
-    CaretField, CaretRequest, DriverError, NodeId, Rect, Result, TextCaret, UiNode, UiRole,
-    UiTreeRequest,
+    CaretField, CaretRequest, DriverError, NodeAction, NodeActionResult, NodeId, NodeRef, Rect,
+    Result, TextCaret, UiNode, UiRole, UiTreeRequest,
 };
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Com::{
@@ -33,21 +33,22 @@ use windows::Win32::System::Ole::{
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCondition, IUIAutomationElement,
-    IUIAutomationElementArray, IUIAutomationTextPattern, IUIAutomationTextPattern2,
-    IUIAutomationTextRange, IUIAutomationValuePattern, TextPatternRangeEndpoint_End,
-    TextPatternRangeEndpoint_Start, TextUnit_Line, TreeScope_Children, TreeScope_Descendants,
-    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ControlTypePropertyId,
-    UIA_CustomControlTypeId, UIA_DataGridControlTypeId, UIA_DataItemControlTypeId,
-    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_GroupControlTypeId,
-    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_ListControlTypeId,
-    UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
-    UIA_MenuItemControlTypeId, UIA_PaneControlTypeId, UIA_SplitButtonControlTypeId,
-    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId,
-    UIA_TextPattern2Id, UIA_TextPatternId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId,
-    UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+    IUIAutomationElementArray, IUIAutomationInvokePattern, IUIAutomationTextPattern,
+    IUIAutomationTextPattern2, IUIAutomationTextRange, IUIAutomationValuePattern,
+    TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Line,
+    TreeScope_Children, TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_ControlTypePropertyId, UIA_CustomControlTypeId, UIA_DataGridControlTypeId,
+    UIA_DataItemControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
+    UIA_InvokePatternId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
+    UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_PaneControlTypeId, UIA_SplitButtonControlTypeId, UIA_TabControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId, UIA_TextPattern2Id,
+    UIA_TextPatternId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
+    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor};
-use windows::core::{BOOL, IUnknown, Interface};
+use windows::core::{BOOL, BSTR, IUnknown, Interface};
 
 use crate::browser::{self, Candidate};
 
@@ -61,6 +62,11 @@ const ELEMENT_AT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Stop walking before the caller's timeout, so a slow provider yields a partial tree instead of
 /// an error and the worker is free again for the next request.
 const UI_TREE_WALK_BUDGET: Duration = Duration::from_secs(8);
+/// A quiet action should stay low-latency: locate the node within this budget or refuse.
+const NODE_ACTION_TIMEOUT: Duration = Duration::from_secs(5);
+const NODE_ACTION_WALK_BUDGET: Duration = Duration::from_secs(3);
+/// The re-read value a set-value action reports back; the caller only compares it.
+const MAX_ACTION_VALUE_CHARS: usize = driver::ACTION_VALUE_READ_CAP;
 /// Hard caps even when a caller asks for more: an accessibility tree can be enormous and every
 /// node costs provider calls.
 const MAX_TREE_DEPTH: u32 = 16;
@@ -142,6 +148,18 @@ enum Request {
         window: isize,
         reply: Sender<Result<Option<String>>>,
     },
+    NodeAction {
+        reference: NodeRef,
+        /// The app the snapshot was read under; the window must still belong to it.
+        pid: u32,
+        /// The window the snapshot was bound to.
+        window: isize,
+        action: NodeAction,
+        /// The bounds the snapshot was read with, so the walk visits the same nodes.
+        max_depth: u32,
+        max_nodes: u32,
+        reply: Sender<Result<NodeActionResult>>,
+    },
 }
 
 impl Uia {
@@ -213,6 +231,33 @@ impl Uia {
             },
             ELEMENT_AT_TIMEOUT,
             "element_from_point",
+        )
+    }
+
+    /// One quiet action on a node from the current snapshot: find the element by the stable
+    /// identity the snapshot emitted inside the bound window, then activate it through its
+    /// pattern. Never focuses, moves the pointer, clicks or writes the clipboard.
+    pub(crate) fn act_on_node(
+        &self,
+        reference: NodeRef,
+        pid: u32,
+        window: isize,
+        action: NodeAction,
+        max_depth: u32,
+        max_nodes: u32,
+    ) -> Result<NodeActionResult> {
+        self.request(
+            |reply| Request::NodeAction {
+                reference,
+                pid,
+                window,
+                action,
+                max_depth,
+                max_nodes,
+                reply,
+            },
+            NODE_ACTION_TIMEOUT,
+            "act_on_node",
         )
     }
 
@@ -399,6 +444,23 @@ fn serve(automation: &IUIAutomation, request: Request) {
                 element_at(automation, point, pid, window)
             }))
             .unwrap_or_else(|_| Err(os("element_from_point", "UI Automation panicked".into())));
+            let _ = reply.send(result);
+        }
+        Request::NodeAction {
+            reference,
+            pid,
+            window,
+            action,
+            max_depth,
+            max_nodes,
+            reply,
+        } => {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                node_action(
+                    automation, &reference, pid, window, &action, max_depth, max_nodes,
+                )
+            }))
+            .unwrap_or_else(|_| Err(os("act_on_node", "UI Automation panicked".into())));
             let _ = reply.send(result);
         }
     }
@@ -1003,6 +1065,290 @@ fn collect_candidates(
     candidates
 }
 
+// ---- quiet node actions (P6) -----------------------------------------------------------
+
+fn expired(operation: &'static str, message: &str) -> DriverError {
+    DriverError::Expired {
+        operation,
+        message: message.into(),
+    }
+}
+
+/// What locating the referenced node found.
+enum Located {
+    One(IUIAutomationElement),
+    None,
+    /// The bounded walk ran out of nodes or time before covering the window.
+    Truncated,
+}
+
+/// One quiet action on a node of the snapshot's window. The node is located by the identity the
+/// snapshot emitted, never by position; a positional fallback identity, a node that disappeared,
+/// a disabled/offscreen/password node or a missing pattern is refused. The action itself goes
+/// through the platform pattern, so it does not focus the control or touch the pointer.
+fn node_action(
+    automation: &IUIAutomation,
+    reference: &NodeRef,
+    pid: u32,
+    window: isize,
+    action: &NodeAction,
+    max_depth: u32,
+    max_nodes: u32,
+) -> Result<NodeActionResult> {
+    let window = HWND(window as *mut _);
+    if window.is_invalid() {
+        return Err(expired(
+            "act_on_node",
+            "the window the snapshot was read under is gone",
+        ));
+    }
+    // SAFETY: reads the bound window's element from a live client.
+    let root = unsafe { automation.ElementFromHandle(window) }.map_err(|error| {
+        os(
+            "act_on_node",
+            format!("could not open the bound window: {error}"),
+        )
+    })?;
+    // SAFETY: reads the element's process id; no state is changed.
+    let owner = unsafe { root.CurrentProcessId() }
+        .ok()
+        .and_then(|owner| u32::try_from(owner).ok());
+    if owner != Some(pid) {
+        return Err(expired(
+            "act_on_node",
+            "the window now belongs to another process",
+        ));
+    }
+    // SAFETY: builds the control-view condition on a live client.
+    let condition = unsafe { automation.ControlViewCondition() }.map_err(|error| {
+        os(
+            "act_on_node",
+            format!("could not build the control view: {error}"),
+        )
+    })?;
+    let (max_depth, max_nodes) = (
+        max_depth.min(MAX_TREE_DEPTH),
+        max_nodes.clamp(1, MAX_TREE_NODES),
+    );
+    let element = match locate(&root, &condition, &reference.node.0, max_depth, max_nodes)? {
+        Located::One(element) => element,
+        Located::None => {
+            return Err(expired(
+                "act_on_node",
+                "the node is no longer in the bound window",
+            ));
+        }
+        Located::Truncated => {
+            return Err(os(
+                "act_on_node",
+                "the bound window is too large to locate the node safely; take a fresh snapshot"
+                    .into(),
+            ));
+        }
+    };
+    // SAFETY: property reads on a live element; no state is changed.
+    if !unsafe { element.CurrentIsEnabled() }.is_ok_and(|enabled| enabled.as_bool()) {
+        return Err(os("act_on_node", "the node is disabled".into()));
+    }
+    if unsafe { element.CurrentIsOffscreen() }.is_ok_and(|offscreen| offscreen.as_bool()) {
+        return Err(os("act_on_node", "the node is offscreen".into()));
+    }
+    if is_password(&element) {
+        return Err(os("act_on_node", "the node is a password field".into()));
+    }
+    match action {
+        NodeAction::Invoke => {
+            // SAFETY: pattern lookup on a live element; a provider may not offer Invoke.
+            let pattern = unsafe {
+                element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+            }
+            .map_err(|_| {
+                os(
+                    "act_on_node",
+                    "the node does not offer the invoke pattern".into(),
+                )
+            })?;
+            // SAFETY: activation through the pattern; it does not focus or click.
+            unsafe { pattern.Invoke() }.map_err(|error| {
+                os(
+                    "act_on_node",
+                    format!("the node refused the invoke: {error}"),
+                )
+            })?;
+            Ok(NodeActionResult {
+                dispatched: true,
+                observed_value: None,
+            })
+        }
+        NodeAction::SetValue(value) => {
+            // SAFETY: pattern lookup on a live element; a provider may not offer Value.
+            let pattern = unsafe {
+                element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            }
+            .map_err(|_| {
+                os(
+                    "act_on_node",
+                    "the node does not offer the value pattern".into(),
+                )
+            })?;
+            // SAFETY: reads the read-only state; no state is changed.
+            if unsafe { pattern.CurrentIsReadOnly() }.is_ok_and(|read_only| read_only.as_bool()) {
+                return Err(os("act_on_node", "the node is read-only".into()));
+            }
+            // SAFETY: sets the value through the pattern; it does not focus or type.
+            unsafe { pattern.SetValue(&BSTR::from(value.as_str())) }.map_err(|error| {
+                os(
+                    "act_on_node",
+                    format!("the node refused the value: {error}"),
+                )
+            })?;
+            // SAFETY: one bounded re-read of the value; no state is changed. An empty string is a
+            // real observation (the provider cleared the value), so only a failed read is `None`.
+            let observed = unsafe { pattern.CurrentValue() }
+                .ok()
+                .map(|value| bounded_verbatim(&value.to_string(), MAX_ACTION_VALUE_CHARS));
+            Ok(NodeActionResult {
+                dispatched: true,
+                observed_value: observed,
+            })
+        }
+    }
+}
+
+/// Walk the window's control view in the same order as `ui_tree` — pre-order, children in index
+/// order, offscreen elements skipped — and return the node the snapshot labelled with `id`.
+/// `ui_tree` gives a stable id to the first node that computes it and a positional fallback to
+/// later duplicates, so the first occurrence here whose identity equals `id` is that node. A
+/// positional fallback is never mapped by position.
+fn locate(
+    root: &IUIAutomationElement,
+    condition: &IUIAutomationCondition,
+    id: &str,
+    max_depth: u32,
+    max_nodes: u32,
+) -> Result<Located> {
+    let Some(runtime) = identity_kind(id) else {
+        return Ok(Located::None);
+    };
+    let mut walk = Locate {
+        condition,
+        target: id,
+        runtime,
+        used: HashSet::new(),
+        max_depth,
+        remaining: max_nodes,
+        deadline: Instant::now() + NODE_ACTION_WALK_BUDGET,
+    };
+    Ok(match walk.node(root, 0) {
+        Search::Found(element) => Located::One(element),
+        Search::NotFound => Located::None,
+        Search::Truncated => Located::Truncated,
+    })
+}
+
+/// Whether an identity the snapshot emitted can be re-located: `Some(true)` for a runtime id,
+/// `Some(false)` for an AutomationId-derived id, `None` for a positional fallback, which is never
+/// mapped by position.
+fn identity_kind(id: &str) -> Option<bool> {
+    if id.starts_with("uia-rt:") {
+        Some(true)
+    } else if id.starts_with("uia-auto:") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+enum Search {
+    Found(IUIAutomationElement),
+    NotFound,
+    Truncated,
+}
+
+struct Locate<'a> {
+    condition: &'a IUIAutomationCondition,
+    target: &'a str,
+    runtime: bool,
+    /// Stable ids already claimed in this walk, mirroring `Walk::used_ids`.
+    used: HashSet<String>,
+    /// The depth and node bounds the snapshot was read with. Counting them the same way makes
+    /// the walk visit the same nodes, so a deeper duplicate the read never labelled stays
+    /// unlabelled here.
+    max_depth: u32,
+    remaining: u32,
+    deadline: Instant,
+}
+
+impl Locate<'_> {
+    fn node(&mut self, element: &IUIAutomationElement, depth: u32) -> Search {
+        if let Some(identity) = platform_identity(element, self.runtime) {
+            // Only the first node to compute an identity owns it; a duplicate is a positional
+            // fallback in the snapshot and must not steal the first occurrence's id.
+            if self.used.insert(identity.clone()) && identity == self.target {
+                return Search::Found(element.clone());
+            }
+        }
+        // `Walk` assigns the node's identity before checking its budget; mirror the order, then
+        // stop exactly where the read stopped.
+        if self.remaining == 0 || Instant::now() >= self.deadline {
+            return Search::Truncated;
+        }
+        self.remaining -= 1;
+        if depth >= self.max_depth {
+            return Search::NotFound;
+        }
+        // SAFETY: reads the element's direct children; no state is changed.
+        let Ok(children) = (unsafe { element.FindAll(TreeScope_Children, self.condition) }) else {
+            return Search::NotFound;
+        };
+        let count = unsafe { children.Length() }.unwrap_or(0);
+        for index in 0..children_to_scan(count, self.remaining) {
+            if self.remaining == 0 || Instant::now() >= self.deadline {
+                return Search::Truncated;
+            }
+            let Ok(child) = (unsafe { children.GetElement(index) }) else {
+                continue;
+            };
+            // `ui_tree` skips offscreen elements, so they were never labelled either.
+            if unsafe { child.CurrentIsOffscreen() }.is_ok_and(|offscreen| offscreen.as_bool()) {
+                continue;
+            }
+            match self.node(&child, depth + 1) {
+                Search::NotFound => {}
+                outcome => return outcome,
+            }
+        }
+        Search::NotFound
+    }
+}
+
+/// The identity `ui_tree` would emit for this element. A runtime id wins; when the snapshot
+/// emitted an AutomationId identity, a node that has a runtime id was labelled with that id
+/// instead and cannot own the AutomationId identity.
+fn platform_identity(element: &IUIAutomationElement, runtime: bool) -> Option<String> {
+    let runtime_id = runtime_id(element);
+    if runtime {
+        return runtime_id.filter(|id| id.starts_with("uia-rt:"));
+    }
+    if runtime_id.is_some() {
+        return None;
+    }
+    let control_type = unsafe { element.CurrentControlType() }
+        .map(|kind| kind.0)
+        .ok();
+    let (_, platform_role) = control_type.map(classify)?;
+    let name = non_empty(bounded(
+        &property(unsafe { element.CurrentName() }),
+        MAX_NODE_NAME_CHARS,
+    ));
+    stable_node_id(
+        Some(property(unsafe { element.CurrentAutomationId() })),
+        &platform_role,
+        name.as_deref(),
+    )
+    .map(|id| id.0)
+}
+
 // ---- UI tree ---------------------------------------------------------------------------
 
 /// Walk `window`'s control view. The root is the window's element; children follow in tree order
@@ -1315,6 +1661,12 @@ fn bounded(text: &str, max_chars: usize) -> String {
     text.trim().chars().take(max_chars).collect()
 }
 
+/// Bound without normalizing: an action's re-read is compared byte-for-byte with the requested
+/// value, so trimming it would both hide a stored value and break a whitespace-only one.
+fn bounded_verbatim(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
 fn non_empty(text: String) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
@@ -1464,6 +1816,15 @@ fn os(operation: &'static str, message: String) -> DriverError {
 mod tests {
     use super::*;
     use driver::OsDriver;
+
+    #[test]
+    fn only_stable_identities_are_addressable() {
+        assert_eq!(identity_kind("uia-rt:42.7.1"), Some(true));
+        assert_eq!(identity_kind("uia-auto:Save|Button|Save"), Some(false));
+        // A positional fallback names a tree shape, never an element.
+        assert_eq!(identity_kind("position:r/1"), None);
+        assert_eq!(identity_kind(""), None);
+    }
 
     #[test]
     fn joins_non_empty_ranges() {

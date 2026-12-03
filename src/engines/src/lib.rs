@@ -4,7 +4,8 @@
 //! (spec §6 rule 6): the Hunter may never depend on this crate. [`api`] is the only public
 //! surface.
 //!
-//! Facade only (#53): no engine is registered yet.
+//! The first real rung is the quiet accessibility engine (P6): it acts on a node of the current
+//! snapshot through UI Automation (Windows) or AX (macOS), never by position, focus or pointer.
 
 pub mod api;
 

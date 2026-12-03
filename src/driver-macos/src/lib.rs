@@ -24,12 +24,13 @@ use std::time::Duration;
 use driver::{
     CapturePolicy, CursorPosition, DisplayId, DriverError, Exclusion, FocusCallback, FocusedApp,
     GeometryCallback, HotKey, HotKeyCallback, HotKeyId, InputAction, InputEventCallback,
-    MotionCallback, OsDriver, PauseReason, Permission, PermissionState, PermissionStatus, Platform,
-    ReadSource, Result, RunningApp, Screenshot, ScreenshotRequest, SystemProxy, UiNode,
-    UiTreeRequest, VisibleWindow, WatchId, WindowId, read_source,
+    MotionCallback, NodeActionRequest, NodeActionResult, OsDriver, PauseReason, Permission,
+    PermissionState, PermissionStatus, Platform, ReadSource, Result, RunningApp, Screenshot,
+    ScreenshotRequest, SystemProxy, UiNode, UiTreeRequest, VisibleWindow, WatchId, WindowId,
+    read_source,
 };
 use objc2::rc::autoreleasepool;
-use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
+use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
 use objc2_application_services::{AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt};
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFString};
 use objc2_core_graphics::CGRequestScreenCaptureAccess;
@@ -445,6 +446,69 @@ impl OsDriver for MacDriver {
 
     fn perform(&self, _action: &InputAction) -> Result<()> {
         Err(todo("perform"))
+    }
+
+    // Quiet AX action on a node from the snapshot (P6). Accessibility must be granted, the
+    // snapshot's window must still be open and still be the app's front window (the AX walk
+    // follows AXFocusedWindow, like a bound ui_tree read), and the node is then found by the
+    // identity the snapshot emitted. AXPress / AXValue do not focus or click.
+    fn act_on_node(&self, request: &NodeActionRequest) -> Result<NodeActionResult> {
+        autoreleasepool(|_| {
+            if !ax::trusted() {
+                return Err(DriverError::PermissionDenied(Permission::Accessibility));
+            }
+            let Some(window) = request.expected_window else {
+                return Err(DriverError::Expired {
+                    operation: "act_on_node",
+                    message: "the snapshot was not bound to a window".into(),
+                });
+            };
+            if !screen::window_exists(window, request.expected_pid) {
+                return Err(DriverError::Expired {
+                    operation: "act_on_node",
+                    message: "the window the snapshot was read under was closed".into(),
+                });
+            }
+            if screen::front_window(request.expected_pid) != Some(window.0) {
+                return Err(DriverError::Expired {
+                    operation: "act_on_node",
+                    message: "the app's front window changed after the snapshot; take a fresh one"
+                        .into(),
+                });
+            }
+            if let Some(reason) = input::pause()? {
+                return Err(DriverError::Skipped {
+                    operation: "act_on_node",
+                    message: format!("the session is paused ({reason:?})"),
+                });
+            }
+            // The app the snapshot was read under must still pass the capture policy; a deny
+            // that arrived after the snapshot stops the action, and an unknown bundle id fails
+            // closed like the read path.
+            let id = NSRunningApplication::runningApplicationWithProcessIdentifier(
+                request.expected_pid as i32,
+            )
+            .and_then(|app| app.bundleIdentifier())
+            .map(|id| id.to_string())
+            .filter(|id| !id.trim().is_empty());
+            if self
+                .policy
+                .exclusion_parts(id.as_deref(), Some(request.expected_pid))
+                != Exclusion::Allowed
+            {
+                return Err(DriverError::Os {
+                    operation: "act_on_node",
+                    message: "the app is not in the capture allowlist".into(),
+                });
+            }
+            ax::act_on_node(
+                request.expected_pid,
+                &request.reference.node.0,
+                &request.action,
+                request.max_depth,
+                request.max_nodes,
+            )
+        })
     }
 
     fn register_hotkey(&self, hotkey: HotKey, on_press: HotKeyCallback) -> Result<HotKeyId> {

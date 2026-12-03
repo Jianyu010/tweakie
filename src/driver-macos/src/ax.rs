@@ -10,7 +10,8 @@ use std::ptr::{self, NonNull};
 use std::time::{Duration, Instant};
 
 use driver::{
-    DisplayId, DriverError, NodeId, Permission, Rect, Result, UiNode, UiRole, UiTreeRequest,
+    DisplayId, DriverError, NodeAction, NodeActionResult, NodeId, Permission, Rect, Result, UiNode,
+    UiRole, UiTreeRequest,
 };
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{
@@ -497,6 +498,253 @@ fn role_from(role: &str) -> UiRole {
         "AXGroup" | "AXScrollArea" | "AXSplitter" | "AXToolbar" | "AXTabGroup" => UiRole::Group,
         "AXWebArea" | "AXDocument" => UiRole::Document,
         _ => UiRole::Unknown,
+    }
+}
+
+// ---- quiet node actions (P6) -----------------------------------------------------------
+
+/// Locating a node for an action gets a short budget like the Windows engine; a large or slow
+/// app yields a refusal instead of a stall.
+const ACTION_WALK_BUDGET: Duration = Duration::from_secs(3);
+const MAX_ACTION_NODES: u32 = 4_000;
+/// The re-read value a set-value action reports back; the caller only compares it.
+const MAX_ACTION_VALUE_CHARS: usize = driver::ACTION_VALUE_READ_CAP;
+
+/// What locating the referenced node found.
+enum Located {
+    One(CFRetained<AXUIElement>),
+    None,
+    /// The bounded walk ran out of nodes or time before covering the window.
+    Truncated,
+}
+
+/// One quiet action on a node of the app's focused window. The node is located by the identity
+/// the snapshot emitted, never by position; a positional fallback identity, a node that
+/// disappeared, a disabled or secure field, or a missing action is refused. `AXPress` and the
+/// `AXValue` attribute act through AX, so nothing focuses the control or touches the pointer.
+pub fn act_on_node(
+    pid: u32,
+    id: &str,
+    action: &NodeAction,
+    max_depth: u32,
+    max_nodes: u32,
+) -> Result<NodeActionResult> {
+    if !id.starts_with("ax:") {
+        return Err(DriverError::Expired {
+            operation: "act_on_node",
+            message: "the node has no stable accessibility identity".into(),
+        });
+    }
+    let Ok(pid) = i32::try_from(pid) else {
+        return Err(DriverError::Os {
+            operation: "act_on_node",
+            message: "the process id is out of range".into(),
+        });
+    };
+    let app = application(pid);
+    let Some(window) = focused_window(&app)? else {
+        return Err(DriverError::Expired {
+            operation: "act_on_node",
+            message: "the app has no focused window".into(),
+        });
+    };
+    let element = match locate(&window, id, max_depth, max_nodes) {
+        Located::One(element) => element,
+        Located::None => {
+            return Err(DriverError::Expired {
+                operation: "act_on_node",
+                message: "the node is no longer in the app's focused window".into(),
+            });
+        }
+        Located::Truncated => {
+            return Err(DriverError::Os {
+                operation: "act_on_node",
+                message: "the window is too large to locate the node safely; take a fresh snapshot"
+                    .into(),
+            });
+        }
+    };
+    // Most elements omit AXEnabled when enabled; only an explicit false disables one.
+    if boolean(&element, "AXEnabled") == Some(false) {
+        return Err(DriverError::Os {
+            operation: "act_on_node",
+            message: "the node is disabled".into(),
+        });
+    }
+    // Fail closed like the read path: only a field proven ordinary may be acted on. A secure
+    // field is never pressed or written, and an unreadable subrole proves nothing.
+    match secure_text_field(&element) {
+        Some(false) => {}
+        Some(true) => {
+            return Err(DriverError::Os {
+                operation: "act_on_node",
+                message: "the node is a secure text field".into(),
+            });
+        }
+        None => {
+            return Err(DriverError::Os {
+                operation: "act_on_node",
+                message: "the node's subrole could not be read, so it was not acted on".into(),
+            });
+        }
+    }
+    match action {
+        NodeAction::Invoke => {
+            let press = CFString::from_static_str("AXPress");
+            // SAFETY: performs the element's press action; AX decides whether it can.
+            let result = unsafe { element.perform_action(&press) };
+            match result {
+                AXError::Success => Ok(NodeActionResult {
+                    dispatched: true,
+                    observed_value: None,
+                }),
+                AXError::APIDisabled => {
+                    Err(DriverError::PermissionDenied(Permission::Accessibility))
+                }
+                AXError::ActionUnsupported => Err(DriverError::Os {
+                    operation: "act_on_node",
+                    message: "the node does not offer the press action".into(),
+                }),
+                AXError::CannotComplete => Err(DriverError::Os {
+                    operation: "act_on_node",
+                    message: "the app did not respond to the press".into(),
+                }),
+                other => Err(DriverError::Os {
+                    operation: "act_on_node",
+                    message: format!("the node refused the press: {other:?}"),
+                }),
+            }
+        }
+        NodeAction::SetValue(value) => {
+            let attribute_name = CFString::from_static_str("AXValue");
+            let text = CFString::from_str(value);
+            // SAFETY: sets the element's value attribute; it does not focus or type.
+            let result = unsafe { element.set_attribute_value(&attribute_name, &text) };
+            match result {
+                AXError::Success => {}
+                AXError::APIDisabled => {
+                    return Err(DriverError::PermissionDenied(Permission::Accessibility));
+                }
+                AXError::AttributeUnsupported | AXError::NoValue => {
+                    return Err(DriverError::Os {
+                        operation: "act_on_node",
+                        message: "the node has no value to set".into(),
+                    });
+                }
+                AXError::CannotComplete => {
+                    return Err(DriverError::Os {
+                        operation: "act_on_node",
+                        message: "the app did not respond to the value".into(),
+                    });
+                }
+                other => {
+                    return Err(DriverError::Os {
+                        operation: "act_on_node",
+                        message: format!("the node refused the value: {other:?}"),
+                    });
+                }
+            }
+            // One bounded re-read; an absent observation is not evidence of failure. An empty
+            // string is a real observation (the app cleared the value), so only a failed read is
+            // `None`.
+            let observed = string(&element, "AXValue").ok().flatten().map(|value| {
+                value
+                    .chars()
+                    .take(MAX_ACTION_VALUE_CHARS)
+                    .collect::<String>()
+            });
+            Ok(NodeActionResult {
+                dispatched: true,
+                observed_value: observed,
+            })
+        }
+    }
+}
+
+/// Walk the app's focused window in the same order as `ui_tree` — pre-order, children in index
+/// order — and return the node the snapshot labelled with `id`. The snapshot gives an identifier
+/// to its first occurrence and a positional fallback to later duplicates, so only the first
+/// occurrence here can own it; a positional fallback is never mapped by position.
+fn locate(root: &CFRetained<AXUIElement>, id: &str, max_depth: u32, max_nodes: u32) -> Located {
+    let mut walk = Locate {
+        target: id,
+        used: HashSet::new(),
+        // The snapshot's own bounds, capped by the action walk's own node allowance.
+        max_depth,
+        max_nodes: max_nodes.min(MAX_ACTION_NODES),
+        nodes: 0,
+        deadline: Instant::now() + ACTION_WALK_BUDGET,
+    };
+    match walk.node(root, 0) {
+        Search::Found(element) => Located::One(element),
+        Search::NotFound => Located::None,
+        Search::Truncated => Located::Truncated,
+    }
+}
+
+enum Search {
+    Found(CFRetained<AXUIElement>),
+    NotFound,
+    Truncated,
+}
+
+struct Locate<'a> {
+    target: &'a str,
+    /// Identifiers already claimed in this walk, mirroring `Walk::used_ids`.
+    used: HashSet<String>,
+    /// The depth and node bounds the snapshot was read with. Counting them the same way makes
+    /// the walk visit the same nodes, so a deeper duplicate the read never labelled stays
+    /// unlabelled here.
+    max_depth: u32,
+    max_nodes: u32,
+    nodes: u32,
+    deadline: Instant,
+}
+
+impl Locate<'_> {
+    fn node(&mut self, element: &CFRetained<AXUIElement>, depth: u32) -> Search {
+        // `read_node` checks its budget before counting the node, so a cut node is never
+        // labelled; mirror that order.
+        if self.nodes >= self.max_nodes || Instant::now() >= self.deadline {
+            return Search::Truncated;
+        }
+        self.nodes += 1;
+        // SAFETY: valid element; an unsupported timeout only leaves the previous value.
+        unsafe { element.set_messaging_timeout(MESSAGING_TIMEOUT_SECS) };
+        if let Some(identity) = stable_node_id(element) {
+            // Only the first node to compute an identifier owns it; a duplicate is a positional
+            // fallback in the snapshot and must not steal the first occurrence's id.
+            if self.used.insert(identity.0.clone()) && identity.0 == self.target {
+                return Search::Found(element.clone());
+            }
+        }
+        // `read_node` walks no deeper than its bound, so a deeper node was never labelled.
+        if depth >= self.max_depth {
+            return Search::NotFound;
+        }
+        if let Some(children) = children(element) {
+            for index in 0..children.count() {
+                if self.nodes >= self.max_nodes || Instant::now() >= self.deadline {
+                    return Search::Truncated;
+                }
+                // SAFETY: `index` is below `children.count()`; every AXChildren value is an
+                // AXUIElement. Retaining it before the array is released keeps it alive.
+                let raw = unsafe { children.value_at_index(index) };
+                let Some(raw) = NonNull::new(raw.cast_mut().cast::<CFType>()) else {
+                    continue;
+                };
+                // SAFETY: the array holds a +1 reference; take our own before it can be released.
+                let value = unsafe { CFRetained::retain(raw) };
+                let Ok(child) = value.downcast::<AXUIElement>() else {
+                    continue;
+                };
+                match self.node(&child, depth + 1) {
+                    Search::NotFound => {}
+                    outcome => return outcome,
+                }
+            }
+        }
+        Search::NotFound
     }
 }
 

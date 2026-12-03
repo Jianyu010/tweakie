@@ -99,9 +99,15 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   `SnapshotStore`), is merged as of 2026-12-02 (#460). The second slice, Guard, is merged as of
   2026-12-03 (#462): `contracts::ActionPolicy` and a working `guard::Guard` with grants,
   session/hour budgets, single-use 60-second confirmation tickets bound to the action, the
-  e-stop from either the runtime flag or the persisted policy, and a fail-closed audit. Nothing
-  calls it yet, and the default policy grants nothing, so the read-only surface is unchanged.
-  The first quiet engine and the `act` tool follow, then the UI confirmation card and e-stop.
+  e-stop from either the runtime flag or the persisted policy, and a fail-closed audit. The third
+  slice, the quiet node engine, is merged as of 2026-12-03 (#464): `ActionTarget::Node` names a
+  P5 snapshot reference, `ActionReceipt`/`ActionReport` keep `dispatched` and `verified` separate,
+  and `OsDriver::act_on_node` uses UI Automation Invoke/Value patterns on Windows and `AXPress`
+  / `AXValue` on macOS, locating the node by the identity the snapshot emitted within a bounded
+  walk (never by position). `engine::QuietNodeEngine` resolves the reference first, so an expired
+  or ambiguous one is refused before dispatch, and `set-value` is verified by one bounded re-read.
+  Nothing calls the sink yet, so the read-only surface is unchanged; the `act` tool, the UI
+  confirmation card and the e-stop surfaces follow.
 
 - **Proactive look host** (#403, #405): `ambient-rt::look_host` composes the schedule, interval
   digest, ledger and bubble gate behind a `Judge` port. `poll` is the cheap local check
