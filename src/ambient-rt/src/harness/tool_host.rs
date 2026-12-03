@@ -36,7 +36,6 @@ impl ToolHost {
         // against it, and `act` resolves its `ActionTarget::Node` against the same one, so a
         // reference the model read is the one the action re-checks.
         let snapshots = Arc::new(SnapshotStore::new());
-        let app = binding.as_ref().and_then(|binding| binding.app_id.clone());
         let resolver: Arc<dyn driver::SnapshotResolver> = snapshots.clone();
         let engines = Arc::new(Engines::new(
             guard,
@@ -46,7 +45,14 @@ impl ToolHost {
                 quiet_rung(),
             ))],
         ));
-        let act = ActTools::new(engines, app, snapshots.clone(), Arc::new(Mutex::new(None)));
+        let act = ActTools::new(
+            engines,
+            Arc::clone(&driver),
+            policy.clone(),
+            binding.clone(),
+            snapshots.clone(),
+            Arc::new(Mutex::new(None)),
+        );
         Self {
             expand,
             desktop: DesktopTools::new(driver, policy, binding, snapshots),

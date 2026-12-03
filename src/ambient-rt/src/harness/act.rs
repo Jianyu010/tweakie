@@ -14,10 +14,11 @@ use contracts::{
     ActionSummary, ActionTarget, ContextBundle, Issue, IssueKind, SideEffect, ToolCall, ToolResult,
     TweakieTool,
 };
-use driver::{NodeResolution, SnapshotResolver};
+use driver::{CapturePolicy, NodeResolution, OsDriver, SnapshotResolver};
 use engines::api::Engines;
 use model_call::api::AgentToolSpec;
 
+use crate::harness::desktop::{DesktopBinding, check_binding, check_foreground};
 use crate::harness::tool_dispatch::ToolDispatchPort;
 
 /// The provider-facing declaration of `act`.
@@ -78,8 +79,12 @@ pub struct ActionOffer {
 /// `act` over one run's engine ladder and snapshot.
 pub struct ActTools {
     engines: Arc<Engines>,
-    /// The stable app id the ask captured; a display name is not a key and is never used.
-    app: Option<String>,
+    driver: Arc<dyn OsDriver>,
+    /// The capture allowlist the ask was taken under; a later revocation refuses the action
+    /// exactly as it refuses a read.
+    policy: CapturePolicy,
+    /// The process and window the ask captured; a display name is not a key and is never used.
+    binding: Option<DesktopBinding>,
     /// The same store the read tools wrote, so the model's node reference resolves here.
     snapshots: Arc<dyn SnapshotResolver>,
     /// The UI-only side channel. One run may act once, so at most one offer is recorded.
@@ -89,13 +94,17 @@ pub struct ActTools {
 impl ActTools {
     pub fn new(
         engines: Arc<Engines>,
-        app: Option<String>,
+        driver: Arc<dyn OsDriver>,
+        policy: CapturePolicy,
+        binding: Option<DesktopBinding>,
         snapshots: Arc<dyn SnapshotResolver>,
         offer: Arc<Mutex<Option<ActionOffer>>>,
     ) -> Self {
         Self {
             engines,
-            app,
+            driver,
+            policy,
+            binding,
             snapshots,
             offer,
         }
@@ -124,10 +133,14 @@ impl ActTools {
         let summary = ActionSummary::of(request, &report);
         // The panel records every outcome, so a granted action and a refusal are visible there
         // too; only a confirmation carries a ticket.
-        if let Some(app) = &self.app {
+        if let Some(app) = self
+            .binding
+            .as_ref()
+            .and_then(|binding| binding.app_id.clone())
+        {
             *self.offer.lock().unwrap_or_else(|error| error.into_inner()) = Some(ActionOffer {
                 request: request.clone(),
-                app: app.clone(),
+                app,
                 mode,
                 report: report.clone(),
             });
@@ -231,7 +244,7 @@ impl ToolDispatchPort for ActTools {
                 );
             }
         }
-        let Some(app) = &self.app else {
+        let Some(binding) = &self.binding else {
             return self.refused(
                 call,
                 request,
@@ -242,6 +255,26 @@ impl ToolDispatchPort for ActTools {
                 ),
             );
         };
+        let Some(app) = &binding.app_id else {
+            return self.refused(
+                call,
+                request,
+                ActMode::Inline,
+                Issue::new(
+                    IssueKind::PermissionDenied,
+                    "this conversation captured no app to act in",
+                ),
+            );
+        };
+        // A write runs only where a read would: the same allowlist, pause, process and window
+        // checks, and the same foreground rule. A revoked allowance or a locked screen refuses
+        // the action before Guard is asked.
+        if let Err(issue) = check_binding(&*self.driver, &self.policy, binding, ACT) {
+            return self.refused(call, request, ActMode::Inline, issue);
+        }
+        if let Err(issue) = check_foreground(&*self.driver, &self.policy, binding, ACT) {
+            return self.refused(call, request, ActMode::Inline, issue);
+        }
         // One quiet rung, inline mode: the window the ask captured, never a background window
         // the user did not show Tweakie.
         let report = self.engines.invoke(request, app, ActMode::Inline);
@@ -251,7 +284,7 @@ impl ToolDispatchPort for ActTools {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use contracts::{
         ActionBudget, ActionGrant, ActionPolicy, NodeId, NodeRef, SnapshotId, ToolCallId,
@@ -360,7 +393,20 @@ mod tests {
         }
     }
 
-    struct NoDriver(Arc<AtomicUsize>);
+    /// What a test flips: dispatch count, capture pause, the app in front and the capture
+    /// allowlist the run was taken under.
+    struct Control {
+        calls: Arc<AtomicUsize>,
+        paused: Arc<AtomicBool>,
+        foreground: Arc<AtomicBool>,
+        allowlist: CapturePolicy,
+    }
+
+    struct NoDriver {
+        calls: Arc<AtomicUsize>,
+        paused: Arc<AtomicBool>,
+        foreground: Arc<AtomicBool>,
+    }
 
     impl OsDriver for NoDriver {
         fn platform(&self) -> Platform {
@@ -376,7 +422,28 @@ mod tests {
         }
 
         fn focused_app(&self) -> driver::Result<driver::FocusedApp> {
-            Ok(driver::FocusedApp::default())
+            Ok(if self.foreground.load(Ordering::SeqCst) {
+                driver::FocusedApp {
+                    id: Some("com.apple.TextEdit".into()),
+                    pid: Some(42),
+                    window: Some(driver::WindowId(7)),
+                    ..driver::FocusedApp::default()
+                }
+            } else {
+                driver::FocusedApp {
+                    id: Some("com.example.Other".into()),
+                    pid: Some(7),
+                    window: Some(driver::WindowId(9)),
+                    ..driver::FocusedApp::default()
+                }
+            })
+        }
+
+        fn capture_pause(&self) -> driver::Result<Option<driver::PauseReason>> {
+            Ok(self
+                .paused
+                .load(Ordering::SeqCst)
+                .then_some(driver::PauseReason::SecureInput))
         }
 
         fn cursor(&self) -> driver::Result<driver::CursorPosition> {
@@ -418,7 +485,7 @@ mod tests {
             &self,
             _: &driver::NodeActionRequest,
         ) -> driver::Result<driver::NodeActionResult> {
-            self.0.fetch_add(1, Ordering::SeqCst);
+            self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(driver::NodeActionResult {
                 dispatched: true,
                 observed_value: None,
@@ -468,25 +535,56 @@ mod tests {
         }
     }
 
-    fn tools(policy: ActionPolicy, resolution: NodeResolution) -> (ActTools, Arc<AtomicUsize>) {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let driver: Arc<dyn OsDriver> = Arc::new(NoDriver(Arc::clone(&calls)));
+    /// The process and window the ask captured, still live and still allowed.
+    fn binding() -> DesktopBinding {
+        DesktopBinding {
+            app_id: Some("com.apple.TextEdit".into()),
+            pid: 42,
+            window: Some(driver::WindowId(7)),
+            started_at: None,
+        }
+    }
+
+    fn tools_with(
+        policy: ActionPolicy,
+        resolution: NodeResolution,
+        bound: Option<DesktopBinding>,
+    ) -> (ActTools, Control) {
+        let allowlist = CapturePolicy::default();
+        allowlist.set(vec!["com.apple.TextEdit".into()]);
+        let control = Control {
+            calls: Arc::new(AtomicUsize::new(0)),
+            paused: Arc::new(AtomicBool::new(false)),
+            foreground: Arc::new(AtomicBool::new(true)),
+            allowlist,
+        };
+        let driver: Arc<dyn OsDriver> = Arc::new(NoDriver {
+            calls: Arc::clone(&control.calls),
+            paused: Arc::clone(&control.paused),
+            foreground: Arc::clone(&control.foreground),
+        });
         let snapshots = Arc::new(Fixed(resolution)) as Arc<dyn SnapshotResolver>;
         let tools = ActTools::new(
-            registry(policy, driver, Arc::clone(&snapshots)),
-            Some("com.apple.TextEdit".into()),
+            registry(policy, Arc::clone(&driver), Arc::clone(&snapshots)),
+            driver,
+            control.allowlist.clone(),
+            bound,
             snapshots,
             Arc::new(Mutex::new(None)),
         );
-        (tools, calls)
+        (tools, control)
+    }
+
+    fn tools(policy: ActionPolicy, resolution: NodeResolution) -> (ActTools, Control) {
+        tools_with(policy, resolution, Some(binding()))
     }
 
     #[test]
     fn a_granted_invoke_reaches_the_engine_and_reports_a_summary() {
-        let (tools, calls) = tools(policy(&["invoke"], &[]), found());
+        let (tools, control) = tools(policy(&["invoke"], &[]), found());
         let call = act_call(node_request("invoke"));
         let result = tools.call(&call, &Cancel::default());
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(control.calls.load(Ordering::SeqCst), 1);
         let summary = result.action.expect("an act result carries a summary");
         assert_eq!(summary.verb, "invoke");
         assert_eq!(summary.rung.as_deref(), Some(quiet_rung()));
@@ -500,9 +598,9 @@ mod tests {
 
     #[test]
     fn an_ungranted_verb_is_refused_without_dispatch() {
-        let (tools, calls) = tools(ActionPolicy::default(), found());
+        let (tools, control) = tools(ActionPolicy::default(), found());
         let result = tools.call(&act_call(node_request("invoke")), &Cancel::default());
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(control.calls.load(Ordering::SeqCst), 0);
         assert_eq!(result.issues[0].kind, IssueKind::PermissionDenied);
         let summary = result.action.expect("an act result carries a summary");
         assert!(!summary.dispatched);
@@ -510,9 +608,9 @@ mod tests {
 
     #[test]
     fn an_irreversible_verb_offers_a_confirmation_but_the_result_stays_ticket_free() {
-        let (tools, calls) = tools(policy(&["delete"], &["delete"]), found());
+        let (tools, control) = tools(policy(&["delete"], &["delete"]), found());
         let result = tools.call(&act_call(node_request("delete")), &Cancel::default());
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(control.calls.load(Ordering::SeqCst), 0);
         let summary = result
             .action
             .clone()
@@ -539,16 +637,16 @@ mod tests {
             ),
             (NodeResolution::Ambiguous, IssueKind::Ambiguous),
         ] {
-            let (tools, calls) = tools(policy(&["invoke"], &[]), resolution);
+            let (tools, control) = tools(policy(&["invoke"], &[]), resolution);
             let result = tools.call(&act_call(node_request("invoke")), &Cancel::default());
-            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(control.calls.load(Ordering::SeqCst), 0);
             assert_eq!(result.issues[0].kind, expected);
         }
     }
 
     #[test]
     fn a_non_node_target_and_a_missing_app_are_refused() {
-        let (tools, calls) = tools(policy(&["invoke"], &[]), found());
+        let (tools, control) = tools(policy(&["invoke"], &[]), found());
         let no_target = ActionRequest {
             verb: "invoke".into(),
             target: Some(ActionTarget::Point { x: 0.5, y: 0.5 }),
@@ -556,26 +654,59 @@ mod tests {
         };
         let result = tools.call(&act_call(no_target), &Cancel::default());
         assert_eq!(result.issues[0].kind, IssueKind::Unsupported);
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(control.calls.load(Ordering::SeqCst), 0);
 
-        let no_app = ActTools::new(
-            tools.engines(),
-            None,
-            Arc::new(Fixed(found())),
-            Arc::new(Mutex::new(None)),
-        );
+        let (no_app, no_app_control) = tools_with(policy(&["invoke"], &[]), found(), None);
         let result = no_app.call(&act_call(node_request("invoke")), &Cancel::default());
         assert_eq!(result.issues[0].kind, IssueKind::PermissionDenied);
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(no_app_control.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_paused_unallowed_or_unfocused_capture_never_reaches_guard_or_engine() {
+        let (tools, control) = tools(policy(&["invoke"], &[]), found());
+        let call = act_call(node_request("invoke"));
+
+        control.paused.store(true, Ordering::SeqCst);
+        let result = tools.call(&call, &Cancel::default());
+        assert_eq!(result.issues[0].kind, IssueKind::PermissionDenied);
+        assert!(
+            result.issues[0].message.contains("paused"),
+            "{}",
+            result.issues[0].message
+        );
+        control.paused.store(false, Ordering::SeqCst);
+
+        control.allowlist.set(Vec::new());
+        let result = tools.call(&call, &Cancel::default());
+        assert_eq!(result.issues[0].kind, IssueKind::PermissionDenied);
+        assert!(
+            result.issues[0].message.contains("allow"),
+            "{}",
+            result.issues[0].message
+        );
+        control.allowlist.set(vec!["com.apple.TextEdit".into()]);
+
+        // Another app in front is refused exactly like a read: a quiet action never reaches a
+        // window the user is not looking at.
+        control.foreground.store(false, Ordering::SeqCst);
+        let result = tools.call(&call, &Cancel::default());
+        assert_eq!(result.issues[0].kind, IssueKind::Failed);
+        assert!(
+            result.issues[0].message.contains("foreground"),
+            "{}",
+            result.issues[0].message
+        );
+        assert_eq!(control.calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
     fn a_cancelled_run_never_acts() {
-        let (tools, calls) = tools(policy(&["invoke"], &[]), found());
+        let (tools, control) = tools(policy(&["invoke"], &[]), found());
         let cancel = Cancel::default();
         cancel.cancel();
         let result = tools.call(&act_call(node_request("invoke")), &cancel);
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(control.calls.load(Ordering::SeqCst), 0);
         assert_eq!(result.issues[0].kind, IssueKind::Cancelled);
     }
 }

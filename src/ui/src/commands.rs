@@ -338,8 +338,9 @@ fn settled_view(offer: &ActionOffer) -> ActionView {
 }
 
 /// The action card belongs to the ask that produced it. A new ask, a cancel, a new conversation
-/// or a resume drops a pending confirmation with it.
-fn clear_action(state: &App) {
+/// (including one the hotkey, tray or a bubble opens) or a resume drops a pending confirmation
+/// with it, so an offer can never be confirmed against a snapshot from a replaced conversation.
+pub(crate) fn clear_action(state: &App) {
     lock(&state.pending_action).take();
     lock(&state.last_action).take();
 }
@@ -353,8 +354,12 @@ pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
         return;
     };
     // The buttons are spent the moment the user clicks; keep the row visible while the action
-    // runs so the card does not jump.
-    *lock(&state.last_action) = Some(action_view_of(&pending.offer));
+    // runs so the card does not jump, but without the ticket — the card must not offer a second
+    // confirmation or carry the ticket in the panel state longer than the click.
+    *lock(&state.last_action) = Some(ActionView {
+        ticket: None,
+        ..action_view_of(&pending.offer)
+    });
     emit_panel(&app);
     tauri::async_runtime::spawn_blocking(move || {
         let report = pending.engines.invoke_confirmed(

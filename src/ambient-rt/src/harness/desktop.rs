@@ -282,62 +282,7 @@ impl DesktopTools {
         binding: &DesktopBinding,
         operation: &'static str,
     ) -> Result<(), Issue> {
-        let exclusion = self
-            .policy
-            .exclusion_parts(binding.app_id.as_deref(), Some(binding.pid));
-        if exclusion != Exclusion::Allowed {
-            return Err(Issue::new(
-                IssueKind::PermissionDenied,
-                format!("{operation}: capture policy does not allow this app"),
-            ));
-        }
-        match self.driver.capture_pause() {
-            Ok(None) => {}
-            Ok(Some(_)) => {
-                return Err(Issue::new(
-                    IssueKind::PermissionDenied,
-                    format!("{operation}: capture is paused"),
-                ));
-            }
-            // A driver without a pause seam cannot answer; the other gates still run.
-            Err(DriverError::Unsupported { .. }) => {}
-            Err(error) => return Err(issue_from(error)),
-        }
-        match self.driver.process_identity(binding.pid) {
-            Ok(Some(identity)) => {
-                if let (Some(expected), Some(current)) = (binding.started_at, identity.started_at)
-                    && expected != current
-                {
-                    return Err(Issue::new(
-                        IssueKind::Expired,
-                        format!("{operation}: the process id was reused"),
-                    ));
-                }
-            }
-            Ok(None) => {
-                return Err(Issue::new(
-                    IssueKind::Expired,
-                    format!("{operation}: the captured process is gone"),
-                ));
-            }
-            // A platform without process identity still validates the window below.
-            Err(DriverError::Unsupported { .. }) => {}
-            Err(error) => return Err(issue_from(error)),
-        }
-        if let Some(window) = binding.window {
-            match self.driver.window_exists(window, binding.pid) {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Err(Issue::new(
-                        IssueKind::Expired,
-                        format!("{operation}: the captured window was closed"),
-                    ));
-                }
-                Err(DriverError::Unsupported { .. }) => {}
-                Err(error) => return Err(issue_from(error)),
-            }
-        }
-        Ok(())
+        check_binding(&*self.driver, &self.policy, binding, operation)
     }
 
     /// The app in front must still be the captured one, or Tweakie's own panel with the binding
@@ -347,19 +292,97 @@ impl DesktopTools {
         binding: &DesktopBinding,
         operation: &'static str,
     ) -> Result<(), Issue> {
-        let app = self.driver.focused_app().map_err(issue_from)?;
-        let exclusion = self.policy.exclusion(&app);
-        let foreground_pid = app.pid.unwrap_or_default();
-        driver::read_source(
-            exclusion,
-            foreground_pid,
-            Some(binding.pid),
-            binding.window,
-            operation,
-        )
-        .map(|_| ())
-        .map_err(issue_from)
+        check_foreground(&*self.driver, &self.policy, binding, operation)
     }
+}
+
+/// The capture policy, pause and process/window checks `desktop.snapshot`, `desktop.read` and
+/// `act` all run before touching the bound window. Shared so a write can never reach a window a
+/// read would refuse: a changed allowlist, a paused capture, a closed window or a reused pid
+/// refuses both.
+pub(crate) fn check_binding(
+    driver: &dyn OsDriver,
+    policy: &CapturePolicy,
+    binding: &DesktopBinding,
+    operation: &'static str,
+) -> Result<(), Issue> {
+    let exclusion = policy.exclusion_parts(binding.app_id.as_deref(), Some(binding.pid));
+    if exclusion != Exclusion::Allowed {
+        return Err(Issue::new(
+            IssueKind::PermissionDenied,
+            format!("{operation}: capture policy does not allow this app"),
+        ));
+    }
+    match driver.capture_pause() {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            return Err(Issue::new(
+                IssueKind::PermissionDenied,
+                format!("{operation}: capture is paused"),
+            ));
+        }
+        // A driver without a pause seam cannot answer; the other gates still run.
+        Err(DriverError::Unsupported { .. }) => {}
+        Err(error) => return Err(issue_from(error)),
+    }
+    match driver.process_identity(binding.pid) {
+        Ok(Some(identity)) => {
+            if let (Some(expected), Some(current)) = (binding.started_at, identity.started_at)
+                && expected != current
+            {
+                return Err(Issue::new(
+                    IssueKind::Expired,
+                    format!("{operation}: the process id was reused"),
+                ));
+            }
+        }
+        Ok(None) => {
+            return Err(Issue::new(
+                IssueKind::Expired,
+                format!("{operation}: the captured process is gone"),
+            ));
+        }
+        // A platform without process identity still validates the window below.
+        Err(DriverError::Unsupported { .. }) => {}
+        Err(error) => return Err(issue_from(error)),
+    }
+    if let Some(window) = binding.window {
+        match driver.window_exists(window, binding.pid) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(Issue::new(
+                    IssueKind::Expired,
+                    format!("{operation}: the captured window was closed"),
+                ));
+            }
+            Err(DriverError::Unsupported { .. }) => {}
+            Err(error) => return Err(issue_from(error)),
+        }
+    }
+    Ok(())
+}
+
+/// The foreground rule `desktop.read` and `act` share: the app in front must still be the
+/// captured one, or Tweakie's own panel with the binding that lets a tool reach what was in
+/// front before the panel appeared (#418).
+pub(crate) fn check_foreground(
+    driver: &dyn OsDriver,
+    policy: &CapturePolicy,
+    binding: &DesktopBinding,
+    operation: &'static str,
+) -> Result<(), Issue> {
+    let app = driver.focused_app().map_err(issue_from)?;
+    let exclusion = policy.exclusion(&app);
+    let foreground_pid = app.pid.unwrap_or_default();
+    driver::read_source(
+        exclusion,
+        foreground_pid,
+        Some(binding.pid),
+        binding.window,
+        operation,
+    )
+    .map(|_| ())
+    .map_err(issue_from)
 }
 
 impl ToolDispatchPort for DesktopTools {
