@@ -15,7 +15,7 @@ mod settings;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -185,6 +185,10 @@ pub struct App {
     pub pending_action: Mutex<Option<PendingAction>>,
     /// The last confirmed or dismissed action's card, shown until the next ask or action.
     pub last_action: Mutex<Option<ActionView>>,
+    /// Bumped whenever the action card is dropped (a new ask, cancel, new conversation or
+    /// resume). A confirmed action runs on a worker; its outcome is drawn only if the card it
+    /// belonged to was not dropped while it ran.
+    pub action_epoch: AtomicU64,
     /// The full items behind this conversation's drill-down handles (#4, slice E). Memory only,
     /// and cleared whenever the panel starts a new conversation or resumes another.
     pub evidence_cache: Arc<EvidenceCache>,
@@ -3600,6 +3604,7 @@ fn main() {
                 )),
                 pending_action: Mutex::new(None),
                 last_action: Mutex::new(None),
+                action_epoch: AtomicU64::new(0),
                 evidence_cache: Arc::new(EvidenceCache::new()),
                 media: Arc::new(Mutex::new(MediaManager::new(media_base))),
                 readers,

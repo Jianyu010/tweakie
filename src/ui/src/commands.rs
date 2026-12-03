@@ -1,6 +1,7 @@
 //! Commands the panel and Settings pages call.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
@@ -345,6 +346,9 @@ fn settled_view(offer: &ActionOffer) -> ActionView {
 /// (including one the hotkey, tray or a bubble opens) or a resume drops a pending confirmation
 /// with it, so an offer can never be confirmed against a snapshot from a replaced conversation.
 pub(crate) fn clear_action(state: &App) {
+    // Bumped before the clear: a confirmed action finishing right now compares the epoch it was
+    // clicked under and must not draw its outcome into the conversation after this.
+    state.action_epoch.fetch_add(1, Ordering::SeqCst);
     lock(&state.pending_action).take();
     lock(&state.last_action).take();
 }
@@ -357,9 +361,9 @@ pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
     let Some(pending) = lock(&state.pending_action).take() else {
         return;
     };
-    // The card belongs to this conversation; if a newer one replaces it while the action runs,
-    // the outcome must not be drawn into that conversation.
-    let conversation = lock(&state.session).conversation().id;
+    // The card belongs to this generation; a new ask, cancel, conversation or resume bumps the
+    // epoch by clearing it, and the outcome must not be drawn after that.
+    let epoch = state.action_epoch.load(Ordering::SeqCst);
     // The buttons are spent the moment the user clicks; keep the row visible while the action
     // runs so the card does not jump, but without the ticket — the card must not offer a second
     // confirmation or carry the ticket in the panel state longer than the click.
@@ -385,9 +389,9 @@ pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
             )),
         };
         let state = app.state::<App>();
-        if lock(&state.session).conversation().id != conversation {
-            // The conversation that offered the action is gone; the card went with it, and this
-            // outcome is not shown in the new one.
+        if state.action_epoch.load(Ordering::SeqCst) != epoch {
+            // The card was dropped while the action ran (a new ask, a cancel, a new
+            // conversation or a resume); this outcome is not shown after that.
             return;
         }
         *lock(&state.last_action) = Some(ActionView {
@@ -813,6 +817,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 // read, and the dispatcher is not called (P2 §7.1). `context.expand` only reads
                 // this ask's cache and is bounded, so the default token suffices; P6's Guard
                 // brings the cancellation channel with the side-effecting tools (#432 review F2).
+                let action_epoch = state.action_epoch.load(Ordering::SeqCst);
                 let result = match policy.allow(&call, plan.budget) {
                     Ok(()) => {
                         let result = tools.call(&call, &Cancel::default());
@@ -820,9 +825,11 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                         // action becomes the card's Confirm/Dismiss; anything else is shown as
                         // its outcome. The model's result holds a ticket-free summary.
                         if let Some(offer) = tools.take_action_offer() {
-                            // A conversation that replaced this run while the call ran owns no
-                            // card from it.
-                            if lock(&state.session).owns_run(run) {
+                            // A conversation that replaced this run, or a cancel that dropped
+                            // the card, while the call ran leaves no card here.
+                            if lock(&state.session).owns_run(run)
+                                && state.action_epoch.load(Ordering::SeqCst) == action_epoch
+                            {
                                 match &offer.report.outcome {
                                     ActionOutcome::NeedsConfirmation(_) => {
                                         let engines = tools.engines();
