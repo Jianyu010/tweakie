@@ -505,6 +505,8 @@ impl OsDriver for MacDriver {
                 request.expected_pid,
                 &request.reference.node.0,
                 &request.action,
+                request.max_depth,
+                request.max_nodes,
             )
         })
     }

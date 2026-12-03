@@ -24,6 +24,11 @@ pub struct UiSnapshot {
     pub root: UiNode,
     pub truncated: bool,
     pub issues: Vec<Issue>,
+    /// The depth and node bounds the read used. An action walk applies the same bounds, so it
+    /// visits exactly the nodes the snapshot labelled and cannot hand a stable id to a deeper
+    /// duplicate the read never saw.
+    pub max_depth: u32,
+    pub max_nodes: u32,
 }
 
 impl UiSnapshot {
@@ -186,6 +191,8 @@ mod tests {
             root,
             truncated: false,
             issues: Vec::new(),
+            max_depth: 12,
+            max_nodes: 2_000,
         }
     }
 

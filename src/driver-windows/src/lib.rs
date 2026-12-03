@@ -261,6 +261,8 @@ impl OsDriver for WindowsDriver {
             request.expected_pid,
             window.0 as isize,
             request.action.clone(),
+            request.max_depth,
+            request.max_nodes,
         )
     }
 

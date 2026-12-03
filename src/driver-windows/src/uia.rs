@@ -155,6 +155,9 @@ enum Request {
         /// The window the snapshot was bound to.
         window: isize,
         action: NodeAction,
+        /// The bounds the snapshot was read with, so the walk visits the same nodes.
+        max_depth: u32,
+        max_nodes: u32,
         reply: Sender<Result<NodeActionResult>>,
     },
 }
@@ -240,6 +243,8 @@ impl Uia {
         pid: u32,
         window: isize,
         action: NodeAction,
+        max_depth: u32,
+        max_nodes: u32,
     ) -> Result<NodeActionResult> {
         self.request(
             |reply| Request::NodeAction {
@@ -247,6 +252,8 @@ impl Uia {
                 pid,
                 window,
                 action,
+                max_depth,
+                max_nodes,
                 reply,
             },
             NODE_ACTION_TIMEOUT,
@@ -444,10 +451,14 @@ fn serve(automation: &IUIAutomation, request: Request) {
             pid,
             window,
             action,
+            max_depth,
+            max_nodes,
             reply,
         } => {
             let result = catch_unwind(AssertUnwindSafe(|| {
-                node_action(automation, &reference, pid, window, &action)
+                node_action(
+                    automation, &reference, pid, window, &action, max_depth, max_nodes,
+                )
             }))
             .unwrap_or_else(|_| Err(os("act_on_node", "UI Automation panicked".into())));
             let _ = reply.send(result);
@@ -1081,6 +1092,8 @@ fn node_action(
     pid: u32,
     window: isize,
     action: &NodeAction,
+    max_depth: u32,
+    max_nodes: u32,
 ) -> Result<NodeActionResult> {
     let window = HWND(window as *mut _);
     if window.is_invalid() {
@@ -1113,7 +1126,11 @@ fn node_action(
             format!("could not build the control view: {error}"),
         )
     })?;
-    let element = match locate(&root, &condition, &reference.node.0)? {
+    let (max_depth, max_nodes) = (
+        max_depth.min(MAX_TREE_DEPTH),
+        max_nodes.clamp(1, MAX_TREE_NODES),
+    );
+    let element = match locate(&root, &condition, &reference.node.0, max_depth, max_nodes)? {
         Located::One(element) => element,
         Located::None => {
             return Err(expired(
@@ -1189,7 +1206,7 @@ fn node_action(
             // real observation (the provider cleared the value), so only a failed read is `None`.
             let observed = unsafe { pattern.CurrentValue() }
                 .ok()
-                .map(|value| bounded(&value.to_string(), MAX_ACTION_VALUE_CHARS));
+                .map(|value| bounded_verbatim(&value.to_string(), MAX_ACTION_VALUE_CHARS));
             Ok(NodeActionResult {
                 dispatched: true,
                 observed_value: observed,
@@ -1207,6 +1224,8 @@ fn locate(
     root: &IUIAutomationElement,
     condition: &IUIAutomationCondition,
     id: &str,
+    max_depth: u32,
+    max_nodes: u32,
 ) -> Result<Located> {
     let Some(runtime) = identity_kind(id) else {
         return Ok(Located::None);
@@ -1216,10 +1235,11 @@ fn locate(
         target: id,
         runtime,
         used: HashSet::new(),
-        remaining: MAX_TREE_NODES,
+        max_depth,
+        remaining: max_nodes,
         deadline: Instant::now() + NODE_ACTION_WALK_BUDGET,
     };
-    Ok(match walk.node(root) {
+    Ok(match walk.node(root, 0) {
         Search::Found(element) => Located::One(element),
         Search::NotFound => Located::None,
         Search::Truncated => Located::Truncated,
@@ -1251,22 +1271,31 @@ struct Locate<'a> {
     runtime: bool,
     /// Stable ids already claimed in this walk, mirroring `Walk::used_ids`.
     used: HashSet<String>,
+    /// The depth and node bounds the snapshot was read with. Counting them the same way makes
+    /// the walk visit the same nodes, so a deeper duplicate the read never labelled stays
+    /// unlabelled here.
+    max_depth: u32,
     remaining: u32,
     deadline: Instant,
 }
 
 impl Locate<'_> {
-    fn node(&mut self, element: &IUIAutomationElement) -> Search {
-        if self.remaining == 0 || Instant::now() >= self.deadline {
-            return Search::Truncated;
-        }
-        self.remaining -= 1;
+    fn node(&mut self, element: &IUIAutomationElement, depth: u32) -> Search {
         if let Some(identity) = platform_identity(element, self.runtime) {
             // Only the first node to compute an identity owns it; a duplicate is a positional
             // fallback in the snapshot and must not steal the first occurrence's id.
             if self.used.insert(identity.clone()) && identity == self.target {
                 return Search::Found(element.clone());
             }
+        }
+        // `Walk` assigns the node's identity before checking its budget; mirror the order, then
+        // stop exactly where the read stopped.
+        if self.remaining == 0 || Instant::now() >= self.deadline {
+            return Search::Truncated;
+        }
+        self.remaining -= 1;
+        if depth >= self.max_depth {
+            return Search::NotFound;
         }
         // SAFETY: reads the element's direct children; no state is changed.
         let Ok(children) = (unsafe { element.FindAll(TreeScope_Children, self.condition) }) else {
@@ -1284,7 +1313,7 @@ impl Locate<'_> {
             if unsafe { child.CurrentIsOffscreen() }.is_ok_and(|offscreen| offscreen.as_bool()) {
                 continue;
             }
-            match self.node(&child) {
+            match self.node(&child, depth + 1) {
                 Search::NotFound => {}
                 outcome => return outcome,
             }
@@ -1630,6 +1659,12 @@ fn role_name(control_type: i32) -> Option<(UiRole, &'static str)> {
 /// counts characters, not UTF-8 bytes.
 fn bounded(text: &str, max_chars: usize) -> String {
     text.trim().chars().take(max_chars).collect()
+}
+
+/// Bound without normalizing: an action's re-read is compared byte-for-byte with the requested
+/// value, so trimming it would both hide a stored value and break a whitespace-only one.
+fn bounded_verbatim(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
 }
 
 fn non_empty(text: String) -> Option<String> {

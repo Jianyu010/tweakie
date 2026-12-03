@@ -179,6 +179,8 @@ impl DesktopTools {
             root,
             truncated: tree_truncated,
             issues: issues.clone(),
+            max_depth: request.max_depth,
+            max_nodes: request.max_nodes,
         };
         self.snapshots.replace(snapshot);
         ToolResult {

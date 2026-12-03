@@ -16,10 +16,11 @@ pub trait ActionEngine: Send + Sync {
 }
 
 /// The quiet accessibility rung (P6): acts on a node of the current snapshot through the OS
-/// accessibility patterns (UI Automation on Windows, AX on macOS). It resolves the reference first,
-/// so an expired or ambiguous one is refused instead of mapped by position, and it never focuses,
-/// clicks, types or writes the clipboard. A `set-value` is verified by one bounded re-read; `invoke`
-/// reports no independent observation.
+/// accessibility patterns (UI Automation on Windows, AX on macOS). A verb it does not handle stays
+/// `Unsupported` so the ladder can fall through; otherwise it resolves the reference, so an expired
+/// or ambiguous one is refused instead of mapped by position, and it never focuses, clicks, types
+/// or writes the clipboard. A `set-value` is verified by one bounded re-read; `invoke` reports no
+/// independent observation.
 pub struct QuietNodeEngine {
     driver: Arc<dyn OsDriver>,
     snapshots: Arc<dyn SnapshotResolver>,
@@ -87,6 +88,13 @@ impl ActionEngine for QuietNodeEngine {
                 "the quiet engine needs a node target",
             ));
         };
+        // Decide whether this rung handles the verb before touching the snapshot: an unhandled
+        // verb must stay `Unsupported` so the ladder can fall through, even when the reference
+        // would also be expired or ambiguous.
+        let action = match Self::node_action(request) {
+            Ok(action) => action,
+            Err(issue) => return not_done(issue),
+        };
         let (snapshot, node) = match self.snapshots.resolve(reference) {
             NodeResolution::Found { snapshot, node } => (snapshot, node),
             NodeResolution::Expired(expiry) => {
@@ -108,10 +116,6 @@ impl ActionEngine for QuietNodeEngine {
                 "the snapshot is not bound to a window",
             ));
         };
-        let action = match Self::node_action(request) {
-            Ok(action) => action,
-            Err(issue) => return not_done(issue),
-        };
         let node_request = NodeActionRequest {
             reference: contracts::NodeRef {
                 snapshot: snapshot.id.clone(),
@@ -120,6 +124,8 @@ impl ActionEngine for QuietNodeEngine {
             expected_pid: snapshot.pid,
             expected_window: Some(window),
             action: action.clone(),
+            max_depth: snapshot.max_depth,
+            max_nodes: snapshot.max_nodes,
         };
         match self.driver.act_on_node(&node_request) {
             Err(error) => not_done(error.issue()),
@@ -340,6 +346,8 @@ mod tests {
             root: node(driver::UiRole::Window),
             truncated: false,
             issues: Vec::new(),
+            max_depth: 12,
+            max_nodes: 2_000,
         })
     }
 
@@ -482,6 +490,32 @@ mod tests {
             report.outcome,
             ActionOutcome::NotDone(Issue {
                 kind: IssueKind::Ambiguous,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn an_unhandled_verb_stays_unsupported_even_when_the_reference_expired() {
+        // The verb check comes first, so the static ladder can fall through to a rung that
+        // handles it instead of stopping on a snapshot verdict this rung never needed.
+        let engine = QuietNodeEngine::new(
+            Arc::new(FakeDriver::ok(None)),
+            Arc::new(FakeSnapshots(NodeResolution::Expired(
+                Expiry::AnotherSnapshot,
+            ))),
+            "uia",
+        );
+        let request = request(
+            "click",
+            serde_json::json!({}),
+            Some(ActionTarget::Node(reference())),
+        );
+        let report = engine.invoke(&request, ActMode::Inline);
+        assert!(matches!(
+            report.outcome,
+            ActionOutcome::NotDone(Issue {
+                kind: IssueKind::Unsupported,
                 ..
             })
         ));

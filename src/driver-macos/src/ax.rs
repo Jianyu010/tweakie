@@ -522,7 +522,13 @@ enum Located {
 /// the snapshot emitted, never by position; a positional fallback identity, a node that
 /// disappeared, a disabled or secure field, or a missing action is refused. `AXPress` and the
 /// `AXValue` attribute act through AX, so nothing focuses the control or touches the pointer.
-pub fn act_on_node(pid: u32, id: &str, action: &NodeAction) -> Result<NodeActionResult> {
+pub fn act_on_node(
+    pid: u32,
+    id: &str,
+    action: &NodeAction,
+    max_depth: u32,
+    max_nodes: u32,
+) -> Result<NodeActionResult> {
     if !id.starts_with("ax:") {
         return Err(DriverError::Expired {
             operation: "act_on_node",
@@ -542,7 +548,7 @@ pub fn act_on_node(pid: u32, id: &str, action: &NodeAction) -> Result<NodeAction
             message: "the app has no focused window".into(),
         });
     };
-    let element = match locate(&window, id) {
+    let element = match locate(&window, id, max_depth, max_nodes) {
         Located::One(element) => element,
         Located::None => {
             return Err(DriverError::Expired {
@@ -657,14 +663,17 @@ pub fn act_on_node(pid: u32, id: &str, action: &NodeAction) -> Result<NodeAction
 /// order — and return the node the snapshot labelled with `id`. The snapshot gives an identifier
 /// to its first occurrence and a positional fallback to later duplicates, so only the first
 /// occurrence here can own it; a positional fallback is never mapped by position.
-fn locate(root: &CFRetained<AXUIElement>, id: &str) -> Located {
+fn locate(root: &CFRetained<AXUIElement>, id: &str, max_depth: u32, max_nodes: u32) -> Located {
     let mut walk = Locate {
         target: id,
         used: HashSet::new(),
-        remaining: MAX_ACTION_NODES,
+        // The snapshot's own bounds, capped by the action walk's own node allowance.
+        max_depth,
+        max_nodes: max_nodes.min(MAX_ACTION_NODES),
+        nodes: 0,
         deadline: Instant::now() + ACTION_WALK_BUDGET,
     };
-    match walk.node(root) {
+    match walk.node(root, 0) {
         Search::Found(element) => Located::One(element),
         Search::NotFound => Located::None,
         Search::Truncated => Located::Truncated,
@@ -681,16 +690,23 @@ struct Locate<'a> {
     target: &'a str,
     /// Identifiers already claimed in this walk, mirroring `Walk::used_ids`.
     used: HashSet<String>,
-    remaining: u32,
+    /// The depth and node bounds the snapshot was read with. Counting them the same way makes
+    /// the walk visit the same nodes, so a deeper duplicate the read never labelled stays
+    /// unlabelled here.
+    max_depth: u32,
+    max_nodes: u32,
+    nodes: u32,
     deadline: Instant,
 }
 
 impl Locate<'_> {
-    fn node(&mut self, element: &CFRetained<AXUIElement>) -> Search {
-        if self.remaining == 0 || Instant::now() >= self.deadline {
+    fn node(&mut self, element: &CFRetained<AXUIElement>, depth: u32) -> Search {
+        // `read_node` checks its budget before counting the node, so a cut node is never
+        // labelled; mirror that order.
+        if self.nodes >= self.max_nodes || Instant::now() >= self.deadline {
             return Search::Truncated;
         }
-        self.remaining -= 1;
+        self.nodes += 1;
         // SAFETY: valid element; an unsupported timeout only leaves the previous value.
         unsafe { element.set_messaging_timeout(MESSAGING_TIMEOUT_SECS) };
         if let Some(identity) = stable_node_id(element) {
@@ -700,9 +716,13 @@ impl Locate<'_> {
                 return Search::Found(element.clone());
             }
         }
+        // `read_node` walks no deeper than its bound, so a deeper node was never labelled.
+        if depth >= self.max_depth {
+            return Search::NotFound;
+        }
         if let Some(children) = children(element) {
             for index in 0..children.count() {
-                if self.remaining == 0 || Instant::now() >= self.deadline {
+                if self.nodes >= self.max_nodes || Instant::now() >= self.deadline {
                     return Search::Truncated;
                 }
                 // SAFETY: `index` is below `children.count()`; every AXChildren value is an
@@ -716,7 +736,7 @@ impl Locate<'_> {
                 let Ok(child) = value.downcast::<AXUIElement>() else {
                     continue;
                 };
-                match self.node(&child) {
+                match self.node(&child, depth + 1) {
                     Search::NotFound => {}
                     outcome => return outcome,
                 }

@@ -956,6 +956,10 @@ pub struct NodeActionRequest {
     pub expected_pid: u32,
     pub expected_window: Option<WindowId>,
     pub action: NodeAction,
+    /// The depth and node bounds the snapshot was read with. The action walk mirrors them, so a
+    /// node the read never labelled cannot claim the identity.
+    pub max_depth: u32,
+    pub max_nodes: u32,
 }
 
 /// What the platform accepted and observed. `dispatched` means the OS accepted the call;
