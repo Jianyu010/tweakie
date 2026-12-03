@@ -1,6 +1,6 @@
 //! The facade: everything other crates may use from `guard`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use std::time::{Instant, SystemTime};
@@ -66,7 +66,10 @@ pub struct Guard {
     policy: Arc<dyn ActionPolicyPort>,
     audit: Arc<dyn AuditPort>,
     stop: AtomicBool,
-    /// Serializes stop and resume, so a stop racing a resume cannot be overwritten by it.
+    /// Counts stops. A resume that was requested before the latest stop is refused, so a resume
+    /// thread that merely acquires the lock later cannot clear a newer stop.
+    stop_rev: AtomicU64,
+    /// Serializes stop and resume.
     estop: Mutex<()>,
     /// Budget counters and tickets share one lock: consuming a ticket and spending its budget
     /// is one atomic step, and concurrent confirms cannot both succeed.
@@ -79,6 +82,7 @@ impl Guard {
             policy,
             audit,
             stop: AtomicBool::new(false),
+            stop_rev: AtomicU64::new(0),
             estop: Mutex::new(()),
             book: Mutex::new(Book::default()),
         }
@@ -123,6 +127,7 @@ impl Guard {
     /// Serialized with `resume`, so a resume cannot overwrite a newer stop.
     pub fn stop(&self) -> Result<(), Issue> {
         let _estop = self.estop();
+        self.stop_rev.fetch_add(1, Ordering::SeqCst);
         {
             // The flag and the pending-ticket clear happen under the book lock, which `check`
             // takes before it spends or issues anything.
@@ -138,8 +143,21 @@ impl Guard {
     /// The user's explicit resume. The lift is audited before anything changes and the runtime
     /// flag opens last, under the book lock, so a failed audit or a failed persisted clear
     /// leaves the e-stop set; a failed clear is itself audited when the log still accepts lines.
+    /// A stop requested after this resume but served first refuses the resume rather than being
+    /// cleared by it.
     pub fn resume(&self) -> Result<(), Issue> {
+        let seen = self.stop_rev.load(Ordering::SeqCst);
+        self.resume_after(seen)
+    }
+
+    fn resume_after(&self, seen: u64) -> Result<(), Issue> {
         let _estop = self.estop();
+        if self.stop_rev.load(Ordering::SeqCst) != seen {
+            return Err(Issue::new(
+                IssueKind::PermissionDenied,
+                "a newer e-stop was set after this resume was requested",
+            ));
+        }
         self.audit_event("the action e-stop clear is requested")?;
         if let Err(issue) = self.policy.set_stopped(false) {
             let _ = self.audit_event("the action e-stop stays set: the clear could not be stored");
@@ -167,10 +185,13 @@ impl Guard {
         let (request, app, mode) = action_parts(subject)?;
         grants::authorize(&policy, app, &request.verb, mode)?;
         let mut book = self.book();
-        // The e-stop is re-read under the book lock: `stop` sets its flag and clears pending
+        // The runtime e-stop is re-read under the book lock: `stop` sets it and clears pending
         // tickets under this lock, so a stop that landed after the fast-path read above cannot
-        // be spent through, and a ticket issued here cannot outlive it.
-        self.refuse_while_stopped(&self.policy.policy())?;
+        // be spent through, and a ticket issued here cannot outlive it. The persisted flag uses
+        // the snapshot read above, so no policy-port call runs while the lock is held.
+        if self.stop.load(Ordering::SeqCst) || policy.stopped {
+            return Err(stopped_issue());
+        }
         book.usage.begin_hour(now);
         book.usage.check(&policy.budget)?;
         if policy.irreversible.iter().any(|verb| verb == &request.verb) {
@@ -205,7 +226,9 @@ impl Guard {
         let (request, app, mode) = action_parts(subject)?;
         grants::authorize(&policy, app, &request.verb, mode)?;
         let mut book = self.book();
-        self.refuse_while_stopped(&self.policy.policy())?;
+        if self.stop.load(Ordering::SeqCst) || policy.stopped {
+            return Err(stopped_issue());
+        }
         book.usage.begin_hour(now);
         book.usage.check(&policy.budget)?;
         book.tickets.prune(ticket_now);
@@ -217,10 +240,7 @@ impl Guard {
 
     fn refuse_while_stopped(&self, policy: &ActionPolicy) -> Result<(), Issue> {
         if self.stop.load(Ordering::SeqCst) || policy.stopped {
-            return Err(Issue::new(
-                IssueKind::PermissionDenied,
-                "the action e-stop is set",
-            ));
+            return Err(stopped_issue());
         }
         Ok(())
     }
@@ -240,6 +260,10 @@ impl Guard {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+fn stopped_issue() -> Issue {
+    Issue::new(IssueKind::PermissionDenied, "the action e-stop is set")
 }
 
 fn action_parts(subject: Subject<'_>) -> Result<(&ActionRequest, &str, ActMode), Issue> {
@@ -715,43 +739,29 @@ mod tests {
         assert_eq!(issue.kind, IssueKind::Unsupported);
     }
 
-    /// A policy that turns stopped on its second read, standing in for a `stop()` that lands
-    /// between `check`'s fast-path read and its read under the book lock.
-    struct StopBetweenPolicy {
-        calls: std::sync::atomic::AtomicUsize,
-        policy: Mutex<ActionPolicy>,
-    }
-
-    impl ActionPolicyPort for StopBetweenPolicy {
-        fn policy(&self) -> ActionPolicy {
-            let call = self.calls.fetch_add(1, Ordering::SeqCst);
-            let mut policy = self.policy.lock().unwrap().clone();
-            if call >= 1 {
-                policy.stopped = true;
-            }
-            policy
-        }
-
-        fn set_stopped(&self, stopped: bool) -> Result<(), Issue> {
-            self.policy.lock().unwrap().stopped = stopped;
-            Ok(())
-        }
-    }
-
     #[test]
-    fn a_stop_that_lands_between_the_reads_refuses_the_check() {
-        let staged = policy(&["click"], budget(5, 5));
-        let port = Arc::new(StopBetweenPolicy {
-            calls: std::sync::atomic::AtomicUsize::new(0),
-            policy: Mutex::new(staged),
-        });
-        let guard = Guard::new(port, Arc::new(TestAudit::default()));
+    fn a_resume_requested_before_a_newer_stop_is_refused() {
+        let (guard, policy_port, _) = guard(policy(&["click"], budget(5, 5)));
+        guard.stop().unwrap();
+        // The resume read the stop revision before this later stop; it must not clear it.
+        assert!(guard.resume_after(0).is_err());
         let request = click_request();
-        let refused = guard
-            .check_at(action(&request, ActMode::Inline), t0())
-            .unwrap_err();
-        assert_eq!(refused.kind, IssueKind::PermissionDenied);
-        assert!(refused.message.contains("e-stop"));
+        assert_eq!(
+            guard
+                .check_at(action(&request, ActMode::Inline), t0())
+                .unwrap_err()
+                .kind,
+            IssueKind::PermissionDenied
+        );
+        assert!(policy_port.policy.lock().unwrap().stopped);
+        // A fresh resume requested after the stop does open it.
+        guard.resume().unwrap();
+        assert_eq!(
+            guard
+                .check_at(action(&request, ActMode::Inline), t0())
+                .unwrap(),
+            GuardVerdict::Allow
+        );
     }
 
     #[test]
