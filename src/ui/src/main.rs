@@ -372,10 +372,16 @@ impl App {
         self.cancel_return_tail();
         self.cancel_hunt();
         self.cancel_reader_job();
+        drop(lock(&self.post_tail).take());
+    }
+
+    /// Stops the current run's tools from dispatching. Every path that ends the ask calls this;
+    /// `cancel_tails` deliberately does not, because turning recording off stops the tails without
+    /// ending a run in flight.
+    pub fn cancel_tools(&self) {
         if let Some((_, cancel)) = lock(&self.tool_cancel).take() {
             cancel.cancel();
         }
-        drop(lock(&self.post_tail).take());
     }
 
     /// The cancellation token a run's tool calls observe. A run with no token was cancelled or
@@ -679,6 +685,7 @@ impl App {
         self.recorder.set_allowed_apps(allowed);
         if self.driver.capture_policy_revision() != before {
             self.cancel_tails();
+            self.cancel_tools();
             self.evidence_cache.clear();
             lock(&self.session).clear_for_policy_change();
             // A card offered under the revoked policy must not survive the conversation reset.
@@ -983,6 +990,8 @@ fn open_ask(app: AppHandle, open: AskOpen) {
                 }
             };
         commands::abort_task(&state);
+        // The previous ask is over; its tools must not dispatch for it any more.
+        state.cancel_tools();
         // An ask carries at most one image: the screen the user is on now. The recorder's earlier
         // screens and the previous turn's tail frames stay out of the request (their text and
         // events remain), so `image-consent` governs every image the model can receive.
@@ -3238,6 +3247,7 @@ pub fn hide_panel(app: &AppHandle) {
     state.cancel_tails();
     commands::abort_task(&state);
     lock(&state.session).cancel();
+    state.cancel_tools();
     // Closing ends the ask, so a pending confirmation goes with it exactly as the cancel command
     // clears it.
     commands::clear_action(&state);

@@ -826,6 +826,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 if state.driver.capture_policy_revision() != policy_revision {
                     drop(send);
                     agent.cancel(CancelReason::PolicyChanged);
+                    state.cancel_tools();
                     lock(&state.session).reject_for_policy_change(&asked_for_error);
                     // The conversation was replaced; a card from the old one goes with it.
                     clear_action(&state);
@@ -1013,6 +1014,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
 #[tauri::command]
 pub fn cancel(app: AppHandle, state: State<'_, App>) {
     state.cancel_tails();
+    state.cancel_tools();
     abort_task(&state);
     // The session ends the ask before the card is cleared: a dispatch pump that already passed
     // its first run check then fails the check after the tool, so the clear cannot be overwritten
@@ -1034,6 +1036,7 @@ pub fn close_panel(app: AppHandle) {
 #[tauri::command]
 pub fn new_conversation(app: AppHandle, state: State<'_, App>) {
     state.cancel_tails();
+    state.cancel_tools();
     abort_task(&state);
     // The previous hunt's notes and trace describe a context this conversation no longer has.
     lock(&state.hunt_notes).take();
@@ -1215,6 +1218,7 @@ pub fn resume(app: AppHandle, state: State<'_, App>, id: String) -> Result<(), S
         &lock(&state.settings).allowed_apps,
     );
     state.cancel_tails();
+    state.cancel_tools();
     abort_task(&state);
     // A resumed conversation brings its own context; the previous hunt's notes do not apply.
     lock(&state.hunt_notes).take();
