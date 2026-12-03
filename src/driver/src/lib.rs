@@ -971,6 +971,11 @@ pub struct NodeActionResult {
     pub observed_value: Option<String>,
 }
 
+/// The most characters a driver reads back after a `set-value`. The observation is verbatim up
+/// to this cap (never normalized), so a caller comparing it with the requested value knows that
+/// an observation shorter than the cap is complete and one at the cap may be a prefix.
+pub const ACTION_VALUE_READ_CAP: usize = 2_048;
+
 // ---- hotkey types ----------------------------------------------------------------------
 
 /// Platform-neutral key. Drivers map it to virtual-key codes.

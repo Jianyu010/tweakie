@@ -40,6 +40,17 @@ impl QuietNodeEngine {
         }
     }
 
+    /// Whether a bounded re-read confirms the requested value. The driver reads at most
+    /// [`driver::ACTION_VALUE_READ_CAP`] characters verbatim, so a longer request is confirmed by
+    /// an exact prefix at the cap; a shorter observation is the whole value and must match.
+    fn confirms(value: &str, observed: &str) -> bool {
+        if observed == value {
+            return true;
+        }
+        let cap = driver::ACTION_VALUE_READ_CAP;
+        value.chars().count() > cap && observed == value.chars().take(cap).collect::<String>()
+    }
+
     /// The action a verb names, or the note saying this rung does not handle it.
     fn node_action(request: &ActionRequest) -> Result<NodeAction, Issue> {
         match request.verb.as_str() {
@@ -131,7 +142,9 @@ impl ActionEngine for QuietNodeEngine {
             Err(error) => not_done(error.issue()),
             Ok(result) => {
                 let verified = match (&action, &result.observed_value) {
-                    (NodeAction::SetValue(value), Some(observed)) => observed == value,
+                    (NodeAction::SetValue(value), Some(observed)) => {
+                        Self::confirms(value, observed)
+                    }
                     _ => false,
                 };
                 let mut effects = ActionEffects::default();
@@ -224,6 +237,16 @@ mod tests {
                 result: Ok(NodeActionResult {
                     dispatched: true,
                     observed_value: observed.map(str::to_string),
+                }),
+            }
+        }
+
+        fn observed(value: String) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                result: Ok(NodeActionResult {
+                    dispatched: true,
+                    observed_value: Some(value),
                 }),
             }
         }
@@ -445,6 +468,48 @@ mod tests {
             }
         );
         assert!(!report.receipt.effects.text_changed);
+    }
+
+    #[test]
+    fn a_value_longer_than_the_read_cap_verifies_on_its_capped_prefix() {
+        // The driver reads back at most the cap, so a longer value can only be confirmed by the
+        // exact prefix it did read; reporting it unverified would deny an applied write.
+        let value = "a".repeat(driver::ACTION_VALUE_READ_CAP + 10);
+        let observed = "a".repeat(driver::ACTION_VALUE_READ_CAP);
+        let engine = QuietNodeEngine::new(
+            Arc::new(FakeDriver::observed(observed.clone())),
+            Arc::new(FakeSnapshots(found())),
+            "uia",
+        );
+        let request = request(
+            "set-value",
+            serde_json::json!({ "value": value }),
+            Some(ActionTarget::Node(reference())),
+        );
+        let report = engine.invoke(&request, ActMode::Background);
+        assert_eq!(
+            report.outcome,
+            ActionOutcome::Done {
+                rung: "uia".into(),
+                verified: true
+            }
+        );
+        assert!(report.receipt.effects.text_changed);
+
+        // A shorter observation is the whole value and still must match exactly.
+        let engine = QuietNodeEngine::new(
+            Arc::new(FakeDriver::observed("a".repeat(10))),
+            Arc::new(FakeSnapshots(found())),
+            "uia",
+        );
+        let report = engine.invoke(&request, ActMode::Background);
+        assert!(matches!(
+            report.outcome,
+            ActionOutcome::Done {
+                verified: false,
+                ..
+            }
+        ));
     }
 
     #[test]

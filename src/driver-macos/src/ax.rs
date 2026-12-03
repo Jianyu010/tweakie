@@ -508,7 +508,7 @@ fn role_from(role: &str) -> UiRole {
 const ACTION_WALK_BUDGET: Duration = Duration::from_secs(3);
 const MAX_ACTION_NODES: u32 = 4_000;
 /// The re-read value a set-value action reports back; the caller only compares it.
-const MAX_ACTION_VALUE_CHARS: usize = 2_048;
+const MAX_ACTION_VALUE_CHARS: usize = driver::ACTION_VALUE_READ_CAP;
 
 /// What locating the referenced node found.
 enum Located {
@@ -647,10 +647,12 @@ pub fn act_on_node(
             // One bounded re-read; an absent observation is not evidence of failure. An empty
             // string is a real observation (the app cleared the value), so only a failed read is
             // `None`.
-            let observed = string(&element, "AXValue")
-                .ok()
-                .flatten()
-                .map(|value| clip(&value, MAX_ACTION_VALUE_CHARS));
+            let observed = string(&element, "AXValue").ok().flatten().map(|value| {
+                value
+                    .chars()
+                    .take(MAX_ACTION_VALUE_CHARS)
+                    .collect::<String>()
+            });
             Ok(NodeActionResult {
                 dispatched: true,
                 observed_value: observed,

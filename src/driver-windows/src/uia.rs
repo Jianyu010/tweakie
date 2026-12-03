@@ -66,7 +66,7 @@ const UI_TREE_WALK_BUDGET: Duration = Duration::from_secs(8);
 const NODE_ACTION_TIMEOUT: Duration = Duration::from_secs(5);
 const NODE_ACTION_WALK_BUDGET: Duration = Duration::from_secs(3);
 /// The re-read value a set-value action reports back; the caller only compares it.
-const MAX_ACTION_VALUE_CHARS: usize = 2_048;
+const MAX_ACTION_VALUE_CHARS: usize = driver::ACTION_VALUE_READ_CAP;
 /// Hard caps even when a caller asks for more: an accessibility tree can be enormous and every
 /// node costs provider calls.
 const MAX_TREE_DEPTH: u32 = 16;
