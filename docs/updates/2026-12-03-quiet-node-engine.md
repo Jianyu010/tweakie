@@ -23,10 +23,11 @@
   `engines` gains `QuietNodeEngine`: a verb it does not handle is reported `Unsupported` before
   the snapshot is touched, so the ladder can fall through; a handled verb then resolves the
   `NodeRef` through `driver::SnapshotResolver`, so an expired or ambiguous reference is refused
-  before dispatch. `set-value` reports `verified` only when the re-read equals the value; a value
-  longer than the driver's 2048-character verbatim read cap is dispatched but reported unverified
-  with a `Downgraded` note, because only its prefix can be observed. An `invoke` is dispatched
-  with `verified: false`, and the quiet rung reports only `text_changed` when verified. `Engines` holds a static ladder: a rung that does not handle the request
+  before dispatch. `set-value` reports `verified` only when the re-read equals the value and is
+  shorter than the driver's 2048-character verbatim read cap; a value at or beyond the cap is
+  dispatched but reported unverified with a `Downgraded` note, because its end may not have been
+  observed. An `invoke` is dispatched with `verified: false`, and the quiet rung reports only
+  `text_changed` when verified. `Engines` holds a static ladder: a rung that does not handle the request
   (`Unsupported`) falls through, and any other outcome is final — a refusal is never escalated to
   another engine.
   - Part of [#425](https://github.com/Jianyu010/tweakie/issues/425), #210; refs #16, #451, #452,

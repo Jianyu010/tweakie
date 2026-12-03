@@ -40,12 +40,13 @@ impl QuietNodeEngine {
         }
     }
 
-    /// Whether the observation is the requested value's prefix at the read cap. The driver never
-    /// reads past [`driver::ACTION_VALUE_READ_CAP`], so this cannot verify a longer value — the
-    /// tail is unobserved — but it explains why an applied write is reported unverified.
-    fn is_capped_prefix(value: &str, observed: &str) -> bool {
+    /// Whether the observation is the requested value's bounded form at the read cap. The driver
+    /// never reads past [`driver::ACTION_VALUE_READ_CAP`], so an observation that reaches the cap
+    /// may be a prefix of something longer; this cannot verify such a write, but it explains why
+    /// an applied one is reported unverified.
+    fn is_capped_read(value: &str, observed: &str) -> bool {
         let cap = driver::ACTION_VALUE_READ_CAP;
-        value.chars().count() > cap && observed == value.chars().take(cap).collect::<String>()
+        value.chars().count() >= cap && observed == value.chars().take(cap).collect::<String>()
     }
 
     /// The action a verb names, or the note saying this rung does not handle it.
@@ -139,7 +140,12 @@ impl ActionEngine for QuietNodeEngine {
             Err(error) => not_done(error.issue()),
             Ok(result) => {
                 let verified = match (&action, &result.observed_value) {
-                    (NodeAction::SetValue(value), Some(observed)) => observed == value,
+                    // An observation that reaches the read cap may be the prefix of a longer
+                    // stored value, so it proves nothing even when it equals the request.
+                    (NodeAction::SetValue(value), Some(observed)) => {
+                        observed == value
+                            && observed.chars().count() < driver::ACTION_VALUE_READ_CAP
+                    }
                     _ => false,
                 };
                 let mut effects = ActionEffects::default();
@@ -150,12 +156,12 @@ impl ActionEngine for QuietNodeEngine {
                 if let (NodeAction::SetValue(value), Some(observed)) =
                     (&action, &result.observed_value)
                     && !verified
-                    && Self::is_capped_prefix(value, observed)
+                    && Self::is_capped_read(value, observed)
                 {
                     issues.push(Issue::new(
                         IssueKind::Downgraded,
-                        "the value is longer than the re-read cap, so only its prefix was \
-                         observed; the write is reported unverified",
+                        "the value reaches the re-read cap, so its end may be unobserved; the \
+                         write is reported unverified",
                     ));
                 }
                 ActionReport {
@@ -522,6 +528,34 @@ mod tests {
             }
         ));
         assert!(report.receipt.issues.is_empty());
+    }
+
+    #[test]
+    fn a_value_exactly_at_the_read_cap_is_not_verified() {
+        // At the boundary the re-read may still be the prefix of a longer stored value, so an
+        // exact match is not proof; it is reported with the same note instead.
+        let value = "a".repeat(driver::ACTION_VALUE_READ_CAP);
+        let engine = QuietNodeEngine::new(
+            Arc::new(FakeDriver::observed(value.clone())),
+            Arc::new(FakeSnapshots(found())),
+            "uia",
+        );
+        let request = request(
+            "set-value",
+            serde_json::json!({ "value": value }),
+            Some(ActionTarget::Node(reference())),
+        );
+        let report = engine.invoke(&request, ActMode::Background);
+        assert!(matches!(
+            report.outcome,
+            ActionOutcome::Done {
+                verified: false,
+                ..
+            }
+        ));
+        assert!(report.receipt.dispatched);
+        assert_eq!(report.receipt.issues.len(), 1);
+        assert_eq!(report.receipt.issues[0].kind, IssueKind::Downgraded);
     }
 
     #[test]
