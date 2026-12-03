@@ -1005,9 +1005,12 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
 pub fn cancel(app: AppHandle, state: State<'_, App>) {
     state.cancel_tails();
     abort_task(&state);
+    // The session ends the ask before the card is cleared: a dispatch pump that already passed
+    // its first run check then fails the check after the tool, so the clear cannot be overwritten
+    // by a card written for the cancelled run.
+    lock(&state.session).cancel();
     // A confirmation the cancelled ask was waiting for is no longer offered.
     clear_action(&state);
-    lock(&state.session).cancel();
     // The aborted task's guard may observe `busy` before `cancel` clears it, so stop the typing
     // animation here as well.
     lock(&state.companion).set_chat_activity(None);
@@ -1023,7 +1026,6 @@ pub fn close_panel(app: AppHandle) {
 pub fn new_conversation(app: AppHandle, state: State<'_, App>) {
     state.cancel_tails();
     abort_task(&state);
-    clear_action(&state);
     // The previous hunt's notes and trace describe a context this conversation no longer has.
     lock(&state.hunt_notes).take();
     lock(&state.hunt_trace).take();
@@ -1032,6 +1034,9 @@ pub fn new_conversation(app: AppHandle, state: State<'_, App>) {
     // The text ring describes the pages before one look; a new conversation starts with none.
     state.recorder.clear_spans();
     lock(&state.session).new_conversation();
+    // Cleared after the session moved on (as in `submit`), so a dispatch pump still holding the
+    // old run fails its post-tool run check and cannot draw a card after this.
+    clear_action(&state);
     // The cat stops showing the previous answer's activity with the conversation that produced it.
     lock(&state.companion).set_chat_activity(None);
     emit_panel(&app);
@@ -1202,7 +1207,6 @@ pub fn resume(app: AppHandle, state: State<'_, App>, id: String) -> Result<(), S
     );
     state.cancel_tails();
     abort_task(&state);
-    clear_action(&state);
     // A resumed conversation brings its own context; the previous hunt's notes do not apply.
     lock(&state.hunt_notes).take();
     lock(&state.hunt_trace).take();
@@ -1215,6 +1219,9 @@ pub fn resume(app: AppHandle, state: State<'_, App>, id: String) -> Result<(), S
     } else {
         lock(&state.session).resume_read_only(past);
     }
+    // Cleared after the session moved on (as in `submit`), so a dispatch pump still holding the
+    // old run fails its post-tool run check and cannot draw a card after this.
+    clear_action(&state);
     lock(&state.companion).set_chat_activity(None);
     emit_panel(&app);
     Ok(())
