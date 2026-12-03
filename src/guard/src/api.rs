@@ -126,13 +126,19 @@ impl Guard {
     /// audit it. The stop holds even when a step fails, and the first failure is reported.
     /// Serialized with `resume`, so a resume cannot overwrite a newer stop.
     pub fn stop(&self) -> Result<(), Issue> {
+        // Publish the stop before taking any lock, so an action that starts after this call is
+        // refused immediately, even while another thread holds the book or a port is slow.
+        self.stop.store(true, Ordering::SeqCst);
         let _estop = self.estop();
+        // Republish under the estop lock: a resume that was already inside its critical section
+        // may have cleared the fast-path store above.
+        self.stop.store(true, Ordering::SeqCst);
         self.stop_rev.fetch_add(1, Ordering::SeqCst);
         {
-            // The flag and the pending-ticket clear happen under the book lock, which `check`
-            // takes before it spends or issues anything.
+            // Only `resume` clears the flag, and it holds the estop lock, so the flag stays true
+            // here. The pending-ticket clear is under the book lock that `check` takes before it
+            // spends or issues anything.
             let mut book = self.book();
-            self.stop.store(true, Ordering::SeqCst);
             book.tickets.clear_pending();
         }
         let persisted = self.policy.set_stopped(true);
