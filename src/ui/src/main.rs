@@ -211,9 +211,12 @@ pub struct App {
     pub hotkey_note: Mutex<Option<String>>,
     /// The action e-stop's fixed shortcut, registered beside the ask hotkey.
     estop_id: Mutex<Option<HotKeyId>>,
-    /// Why the action policy could not be read or the e-stop shortcut could not be registered.
-    /// Shown in the panel's notes; a failed policy read means every action is refused.
+    /// Why the action policy could not be read. Shown in the panel's notes; a failed read means
+    /// every action is refused.
     pub guard_note: Mutex<Option<String>>,
+    /// Why the e-stop shortcut could not be registered. Separate from [`Self::guard_note`],
+    /// because a missing shortcut does not disable actions: the tray and the panel still stop.
+    pub estop_note: Mutex<Option<String>>,
     /// The tray's stop/resume item, so its title follows the gate.
     action_item: OnceLock<MenuItem<Wry>>,
     ask_item: OnceLock<MenuItem<Wry>>,
@@ -590,6 +593,15 @@ impl App {
         if let Some(note) = lock(&self.guard_note).as_ref() {
             notes.push(fill(
                 &tr("panel.guard-note", "Actions are unavailable: {note}"),
+                &[("note", note)],
+            ));
+        }
+        if let Some(note) = lock(&self.estop_note).as_ref() {
+            notes.push(fill(
+                &tr(
+                    "panel.estop-note",
+                    "The stop shortcut is unavailable: {note}. Use the tray menu or the panel button.",
+                ),
                 &[("note", note)],
             ));
         }
@@ -3726,6 +3738,7 @@ fn main() {
                 hotkey_note: Mutex::new(None),
                 estop_id: Mutex::new(None),
                 guard_note: Mutex::new(guard_note.map(|issue| issue.message)),
+                estop_note: Mutex::new(None),
                 action_item: OnceLock::new(),
                 ask_item: OnceLock::new(),
                 record_item: OnceLock::new(),
@@ -3757,12 +3770,7 @@ fn main() {
             state.apply_recording(handle);
             if let Some(note) = state.register_estop_hotkey(handle) {
                 eprintln!("tweakie: {note}");
-                let mut slot = lock(&state.guard_note);
-                let previous = slot.take();
-                *slot = Some(match previous {
-                    Some(previous) => format!("{previous}; {note}"),
-                    None => note,
-                });
+                *lock(&state.estop_note) = Some(note);
             }
             if let Some(note) = state.register_hotkey(handle) {
                 eprintln!("tweakie: {note}");

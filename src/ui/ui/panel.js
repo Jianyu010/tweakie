@@ -672,8 +672,8 @@ function updateAction() {
 /** The header's e-stop control: one button that stops, and resumes once stopped. */
 function updateActionControls() {
   const stopped = state?.actionsStopped === true;
-  actionsStopIcon.hidden = stopped;
-  actionsResumeIcon.hidden = !stopped;
+  actionsStopIcon.toggleAttribute("hidden", stopped);
+  actionsResumeIcon.toggleAttribute("hidden", !stopped);
   actionsBtn.classList.toggle("stopped", stopped);
   actionsBtn.title = stopped
     ? t("panel.actions-btn.resume-title", "Resume actions")

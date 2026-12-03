@@ -439,7 +439,10 @@ pub fn set_actions_stopped(app: &AppHandle, stopped: bool) -> Result<(), String>
         state.guard.resume()
     };
     if stopped {
-        // A stopping action's ticket must not stay on screen; Guard has also dropped it.
+        // A stopping action's ticket must not stay on screen; Guard has also dropped it. Tools
+        // still queued for the in-flight ask do not run either: the stop ends that ask's tools
+        // while the answer may still stream to its close.
+        state.cancel_tools();
         clear_action(&state);
     }
     refresh_action_item(&state);

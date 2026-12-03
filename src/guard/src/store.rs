@@ -89,16 +89,30 @@ impl ActionPolicyPort for PolicyStore {
         lock(&self.policy).clone()
     }
 
-    /// The in-memory value follows the file: a failed write restores the previous value, so the
-    /// panel and the gate keep describing the policy that is actually stored.
+    /// Only the e-stop flag is Guard's to write, so the file is re-read first: a policy the user
+    /// hand-edited while Tweakie ran keeps its grants, budgets and irreversible list, and the
+    /// write replaces the flag alone. The in-memory value follows the file; a failed write leaves
+    /// both unchanged, so the panel and the gate keep describing the policy that is stored.
     fn set_stopped(&self, stopped: bool) -> Result<(), Issue> {
-        let mut policy = lock(&self.policy);
-        let previous = policy.stopped;
-        policy.stopped = stopped;
-        if let Err(issue) = Self::write(&self.path, &policy) {
-            policy.stopped = previous;
-            return Err(issue);
-        }
+        let mut cached = lock(&self.policy);
+        let mut stored = match fs::read(&self.path) {
+            Ok(bytes) => serde_json::from_slice::<ActionPolicy>(&bytes).map_err(|error| {
+                failed(
+                    "the action policy file could not be read, so the e-stop could not be stored",
+                    error,
+                )
+            })?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => cached.clone(),
+            Err(error) => {
+                return Err(failed(
+                    "the action policy file could not be read, so the e-stop could not be stored",
+                    error,
+                ));
+            }
+        };
+        stored.stopped = stopped;
+        Self::write(&self.path, &stored)?;
+        *cached = stored;
         Ok(())
     }
 }
@@ -235,6 +249,37 @@ mod tests {
         assert!(note.is_none());
         assert!(reopened.policy().stopped);
         assert_eq!(reopened.policy().grants, policy.grants);
+    }
+
+    #[test]
+    fn a_hand_edit_made_after_open_survives_the_stop_write() {
+        let dir = TempDir::new("hand-edit");
+        let path = dir.join("policy.json");
+        PolicyStore::write(&path, &granted()).unwrap();
+        let (store, note) = PolicyStore::open(path.clone());
+        assert!(note.is_none());
+        assert_eq!(store.policy().grants.len(), 1);
+
+        // The user revokes the grant by editing the file while Tweakie runs.
+        PolicyStore::write(&path, &ActionPolicy::default()).unwrap();
+        store.set_stopped(true).unwrap();
+
+        let (reopened, note) = PolicyStore::open(path);
+        assert!(note.is_none());
+        assert!(reopened.policy().stopped);
+        assert!(reopened.policy().grants.is_empty());
+    }
+
+    #[test]
+    fn an_invalid_policy_file_is_not_overwritten_by_the_stop() {
+        let dir = TempDir::new("invalid-stop");
+        let path = dir.join("policy.json");
+        fs::write(&path, b"{ hand edit in progress").unwrap();
+        let (store, note) = PolicyStore::open(path.clone());
+        assert!(note.is_some());
+        assert!(store.set_stopped(true).is_err());
+        assert!(!store.policy().stopped);
+        assert_eq!(fs::read(&path).unwrap(), b"{ hand edit in progress");
     }
 
     #[test]

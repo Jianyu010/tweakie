@@ -248,6 +248,7 @@
   "panel.actions-btn.resume-title": "恢复动作",
   "panel.actions-btn.resume-aria": "恢复动作",
   "panel.guard-note": "动作不可用：{note}",
+  "panel.estop-note": "停止快捷键不可用：{note}。请改用托盘菜单或面板按钮。",
   "panel.opening.in": "你正在使用 {place}。",
   "panel.opening.looking-at": "你正在看 {place}。",
   "panel.opening.captured-text-only": "我已捕获你的屏幕；这个模型只能读取文本。",
