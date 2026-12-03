@@ -50,7 +50,20 @@ impl TicketBook {
 
     /// A fresh unguessable ticket, so a model cannot forge one even knowing the action it asked
     /// for. Nothing is spent here.
+    ///
+    /// One action has at most one outstanding ticket: re-checking the same action (a UI that
+    /// re-renders on every tick, or a caller polling `check`) returns the pending ticket instead
+    /// of minting another, so the map cannot grow with the check rate and one user decision
+    /// cannot be replayed through several live tickets. Expiry is not extended, so the first
+    /// issue still starts the 60 s clock.
     pub(crate) fn issue(&mut self, fingerprint: String, now: Instant) -> ConfirmTicket {
+        if let Some((ticket, _)) = self
+            .pending
+            .iter()
+            .find(|(_, pending)| pending.fingerprint == fingerprint && pending.expires_at > now)
+        {
+            return ticket.clone();
+        }
         let ticket = ConfirmTicket(uuid::Uuid::new_v4().to_string());
         self.pending.insert(
             ticket.clone(),
@@ -153,6 +166,34 @@ mod tests {
             .unwrap_err();
         assert_eq!(expired.kind, IssueKind::PermissionDenied);
         assert!(expired.message.contains("expired"));
+    }
+
+    #[test]
+    fn re_checking_one_action_reuses_its_pending_ticket() {
+        let action = request("delete", serde_json::json!({ "item": "note" }));
+        let print = ticket_fingerprint("app", ActMode::Inline, &action);
+        let mut book = TicketBook::default();
+        let now = Instant::now();
+        let first = book.issue(print.clone(), now);
+        let again = book.issue(print.clone(), now + Duration::from_secs(10));
+        assert_eq!(first, again);
+        assert_eq!(book.pending.len(), 1);
+
+        // Another action still gets its own ticket.
+        let other = ticket_fingerprint(
+            "app",
+            ActMode::Inline,
+            &request("delete", serde_json::json!({ "item": "other" })),
+        );
+        let other_ticket = book.issue(other, now);
+        assert_ne!(first, other_ticket);
+        assert_eq!(book.pending.len(), 2);
+
+        // Once a ticket is spent, a fresh check mints a new one.
+        book.consume(&first, &print, now).unwrap();
+        let fresh = book.issue(print.clone(), now);
+        assert_ne!(first, fresh);
+        assert_eq!(book.pending.len(), 2);
     }
 
     #[test]

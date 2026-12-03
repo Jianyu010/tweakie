@@ -486,6 +486,45 @@ mod tests {
     }
 
     #[test]
+    fn repeated_checks_of_one_irreversible_action_share_a_ticket() {
+        let (guard, _, _) = guard(policy(&["delete"], budget(5, 5)));
+        let request = delete_request("note");
+        let GuardVerdict::NeedsConfirmation(first) = guard
+            .check_at(action(&request, ActMode::Inline), t0())
+            .unwrap()
+        else {
+            panic!("an irreversible verb must need confirmation");
+        };
+        // A UI that re-checks on every tick must not mint a new live ticket each time.
+        let GuardVerdict::NeedsConfirmation(again) = guard
+            .check_at(
+                action(&request, ActMode::Inline),
+                t0() + Duration::from_secs(5),
+            )
+            .unwrap()
+        else {
+            panic!("an irreversible verb must need confirmation");
+        };
+        assert_eq!(first, again);
+        // The shared ticket still confirms exactly once.
+        guard
+            .check_confirmed_at(
+                action(&request, ActMode::Inline),
+                &first,
+                t0() + Duration::from_secs(6),
+            )
+            .unwrap();
+        let replay = guard
+            .check_confirmed_at(
+                action(&request, ActMode::Inline),
+                &first,
+                t0() + Duration::from_secs(7),
+            )
+            .unwrap_err();
+        assert_eq!(replay.kind, IssueKind::PermissionDenied);
+    }
+
+    #[test]
     fn a_confirmed_ticket_works_once() {
         let (guard, _, _) = guard(policy(&["delete"], budget(5, 5)));
         let request = delete_request("note");
