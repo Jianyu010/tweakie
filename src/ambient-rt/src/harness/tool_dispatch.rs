@@ -95,6 +95,7 @@ impl ToolDispatchPort for ContextExpand {
             bundle,
             issues: outcome.issues,
             cached: true,
+            action: None,
         }
     }
 }

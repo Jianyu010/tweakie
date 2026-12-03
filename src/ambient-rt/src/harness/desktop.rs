@@ -77,12 +77,14 @@ pub fn desktop_read_spec() -> AgentToolSpec {
     }
 }
 
-/// The three tools an `AgentRun` offers: the P2 expand plus P5's two reads.
+/// The tools an `AgentRun` offers: the P2 expand, P5's two reads and P6's one write, in the
+/// catalog's order.
 pub fn tool_specs() -> Vec<AgentToolSpec> {
     vec![
         crate::harness::tool_dispatch::context_expand_spec(),
         desktop_snapshot_spec(),
         desktop_read_spec(),
+        crate::harness::act::act_spec(),
     ]
 }
 
@@ -191,6 +193,7 @@ impl DesktopTools {
             },
             issues,
             cached: false,
+            action: None,
         }
     }
 
@@ -267,6 +270,7 @@ impl DesktopTools {
             },
             issues,
             cached: false,
+            action: None,
         }
     }
 

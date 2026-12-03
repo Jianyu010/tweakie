@@ -5,6 +5,7 @@
 //! `tool_dispatch` the first Tweakie tool over the evidence cache (#430), and `tool_host` the
 //! one entry point that routes every offered tool to its handler (P6 prep).
 
+pub mod act;
 pub mod agent_run;
 pub mod context_engine;
 pub mod desktop;

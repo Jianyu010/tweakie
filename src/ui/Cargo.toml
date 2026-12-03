@@ -22,6 +22,8 @@ rules.workspace = true
 recorder.workspace = true
 ambient-rt.workspace = true
 media-manager.workspace = true
+engines.workspace = true
+guard.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }

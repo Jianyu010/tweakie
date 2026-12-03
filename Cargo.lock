@@ -50,6 +50,8 @@ dependencies = [
  "common",
  "contracts",
  "driver",
+ "engines",
+ "guard",
  "media-manager",
  "model-call",
  "probe",
@@ -922,6 +924,7 @@ version = "0.1.0"
 dependencies = [
  "contracts",
  "driver",
+ "guard",
  "serde_json",
 ]
 
@@ -4733,6 +4736,8 @@ dependencies = [
  "driver",
  "driver-macos",
  "driver-windows",
+ "engines",
+ "guard",
  "inference",
  "media-manager",
  "model-call",

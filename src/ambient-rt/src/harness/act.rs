@@ -1,0 +1,581 @@
+//! The one write tool (P6): `act` over the quiet accessibility ladder, behind Guard.
+//!
+//! The handler is the boundary between the model's ticket-free request and the runtime. It
+//! resolves the target against the same snapshot the read tools produced, takes the stable app
+//! id from the run's capture binding, and asks the engine registry, which passes Guard before
+//! any engine runs. The model receives only an [`ActionSummary`]; the full report — including a
+//! confirmation ticket — goes to the UI-only offer slot and never into a tool result.
+
+use std::sync::{Arc, Mutex};
+
+use common::Cancel;
+use contracts::{
+    ACT, ActMode, ActionEffects, ActionOutcome, ActionReceipt, ActionReport, ActionRequest,
+    ActionSummary, ActionTarget, ContextBundle, Issue, IssueKind, SideEffect, ToolCall, ToolResult,
+    TweakieTool,
+};
+use driver::{NodeResolution, SnapshotResolver};
+use engines::api::Engines;
+use model_call::api::AgentToolSpec;
+
+use crate::harness::tool_dispatch::ToolDispatchPort;
+
+/// The provider-facing declaration of `act`.
+pub fn act_spec() -> AgentToolSpec {
+    AgentToolSpec {
+        name: ACT.into(),
+        description: "Act on the window this ask captured, through the quiet accessibility \
+                      engine. One action per run. Name a verb (`invoke` presses the node; \
+                      `set-value` writes a string value) and a node from the current \
+                      desktop.snapshot. An action outside the user's grants is refused, and an \
+                      irreversible one waits for the user's confirmation in the panel. You never \
+                      choose the engine and never confirm your own action."
+            .into(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "verb": {
+                    "type": "string",
+                    "description": "`invoke` or `set-value`."
+                },
+                "target": {
+                    "type": "object",
+                    "description": "The node to act on, as returned by desktop.snapshot.",
+                    "properties": {
+                        "node": {
+                            "type": "object",
+                            "properties": {
+                                "snapshot": { "type": "string" },
+                                "node": { "type": "string" }
+                            },
+                            "required": ["snapshot", "node"]
+                        }
+                    },
+                    "required": ["node"]
+                },
+                "args": {
+                    "type": "object",
+                    "description": "The verb's arguments, e.g. {\"value\": \"...\"} for set-value."
+                }
+            },
+            "required": ["verb", "target"]
+        }),
+        side_effect: SideEffect::Mutates,
+    }
+}
+
+/// The full report of one action, for the panel only. When the action waits for confirmation it
+/// carries the ticket so the user can confirm; it never enters a `ToolResult`, an
+/// `AgentMessage`, history or provider serialization.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionOffer {
+    pub request: ActionRequest,
+    pub app: String,
+    pub mode: ActMode,
+    pub report: ActionReport,
+}
+
+/// `act` over one run's engine ladder and snapshot.
+pub struct ActTools {
+    engines: Arc<Engines>,
+    /// The stable app id the ask captured; a display name is not a key and is never used.
+    app: Option<String>,
+    /// The same store the read tools wrote, so the model's node reference resolves here.
+    snapshots: Arc<dyn SnapshotResolver>,
+    /// The UI-only side channel. One run may act once, so at most one offer is recorded.
+    offer: Arc<Mutex<Option<ActionOffer>>>,
+}
+
+impl ActTools {
+    pub fn new(
+        engines: Arc<Engines>,
+        app: Option<String>,
+        snapshots: Arc<dyn SnapshotResolver>,
+        offer: Arc<Mutex<Option<ActionOffer>>>,
+    ) -> Self {
+        Self {
+            engines,
+            app,
+            snapshots,
+            offer,
+        }
+    }
+
+    /// The registry, so the panel can run the same ladder with a confirmed ticket.
+    pub fn engines(&self) -> Arc<Engines> {
+        Arc::clone(&self.engines)
+    }
+
+    /// Takes the offer waiting for the panel, if any. Only the UI calls this.
+    pub fn take_offer(&self) -> Option<ActionOffer> {
+        self.offer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    }
+
+    fn report_result(
+        &self,
+        call: &ToolCall,
+        request: &ActionRequest,
+        mode: ActMode,
+        report: ActionReport,
+    ) -> ToolResult {
+        let summary = ActionSummary::of(request, &report);
+        // The panel records every outcome, so a granted action and a refusal are visible there
+        // too; only a confirmation carries a ticket.
+        if let Some(app) = &self.app {
+            *self.offer.lock().unwrap_or_else(|error| error.into_inner()) = Some(ActionOffer {
+                request: request.clone(),
+                app: app.clone(),
+                mode,
+                report: report.clone(),
+            });
+        }
+        let issues = match &report.outcome {
+            ActionOutcome::Done { .. } => report.receipt.issues.clone(),
+            ActionOutcome::NeedsConfirmation(_) => Vec::new(),
+            ActionOutcome::NotDone(issue) => std::iter::once(issue.clone())
+                .chain(report.receipt.issues.iter().cloned())
+                .collect(),
+        };
+        ToolResult {
+            id: call.id.clone(),
+            bundle: ContextBundle::default(),
+            issues,
+            cached: false,
+            action: Some(summary),
+        }
+    }
+
+    fn refused(
+        &self,
+        call: &ToolCall,
+        request: &ActionRequest,
+        mode: ActMode,
+        issue: Issue,
+    ) -> ToolResult {
+        self.report_result(
+            call,
+            request,
+            mode,
+            ActionReport {
+                outcome: ActionOutcome::NotDone(issue),
+                receipt: ActionReceipt {
+                    rung: String::new(),
+                    mode,
+                    target: request.target.clone(),
+                    dispatched: false,
+                    verified: false,
+                    effects: ActionEffects::default(),
+                    issues: Vec::new(),
+                },
+            },
+        )
+    }
+}
+
+impl ToolDispatchPort for ActTools {
+    fn call(&self, call: &ToolCall, cancel: &Cancel) -> ToolResult {
+        let TweakieTool::Act { request } = &call.tool else {
+            return ToolResult::failed(
+                call.id.clone(),
+                Issue::new(IssueKind::Unsupported, "the act dispatcher runs only act"),
+            );
+        };
+        if cancel.is_cancelled() {
+            return self.refused(
+                call,
+                request,
+                ActMode::Inline,
+                Issue::new(
+                    IssueKind::Cancelled,
+                    "the run was cancelled before the act ran",
+                ),
+            );
+        }
+        let Some(ActionTarget::Node(reference)) = &request.target else {
+            return self.refused(
+                call,
+                request,
+                ActMode::Inline,
+                Issue::new(
+                    IssueKind::Unsupported,
+                    "act needs a node target from the current desktop.snapshot",
+                ),
+            );
+        };
+        match self.snapshots.resolve(reference) {
+            NodeResolution::Found { .. } => {}
+            NodeResolution::Expired(expiry) => {
+                return self.refused(
+                    call,
+                    request,
+                    ActMode::Inline,
+                    Issue::new(
+                        IssueKind::Expired,
+                        format!("the node reference expired: {expiry:?}"),
+                    ),
+                );
+            }
+            NodeResolution::Ambiguous => {
+                return self.refused(
+                    call,
+                    request,
+                    ActMode::Inline,
+                    Issue::new(
+                        IssueKind::Ambiguous,
+                        "the reference does not name one stable node, so it was not mapped by \
+                         position",
+                    ),
+                );
+            }
+        }
+        let Some(app) = &self.app else {
+            return self.refused(
+                call,
+                request,
+                ActMode::Inline,
+                Issue::new(
+                    IssueKind::PermissionDenied,
+                    "this conversation captured no app to act in",
+                ),
+            );
+        };
+        // One quiet rung, inline mode: the window the ask captured, never a background window
+        // the user did not show Tweakie.
+        let report = self.engines.invoke(request, app, ActMode::Inline);
+        self.report_result(call, request, ActMode::Inline, report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use contracts::{
+        ActionBudget, ActionGrant, ActionPolicy, NodeId, NodeRef, SnapshotId, ToolCallId,
+        TraceEvent,
+    };
+    use driver::{Expiry, OsDriver, Platform, UiSnapshot};
+    use engines::api::quiet_rung;
+    use guard::api::{ActionPolicyPort, AuditPort, Guard};
+
+    use super::*;
+
+    struct TestPolicy(ActionPolicy);
+
+    impl ActionPolicyPort for TestPolicy {
+        fn policy(&self) -> ActionPolicy {
+            self.0.clone()
+        }
+
+        fn set_stopped(&self, _: bool) -> Result<(), Issue> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct TestAudit {
+        events: Mutex<Vec<TraceEvent>>,
+    }
+
+    impl AuditPort for TestAudit {
+        fn append(&self, event: TraceEvent) -> Result<(), Issue> {
+            self.events.lock().unwrap().push(event);
+            Ok(())
+        }
+    }
+
+    fn policy(verbs: &[&str], irreversible: &[&str]) -> ActionPolicy {
+        ActionPolicy {
+            grants: vec![ActionGrant {
+                app: "com.apple.TextEdit".into(),
+                verbs: verbs.iter().map(|verb| (*verb).into()).collect(),
+                mode: None,
+            }],
+            budget: ActionBudget {
+                per_session: 5,
+                per_hour: 5,
+            },
+            irreversible: irreversible.iter().map(|verb| (*verb).into()).collect(),
+            stopped: false,
+        }
+    }
+
+    fn registry(
+        policy: ActionPolicy,
+        driver: Arc<dyn OsDriver>,
+        snapshots: Arc<dyn SnapshotResolver>,
+    ) -> Arc<Engines> {
+        let guard = Arc::new(Guard::new(
+            Arc::new(TestPolicy(policy)),
+            Arc::new(TestAudit::default()) as Arc<dyn AuditPort>,
+        ));
+        Arc::new(Engines::new(
+            guard,
+            vec![Box::new(engines::api::QuietNodeEngine::new(
+                driver,
+                snapshots,
+                quiet_rung(),
+            ))],
+        ))
+    }
+
+    fn snapshot() -> Arc<UiSnapshot> {
+        Arc::new(UiSnapshot {
+            id: SnapshotId("s-1".into()),
+            window: Some(driver::WindowId(7)),
+            pid: 42,
+            started_at: None,
+            captured_at: std::time::UNIX_EPOCH,
+            root: driver::UiNode::default(),
+            truncated: false,
+            issues: Vec::new(),
+            max_depth: 12,
+            max_nodes: 2_000,
+        })
+    }
+
+    fn reference() -> NodeRef {
+        NodeRef {
+            snapshot: SnapshotId("s-1".into()),
+            node: NodeId("uia-rt:1.2".into()),
+        }
+    }
+
+    fn found() -> NodeResolution {
+        NodeResolution::Found {
+            snapshot: snapshot(),
+            node: NodeId("uia-rt:1.2".into()),
+        }
+    }
+
+    /// A resolver that answers with a fixed verdict, without a snapshot store.
+    struct Fixed(NodeResolution);
+
+    impl SnapshotResolver for Fixed {
+        fn resolve(&self, _: &NodeRef) -> NodeResolution {
+            self.0.clone()
+        }
+    }
+
+    struct NoDriver(Arc<AtomicUsize>);
+
+    impl OsDriver for NoDriver {
+        fn platform(&self) -> Platform {
+            Platform::Windows
+        }
+
+        fn permissions(&self) -> Vec<driver::PermissionStatus> {
+            Vec::new()
+        }
+
+        fn request_permission(&self, _: driver::Permission) -> driver::Result<()> {
+            Ok(())
+        }
+
+        fn focused_app(&self) -> driver::Result<driver::FocusedApp> {
+            Ok(driver::FocusedApp::default())
+        }
+
+        fn cursor(&self) -> driver::Result<driver::CursorPosition> {
+            Ok(driver::CursorPosition {
+                display: driver::DisplayId(0),
+                x: 0.0,
+                y: 0.0,
+            })
+        }
+
+        fn screenshot(&self, _: &driver::ScreenshotRequest) -> driver::Result<driver::Screenshot> {
+            Err(driver::DriverError::unsupported(
+                "screenshot",
+                Platform::Windows,
+            ))
+        }
+
+        fn idle_time(&self) -> driver::Result<Option<std::time::Duration>> {
+            Ok(None)
+        }
+
+        fn selected_text(&self, _: Option<&driver::FocusedApp>) -> driver::Result<Option<String>> {
+            Ok(None)
+        }
+
+        fn browser_url(&self, _: &driver::FocusedApp) -> driver::Result<Option<String>> {
+            Ok(None)
+        }
+
+        fn ui_tree(&self, _: &driver::UiTreeRequest) -> driver::Result<driver::UiNode> {
+            Ok(driver::UiNode::default())
+        }
+
+        fn perform(&self, _: &driver::InputAction) -> driver::Result<()> {
+            Ok(())
+        }
+
+        fn act_on_node(
+            &self,
+            _: &driver::NodeActionRequest,
+        ) -> driver::Result<driver::NodeActionResult> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(driver::NodeActionResult {
+                dispatched: true,
+                observed_value: None,
+            })
+        }
+
+        fn register_hotkey(
+            &self,
+            _: driver::HotKey,
+            _: driver::HotKeyCallback,
+        ) -> driver::Result<driver::HotKeyId> {
+            Err(driver::DriverError::unsupported(
+                "register_hotkey",
+                Platform::Windows,
+            ))
+        }
+
+        fn unregister_hotkey(&self, _: driver::HotKeyId) -> driver::Result<()> {
+            Ok(())
+        }
+
+        fn secret_get(&self, _: &str) -> driver::Result<Option<String>> {
+            Ok(None)
+        }
+
+        fn secret_set(&self, _: &str, _: &str) -> driver::Result<()> {
+            Ok(())
+        }
+
+        fn secret_delete(&self, _: &str) -> driver::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn act_call(request: ActionRequest) -> ToolCall {
+        ToolCall {
+            id: ToolCallId("call-act".into()),
+            tool: TweakieTool::Act { request },
+        }
+    }
+
+    fn node_request(verb: &str) -> ActionRequest {
+        ActionRequest {
+            verb: verb.into(),
+            target: Some(ActionTarget::Node(reference())),
+            args: serde_json::json!({}),
+        }
+    }
+
+    fn tools(policy: ActionPolicy, resolution: NodeResolution) -> (ActTools, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let driver: Arc<dyn OsDriver> = Arc::new(NoDriver(Arc::clone(&calls)));
+        let snapshots = Arc::new(Fixed(resolution)) as Arc<dyn SnapshotResolver>;
+        let tools = ActTools::new(
+            registry(policy, driver, Arc::clone(&snapshots)),
+            Some("com.apple.TextEdit".into()),
+            snapshots,
+            Arc::new(Mutex::new(None)),
+        );
+        (tools, calls)
+    }
+
+    #[test]
+    fn a_granted_invoke_reaches_the_engine_and_reports_a_summary() {
+        let (tools, calls) = tools(policy(&["invoke"], &[]), found());
+        let call = act_call(node_request("invoke"));
+        let result = tools.call(&call, &Cancel::default());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let summary = result.action.expect("an act result carries a summary");
+        assert_eq!(summary.verb, "invoke");
+        assert_eq!(summary.rung.as_deref(), Some(quiet_rung()));
+        assert!(summary.dispatched);
+        assert!(!summary.needs_confirmation);
+        // The panel records the granted action too, so the user can see what ran.
+        let offer = tools.take_offer().expect("the panel records the action");
+        assert!(matches!(offer.report.outcome, ActionOutcome::Done { .. }));
+        assert_eq!(offer.app, "com.apple.TextEdit");
+    }
+
+    #[test]
+    fn an_ungranted_verb_is_refused_without_dispatch() {
+        let (tools, calls) = tools(ActionPolicy::default(), found());
+        let result = tools.call(&act_call(node_request("invoke")), &Cancel::default());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(result.issues[0].kind, IssueKind::PermissionDenied);
+        let summary = result.action.expect("an act result carries a summary");
+        assert!(!summary.dispatched);
+    }
+
+    #[test]
+    fn an_irreversible_verb_offers_a_confirmation_but_the_result_stays_ticket_free() {
+        let (tools, calls) = tools(policy(&["delete"], &["delete"]), found());
+        let result = tools.call(&act_call(node_request("delete")), &Cancel::default());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let summary = result
+            .action
+            .clone()
+            .expect("an act result carries a summary");
+        assert!(summary.needs_confirmation);
+        assert!(!summary.dispatched);
+        // No issue: waiting for the user is an outcome, not an error.
+        assert!(result.issues.is_empty());
+        // The full report, with the ticket, is on the UI-only channel.
+        let offer = tools.take_offer().expect("a confirmation is offered");
+        assert_eq!(offer.app, "com.apple.TextEdit");
+        let ActionOutcome::NeedsConfirmation(ticket) = &offer.report.outcome else {
+            panic!("the offer carries the ticket");
+        };
+        assert!(!format!("{result:?}").contains(&ticket.0));
+    }
+
+    #[test]
+    fn an_expired_or_ambiguous_reference_never_reaches_guard_or_engine() {
+        for (resolution, expected) in [
+            (
+                NodeResolution::Expired(Expiry::AnotherSnapshot),
+                IssueKind::Expired,
+            ),
+            (NodeResolution::Ambiguous, IssueKind::Ambiguous),
+        ] {
+            let (tools, calls) = tools(policy(&["invoke"], &[]), resolution);
+            let result = tools.call(&act_call(node_request("invoke")), &Cancel::default());
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(result.issues[0].kind, expected);
+        }
+    }
+
+    #[test]
+    fn a_non_node_target_and_a_missing_app_are_refused() {
+        let (tools, calls) = tools(policy(&["invoke"], &[]), found());
+        let no_target = ActionRequest {
+            verb: "invoke".into(),
+            target: Some(ActionTarget::Point { x: 0.5, y: 0.5 }),
+            args: serde_json::json!({}),
+        };
+        let result = tools.call(&act_call(no_target), &Cancel::default());
+        assert_eq!(result.issues[0].kind, IssueKind::Unsupported);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let no_app = ActTools::new(
+            tools.engines(),
+            None,
+            Arc::new(Fixed(found())),
+            Arc::new(Mutex::new(None)),
+        );
+        let result = no_app.call(&act_call(node_request("invoke")), &Cancel::default());
+        assert_eq!(result.issues[0].kind, IssueKind::PermissionDenied);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_cancelled_run_never_acts() {
+        let (tools, calls) = tools(policy(&["invoke"], &[]), found());
+        let cancel = Cancel::default();
+        cancel.cancel();
+        let result = tools.call(&act_call(node_request("invoke")), &cancel);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(result.issues[0].kind, IssueKind::Cancelled);
+    }
+}

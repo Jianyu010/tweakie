@@ -22,11 +22,16 @@ const { listen } = TAURI.event;
  * @typedef {{ inputTokens: number | null, outputTokens: number | null, hourCalls: number,
  *   hourTokens: number }} Usage
  * @typedef {{ rounds: number, toolCalls: number, inputTokens: number, outputTokens: number }} RunUsage
+ * @typedef {{ state: "done", rung: string, dispatched: boolean, verified: boolean }
+ *   | { state: "needsConfirmation" } | { state: "notDone", kind: string, message: string }
+ *   | { state: "dismissed" }} ActionOutcome
+ * @typedef {{ app: string, verb: string, target: string, mode: string,
+ *   ticket: string | null, outcome: ActionOutcome | null }} ActionView
  * @typedef {{ context: ContextSummary, notes: string[], turns: Turn[], pending: string | null,
  *   answer: string, status: string | null, error: string | null, busy: boolean,
  *   readOnly: boolean, vision: boolean, reading: boolean, usage: Usage | null,
  *   mode: string, agentLoopAvailable: boolean, agentLoopReason: string | null,
- *   runUsage: RunUsage | null }} PanelState
+ *   runUsage: RunUsage | null, action: ActionView | null }} PanelState
  * @typedef {{ id: string, title: string, turns: number, updatedAt: number | null }} HistoryItem
  */
 
@@ -55,6 +60,14 @@ const modeRow = $("mode-row");
 const modeDirect = /** @type {HTMLButtonElement} */ ($("mode-direct"));
 const modeSteps = /** @type {HTMLButtonElement} */ ($("mode-steps"));
 const modeHint = $("mode-hint");
+const actionCard = $("action-card");
+const actionTitle = $("action-title");
+const actionDetail = $("action-detail");
+const actionQuiet = $("action-quiet");
+const actionOutcome = $("action-outcome");
+const actionButtons = $("action-buttons");
+const actionConfirm = /** @type {HTMLButtonElement} */ ($("action-confirm"));
+const actionDismiss = /** @type {HTMLButtonElement} */ ($("action-dismiss"));
 
 /** @type {PanelState | null} */
 let state = null;
@@ -120,6 +133,7 @@ function render(next) {
   updateStatus(context, notes);
   renderSuggestions(context);
   updateMode();
+  updateAction();
   updateComposer();
   panel.setAttribute("aria-busy", String(Boolean(next.busy)));
   announce(next);
@@ -595,6 +609,61 @@ function updateMode() {
   modeHint.hidden = hint === "";
 }
 
+/** A readable app name from the stable id: a Windows path ends in the executable, a bundle id
+ * keeps its last part. The card is a glance, not a policy statement. */
+function appLabel(/** @type {string} */ id) {
+  const parts = id.split(/[\\/]/).filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : id;
+}
+
+/** The verb in the user's words; an unknown one stays as the model wrote it. */
+function verbLabel(/** @type {string} */ verb) {
+  if (verb === "invoke") return t("panel.action.verb-invoke", "Press");
+  if (verb === "set-value") return t("panel.action.verb-set-value", "Set value");
+  return verb;
+}
+
+/**
+ * The action card: what the agent asked for, and — only while the action waits — Confirm and
+ * Dismiss. The target is the structural reference the model read, never page text or arguments.
+ */
+function updateAction() {
+  const action = showingHistory ? null : (state?.action ?? null);
+  actionCard.hidden = action == null;
+  if (!action) return;
+  actionTitle.textContent = tf(
+    t("panel.action.title", "{verb} in {app}"),
+    { verb: verbLabel(action.verb), app: appLabel(action.app) },
+  );
+  actionDetail.textContent = action.target;
+  actionDetail.hidden = action.target === "";
+  const pending = action.ticket != null;
+  actionQuiet.hidden = !pending;
+  actionButtons.hidden = !pending;
+  actionConfirm.disabled = !pending;
+  actionDismiss.disabled = !pending;
+  const outcome = action.outcome;
+  let text = "";
+  let warn = false;
+  if (outcome?.state === "done") {
+    text = outcome.verified
+      ? tf(t("panel.action.done-verified", "Done via {rung} — the change was observed."), { rung: outcome.rung })
+      : tf(t("panel.action.done-unverified", "Done via {rung} — sent, but the change was not observed."), { rung: outcome.rung });
+    warn = !outcome.verified;
+  } else if (outcome?.state === "notDone") {
+    text = tf(t("panel.action.not-done", "Did not run ({kind}): {message}"), {
+      kind: outcome.kind,
+      message: outcome.message,
+    });
+    warn = true;
+  } else if (outcome?.state === "dismissed") {
+    text = t("panel.action.dismissed", "Dismissed — nothing ran.");
+  }
+  actionOutcome.textContent = text;
+  actionOutcome.hidden = text === "";
+  actionOutcome.className = warn ? "warn" : "";
+}
+
 /** @param {string} mode */
 async function chooseMode(mode) {
   if (!state || state.readOnly === true || state.mode === mode) return;
@@ -810,6 +879,18 @@ $("new-btn").title = t(
 $("new-btn").onclick = newConversation;
 modeDirect.onclick = () => chooseMode("single-turn");
 modeSteps.onclick = () => chooseMode("agent-loop");
+actionConfirm.onclick = () => {
+  const ticket = state?.action?.ticket;
+  if (ticket == null) return;
+  // The ticket is single-use in Guard; the card disables its buttons until the outcome lands.
+  actionButtons.hidden = true;
+  invoke("confirm_action", { ticket }).catch(() => {});
+};
+actionDismiss.onclick = () => {
+  if (state?.action?.ticket == null) return;
+  actionButtons.hidden = true;
+  invoke("dismiss_action").catch(() => {});
+};
 $("history-btn").onclick = () => {
   if (showingHistory) {
     showingHistory = false;

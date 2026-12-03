@@ -20,12 +20,17 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
-    AnalysisResult, BubbleOutcome, Cancel, Consent, DesktopBinding, InteractionKind, Ledger,
-    LookHost, LookInput, LookSignals, ModelCallOrigin, ModelMode, ModelRouter, PanelState, Poll,
-    PostTail, Session, Tails, WindowFrame, current_body_hash, focus_started_at, system_proxy,
+    ActionOffer, ActionView, AnalysisResult, BubbleOutcome, Cancel, Consent, DesktopBinding,
+    InteractionKind, Ledger, LookHost, LookInput, LookSignals, ModelCallOrigin, ModelMode,
+    ModelRouter, PanelState, Poll, PostTail, Session, Tails, WindowFrame, current_body_hash,
+    focus_started_at, system_proxy,
 };
-use contracts::{AttentionTail, ModelRouteKind, OutputGrade, ScreenRect};
+use contracts::{
+    ActionPolicy, AttentionTail, Issue, ModelRouteKind, OutputGrade, ScreenRect, TraceEvent,
+};
 use driver::{DisplayId, DriverError, HotKeyId, InputEvent, OsDriver};
+use engines::api::Engines;
+use guard::api::{ActionPolicyPort, AuditPort, Guard};
 use media_manager::api::{
     Conversation, ConversationStore, EvidenceCache, MediaManager, UsageStore,
 };
@@ -104,6 +109,40 @@ fn build_readers(driver: Arc<dyn OsDriver>) -> Arc<ReaderRegistry> {
     ]))
 }
 
+/// The action waiting for the user's confirmation, with the registry that offered it. The
+/// registry holds this run's snapshot store, so the reference the model read still resolves when
+/// the user confirms. UI-only: neither this nor its ticket leaves the process.
+pub struct PendingAction {
+    pub offer: ActionOffer,
+    pub engines: Arc<Engines>,
+}
+
+/// The action policy of this build: default deny until the settings wiring lands (the next P6
+/// slice). Guard still owns the e-stop, budgets and single-use tickets in memory.
+struct SessionActions(Mutex<ActionPolicy>);
+
+impl ActionPolicyPort for SessionActions {
+    fn policy(&self) -> ActionPolicy {
+        lock(&self.0).clone()
+    }
+
+    fn set_stopped(&self, stopped: bool) -> Result<(), Issue> {
+        lock(&self.0).stopped = stopped;
+        Ok(())
+    }
+}
+
+/// The in-memory audit. Persistence lands with the policy wiring; nothing here is read back.
+#[derive(Default)]
+struct MemoryAudit(Mutex<Vec<TraceEvent>>);
+
+impl AuditPort for MemoryAudit {
+    fn append(&self, event: TraceEvent) -> Result<(), Issue> {
+        lock(&self.0).push(event);
+        Ok(())
+    }
+}
+
 /// App-wide state, managed by Tauri.
 pub struct App {
     pub driver: Arc<dyn OsDriver>,
@@ -137,6 +176,13 @@ pub struct App {
     proxy: Mutex<ProxySettings>,
     pub store: Mutex<ConversationStore>,
     pub session: Mutex<Session>,
+    /// The one action-policy gate (P6, ADR-0004). Every `act` invoke passes it inside the
+    /// engine registry; the default policy grants nothing.
+    pub guard: Arc<Guard>,
+    /// The action waiting for the user's confirmation and the registry that offered it.
+    pub pending_action: Mutex<Option<PendingAction>>,
+    /// The last confirmed or dismissed action's card, shown until the next ask or action.
+    pub last_action: Mutex<Option<ActionView>>,
     /// The full items behind this conversation's drill-down handles (#4, slice E). Memory only,
     /// and cleared whenever the panel starts a new conversation or resumes another.
     pub evidence_cache: Arc<EvidenceCache>,
@@ -438,7 +484,17 @@ impl App {
         snapshot.reading = reading;
         snapshot.agent_loop_available = agent_loop_available;
         snapshot.agent_loop_reason = agent_loop_reason;
+        snapshot.action = self.action_view();
         snapshot
+    }
+
+    /// The panel's action card: a pending confirmation first, else the last outcome. The ticket
+    /// is present only while the action waits.
+    fn action_view(&self) -> Option<ActionView> {
+        if let Some(pending) = lock(&self.pending_action).as_ref() {
+            return Some(commands::action_view_of(&pending.offer));
+        }
+        lock(&self.last_action).clone()
     }
 
     /// Writes the Settings default into the session, degraded to a direct answer when the
@@ -3356,6 +3412,8 @@ fn main() {
             commands::panel_state,
             commands::submit,
             commands::cancel,
+            commands::confirm_action,
+            commands::dismiss_action,
             commands::close_panel,
             commands::new_conversation,
             commands::set_mode,
@@ -3529,6 +3587,12 @@ fn main() {
                 proxy: Mutex::new(ProxySettings::default()),
                 store: Mutex::new(ConversationStore::open(history_path)),
                 session: Mutex::new(Session::with_ledger(ledger)),
+                guard: Arc::new(Guard::new(
+                    Arc::new(SessionActions(Mutex::new(ActionPolicy::default()))),
+                    Arc::new(MemoryAudit::default()),
+                )),
+                pending_action: Mutex::new(None),
+                last_action: Mutex::new(None),
                 evidence_cache: Arc::new(EvidenceCache::new()),
                 media: Arc::new(Mutex::new(MediaManager::new(media_base))),
                 readers,

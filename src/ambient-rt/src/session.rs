@@ -122,6 +122,41 @@ pub struct PanelState {
     pub agent_loop_reason: Option<String>,
     /// This run's rounds, tool calls and tokens, when a run has started. Counts only.
     pub run_usage: Option<RunUsage>,
+    /// The action card: a pending confirmation or the last action's ticket-free outcome. The
+    /// app fills it; the session does not own the action policy.
+    pub action: Option<ActionView>,
+}
+
+/// One action as the panel's card shows it. It names the app, the verb and a structural target
+/// summary — never page text or arguments — and carries the ticket only while it is pending.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionView {
+    pub app: String,
+    pub verb: String,
+    /// A structural summary, e.g. `snapshot s-1, node uia-rt:1.2`; never node text.
+    pub target: String,
+    pub mode: String,
+    /// Present while the action waits for the user's yes; the UI hands it back to `confirm`.
+    pub ticket: Option<String>,
+    pub outcome: Option<ActionOutcomeView>,
+}
+
+/// What the last confirmed or dismissed action did, for display only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "state")]
+pub enum ActionOutcomeView {
+    Done {
+        rung: String,
+        dispatched: bool,
+        verified: bool,
+    },
+    NeedsConfirmation,
+    NotDone {
+        kind: String,
+        message: String,
+    },
+    Dismissed,
 }
 
 /// The cost of one ask: how many rounds, how many tool calls, and the tokens they reported.
@@ -772,6 +807,8 @@ impl Session {
             agent_loop_available: false,
             agent_loop_reason: None,
             run_usage: self.run_usage,
+            // The session does not own the action policy; `App::panel_snapshot` fills it.
+            action: None,
         }
     }
 }

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Tier;
-use crate::{ContextBundle, EvidenceHandle, Issue, NodeRef};
+use crate::{ActionRequest, ActionSummary, ContextBundle, EvidenceHandle, Issue, NodeRef};
 
 /// What a hunt tool declares about itself: MCP-shaped (name, description, input schema), the tier
 /// its evidence occupies and its side-effect class (spec §6 rule 7). The rest of the manifest is
@@ -53,14 +53,17 @@ pub enum ToolName {
     ContextExpand,
     DesktopSnapshot,
     DesktopRead,
+    /// The one write tool (P6): an action on the captured window, behind Guard.
+    Act,
 }
 
 impl ToolName {
     /// Every name this build offers, in declaration order.
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 4] = [
         Self::ContextExpand,
         Self::DesktopSnapshot,
         Self::DesktopRead,
+        Self::Act,
     ];
 
     /// The name a provider sees on the wire.
@@ -69,6 +72,7 @@ impl ToolName {
             Self::ContextExpand => "context.expand",
             Self::DesktopSnapshot => "desktop.snapshot",
             Self::DesktopRead => "desktop.read",
+            Self::Act => "act",
         }
     }
 
@@ -84,11 +88,13 @@ pub const CONTEXT_EXPAND: &str = ToolName::ContextExpand.as_str();
 pub const DESKTOP_SNAPSHOT: &str = ToolName::DesktopSnapshot.as_str();
 /// The provider-facing name of `desktop.read`.
 pub const DESKTOP_READ: &str = ToolName::DesktopRead.as_str();
+/// The provider-facing name of `act`.
+pub const ACT: &str = ToolName::Act.as_str();
 
 /// The typed tool surface (#430). A provider's JSON arguments are parsed into one of these at
 /// the adapter boundary; an unknown name or a malformed argument is a tool error, never a
-/// free-form command.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// free-form command. `act`'s JSON arguments have no `Eq`/`Hash`, so neither does the surface.
+#[derive(Debug, Clone, PartialEq)]
 pub enum TweakieTool {
     /// Return the full cached item behind an evidence handle, re-fitted to the budget.
     Expand { handle: EvidenceHandle },
@@ -98,11 +104,13 @@ pub enum TweakieTool {
     /// Read one node by a reference from the current snapshot. Read-only and bounded; an
     /// expired, ambiguous or missing reference is a note, never a positional guess.
     DesktopRead { reference: NodeRef },
+    /// Act on the captured window through the quiet accessibility engine, behind Guard (P6).
+    /// The model names a verb and a target; it never names an engine or confirms its own action.
+    Act { request: ActionRequest },
     /// A call this run does not offer (or whose arguments did not parse). It is never executed:
     /// the dispatcher answers it with an error result the model can correct, and the original
     /// name and raw arguments are echoed back unchanged (#431).
     Unknown { name: String, input: String },
-    // P6: Act { request: ActionRequest }
 }
 
 impl TweakieTool {
@@ -113,26 +121,29 @@ impl TweakieTool {
             Self::Expand { .. } => CONTEXT_EXPAND,
             Self::DesktopSnapshot { .. } => DESKTOP_SNAPSHOT,
             Self::DesktopRead { .. } => DESKTOP_READ,
+            Self::Act { .. } => ACT,
             Self::Unknown { name, .. } => name,
         }
     }
 }
 
 /// One tool call the model asked for.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ToolCall {
     pub id: ToolCallId,
     pub tool: TweakieTool,
 }
 
 /// A tool's answer: the assembled, fenced bundle plus its own notes. `cached` says the result
-/// came from the ask's evidence cache rather than a new capture.
+/// came from the ask's evidence cache rather than a new capture. An `act` call also carries the
+/// ticket-free [`ActionSummary`]; the full report and its ticket stay on the UI side.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolResult {
     pub id: ToolCallId,
     pub bundle: ContextBundle,
     pub issues: Vec<Issue>,
     pub cached: bool,
+    pub action: Option<ActionSummary>,
 }
 
 impl ToolResult {
@@ -143,6 +154,7 @@ impl ToolResult {
             bundle: ContextBundle::default(),
             issues: vec![issue],
             cached: false,
+            action: None,
         }
     }
 }
@@ -153,7 +165,7 @@ mod tests {
 
     #[test]
     fn the_catalog_is_the_only_source_of_tool_names() {
-        assert_eq!(ToolName::ALL.len(), 3);
+        assert_eq!(ToolName::ALL.len(), 4);
         for name in ToolName::ALL {
             assert_eq!(ToolName::parse(name.as_str()), Some(name));
         }
@@ -161,6 +173,7 @@ mod tests {
         assert_eq!(CONTEXT_EXPAND, "context.expand");
         assert_eq!(DESKTOP_SNAPSHOT, "desktop.snapshot");
         assert_eq!(DESKTOP_READ, "desktop.read");
+        assert_eq!(ACT, "act");
     }
 
     #[test]
@@ -184,6 +197,14 @@ mod tests {
             },
         };
         assert_eq!(read.name(), DESKTOP_READ);
+        let act = TweakieTool::Act {
+            request: crate::ActionRequest {
+                verb: "invoke".into(),
+                target: None,
+                args: serde_json::json!({}),
+            },
+        };
+        assert_eq!(act.name(), ACT);
         // An unparsed call keeps the provider's own name so the result can echo it.
         let unknown = TweakieTool::Unknown {
             name: "web.search".into(),

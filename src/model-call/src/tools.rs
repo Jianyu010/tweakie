@@ -1,8 +1,10 @@
 //! The Tweakie tool surface (#53, #431): the parse from a provider's call into the typed
 //! contracts surface, and the arguments a provider sends to declare or echo one. Names come
-//! from the `ToolName` catalog in `contracts`; `context.hunt` and `act` follow in P6.
+//! from the `ToolName` catalog in `contracts`; `context.hunt` follows in a later phase.
 
-use contracts::{EvidenceHandle, NodeRef, SnapshotScope, ToolName, TweakieTool};
+use contracts::{
+    ACT, ActionRequest, ActionTarget, EvidenceHandle, NodeRef, SnapshotScope, ToolName, TweakieTool,
+};
 
 /// The arguments a provider sees for a call.
 pub(crate) fn tool_input(tool: &TweakieTool) -> serde_json::Value {
@@ -18,6 +20,11 @@ pub(crate) fn tool_input(tool: &TweakieTool) -> serde_json::Value {
         TweakieTool::DesktopRead { reference } => serde_json::json!({
             "snapshot": reference.snapshot.0,
             "node": reference.node.0,
+        }),
+        TweakieTool::Act { request } => serde_json::json!({
+            "verb": request.verb,
+            "target": request.target,
+            "args": request.args,
         }),
         // Unknown arguments are echoed as they arrived, but a provider's `tool_use` input must be
         // a JSON object: malformed or non-object text is echoed as `{}` rather than `null`, and
@@ -72,7 +79,46 @@ pub(crate) fn parse_tool(name: &str, input: &serde_json::Value) -> TweakieTool {
             }
             _ => unknown(),
         },
+        Some(ToolName::Act) => parse_act(input),
         None => unknown(),
+    }
+}
+
+/// `act`'s arguments as an [`ActionRequest`]: a non-blank verb, one target and an optional
+/// object of arguments. Anything else is `Unknown`, so the dispatcher answers with a note
+/// instead of running a half-specified action.
+fn parse_act(input: &serde_json::Value) -> TweakieTool {
+    let unknown = || TweakieTool::Unknown {
+        name: ACT.into(),
+        input: input.to_string(),
+    };
+    let Some(object) = input.as_object() else {
+        return unknown();
+    };
+    let Some(verb) = object
+        .get("verb")
+        .and_then(serde_json::Value::as_str)
+        .filter(|verb| !verb.trim().is_empty())
+    else {
+        return unknown();
+    };
+    let Some(target) = object.get("target") else {
+        return unknown();
+    };
+    let Ok(target) = serde_json::from_value::<ActionTarget>(target.clone()) else {
+        return unknown();
+    };
+    let args = match object.get("args") {
+        None => serde_json::json!({}),
+        Some(value) if value.is_object() => value.clone(),
+        Some(_) => return unknown(),
+    };
+    TweakieTool::Act {
+        request: ActionRequest {
+            verb: verb.to_owned(),
+            target: Some(target),
+            args,
+        },
     }
 }
 
@@ -148,6 +194,53 @@ mod tests {
             assert!(
                 matches!(&tool, TweakieTool::Unknown { name: seen, .. } if seen == name),
                 "{name} {input} parsed to {tool:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn act_parses_into_a_node_request_and_echoes_its_arguments() {
+        let input = serde_json::json!({
+            "verb": "invoke",
+            "target": { "node": { "snapshot": "s-1", "node": "uia-rt:1.2" } },
+            "args": {}
+        });
+        let tool = parse_tool("act", &input);
+        assert_eq!(tool.name(), "act");
+        let TweakieTool::Act { request } = &tool else {
+            panic!("act parsed to {tool:?}");
+        };
+        assert_eq!(request.verb, "invoke");
+        assert_eq!(
+            request.target,
+            Some(ActionTarget::Node(NodeRef {
+                snapshot: contracts::SnapshotId("s-1".into()),
+                node: contracts::NodeId("uia-rt:1.2".into()),
+            }))
+        );
+        assert_eq!(tool_input(&tool), input);
+    }
+
+    #[test]
+    fn an_incomplete_or_malformed_act_is_unknown() {
+        for input in [
+            serde_json::json!({}),
+            serde_json::json!({ "verb": "invoke" }),
+            serde_json::json!({ "verb": "invoke", "target": {} }),
+            serde_json::json!({
+                "verb": " ",
+                "target": { "node": { "snapshot": "s-1", "node": "n-1" } }
+            }),
+            serde_json::json!({
+                "verb": "invoke",
+                "target": { "node": { "snapshot": "s-1", "node": "n-1" } },
+                "args": []
+            }),
+        ] {
+            let tool = parse_tool("act", &input);
+            assert!(
+                matches!(&tool, TweakieTool::Unknown { name, .. } if name == "act"),
+                "{input} parsed to {tool:?}"
             );
         }
     }

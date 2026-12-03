@@ -25,6 +25,11 @@ use model_call::api::{
 pub const FINAL_ROUND_NOTICE: &str =
     "The tool budget is spent. Answer with what you have; do not call tools.";
 
+/// The closing round after the run's one action (P6): the effect may be waiting for the user's
+/// confirmation, so the model answers rather than chaining another action.
+pub const ACTION_NOTICE: &str = "One action is done for this run. Answer with what you have; do \
+                                 not call tools.";
+
 /// Where the run is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunState {
@@ -67,6 +72,8 @@ pub enum FinalizeReason {
     TokenLimit,
     RepeatedTool,
     PolicyChanged,
+    /// The run's one action is done; no second action follows in the same run (P6).
+    ActionUsed,
 }
 
 /// Why the run stopped without a final round.
@@ -127,6 +134,9 @@ pub struct AgentRun {
     repeat_run: u32,
     tools_closed: bool,
     final_sent: bool,
+    /// The run's one action has been asked for (P6). A second `act` is refused and the tools
+    /// close when it completes.
+    act_used: bool,
 }
 
 impl AgentRun {
@@ -160,6 +170,7 @@ impl AgentRun {
             repeat_run: 0,
             tools_closed: false,
             final_sent: false,
+            act_used: false,
         };
         let mut steps = Vec::new();
         if mode != ModelMode::AgentLoop {
@@ -219,7 +230,13 @@ impl AgentRun {
             } else {
                 self.tools.clone()
             }),
-            notice: self.tools_closed.then(|| FINAL_ROUND_NOTICE.to_owned()),
+            notice: self.tools_closed.then(|| {
+                if self.act_used {
+                    ACTION_NOTICE.to_owned()
+                } else {
+                    FINAL_ROUND_NOTICE.to_owned()
+                }
+            }),
             target: self.target,
         };
         if self.tools_closed {
@@ -290,16 +307,25 @@ impl AgentRun {
                 "one tool call per stream; the extra call is ignored",
             ))];
         }
+        if call.id.0.trim().is_empty() {
+            let issue = Issue::new(IssueKind::Failed, "the tool call has no id");
+            self.state = RunState::Failed;
+            return vec![RunStep::Failed(issue)];
+        }
+        // The run's one action is already spent (P6): a second `act` is answered with this note
+        // rather than run. The first act also closes the tools when it completes, so this is the
+        // clearer answer for a call that raced the closing round.
+        if self.act_used && matches!(call.tool, TweakieTool::Act { .. }) {
+            return vec![RunStep::Issue(Issue::new(
+                IssueKind::Unsupported,
+                "one action per run; this act is not run",
+            ))];
+        }
         if self.tools_closed || self.tools.is_empty() {
             let issue = Issue::new(
                 IssueKind::Unsupported,
                 "tools are closed; answer with what you have",
             );
-            self.state = RunState::Failed;
-            return vec![RunStep::Failed(issue)];
-        }
-        if call.id.0.trim().is_empty() {
-            let issue = Issue::new(IssueKind::Failed, "the tool call has no id");
             self.state = RunState::Failed;
             return vec![RunStep::Failed(issue)];
         }
@@ -324,6 +350,9 @@ impl AgentRun {
             return self.finalize(FinalizeReason::WallLimit);
         }
         self.tool_calls_used += 1;
+        if matches!(call.tool, TweakieTool::Act { .. }) {
+            self.act_used = true;
+        }
         self.pending_call = Some(call.clone());
         self.state = RunState::AwaitingTool;
         vec![RunStep::ToolCall(call)]
@@ -381,9 +410,15 @@ impl AgentRun {
             return vec![RunStep::Failed(issue)];
         }
         self.pending_call = None;
+        let acted = matches!(call.tool, TweakieTool::Act { .. });
         self.messages.push(AgentMessage::AssistantToolCall(call));
         self.messages.push(AgentMessage::ToolResult(result));
         self.state = RunState::AwaitingModel;
+        // One action per run (P6): once it is done — or waiting for the user's confirmation —
+        // the model answers instead of chaining another action.
+        if acted {
+            return self.finalize(FinalizeReason::ActionUsed);
+        }
         if elapsed >= self.limits.max_wall {
             return self.finalize(FinalizeReason::WallLimit);
         }
@@ -471,6 +506,7 @@ mod tests {
             bundle: ContextBundle::default(),
             issues: Vec::new(),
             cached: true,
+            action: None,
         }
     }
 
@@ -895,5 +931,69 @@ mod tests {
         assert_eq!(defaults.max_tool_calls, 8);
         assert_eq!(defaults.max_wall, Duration::from_secs(90));
         assert_eq!(defaults.max_tokens, Some(64_000));
+    }
+
+    fn act_call(id: &str) -> ToolCall {
+        ToolCall {
+            id: ToolCallId(id.into()),
+            tool: TweakieTool::Act {
+                request: contracts::ActionRequest {
+                    verb: "invoke".into(),
+                    target: None,
+                    args: serde_json::json!({}),
+                },
+            },
+        }
+    }
+
+    fn action_result(call: &ToolCall) -> ToolResult {
+        ToolResult {
+            id: call.id.clone(),
+            bundle: ContextBundle::default(),
+            issues: Vec::new(),
+            cached: false,
+            action: Some(contracts::ActionSummary {
+                verb: "invoke".into(),
+                rung: Some("uia".into()),
+                dispatched: true,
+                verified: false,
+                effects: contracts::ActionEffects::default(),
+                needs_confirmation: false,
+            }),
+        }
+    }
+
+    #[test]
+    fn an_act_closes_the_tools_and_asks_for_one_closing_answer() {
+        let mut run = looping();
+        let round = run.take_round().expect("the first round");
+        assert_eq!(round.tools.len(), 1);
+        let call = act_call("act-1");
+        let steps = run.observe(AgentOutput::ToolCall(call.clone()), Duration::ZERO);
+        assert!(matches!(steps.as_slice(), [RunStep::ToolCall(_)]));
+        let steps = run.complete_tool(action_result(&call), Duration::ZERO);
+        assert_eq!(
+            steps,
+            vec![RunStep::Finalize {
+                reason: FinalizeReason::ActionUsed
+            }]
+        );
+        let closing = run.take_round().expect("the closing round");
+        assert!(closing.tools.is_empty(), "no second action may be offered");
+        assert_eq!(closing.notice.as_deref(), Some(ACTION_NOTICE));
+    }
+
+    #[test]
+    fn a_second_act_after_the_first_is_refused() {
+        let mut run = looping();
+        run.take_round();
+        let call = act_call("act-1");
+        run.observe(AgentOutput::ToolCall(call.clone()), Duration::ZERO);
+        run.complete_tool(action_result(&call), Duration::ZERO);
+        let steps = run.tool_call(act_call("act-2"), Duration::ZERO);
+        let [RunStep::Issue(issue)] = steps.as_slice() else {
+            panic!("expected a note: {steps:?}");
+        };
+        assert!(issue.message.contains("one action per run"));
     }
 }

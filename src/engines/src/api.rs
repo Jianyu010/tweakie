@@ -1,12 +1,15 @@
 //! The facade: everything other crates may use from `engines`.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use contracts::{
     ActMode, ActionEffects, ActionOutcome, ActionReceipt, ActionReport, ActionRequest,
-    ActionTarget, Issue, IssueKind,
+    ActionTarget, ConfirmTicket, Issue, IssueKind, TraceEvent,
 };
 use driver::{NodeAction, NodeActionRequest, NodeResolution, OsDriver, SnapshotResolver};
+use guard::api::{Guard, GuardVerdict, Subject};
 
 /// An engine the Tweaker can act through: one rung of its ladder.
 pub trait ActionEngine: Send + Sync {
@@ -184,24 +187,106 @@ impl ActionEngine for QuietNodeEngine {
     }
 }
 
+/// The quiet rung's name on this platform, shared by the ladder and its receipts.
+pub const fn quiet_rung() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "uia"
+    } else {
+        "ax"
+    }
+}
+
 /// The engine registry. It holds the ladder's rungs in order and gives the first rung that
 /// answers the request the call; a rung that does not handle a target or verb returns
 /// `Unsupported` and the next rung is tried. Any other outcome is final: a refusal is never
-/// silently escalated to another engine.
-#[derive(Default)]
+/// silently escalated to another engine. Every invoke passes Guard first (P6, ADR-0004): the
+/// registry is the only writer of actions, so no caller can skip the policy gate.
 pub struct Engines {
+    guard: Arc<Guard>,
     engines: Vec<Box<dyn ActionEngine>>,
 }
 
 impl Engines {
-    pub fn new(engines: Vec<Box<dyn ActionEngine>>) -> Self {
-        Self { engines }
+    pub fn new(guard: Arc<Guard>, engines: Vec<Box<dyn ActionEngine>>) -> Self {
+        Self { guard, engines }
     }
 
-    pub fn invoke(&self, request: &ActionRequest, mode: ActMode) -> ActionReport {
+    /// The model-facing invoke: Guard decides, the will-act line is audited, the ladder runs and
+    /// the result is recorded. A refusal or an unwritable audit never reaches an engine.
+    pub fn invoke(&self, request: &ActionRequest, app: &str, mode: ActMode) -> ActionReport {
+        match self.guard.check(Subject::Action { request, app, mode }) {
+            Ok(GuardVerdict::Allow) => self.run(request, app, mode),
+            Ok(GuardVerdict::NeedsConfirmation(ticket)) => ActionReport {
+                outcome: ActionOutcome::NeedsConfirmation(ticket),
+                receipt: receipt(request, mode, ""),
+            },
+            Err(issue) => not_done(request, mode, issue),
+        }
+    }
+
+    /// The UI-only retry after the user confirmed a ticket. The model-facing `act` tool never
+    /// carries a ticket and never reaches this path.
+    pub fn invoke_confirmed(
+        &self,
+        request: &ActionRequest,
+        app: &str,
+        mode: ActMode,
+        ticket: &ConfirmTicket,
+    ) -> ActionReport {
+        match self
+            .guard
+            .check_confirmed(Subject::Action { request, app, mode }, ticket)
+        {
+            Ok(GuardVerdict::Allow) => self.run(request, app, mode),
+            Ok(GuardVerdict::NeedsConfirmation(_)) => not_done(
+                request,
+                mode,
+                Issue::new(
+                    IssueKind::Failed,
+                    "a confirmed retry cannot itself need confirmation",
+                ),
+            ),
+            Err(issue) => not_done(request, mode, issue),
+        }
+    }
+
+    fn run(&self, request: &ActionRequest, app: &str, mode: ActMode) -> ActionReport {
+        if let Err(issue) = self.guard.preflight(&audit_event(request, app, mode, None)) {
+            return not_done(request, mode, issue);
+        }
+        let mut report = self.dispatch(request, mode);
+        if let Err(issue) = self
+            .guard
+            .record(&audit_event(request, app, mode, Some(&report)))
+        {
+            // The action already ran; a broken audit cannot undo it, and pretending nothing
+            // happened would hide exactly the fact the log exists to keep.
+            report.receipt.issues.push(Issue::new(
+                IssueKind::Failed,
+                format!(
+                    "the action ran but its audit line could not be written: {}",
+                    issue.message
+                ),
+            ));
+        }
+        report
+    }
+
+    /// The static ladder. An engine that panics is a failed rung, not a crashed worker.
+    fn dispatch(&self, request: &ActionRequest, mode: ActMode) -> ActionReport {
         let mut last = None;
         for engine in &self.engines {
-            let report = engine.invoke(request, mode);
+            let name = engine.name();
+            let report = match catch_unwind(AssertUnwindSafe(|| engine.invoke(request, mode))) {
+                Ok(report) => report,
+                Err(_) => ActionReport {
+                    outcome: ActionOutcome::NotDone(Issue::new(
+                        IssueKind::Failed,
+                        format!("the `{name}` engine panicked"),
+                    )),
+                    receipt: receipt(request, mode, name),
+                },
+            };
             let unsupported = matches!(
                 &report.outcome,
                 ActionOutcome::NotDone(issue) if issue.kind == IssueKind::Unsupported
@@ -211,21 +296,93 @@ impl Engines {
             }
             last = Some(report);
         }
-        last.unwrap_or_else(|| ActionReport {
-            outcome: ActionOutcome::NotDone(Issue::new(
-                IssueKind::Unsupported,
-                "no action engine is registered",
-            )),
-            receipt: ActionReceipt {
-                rung: String::new(),
+        last.unwrap_or_else(|| {
+            not_done(
+                request,
                 mode,
-                target: request.target.clone(),
-                dispatched: false,
-                verified: false,
-                effects: ActionEffects::default(),
-                issues: Vec::new(),
-            },
+                Issue::new(IssueKind::Unsupported, "no action engine is registered"),
+            )
         })
+    }
+}
+
+fn receipt(request: &ActionRequest, mode: ActMode, rung: &str) -> ActionReceipt {
+    ActionReceipt {
+        rung: rung.into(),
+        mode,
+        target: request.target.clone(),
+        dispatched: false,
+        verified: false,
+        effects: ActionEffects::default(),
+        issues: Vec::new(),
+    }
+}
+
+fn not_done(request: &ActionRequest, mode: ActMode, issue: Issue) -> ActionReport {
+    ActionReport {
+        outcome: ActionOutcome::NotDone(issue),
+        receipt: receipt(request, mode, ""),
+    }
+}
+
+/// The audit line for one action. It carries only the decision: app, verb, mode, rung,
+/// dispatched/verified and the issue kind (or the changed effects). The target, the arguments
+/// and any screen content never enter it, and control characters are flattened so a crafted
+/// verb cannot forge a line.
+fn audit_event(
+    request: &ActionRequest,
+    app: &str,
+    mode: ActMode,
+    report: Option<&ActionReport>,
+) -> TraceEvent {
+    let mode = match mode {
+        ActMode::Inline => "inline",
+        ActMode::Background => "background",
+    };
+    let mut message = match report {
+        None => format!("act `{}` in {app} ({mode}): will run", request.verb),
+        Some(report) => {
+            let outcome = match &report.outcome {
+                ActionOutcome::Done { rung, verified } => format!(
+                    "done via {rung}, dispatched, verified: {verified}{}",
+                    changed_effects(&report.receipt.effects)
+                ),
+                ActionOutcome::NeedsConfirmation(_) => "needs confirmation".to_string(),
+                ActionOutcome::NotDone(issue) => {
+                    format!("not done ({:?})", issue.kind)
+                }
+            };
+            format!("act `{}` in {app} ({mode}): {outcome}", request.verb)
+        }
+    };
+    message = message
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(512)
+        .collect();
+    TraceEvent {
+        at: SystemTime::now(),
+        source: "engines".into(),
+        message,
+    }
+}
+
+fn changed_effects(effects: &ActionEffects) -> String {
+    let names: Vec<&str> = [
+        ("focus", effects.focus_changed),
+        ("cursor", effects.cursor_moved),
+        ("clipboard", effects.clipboard_changed),
+        ("windows", effects.windows_changed),
+        ("text", effects.text_changed),
+    ]
+    .into_iter()
+    .filter(|(_, changed)| *changed)
+    .map(|(name, _)| name)
+    .collect();
+    if names.is_empty() {
+        String::new()
+    } else {
+        format!("; changed: {}", names.join(", "))
     }
 }
 
@@ -699,11 +856,279 @@ mod tests {
         assert!(!report.receipt.verified);
     }
 
+    struct TestPolicy(contracts::ActionPolicy);
+
+    impl guard::api::ActionPolicyPort for TestPolicy {
+        fn policy(&self) -> contracts::ActionPolicy {
+            self.0.clone()
+        }
+
+        fn set_stopped(&self, _: bool) -> Result<(), Issue> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct TestAudit {
+        events: Mutex<Vec<TraceEvent>>,
+        fail_after: Mutex<Option<usize>>,
+        appended: Mutex<usize>,
+    }
+
+    impl guard::api::AuditPort for TestAudit {
+        fn append(&self, event: TraceEvent) -> Result<(), Issue> {
+            let mut appended = self.appended.lock().unwrap();
+            *appended += 1;
+            if self
+                .fail_after
+                .lock()
+                .unwrap()
+                .is_some_and(|limit| *appended > limit)
+            {
+                return Err(Issue::new(IssueKind::Failed, "the audit log is unwritable"));
+            }
+            self.events.lock().unwrap().push(event);
+            Ok(())
+        }
+    }
+
+    fn policy(verbs: &[&str], irreversible: &[&str]) -> contracts::ActionPolicy {
+        contracts::ActionPolicy {
+            grants: vec![contracts::ActionGrant {
+                app: "com.apple.TextEdit".into(),
+                verbs: verbs.iter().map(|verb| (*verb).into()).collect(),
+                mode: None,
+            }],
+            budget: contracts::ActionBudget {
+                per_session: 5,
+                per_hour: 5,
+            },
+            irreversible: irreversible.iter().map(|verb| (*verb).into()).collect(),
+            stopped: false,
+        }
+    }
+
+    fn guarded(
+        policy: contracts::ActionPolicy,
+        engines: Vec<Box<dyn ActionEngine>>,
+    ) -> (Engines, Arc<TestAudit>) {
+        let audit = Arc::new(TestAudit::default());
+        let guard = Arc::new(Guard::new(
+            Arc::new(TestPolicy(policy)),
+            Arc::clone(&audit) as Arc<dyn guard::api::AuditPort>,
+        ));
+        (Engines::new(guard, engines), audit)
+    }
+
+    /// An engine that counts how often the ladder reached it.
+    struct Counting {
+        calls: std::sync::atomic::AtomicUsize,
+        outcome: ActionOutcome,
+    }
+
+    impl Counting {
+        fn done() -> Self {
+            Self {
+                calls: Default::default(),
+                outcome: ActionOutcome::Done {
+                    rung: "fake".into(),
+                    verified: true,
+                },
+            }
+        }
+
+        fn unsupported() -> Self {
+            Self {
+                calls: Default::default(),
+                outcome: ActionOutcome::NotDone(Issue::new(IssueKind::Unsupported, "not here")),
+            }
+        }
+    }
+
+    impl ActionEngine for Counting {
+        fn name(&self) -> &str {
+            "fake"
+        }
+
+        fn invoke(&self, request: &ActionRequest, mode: ActMode) -> ActionReport {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ActionReport {
+                outcome: self.outcome.clone(),
+                receipt: ActionReceipt {
+                    rung: "fake".into(),
+                    mode,
+                    target: request.target.clone(),
+                    dispatched: true,
+                    verified: true,
+                    effects: ActionEffects::default(),
+                    issues: Vec::new(),
+                },
+            }
+        }
+    }
+
+    /// The ladder owns its engines; this shares one counter with the test.
+    struct Shared(Arc<Counting>);
+
+    impl ActionEngine for Shared {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+
+        fn invoke(&self, request: &ActionRequest, mode: ActMode) -> ActionReport {
+            self.0.invoke(request, mode)
+        }
+    }
+
+    struct Panicking;
+
+    impl ActionEngine for Panicking {
+        fn name(&self) -> &str {
+            "panicky"
+        }
+
+        fn invoke(&self, _: &ActionRequest, _: ActMode) -> ActionReport {
+            panic!("engine bug")
+        }
+    }
+
+    fn click() -> ActionRequest {
+        request("invoke", serde_json::json!({}), None)
+    }
+
+    #[test]
+    fn a_denied_action_never_reaches_the_engine() {
+        let (engines, _) = guarded(contracts::ActionPolicy::default(), Vec::new());
+        // The ladder is empty, so a reached engine would answer Unsupported; a denial from Guard
+        // is a different answer.
+        let report = engines.invoke(&click(), "com.apple.TextEdit", ActMode::Inline);
+        assert!(matches!(
+            report.outcome,
+            ActionOutcome::NotDone(Issue {
+                kind: IssueKind::PermissionDenied,
+                ..
+            })
+        ));
+        assert!(!report.receipt.dispatched);
+    }
+
+    #[test]
+    fn an_irreversible_verb_needs_confirmation_and_never_dispatches() {
+        let engine = Arc::new(Counting::done());
+        let (engines, _) = guarded(
+            policy(&["delete"], &["delete"]),
+            vec![Box::new(Shared(Arc::clone(&engine)))],
+        );
+        let delete = request("delete", serde_json::json!({}), None);
+        let report = engines.invoke(&delete, "com.apple.TextEdit", ActMode::Inline);
+        let ActionOutcome::NeedsConfirmation(ticket) = report.outcome.clone() else {
+            panic!(
+                "an irreversible verb must need confirmation: {:?}",
+                report.outcome
+            );
+        };
+        assert!(!report.receipt.dispatched);
+        assert_eq!(
+            engine.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the engine never saw an unconfirmed action"
+        );
+
+        // The UI-only confirmed retry spends the ticket and reaches the engine once.
+        let confirmed =
+            engines.invoke_confirmed(&delete, "com.apple.TextEdit", ActMode::Inline, &ticket);
+        assert!(matches!(confirmed.outcome, ActionOutcome::Done { .. }));
+        assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let replay =
+            engines.invoke_confirmed(&delete, "com.apple.TextEdit", ActMode::Inline, &ticket);
+        assert!(matches!(
+            replay.outcome,
+            ActionOutcome::NotDone(Issue {
+                kind: IssueKind::PermissionDenied,
+                ..
+            })
+        ));
+        assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn an_unwritable_audit_refuses_before_dispatch() {
+        let engine = Arc::new(Counting::done());
+        let audit = Arc::new(TestAudit::default());
+        *audit.fail_after.lock().unwrap() = Some(0);
+        let guard = Arc::new(Guard::new(
+            Arc::new(TestPolicy(policy(&["invoke"], &[]))),
+            Arc::clone(&audit) as Arc<dyn guard::api::AuditPort>,
+        ));
+        let engines = Engines::new(guard, vec![Box::new(Shared(Arc::clone(&engine)))]);
+        let report = engines.invoke(&click(), "com.apple.TextEdit", ActMode::Inline);
+        assert!(matches!(
+            report.outcome,
+            ActionOutcome::NotDone(Issue {
+                kind: IssueKind::Failed,
+                ..
+            })
+        ));
+        assert!(!report.receipt.dispatched);
+        assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn an_audit_failure_after_the_run_stays_visible_in_the_report() {
+        let engine = Arc::new(Counting::done());
+        let audit = Arc::new(TestAudit::default());
+        *audit.fail_after.lock().unwrap() = Some(1);
+        let guard = Arc::new(Guard::new(
+            Arc::new(TestPolicy(policy(&["invoke"], &[]))),
+            Arc::clone(&audit) as Arc<dyn guard::api::AuditPort>,
+        ));
+        let engines = Engines::new(guard, vec![Box::new(Shared(Arc::clone(&engine)))]);
+        let report = engines.invoke(&click(), "com.apple.TextEdit", ActMode::Inline);
+        assert!(matches!(report.outcome, ActionOutcome::Done { .. }));
+        assert!(report.receipt.dispatched);
+        assert_eq!(report.receipt.issues.len(), 1);
+        assert_eq!(report.receipt.issues[0].kind, IssueKind::Failed);
+        assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_ladder_skips_unsupported_rungs_and_stops_on_any_other_answer() {
+        let unsupported = Arc::new(Counting::unsupported());
+        let done = Arc::new(Counting::done());
+        let (engines, _) = guarded(
+            policy(&["invoke"], &[]),
+            vec![
+                Box::new(Shared(Arc::clone(&unsupported))),
+                Box::new(Shared(Arc::clone(&done))),
+            ],
+        );
+        let report = engines.invoke(&click(), "com.apple.TextEdit", ActMode::Inline);
+        assert!(matches!(report.outcome, ActionOutcome::Done { .. }));
+        assert_eq!(
+            unsupported.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(done.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_panicking_engine_is_a_failed_rung_not_a_crash() {
+        let (engines, _) = guarded(policy(&["invoke"], &[]), vec![Box::new(Panicking)]);
+        let report = engines.invoke(&click(), "com.apple.TextEdit", ActMode::Inline);
+        assert!(matches!(
+            report.outcome,
+            ActionOutcome::NotDone(Issue {
+                kind: IssueKind::Failed,
+                ..
+            })
+        ));
+        assert!(!report.receipt.dispatched);
+    }
+
     #[test]
     fn an_unregistered_ladder_answers_unsupported() {
-        let engines = Engines::default();
-        let request = request("invoke", serde_json::json!({}), None);
-        let report = engines.invoke(&request, ActMode::Inline);
+        let (engines, _) = guarded(policy(&["invoke"], &[]), Vec::new());
+        let report = engines.invoke(&click(), "com.apple.TextEdit", ActMode::Inline);
         assert!(matches!(
             report.outcome,
             ActionOutcome::NotDone(Issue {
@@ -711,5 +1136,49 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn the_audit_lines_carry_the_decision_but_never_the_target_or_value() {
+        let value = "a secret value";
+        let (engines, audit) = guarded(
+            policy(&["set-value"], &[]),
+            vec![Box::new(QuietNodeEngine::new(
+                Arc::new(FakeDriver::ok(Some(value))),
+                Arc::new(FakeSnapshots(found())),
+                "uia",
+            ))],
+        );
+        let request = request(
+            "set-value",
+            serde_json::json!({ "value": value }),
+            Some(ActionTarget::Node(reference())),
+        );
+        let report = engines.invoke(&request, "com.apple.TextEdit", ActMode::Inline);
+        assert!(matches!(report.outcome, ActionOutcome::Done { .. }));
+        let events = audit.events.lock().unwrap();
+        assert_eq!(events.len(), 2, "will-act and result");
+        for event in events.iter() {
+            assert_eq!(event.source, "engines");
+            assert!(
+                event.message.contains("com.apple.TextEdit"),
+                "{}",
+                event.message
+            );
+            assert!(!event.message.contains(value), "{}", event.message);
+            assert!(!event.message.contains("uia-rt:1.2"), "{}", event.message);
+        }
+    }
+
+    #[test]
+    fn a_newline_in_a_verb_cannot_forge_an_audit_line() {
+        let (engines, audit) = guarded(
+            policy(&["invoke\nforged"], &[]),
+            vec![Box::new(Counting::done())],
+        );
+        let request = request("invoke\nforged", serde_json::json!({}), None);
+        let _ = engines.invoke(&request, "com.apple.TextEdit", ActMode::Inline);
+        let events = audit.events.lock().unwrap();
+        assert!(events.iter().all(|event| !event.message.contains('\n')));
     }
 }
