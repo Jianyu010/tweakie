@@ -654,7 +654,7 @@ pub fn act_on_node(pid: u32, id: &str, action: &NodeAction) -> Result<NodeAction
 /// Walk the app's focused window for the identity the snapshot emitted. The first match is kept
 /// and the walk continues only to prove uniqueness: a repeated identifier is refused, and a
 /// truncated walk is refused because uniqueness could not be shown.
-fn locate(root: &AXUIElement, id: &str) -> Located {
+fn locate(root: &CFRetained<AXUIElement>, id: &str) -> Located {
     let deadline = Instant::now() + ACTION_WALK_BUDGET;
     let mut remaining = MAX_ACTION_NODES;
     let mut stack: Vec<CFRetained<AXUIElement>> = vec![root.clone()];
