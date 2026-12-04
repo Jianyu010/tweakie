@@ -121,6 +121,13 @@ pub fn render_snapshot_tree(root: &UiNode) -> (String, bool) {
     (rendered.text, rendered.truncated)
 }
 
+/// One node as the `desktop.snapshot` line a model can reference, without indentation, or
+/// `None` when the node carries nothing a model could use. `context.hunt` shows its matches in
+/// this exact form, so the escaping and `[-]` rules stay in one place.
+pub fn render_snapshot_line(node: &UiNode) -> Option<String> {
+    line_for(node, true)
+}
+
 /// The rendered block, and whether the character cap stopped the walk before the tree ended.
 struct Rendered {
     text: String,

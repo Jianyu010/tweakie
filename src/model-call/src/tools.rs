@@ -1,6 +1,6 @@
 //! The Tweakie tool surface (#53, #431): the parse from a provider's call into the typed
 //! contracts surface, and the arguments a provider sends to declare or echo one. Names come
-//! from the `ToolName` catalog in `contracts`; `context.hunt` follows in a later phase.
+//! from the `ToolName` catalog in `contracts`.
 
 use contracts::{
     ACT, ActionRequest, ActionTarget, EvidenceHandle, NodeRef, SnapshotScope, ToolName, TweakieTool,
@@ -10,6 +10,7 @@ use contracts::{
 pub(crate) fn tool_input(tool: &TweakieTool) -> serde_json::Value {
     match tool {
         TweakieTool::Expand { handle } => serde_json::json!({ "handle": handle.0 }),
+        TweakieTool::Hunt { goal } => serde_json::json!({ "goal": goal }),
         TweakieTool::DesktopSnapshot { scope } => {
             let scope = match scope {
                 SnapshotScope::Foreground => "foreground",
@@ -52,6 +53,12 @@ pub(crate) fn parse_tool(name: &str, input: &serde_json::Value) -> TweakieTool {
                 None => unknown(),
             }
         }
+        Some(ToolName::ContextHunt) => match input.get("goal").and_then(|value| value.as_str()) {
+            Some(goal) if !goal.trim().is_empty() => TweakieTool::Hunt {
+                goal: goal.to_owned(),
+            },
+            _ => unknown(),
+        },
         Some(ToolName::DesktopSnapshot) => {
             match input.get("scope").and_then(|value| value.as_str()) {
                 Some("foreground") => TweakieTool::DesktopSnapshot {
@@ -137,6 +144,36 @@ mod tests {
         );
         assert_eq!(tool.name(), "context.expand");
         assert_eq!(tool_input(&tool), serde_json::json!({ "handle": "h-1" }));
+    }
+
+    #[test]
+    fn hunt_parses_and_echoes_its_goal() {
+        let tool = parse_tool(
+            "context.hunt",
+            &serde_json::json!({ "goal": "save button" }),
+        );
+        assert_eq!(
+            tool,
+            TweakieTool::Hunt {
+                goal: "save button".into()
+            }
+        );
+        assert_eq!(tool.name(), "context.hunt");
+        assert_eq!(
+            tool_input(&tool),
+            serde_json::json!({ "goal": "save button" })
+        );
+        for input in [
+            serde_json::json!({}),
+            serde_json::json!({ "goal": "  " }),
+            serde_json::json!({ "goal": 7 }),
+        ] {
+            let tool = parse_tool("context.hunt", &input);
+            assert!(
+                matches!(&tool, TweakieTool::Unknown { name, .. } if name == "context.hunt"),
+                "{input} parsed to {tool:?}"
+            );
+        }
     }
 
     #[test]

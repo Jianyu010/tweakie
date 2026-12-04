@@ -106,7 +106,9 @@ impl ToolDispatchPort for ToolHost {
         }
         match tool {
             ToolName::ContextExpand => self.expand.call(call, cancel),
-            ToolName::DesktopSnapshot | ToolName::DesktopRead => self.desktop.call(call, cancel),
+            ToolName::ContextHunt | ToolName::DesktopSnapshot | ToolName::DesktopRead => {
+                self.desktop.call(call, cancel)
+            }
             ToolName::Act => self.act.call(call, cancel),
         }
     }
@@ -233,6 +235,16 @@ mod tests {
         );
         assert_eq!(snapshot.issues[0].kind, IssueKind::PermissionDenied);
         assert!(snapshot.issues[0].message.contains("binding"));
+
+        // `context.hunt` reaches the same desktop handler.
+        let hunt = call(
+            &host,
+            TweakieTool::Hunt {
+                goal: "save button".into(),
+            },
+        );
+        assert_eq!(hunt.issues[0].kind, IssueKind::PermissionDenied);
+        assert!(hunt.issues[0].message.contains("binding"));
     }
 
     #[test]
