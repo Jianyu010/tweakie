@@ -251,7 +251,6 @@
   "panel.estop-note": "停止快捷键不可用：{note}。请改用托盘菜单或面板按钮。",
   "panel.estop-stop-unaudited": "停止已保存，但未能记入审计：{note}。",
   "panel.estop-stop-unsaved": "停止未能保存：{note}。本次运行内仍保持停止，重启后恢复。",
-  "panel.estop-resume-unaudited": "恢复已保存，但未能记入审计：{note}。",
   "panel.estop-resume-unsaved": "恢复未能保存：{note}。动作仍保持停止。",
   "panel.opening.in": "你正在使用 {place}。",
   "panel.opening.looking-at": "你正在看 {place}。",

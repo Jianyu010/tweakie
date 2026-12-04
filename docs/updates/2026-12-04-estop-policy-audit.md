@@ -10,8 +10,9 @@
   revoked grant, say) is kept rather than overwritten; a file deleted while Tweakie runs stays
   default-deny, and an invalid file is left untouched and the stop reports why. A failed write
   leaves the previous value, so the panel and the gate keep describing the policy that is
-  actually stored. A failed stop or resume becomes a panel note that names the part that failed
-  — saved but not audited, or not saved (the tray and the shortcut have no error surface) — and
+  actually stored. `Guard::stop`/`resume` report a `SwitchOutcome` (in force, persisted,
+  audited), and a failed stop or resume becomes a panel note that names the part that failed —
+  saved but not audited, or not saved (the tray and the shortcut have no error surface) — and
   clears once a later change is stored. The tray item's title is refreshed from the gate
   whenever the panel snapshots and again at click time, so a hand edit of `stopped` never leaves
   it naming the opposite action. The file is

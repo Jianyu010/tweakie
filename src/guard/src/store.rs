@@ -185,8 +185,13 @@ impl ActionPolicyPort for PolicyStore {
         loaded.policy.clone()
     }
 
+    /// The note follows the file too, so it is current even when the caller never asked for the
+    /// policy in this pass (the panel reads `stopped()` first, which short-circuits on a runtime
+    /// stop and would otherwise leave the note stale).
     fn note(&self) -> Option<String> {
-        lock(&self.loaded).note.clone()
+        let mut loaded = lock(&self.loaded);
+        Self::refresh(&self.path, &mut loaded);
+        loaded.note.clone()
     }
 
     /// Only the e-stop flag is Guard's to write, so the file is re-read first: a policy the user

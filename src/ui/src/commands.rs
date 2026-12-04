@@ -436,36 +436,34 @@ pub(crate) fn refresh_action_item(state: &App, stopped: bool) {
 /// recalled, but every later check refuses while the stop holds.
 pub fn set_actions_stopped(app: &AppHandle, stopped: bool) -> Result<(), String> {
     let state = app.state::<App>();
-    let result = if stopped {
+    let outcome = if stopped {
         state.guard.stop()
     } else {
         state.guard.resume()
     };
-    match &result {
-        // A stored change clears the previous warning, so it never outlives its cause.
-        Ok(()) => *lock(&state.action_note) = None,
+    match &outcome.issue {
+        // A change that fully landed clears the previous warning, so it never outlives its cause.
+        None => *lock(&state.action_note) = None,
         // The tray and the shortcut have no place to show an error, so the failure becomes a
-        // panel note. A stop writes the policy and then the audit, so the note says which part
-        // failed: only a policy that was not stored ends with the process.
-        Err(issue) => {
-            let stored = state.guard.policy().stopped == stopped;
-            let note = match (stopped, stored) {
-                (true, true) => tr(
+        // panel note. The outcome says whether the stop reached the file, so the note never
+        // claims an audit failure for a write that did not happen. A resume that failed always
+        // leaves actions stopped, audited or not.
+        Some(issue) => {
+            let note = if stopped && outcome.persisted {
+                tr(
                     "panel.estop-stop-unaudited",
                     "The stop is saved, but it could not be audited: {note}.",
-                ),
-                (true, false) => tr(
+                )
+            } else if stopped {
+                tr(
                     "panel.estop-stop-unsaved",
                     "The stop was not saved: {note}. It holds until Tweakie restarts.",
-                ),
-                (false, true) => tr(
-                    "panel.estop-resume-unaudited",
-                    "The resume is saved, but it could not be audited: {note}.",
-                ),
-                (false, false) => tr(
+                )
+            } else {
+                tr(
                     "panel.estop-resume-unsaved",
                     "The resume was not saved: {note}. Actions stay stopped.",
-                ),
+                )
             };
             *lock(&state.action_note) = Some(fill(&note, &[("note", issue.message.as_str())]));
         }
@@ -481,7 +479,10 @@ pub fn set_actions_stopped(app: &AppHandle, stopped: bool) -> Result<(), String>
     // title must still name the click that works.
     refresh_action_item(&state, state.guard.stopped());
     emit_panel(app);
-    result.map_err(|issue| issue.message)
+    match outcome.issue {
+        Some(issue) => Err(issue.message),
+        None => Ok(()),
+    }
 }
 
 /// The panel's e-stop button: the same switch as the tray item and the shortcut.
