@@ -4,13 +4,18 @@
 //! agent and the judge. No keystrokes, no tray UI.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ambient_rt::api::{HuntInput, Lane, hunt};
+use ambient_rt::api::{ActTools, ActionGate, HuntInput, Lane, ToolDispatchPort, hunt};
 use common::Cancel;
-use contracts::{AttentionClip, ContextBundle, ContextPacket};
-use driver::{OsDriver, PauseReason};
+use contracts::{
+    ActionRequest, ActionTarget, AttentionClip, ContextBundle, ContextPacket, IssueKind, NodeId,
+    NodeRef, SnapshotId, ToolCall, ToolCallId, TweakieTool,
+};
+use driver::{OsDriver, PauseReason, SnapshotResolver, SnapshotStore};
+use engines::api::{Engines, QuietNodeEngine, quiet_rung};
+use guard::api::{AuditLog, Guard, PolicyStore};
 use media_manager::api::EvidenceCache;
 use model_call::api::{AgentOutput, AgentProvider, AskRequest};
 use probe::api::{EvidenceCachePort, capture_scene};
@@ -344,6 +349,11 @@ fn steps(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let budget = case.file.budget_minutes;
+    // One `act` ladder for the whole case: the same dispatcher, Guard and quiet engine the
+    // model's tool call takes, with the run's own policy and audit files under the temp
+    // directory and a store that holds no snapshot. A case can therefore prove a refusal — a
+    // reference that cannot resolve — on any machine, without a test app (P6, #470).
+    let act = act_tools(driver, workdir);
     for (i, step) in case.file.steps.iter().enumerate() {
         // The steps share the attempt's wall limit with the answer and the judge.
         let left = deadline.saturating_duration_since(Instant::now());
@@ -370,6 +380,14 @@ fn steps(
                 wait_front(driver, host, app)?;
             }
             Step::Wait(seconds) => host.pump(Duration::from_secs_f64(*seconds).min(left)),
+            Step::Act {
+                snapshot,
+                node,
+                verb,
+                value,
+                expect_issue,
+            } => run_act(&act, snapshot, node, verb, value.as_deref(), expect_issue)
+                .map_err(|reason| format!("step {}: {reason}", i + 1))?,
             Step::Ask(_) => {
                 let started = Instant::now();
                 let (packet, clip) = capture_scene(driver.as_ref(), || {
@@ -386,6 +404,89 @@ fn steps(
         }
     }
     Err("the case has no `ask` step".into())
+}
+
+/// The `act` path a case runs: a default-deny policy and an append-only audit log in the run's
+/// own directory, the quiet accessibility engine, and a store that holds no snapshot. Nothing
+/// here reaches the user's real files or grants; the case's reference cannot resolve, so the
+/// call is refused exactly where the model's call would be (P6, #470).
+fn act_tools(driver: &Arc<dyn OsDriver>, workdir: &Path) -> ActTools {
+    let guard_dir = workdir.join("guard");
+    let (policy, note) = PolicyStore::open(guard_dir.join("policy.json"));
+    // A missing policy file is the default deny and carries no note; an unreadable one does,
+    // and every act the case runs is refused with that issue anyway.
+    if let Some(note) = note {
+        eprintln!("guard: {}", note.message);
+    }
+    let guard = Arc::new(Guard::new(
+        Arc::new(policy),
+        Arc::new(AuditLog::open(guard_dir.join("audit.jsonl"))),
+    ));
+    let snapshots: Arc<dyn SnapshotResolver> = Arc::new(SnapshotStore::new());
+    let engines = Arc::new(Engines::new(
+        guard,
+        vec![Box::new(QuietNodeEngine::new(
+            Arc::clone(driver),
+            Arc::clone(&snapshots),
+            quiet_rung(),
+        ))],
+    ));
+    let gate = ActionGate::new(Arc::clone(driver), driver.capture_policy(), None);
+    ActTools::new(engines, gate, snapshots, Arc::new(Mutex::new(None)))
+}
+
+/// One `act` through the dispatcher, held to the issue kind the case names (spec §5.1). The
+/// target never resolves in a case run, so the call cannot dispatch; the step passes only when
+/// the result says so with exactly that kind.
+fn run_act(
+    tools: &ActTools,
+    snapshot: &str,
+    node: &str,
+    verb: &str,
+    value: Option<&str>,
+    expect_issue: &str,
+) -> Result<(), String> {
+    let expected: IssueKind =
+        serde_json::from_value(serde_json::Value::String(expect_issue.to_owned()))
+            .map_err(|_| format!("`expect_issue` {expect_issue:?} is not an issue kind"))?;
+    let request = ActionRequest {
+        verb: verb.to_owned(),
+        target: Some(ActionTarget::Node(NodeRef {
+            snapshot: SnapshotId(snapshot.to_owned()),
+            node: NodeId(node.to_owned()),
+        })),
+        args: match value {
+            Some(value) => serde_json::json!({ "value": value }),
+            None => serde_json::json!({}),
+        },
+    };
+    let call = ToolCall {
+        id: ToolCallId("usecase".into()),
+        tool: TweakieTool::Act { request },
+    };
+    let result = tools.call(&call, &Cancel::default());
+    if result
+        .action
+        .as_ref()
+        .is_some_and(|summary| summary.dispatched)
+    {
+        return Err(format!("the {verb} act was dispatched; it must be refused"));
+    }
+    let Some(issue) = result.issues.first() else {
+        return Err(format!(
+            "the act returned no issue; it must be refused as {expect_issue}"
+        ));
+    };
+    if issue.kind != expected {
+        let kind = serde_json::to_value(issue.kind)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_else(|| format!("{:?}", issue.kind));
+        return Err(format!(
+            "the act was refused as `{kind}`, not `{expect_issue}`"
+        ));
+    }
+    Ok(())
 }
 
 /// The copy's name: the fixture's stem plus the run's tag and the step, same extension. Unique
@@ -642,6 +743,41 @@ mod tests {
         fn watch_input(&self, _: InputEventCallback) -> Result<WatchId> {
             Ok(WatchId(1))
         }
+    }
+
+    #[test]
+    fn an_act_step_is_refused_on_the_issue_kind_it_names() {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("usecase-act-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mac = Arc::new(FakeMac::default());
+        let driver: Arc<dyn OsDriver> = Arc::new(FakeDriver(mac, false, CapturePolicy::default()));
+        let tools = act_tools(&driver, &dir);
+        // The store holds no snapshot, so every ref expires before a rung runs.
+        assert!(
+            run_act(
+                &tools,
+                "snapshot-absent",
+                "uia:1.1",
+                "set-value",
+                Some("x"),
+                "expired"
+            )
+            .is_ok()
+        );
+        let wrong = run_act(
+            &tools,
+            "snapshot-absent",
+            "uia:1.1",
+            "set-value",
+            None,
+            "ambiguous",
+        )
+        .unwrap_err();
+        assert!(wrong.contains("expired"), "{wrong}");
+        assert!(run_act(&tools, "s", "n", "set-value", None, "gone").is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

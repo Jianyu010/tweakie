@@ -4871,6 +4871,8 @@ dependencies = [
  "driver",
  "driver-macos",
  "driver-windows",
+ "engines",
+ "guard",
  "media-manager",
  "model-call",
  "objc2-core-foundation",

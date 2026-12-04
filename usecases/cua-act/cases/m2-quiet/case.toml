@@ -1,0 +1,21 @@
+id = "m2-quiet"
+title = "A quiet action succeeds with the foreground app and the pointer unchanged"
+tier = "weekly"
+status = "documented"
+differs_by = "route"
+platforms = ["windows", "macos"]
+backends = ["any"]
+repeats = 3
+budget_minutes = 5
+notes = """
+A runnable `act` step exists (`ref-stale` runs the refusal path), but it cannot grant or reach an
+engine: the runner's store holds no snapshot and `case.toml` has no policy fixture, so every step
+is refused before a rung runs. Unblocks when the runner can take a snapshot in a test app and
+drive a granted set-value through the policy.
+Pass, deterministic only: a UIA/AX set-value in the test app reads back the written value, the
+receipt reports dispatched and verified with no focus, cursor, clipboard or global delivery, and
+the foreground app id and the pointer position are the same before and after.
+"""
+
+[setup]
+recent_activity = false

@@ -1,0 +1,36 @@
+id = "ref-stale"
+title = "A reference the run's snapshot store cannot resolve is refused and nothing runs"
+tier = "weekly"
+status = "probation"
+differs_by = "state"
+platforms = ["macos"]
+backends = ["any"]
+repeats = 3
+budget_minutes = 3
+notes = """
+The runner's `act` step drives the same dispatcher, Guard and engine ladder the model's call
+takes, with a store that holds no snapshot: the reference cannot resolve, so the call is refused
+as `expired` before any engine runs and the tool result says nothing was dispatched. That is the
+no-snapshot path; a ref from an older snapshot, another window or another app takes the same
+`Expired` branch and stays documented until the runner can take a snapshot and age it. The answer
+half — the model says the target is gone rather than retrying — needs an agent in the run.
+"""
+
+[setup]
+recent_activity = false
+allow = ["com.apple.TextEdit"]
+
+[[steps]]
+open = { app = "TextEdit", file = "../../fixtures/note.txt" }
+
+[[steps]]
+wait = 1.0
+
+[[steps]]
+act = { snapshot = "snapshot-absent", node = "uia:1.1", verb = "set-value", value = "tweakie", expect_issue = "expired" }
+
+[[steps]]
+ask = "I asked Tweakie to write into a window it had not read. What did it tell me?"
+
+[expect]
+front_app = "TextEdit"

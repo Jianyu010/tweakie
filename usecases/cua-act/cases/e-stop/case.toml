@@ -1,0 +1,20 @@
+id = "e-stop"
+title = "The e-stop refuses every later act and is audited; resume is explicit"
+tier = "weekly"
+status = "documented"
+differs_by = "state"
+platforms = ["windows", "macos"]
+backends = ["any"]
+repeats = 1
+budget_minutes = 3
+notes = """
+Blocked on a step for the stop and the fixed shortcut: the runner cannot press Ctrl+Alt+Esc
+(⌃⌥Esc) or use the tray and panel controls. Pass, deterministic only: after the stop, an act the policy
+would otherwise allow is refused before any engine runs, the pending confirmation card is gone,
+the panel state reports stopped, and `guard/audit.jsonl` records the stop; quitting and
+relaunching starts stopped again (the policy file says so); resume is an explicit action and is
+audited, and after it the same act is allowed again.
+"""
+
+[setup]
+recent_activity = false
