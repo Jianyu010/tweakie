@@ -13,6 +13,7 @@ mod backends;
 mod check;
 mod http;
 mod model;
+mod process_tree;
 mod prompt;
 mod render;
 mod stream;
