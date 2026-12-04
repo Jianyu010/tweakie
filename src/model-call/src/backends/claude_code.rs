@@ -14,6 +14,7 @@ use tokio::process::Command;
 
 use crate::api::{AgentError, AgentProvider, AgentRound, AskRequest, ToolSupport};
 use crate::backends::anthropic::image_blocks;
+use crate::process_tree::ProcessTree;
 use crate::prompt::TweakiePrompt;
 use crate::stream::{AnswerStream, Sink};
 
@@ -266,18 +267,42 @@ impl ClaudeCodeProvider {
             .kill_on_drop(true);
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flash from a GUI app.
+        // Its own process group, so the tree guard can kill the CLI and everything it started
+        // in one signal (#476).
+        #[cfg(unix)]
+        cmd.process_group(0);
         cmd
     }
 
-    /// Whether the CLI has a usable login (`claude auth status`).
+    /// Whether the CLI has a usable login (`claude auth status`). The check is guarded like an
+    /// ask: a cancelled check kills the launcher's whole tree, not only the direct child.
     pub async fn is_logged_in(&self) -> bool {
-        let output = self
-            .command(&["auth".into(), "status".into()])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .await;
-        let Ok(output) = output else { return false };
+        let mut cmd = self.command(&["auth".into(), "status".into()]);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut tree = match ProcessTree::prepare() {
+            Ok(tree) => Some(tree),
+            Err(error) => {
+                eprintln!("tweakie: no process-tree guard for the claude login check: {error}");
+                None
+            }
+        };
+        let Ok(child) = cmd.spawn() else {
+            return false;
+        };
+        if let Some(guard) = tree.as_mut()
+            && let Err(error) = guard.attach(&child)
+        {
+            eprintln!("tweakie: could not attach the claude login check to its tree: {error}");
+            tree = None;
+        }
+        let Ok(output) = child.wait_with_output().await else {
+            return false;
+        };
+        if let Some(tree) = tree.as_mut() {
+            tree.disarm();
+        }
         serde_json::from_slice::<serde_json::Value>(&output.stdout)
             .ok()
             .and_then(|v| v["loggedIn"].as_bool())
@@ -377,9 +402,26 @@ impl AgentProvider for ClaudeCodeProvider {
 }
 
 async fn run(mut cmd: Command, input: Vec<u8>, sink: Sink) -> Result<(), AgentError> {
+    // The CLI is often a launcher whose real work runs in a grandchild; `kill_on_drop` alone
+    // would leave that work running when the ask is cancelled (#476). The container is created
+    // before spawn so only the assignment follows it. A platform that refuses it leaves
+    // `kill_on_drop` as the fallback.
+    let mut tree = match ProcessTree::prepare() {
+        Ok(tree) => Some(tree),
+        Err(error) => {
+            eprintln!("tweakie: no process-tree guard for the claude run: {error}");
+            None
+        }
+    };
     let mut child = cmd
         .spawn()
         .map_err(|e| AgentError::Api(format!("could not start claude: {e}")))?;
+    if let Some(guard) = tree.as_mut()
+        && let Err(error) = guard.attach(&child)
+    {
+        eprintln!("tweakie: could not attach the claude process tree: {error}");
+        tree = None;
+    }
     let mut stdin = child.stdin.take().expect("piped stdin");
     stdin
         .write_all(&input)
@@ -440,6 +482,10 @@ async fn run(mut cmd: Command, input: Vec<u8>, sink: Sink) -> Result<(), AgentEr
         .wait()
         .await
         .map_err(|e| AgentError::Api(e.to_string()))?;
+    // The child exited on its own: disarming keeps a later PID/PGID reuse from being signalled.
+    if let Some(tree) = tree.as_mut() {
+        tree.disarm();
+    }
     if !status.success() && !streamed_text {
         let err = stderr_task.await.unwrap_or_default();
         let message = match err.trim() {
