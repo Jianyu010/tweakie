@@ -217,6 +217,9 @@ pub struct App {
     /// Why the e-stop shortcut could not be registered. Separate from [`Self::guard_note`],
     /// because a missing shortcut does not disable actions: the tray and the panel still stop.
     pub estop_note: Mutex<Option<String>>,
+    /// The last failed e-stop stop/resume, as the sentence the panel shows. A later stored
+    /// change clears it, so a stale warning never outlives the failure it describes.
+    pub action_note: Mutex<Option<String>>,
     /// The tray's stop/resume item, so its title follows the gate.
     action_item: OnceLock<MenuItem<Wry>>,
     ask_item: OnceLock<MenuItem<Wry>>,
@@ -604,6 +607,9 @@ impl App {
                 ),
                 &[("note", note)],
             ));
+        }
+        if let Some(note) = lock(&self.action_note).as_ref() {
+            notes.push(note.clone());
         }
         for slot in [&self.hunt_notes, &self.hunt_trace] {
             if let Some((_, lines)) = lock(slot).as_ref().filter(|(owner, _)| *owner == run) {
@@ -3739,6 +3745,7 @@ fn main() {
                 estop_id: Mutex::new(None),
                 guard_note: Mutex::new(guard_note.map(|issue| issue.message)),
                 estop_note: Mutex::new(None),
+                action_note: Mutex::new(None),
                 action_item: OnceLock::new(),
                 ask_item: OnceLock::new(),
                 record_item: OnceLock::new(),

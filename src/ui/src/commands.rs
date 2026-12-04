@@ -438,6 +438,33 @@ pub fn set_actions_stopped(app: &AppHandle, stopped: bool) -> Result<(), String>
     } else {
         state.guard.resume()
     };
+    match &result {
+        // A stored change clears the previous warning, so it never outlives its cause.
+        Ok(()) => *lock(&state.action_note) = None,
+        // The tray and the shortcut have no place to show an error, so the failure becomes a
+        // panel note: a stop that was not stored ends with the process, and a resume that was
+        // not stored leaves actions stopped.
+        Err(issue) => {
+            let note = if stopped {
+                fill(
+                    &tr(
+                        "panel.estop-save-stop",
+                        "The stop could not be saved: {note}. It holds until Tweakie restarts.",
+                    ),
+                    &[("note", issue.message.as_str())],
+                )
+            } else {
+                fill(
+                    &tr(
+                        "panel.estop-save-resume",
+                        "The resume could not be saved: {note}. Actions stay stopped.",
+                    ),
+                    &[("note", issue.message.as_str())],
+                )
+            };
+            *lock(&state.action_note) = Some(note);
+        }
+    }
     if stopped {
         // A stopping action's ticket must not stay on screen; Guard has also dropped it. Tools
         // still queued for the in-flight ask do not run either: the stop ends that ask's tools

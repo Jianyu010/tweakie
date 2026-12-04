@@ -4,9 +4,11 @@
   the default-deny policy, and an unreadable or invalid one fails closed to default-deny and is
   reported in the panel's notes, so a typo never widens access. `ActionPolicyPort::set_stopped`
   re-reads the file and writes only the e-stop flag, so a hand edit made while Tweakie runs (a
-  revoked grant, say) is kept rather than overwritten; an invalid file is left untouched and the
-  stop reports why. A failed write leaves the previous value, so the panel and the gate keep
-  describing the policy that is actually stored. The file is
+  revoked grant, say) is kept rather than overwritten; a file deleted while Tweakie runs stays
+  default-deny, and an invalid file is left untouched and the stop reports why. A failed write
+  leaves the previous value, so the panel and the gate keep describing the policy that is
+  actually stored; the panel shows a note when a stop or resume was not stored (the tray and
+  the shortcut have no error surface), and the note clears once a later change is stored. The file is
   hand-editable — `grants`, `budget`, `irreversible` and `stopped` use the existing contract
   shape, and action permission is still never derived from the capture allowlist.
   `guard::api::AuditLog` appends one `TraceEvent` per JSON line to `guard/audit.jsonl`

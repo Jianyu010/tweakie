@@ -91,8 +91,11 @@ impl ActionPolicyPort for PolicyStore {
 
     /// Only the e-stop flag is Guard's to write, so the file is re-read first: a policy the user
     /// hand-edited while Tweakie ran keeps its grants, budgets and irreversible list, and the
-    /// write replaces the flag alone. The in-memory value follows the file; a failed write leaves
-    /// both unchanged, so the panel and the gate keep describing the policy that is stored.
+    /// write replaces the flag alone. A file deleted while Tweakie ran stays deleted-in-effect:
+    /// the stop is written over the default-deny policy, never over the remembered grants, so
+    /// deleting the file still revokes access. The in-memory value follows the file; a failed
+    /// write leaves both unchanged, so the panel and the gate keep describing the policy that is
+    /// stored.
     fn set_stopped(&self, stopped: bool) -> Result<(), Issue> {
         let mut cached = lock(&self.policy);
         let mut stored = match fs::read(&self.path) {
@@ -102,7 +105,7 @@ impl ActionPolicyPort for PolicyStore {
                     error,
                 )
             })?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => cached.clone(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => ActionPolicy::default(),
             Err(error) => {
                 return Err(failed(
                     "the action policy file could not be read, so the e-stop could not be stored",
@@ -262,6 +265,24 @@ mod tests {
 
         // The user revokes the grant by editing the file while Tweakie runs.
         PolicyStore::write(&path, &ActionPolicy::default()).unwrap();
+        store.set_stopped(true).unwrap();
+
+        let (reopened, note) = PolicyStore::open(path);
+        assert!(note.is_none());
+        assert!(reopened.policy().stopped);
+        assert!(reopened.policy().grants.is_empty());
+    }
+
+    #[test]
+    fn a_deleted_policy_file_stays_default_deny_through_the_stop() {
+        let dir = TempDir::new("deleted-policy");
+        let path = dir.join("policy.json");
+        PolicyStore::write(&path, &granted()).unwrap();
+        let (store, note) = PolicyStore::open(path.clone());
+        assert!(note.is_none());
+
+        // Deleting the file is the documented reset to default-deny, even while Tweakie runs.
+        fs::remove_file(&path).unwrap();
         store.set_stopped(true).unwrap();
 
         let (reopened, note) = PolicyStore::open(path);
