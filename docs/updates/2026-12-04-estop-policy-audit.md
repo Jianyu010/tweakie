@@ -1,8 +1,10 @@
 - 2026-12-04 — **P6 e-stop, persisted policy and audit (#468)**. Guard's policy and audit now
   outlive a process. `guard::api::PolicyStore` reads `guard/policy.json` under the app data
-  directory at startup and writes it through a temporary file and a rename; a missing file is
-  the default-deny policy, and an unreadable or invalid one fails closed to default-deny and is
-  reported in the panel's notes, so a typo never widens access. `ActionPolicyPort::set_stopped`
+  directory and re-reads it on every check, so a hand edit (a revoked grant, a tightened budget,
+  `stopped: true`) applies to the live gate without a restart; a missing file is the default-deny
+  policy, and an unreadable or invalid one fails closed to default-deny (reported in the panel's
+  notes at startup), so a typo never widens access. Writes go through a temporary file and a
+  rename. `ActionPolicyPort::set_stopped`
   re-reads the file and writes only the e-stop flag, so a hand edit made while Tweakie runs (a
   revoked grant, say) is kept rather than overwritten; a file deleted while Tweakie runs stays
   default-deny, and an invalid file is left untouched and the stop reports why. A failed write

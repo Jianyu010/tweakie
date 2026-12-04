@@ -439,17 +439,24 @@ pub fn set_actions_stopped(app: &AppHandle, stopped: bool) -> Result<(), String>
         state.guard.resume()
     };
     match &result {
-        // A stored change clears the previous warning, so it never outlives its cause.
-        Ok(()) => *lock(&state.action_note) = None,
+        // A stored change clears the previous warning, so it never outlives its cause. A
+        // successful `set_stopped` also proves the policy file parses now, so a startup
+        // "actions are unavailable" note is stale and goes too.
+        Ok(()) => {
+            *lock(&state.action_note) = None;
+            *lock(&state.guard_note) = None;
+        }
         // The tray and the shortcut have no place to show an error, so the failure becomes a
         // panel note: a stop that was not stored ends with the process, and a resume that was
         // not stored leaves actions stopped.
         Err(issue) => {
+            // The stop writes the policy and then the audit, so a failure can be either; the
+            // note does not claim which, only that the stop may not survive a restart.
             let note = if stopped {
                 fill(
                     &tr(
                         "panel.estop-save-stop",
-                        "The stop could not be saved: {note}. It holds until Tweakie restarts.",
+                        "The stop was not fully recorded: {note}. Actions may be allowed again after a restart.",
                     ),
                     &[("note", issue.message.as_str())],
                 )
@@ -457,7 +464,7 @@ pub fn set_actions_stopped(app: &AppHandle, stopped: bool) -> Result<(), String>
                 fill(
                     &tr(
                         "panel.estop-save-resume",
-                        "The resume could not be saved: {note}. Actions stay stopped.",
+                        "The resume was not fully recorded: {note}. Actions may stay stopped.",
                     ),
                     &[("note", issue.message.as_str())],
                 )

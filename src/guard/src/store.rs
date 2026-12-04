@@ -85,8 +85,20 @@ impl PolicyStore {
 }
 
 impl ActionPolicyPort for PolicyStore {
+    /// The live policy re-reads the file on every call, so a hand edit (a revoked grant, a
+    /// tightened budget, `stopped: true`) takes effect on the next check without a restart. A
+    /// missing file is default-deny, exactly as at startup, so deleting it revokes access
+    /// immediately; a file that does not parse also fails closed. Any other read error keeps the
+    /// last known policy, so a transient lock never flips a working policy.
     fn policy(&self) -> ActionPolicy {
-        lock(&self.policy).clone()
+        let mut cached = lock(&self.policy);
+        let current = match fs::read(&self.path) {
+            Ok(bytes) => serde_json::from_slice::<ActionPolicy>(&bytes).unwrap_or_default(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => ActionPolicy::default(),
+            Err(_) => return cached.clone(),
+        };
+        *cached = current.clone();
+        current
     }
 
     /// Only the e-stop flag is Guard's to write, so the file is re-read first: a policy the user
@@ -271,6 +283,35 @@ mod tests {
         assert!(note.is_none());
         assert!(reopened.policy().stopped);
         assert!(reopened.policy().grants.is_empty());
+    }
+
+    #[test]
+    fn a_hand_edit_takes_effect_without_a_restart() {
+        let dir = TempDir::new("live-edit");
+        let path = dir.join("policy.json");
+        PolicyStore::write(&path, &granted()).unwrap();
+        let (store, note) = PolicyStore::open(path.clone());
+        assert!(note.is_none());
+        assert_eq!(store.policy().grants.len(), 1);
+
+        // Revoking the grant by hand applies to the live gate, not just the next start.
+        PolicyStore::write(&path, &ActionPolicy::default()).unwrap();
+        assert!(store.policy().grants.is_empty());
+    }
+
+    #[test]
+    fn a_live_policy_that_stops_parsing_or_goes_away_fails_closed() {
+        let dir = TempDir::new("live-broken");
+        let path = dir.join("policy.json");
+        PolicyStore::write(&path, &granted()).unwrap();
+        let (store, note) = PolicyStore::open(path.clone());
+        assert!(note.is_none());
+
+        fs::write(&path, b"{ half-written").unwrap();
+        assert_eq!(store.policy(), ActionPolicy::default());
+
+        fs::remove_file(&path).unwrap();
+        assert_eq!(store.policy(), ActionPolicy::default());
     }
 
     #[test]
