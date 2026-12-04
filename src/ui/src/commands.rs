@@ -414,6 +414,83 @@ pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
     });
 }
 
+/// The tray's stop/resume title follows the gate, so the one item always names what a click
+/// does next. The caller passes the gate it just read (the panel snapshot reads it for the card
+/// anyway); the title is only rewritten when it changed.
+pub(crate) fn refresh_action_item(state: &App, stopped: bool) {
+    if let Some(item) = state.action_item.get() {
+        let title = if stopped {
+            tr("tray.actions-resume", "Resume actions")
+        } else {
+            tr("tray.actions-stop", "Stop actions")
+        };
+        if item.text().unwrap_or_default() != title {
+            let _ = item.set_text(title);
+        }
+    }
+}
+
+/// The e-stop and its explicit resume, from the panel, the tray or the shortcut. Stopping sets
+/// the runtime flag and the persisted policy, drops a pending confirmation and is audited by
+/// Guard; resuming clears both and is audited. An action already inside the engine cannot be
+/// recalled, but every later check refuses while the stop holds.
+pub fn set_actions_stopped(app: &AppHandle, stopped: bool) -> Result<(), String> {
+    let state = app.state::<App>();
+    let outcome = if stopped {
+        state.guard.stop()
+    } else {
+        state.guard.resume()
+    };
+    match &outcome.issue {
+        // A change that fully landed clears the previous warning, so it never outlives its cause.
+        None => *lock(&state.action_note) = None,
+        // The tray and the shortcut have no place to show an error, so the failure becomes a
+        // panel note. The outcome says whether the stop reached the file, so the note never
+        // claims an audit failure for a write that did not happen. A resume that failed always
+        // leaves actions stopped, audited or not.
+        Some(issue) => {
+            let note = if stopped && outcome.persisted {
+                tr(
+                    "panel.estop-stop-unaudited",
+                    "The stop is saved, but it could not be audited: {note}.",
+                )
+            } else if stopped {
+                tr(
+                    "panel.estop-stop-unsaved",
+                    "The stop was not saved: {note}. It holds until Tweakie restarts.",
+                )
+            } else {
+                tr(
+                    "panel.estop-resume-unsaved",
+                    "The resume was not saved: {note}. Actions stay stopped.",
+                )
+            };
+            *lock(&state.action_note) = Some(fill(&note, &[("note", issue.message.as_str())]));
+        }
+    }
+    if stopped {
+        // A stopping action's ticket must not stay on screen; Guard has also dropped it. Tools
+        // still queued for the in-flight ask do not run either: the stop ends that ask's tools
+        // while the answer may still stream to its close.
+        state.cancel_tools();
+        clear_action(&state);
+    }
+    // The live gate, not the requested switch: a failed resume leaves actions stopped, and the
+    // title must still name the click that works.
+    refresh_action_item(&state, state.guard.stopped());
+    emit_panel(app);
+    match outcome.issue {
+        Some(issue) => Err(issue.message),
+        None => Ok(()),
+    }
+}
+
+/// The panel's e-stop button: the same switch as the tray item and the shortcut.
+#[tauri::command]
+pub fn set_action_estop(app: AppHandle, stopped: bool) -> Result<(), String> {
+    set_actions_stopped(&app, stopped)
+}
+
 /// The panel's Dismiss: the offered action never runs. The card records that the user said no
 /// until the next ask.
 #[tauri::command]

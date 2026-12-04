@@ -13,6 +13,7 @@ use crate::audit;
 use crate::budgets::Usage;
 use crate::confirm::{TicketBook, ticket_fingerprint};
 use crate::grants;
+pub use crate::store::{AuditLog, PolicyStore};
 
 /// What Guard decides about one subject.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +47,12 @@ pub trait ActionPolicyPort: Send + Sync {
     /// Persists the e-stop flag, so a restart agrees with the runtime. An implementation that
     /// cannot persist returns an issue; `stop` has still taken effect in this process.
     fn set_stopped(&self, stopped: bool) -> Result<(), Issue>;
+
+    /// Why the policy now in force is the fail-closed default, if it is. Display only: the gate
+    /// never depends on it. A port that keeps no note simply has none.
+    fn note(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The append-only audit log. Guard only appends; where the lines are kept is the port's
@@ -58,6 +65,20 @@ pub trait AuditPort: Send + Sync {
 struct Book {
     usage: Usage,
     tickets: TicketBook,
+}
+
+/// What an e-stop switch achieved, reported step by step because the steps can fail apart: a
+/// stop can be in force while its stored copy or its audit line is not. `issue` is the first
+/// failure, if any.
+#[derive(Clone, Debug)]
+pub struct SwitchOutcome {
+    /// The requested state is in force in this process.
+    pub in_force: bool,
+    /// The requested state is stored, so a restart agrees.
+    pub persisted: bool,
+    /// This request's audit line was written.
+    pub audited: bool,
+    pub issue: Option<Issue>,
 }
 
 /// The one policy gate every action invoke passes (P6, ADR-0004). The default policy grants
@@ -86,6 +107,23 @@ impl Guard {
             estop: Mutex::new(()),
             book: Mutex::new(Book::default()),
         }
+    }
+
+    /// The policy Guard is currently reading. Display only: the gate re-reads it on every call.
+    pub fn policy(&self) -> ActionPolicy {
+        self.policy.policy()
+    }
+
+    /// Whether the e-stop is set, from the runtime flag or the persisted policy. Display only:
+    /// the gate re-reads both on every call.
+    pub fn stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst) || self.policy.policy().stopped
+    }
+
+    /// Why the policy currently in force is the fail-closed default, if it is. Display only:
+    /// the gate never depends on it.
+    pub fn policy_note(&self) -> Option<String> {
+        self.policy.note()
     }
 
     /// May `subject` run now? `Allow` spends one action; `NeedsConfirmation` issues a ticket and
@@ -123,9 +161,9 @@ impl Guard {
     }
 
     /// The e-stop: set the runtime flag, cancel outstanding confirmations, persist the stop and
-    /// audit it. The stop holds even when a step fails, and the first failure is reported.
+    /// audit it. The stop holds even when a step fails, and the outcome says which step did.
     /// Serialized with `resume`, so a resume cannot overwrite a newer stop.
-    pub fn stop(&self) -> Result<(), Issue> {
+    pub fn stop(&self) -> SwitchOutcome {
         // Publish the stop before taking any lock, so an action that starts after this call is
         // refused immediately, even while another thread holds the book or a port is slow.
         self.stop.store(true, Ordering::SeqCst);
@@ -143,7 +181,12 @@ impl Guard {
         }
         let persisted = self.policy.set_stopped(true);
         let audited = self.audit_event("the action e-stop is set");
-        persisted.and(audited)
+        SwitchOutcome {
+            in_force: true,
+            persisted: persisted.is_ok(),
+            audited: audited.is_ok(),
+            issue: persisted.and(audited).err(),
+        }
     }
 
     /// The user's explicit resume. The lift is audited before anything changes and the runtime
@@ -151,29 +194,45 @@ impl Guard {
     /// leaves the e-stop set; a failed clear is itself audited when the log still accepts lines.
     /// A stop requested after this resume but served first refuses the resume rather than being
     /// cleared by it.
-    pub fn resume(&self) -> Result<(), Issue> {
+    pub fn resume(&self) -> SwitchOutcome {
         let seen = self.stop_rev.load(Ordering::SeqCst);
         self.resume_after(seen)
     }
 
-    fn resume_after(&self, seen: u64) -> Result<(), Issue> {
+    fn resume_after(&self, seen: u64) -> SwitchOutcome {
+        let refused = |issue: Issue, audited: bool| SwitchOutcome {
+            in_force: false,
+            persisted: false,
+            audited,
+            issue: Some(issue),
+        };
         let _estop = self.estop();
         if self.stop_rev.load(Ordering::SeqCst) != seen {
-            return Err(Issue::new(
-                IssueKind::PermissionDenied,
-                "a newer e-stop was set after this resume was requested",
-            ));
+            return refused(
+                Issue::new(
+                    IssueKind::PermissionDenied,
+                    "a newer e-stop was set after this resume was requested",
+                ),
+                false,
+            );
         }
-        self.audit_event("the action e-stop clear is requested")?;
+        if let Err(issue) = self.audit_event("the action e-stop clear is requested") {
+            return refused(issue, false);
+        }
         if let Err(issue) = self.policy.set_stopped(false) {
             let _ = self.audit_event("the action e-stop stays set: the clear could not be stored");
-            return Err(issue);
+            return refused(issue, true);
         }
         {
             let _book = self.book();
             self.stop.store(false, Ordering::SeqCst);
         }
-        Ok(())
+        SwitchOutcome {
+            in_force: true,
+            persisted: true,
+            audited: true,
+            issue: None,
+        }
     }
 
     fn check_at(&self, subject: Subject<'_>, now: SystemTime) -> Result<GuardVerdict, Issue> {
@@ -662,7 +721,7 @@ mod tests {
         policy_port.policy.lock().unwrap().stopped = false;
 
         // The runtime stop alone.
-        guard.stop().unwrap();
+        guard.stop();
         assert_eq!(
             guard
                 .check_at(action(&request, ActMode::Inline), t0())
@@ -671,7 +730,7 @@ mod tests {
             IssueKind::PermissionDenied
         );
         assert!(guard.preflight(&audit::event("will act")).is_err());
-        guard.resume().unwrap();
+        guard.resume();
         assert_eq!(
             guard
                 .check_at(action(&request, ActMode::Inline), t0())
@@ -683,8 +742,8 @@ mod tests {
     #[test]
     fn stop_and_resume_persist_and_are_audited() {
         let (guard, policy_port, audit) = guard(policy(&["click"], budget(5, 5)));
-        guard.stop().unwrap();
-        guard.resume().unwrap();
+        guard.stop();
+        guard.resume();
         assert_eq!(policy_port.take_persisted(), vec![true, false]);
         let events = audit.events.lock().unwrap();
         assert_eq!(events.len(), 2);
@@ -696,9 +755,9 @@ mod tests {
     #[test]
     fn a_resume_that_cannot_persist_stays_stopped() {
         let (guard, policy_port, audit) = guard(policy(&["click"], budget(5, 5)));
-        guard.stop().unwrap();
+        guard.stop();
         policy_port.fail_persist.store(true, Ordering::SeqCst);
-        assert!(guard.resume().is_err());
+        assert!(guard.resume().issue.is_some());
         let request = click_request();
         assert_eq!(
             guard
@@ -722,9 +781,9 @@ mod tests {
     #[test]
     fn a_resume_that_cannot_be_audited_stays_stopped() {
         let (guard, policy_port, audit) = guard(policy(&["click"], budget(5, 5)));
-        guard.stop().unwrap();
+        guard.stop();
         audit.fail.store(true, Ordering::SeqCst);
-        assert!(guard.resume().is_err());
+        assert!(guard.resume().issue.is_some());
         // Neither stop source opened: the runtime flag stayed set, and the persisted stop was
         // restored so a restart also stays stopped.
         let request = click_request();
@@ -748,8 +807,8 @@ mod tests {
         else {
             panic!("an irreversible verb must need confirmation");
         };
-        guard.stop().unwrap();
-        guard.resume().unwrap();
+        guard.stop();
+        guard.resume();
         // The pre-stop ticket died with the e-stop, even though it is still within its TTL.
         let cancelled = guard
             .check_confirmed_at(action(&request, ActMode::Inline), &ticket, t0())
@@ -787,9 +846,9 @@ mod tests {
     #[test]
     fn a_resume_requested_before_a_newer_stop_is_refused() {
         let (guard, policy_port, _) = guard(policy(&["click"], budget(5, 5)));
-        guard.stop().unwrap();
+        guard.stop();
         // The resume read the stop revision before this later stop; it must not clear it.
-        assert!(guard.resume_after(0).is_err());
+        assert!(guard.resume_after(0).issue.is_some());
         let request = click_request();
         assert_eq!(
             guard
@@ -800,7 +859,7 @@ mod tests {
         );
         assert!(policy_port.policy.lock().unwrap().stopped);
         // A fresh resume requested after the stop does open it.
-        guard.resume().unwrap();
+        guard.resume();
         assert_eq!(
             guard
                 .check_at(action(&request, ActMode::Inline), t0())

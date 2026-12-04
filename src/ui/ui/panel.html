@@ -178,6 +178,8 @@
     }
     .icon:hover { color: var(--pet-ink); background: var(--pet-hover); }
     .icon:active { background: var(--pet-pressed); }
+    /* The action e-stop is set: the header button offers the explicit resume instead. */
+    .icon.stopped { color: var(--warn); }
     svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
     .icon:focus-visible, .status:focus-visible, .send:focus-visible, .chip:focus-visible,
     .past:focus-visible, .link:focus-visible, #notes-btn:focus-visible,
@@ -451,6 +453,7 @@
         <span id="status-label" class="status-label" data-i18n="panel.status-label.reading-screen">Reading screen…</span>
       </button>
       <span class="actions">
+        <button class="icon" id="actions-btn" type="button" title="Stop actions" aria-label="Stop actions" data-i18n-title="panel.actions-btn.stop-title" data-i18n-aria-label="panel.actions-btn.stop-aria"><svg id="actions-stop-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.3 13.7 8 8 13.7 2.3 8Z"/><path d="M6.2 6.2h3.6v3.6H6.2Z"/></svg><svg id="actions-resume-icon" viewBox="0 0 16 16" aria-hidden="true" hidden><path d="M5.5 3.8 12 8l-6.5 4.2Z"/></svg></button>
         <button class="icon" id="history-btn" title="History" aria-label="History" data-i18n-aria-label="panel.history-btn.aria_label" data-i18n-title="panel.history-btn.title"><svg viewBox="0 0 16 16"><path d="M2.5 8a5.5 5.5 0 1 0 1.6-3.9"/><path d="M2.3 2.2v2.6h2.6"/><path d="M8 5v3.2l2 1.3"/></svg></button>
         <button class="icon" id="new-btn" title="New conversation" aria-label="New conversation" data-i18n-title="panel.new-btn.title" data-i18n-aria-label="panel.new-btn.aria_label"><svg viewBox="0 0 16 16"><path d="M8 2.5H4a1.5 1.5 0 0 0-1.5 1.5v8A1.5 1.5 0 0 0 4 13.5h8a1.5 1.5 0 0 0 1.5-1.5V8"/><path d="M12 1.8 14.2 4 8.6 9.6 6 10l.4-2.6Z"/></svg></button>
         <button class="icon" id="close-btn" title="Close (Esc)" aria-label="Close" data-i18n-aria-label="panel.close-btn.aria_label" data-i18n-title="panel.close-btn.title"><svg viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>

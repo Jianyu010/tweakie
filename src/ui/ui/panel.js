@@ -31,7 +31,8 @@ const { listen } = TAURI.event;
  *   answer: string, status: string | null, error: string | null, busy: boolean,
  *   readOnly: boolean, vision: boolean, reading: boolean, usage: Usage | null,
  *   mode: string, agentLoopAvailable: boolean, agentLoopReason: string | null,
- *   runUsage: RunUsage | null, action: ActionView | null }} PanelState
+ *   runUsage: RunUsage | null, action: ActionView | null,
+ *   actionsStopped: boolean }} PanelState
  * @typedef {{ id: string, title: string, turns: number, updatedAt: number | null }} HistoryItem
  */
 
@@ -68,6 +69,9 @@ const actionOutcome = $("action-outcome");
 const actionButtons = $("action-buttons");
 const actionConfirm = /** @type {HTMLButtonElement} */ ($("action-confirm"));
 const actionDismiss = /** @type {HTMLButtonElement} */ ($("action-dismiss"));
+const actionsBtn = /** @type {HTMLButtonElement} */ ($("actions-btn"));
+const actionsStopIcon = $("actions-stop-icon");
+const actionsResumeIcon = $("actions-resume-icon");
 
 /** @type {PanelState | null} */
 let state = null;
@@ -134,6 +138,7 @@ function render(next) {
   renderSuggestions(context);
   updateMode();
   updateAction();
+  updateActionControls();
   updateComposer();
   panel.setAttribute("aria-busy", String(Boolean(next.busy)));
   announce(next);
@@ -664,6 +669,23 @@ function updateAction() {
   actionOutcome.className = warn ? "warn" : "";
 }
 
+/** The header's e-stop control: one button that stops, and resumes once stopped. */
+function updateActionControls() {
+  const stopped = state?.actionsStopped === true;
+  actionsStopIcon.toggleAttribute("hidden", stopped);
+  actionsResumeIcon.toggleAttribute("hidden", !stopped);
+  actionsBtn.classList.toggle("stopped", stopped);
+  actionsBtn.title = stopped
+    ? t("panel.actions-btn.resume-title", "Resume actions")
+    : t("panel.actions-btn.stop-title", "Stop actions");
+  actionsBtn.setAttribute(
+    "aria-label",
+    stopped
+      ? t("panel.actions-btn.resume-aria", "Resume actions")
+      : t("panel.actions-btn.stop-aria", "Stop actions"),
+  );
+}
+
 /** @param {string} mode */
 async function chooseMode(mode) {
   if (!state || state.readOnly === true || state.mode === mode) return;
@@ -890,6 +912,11 @@ actionDismiss.onclick = () => {
   if (state?.action?.ticket == null) return;
   actionButtons.hidden = true;
   invoke("dismiss_action").catch(() => {});
+};
+actionsBtn.onclick = () => {
+  const stopped = state?.actionsStopped === true;
+  // The command emits a fresh panel state, which switches the button to its next action.
+  invoke("set_action_estop", { stopped: !stopped }).catch(() => {});
 };
 $("history-btn").onclick = () => {
   if (showingHistory) {
