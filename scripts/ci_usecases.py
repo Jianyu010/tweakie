@@ -43,6 +43,7 @@ FAMILIES = {
     "compiled-context",
     "context-quality",
     "ask-modes",
+    "cua-act",
 }
 # Families whose directory holds `usecase eval` fixtures instead of runner cases: the family
 # `scenario.toml` is still the header (title/goal/owner/status), but the cases table is replaced
@@ -51,7 +52,18 @@ EVAL_FAMILIES = {"context-quality"}
 PLATFORMS = {"macos", "windows"}
 BACKENDS = {"any", "claude-code", "anthropic-api", "openai-compatible"}
 DIFFERS_BY = {"wording", "state", "route"}
-STEPS = {"open", "front", "wait", "ask"}
+STEPS = {"open", "front", "wait", "act", "ask"}
+# The wire names of `contracts::IssueKind` (kebab-case), for an `act` step's expected refusal.
+ISSUE_KINDS = {
+    "unsupported",
+    "permission-denied",
+    "failed",
+    "over-budget",
+    "cancelled",
+    "downgraded",
+    "expired",
+    "ambiguous",
+}
 EXPECT = {
     "front_app",
     "timeline_in_order",
@@ -415,6 +427,25 @@ def check_steps(where: str, c: Case) -> list[str]:
             or not 0 < value <= 30
         ):
             out.append(f"{where}: step {i} `wait` takes seconds in (0, 30]")
+        elif kind == "act":
+            required = ("snapshot", "node", "verb", "expect_issue")
+            if (
+                not isinstance(value, dict)
+                or set(value) - {*required, "value"}
+                or not all(
+                    isinstance(value.get(k), str) and value.get(k).strip()
+                    for k in required
+                )
+                or ("value" in value and not isinstance(value["value"], str))
+            ):
+                out.append(
+                    f"{where}: step {i} `act` needs `snapshot`, `node`, `verb` and "
+                    f"`expect_issue` strings, and an optional `value` string"
+                )
+            elif value["expect_issue"] not in ISSUE_KINDS:
+                out.append(
+                    f"{where}: step {i} `expect_issue` must be one of {sorted(ISSUE_KINDS)}"
+                )
         elif kind == "ask" and (not isinstance(value, str) or not value.strip()):
             out.append(f"{where}: step {i} `ask` takes the question")
     asks = [i for i, s in enumerate(steps) if "ask" in s]

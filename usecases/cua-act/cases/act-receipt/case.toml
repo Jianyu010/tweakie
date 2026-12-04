@@ -1,0 +1,23 @@
+id = "act-receipt"
+title = "The receipt states what happened, and an irreversible verb waits for confirmation"
+tier = "weekly"
+status = "documented"
+differs_by = "state"
+platforms = ["windows", "macos"]
+backends = ["any"]
+repeats = 3
+budget_minutes = 5
+notes = """
+Blocked on the same granted-action gap as `m2-quiet` (the runner's acts are refused before a
+rung runs), plus the panel's confirmation card, which the runner cannot click: it has no confirm
+or dismiss step. Pass, deterministic only: a quiet
+set-value whose read-back shows the written value reports done and verified; a write that cannot
+be read back reports not done or uncertain rather than guessing, and nothing is retried
+automatically; a verb on the policy's irreversible list asks in the confirmation card and does
+not run until a person confirms, and never runs when dismissed; the audit log receives the
+will-act and result lines, and the receipt in the tool result matches what the card showed
+(dispatched is not the same as verified).
+"""
+
+[setup]
+recent_activity = false

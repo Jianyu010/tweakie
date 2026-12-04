@@ -130,6 +130,19 @@ Evaluation fixtures (read by `usecase eval`, not the case runner):
 | [`web-release-notes`](context-quality/fixtures/web-release-notes/scenario.json) | web · browser | Which release introduced offline mode? |
 | [`web-table`](context-quality/fixtures/web-table/scenario.json) | web · browser | Which plan includes single sign-on? |
 
+### `cua-act` · Act does exactly what was asked, quietly, and says what it cannot prove
+
+One action tool, one policy, one receipt. `act` runs only for an app and verb the hand-edited policy grants, and denies by default; an irreversible verb waits for the confirmation card; a quiet engine changes the value without taking focus or moving the pointer, and the receipt says whether the write was verified; a stale ref is refused instead of retried; and the e-stop refuses every later action and is audited (#425, #466, #468).
+
+Family `cua-act` · floor `weekly` · status `active` · guards #466
+
+| Case | UC | Title | Tier | Status | Platforms | Judge |
+|---|---|---|---|---|---|---|
+| [`act-receipt`](cua-act/cases/act-receipt/case.toml) |  | The receipt states what happened, and an irreversible verb waits for confirmation | weekly | documented | windows, macos | no |
+| [`e-stop`](cua-act/cases/e-stop/case.toml) |  | The e-stop refuses every later act and is audited; resume is explicit | weekly | documented | windows, macos | no |
+| [`m2-quiet`](cua-act/cases/m2-quiet/case.toml) |  | A quiet action succeeds with the foreground app and the pointer unchanged | weekly | documented | windows, macos | no |
+| [`ref-stale`](cua-act/cases/ref-stale/case.toml) |  | A reference the run's snapshot store cannot resolve is refused and nothing runs | weekly | probation | macos | no |
+
 ### `read-screen` · Ask anywhere: the agent sees what is on screen and answers
 
 Over any app, the hotkey captures the frontmost window, its screenshot and its metadata, and the agent's answer is grounded in what is visible.

@@ -87,9 +87,24 @@ pub struct Setup {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Step {
-    Open { app: String, file: String },
+    Open {
+        app: String,
+        file: String,
+    },
     Front(String),
     Wait(f64),
+    /// One `act` through the same dispatcher, Guard and engine ladder the model's tool call
+    /// takes (P6, #470). The target is a snapshot reference, so a case names a reference the
+    /// run's store cannot resolve and proves the refusal on every machine, without a test app.
+    Act {
+        snapshot: String,
+        node: String,
+        verb: String,
+        #[serde(default)]
+        value: Option<String>,
+        /// The issue kind the tool result must carry, as kebab-case (`"expired"`).
+        expect_issue: String,
+    },
     Ask(String),
 }
 
@@ -225,6 +240,17 @@ fn numbers(file: &CaseFile) -> Result<(), String> {
             && !(s.is_finite() && *s > 0.0 && *s <= 30.0)
         {
             return Err(format!("step {}: `wait` must be in (0, 30] seconds", i + 1));
+        }
+        if let Step::Act { expect_issue, .. } = step
+            && serde_json::from_value::<contracts::IssueKind>(serde_json::Value::String(
+                expect_issue.clone(),
+            ))
+            .is_err()
+        {
+            return Err(format!(
+                "step {}: `expect_issue` is not an issue kind",
+                i + 1
+            ));
         }
     }
     Ok(())
@@ -398,6 +424,14 @@ mod tests {
         assert!(numbers(&with("[[steps]]\nwait = 2.0\n")).is_ok());
         assert!(numbers(&with("[[steps]]\nwait = nan\n")).is_err());
         assert!(numbers(&with("[[steps]]\nwait = 31.0\n")).is_err());
+        let act = |issue: &str| {
+            with(&format!(
+                "[[steps]]\nact = {{ snapshot = \"s\", node = \"n\", verb = \"set-value\", expect_issue = \"{issue}\" }}\n"
+            ))
+        };
+        assert!(numbers(&act("expired")).is_ok());
+        assert!(numbers(&act("Expired")).is_err());
+        assert!(numbers(&act("gone")).is_err());
         assert!(numbers(&with("[judge]\nrequired_facts = []\nmin_score = nan\n")).is_err());
         assert!(numbers(&with("[judge]\nrequired_facts = []\nmin_score = 0.8\n")).is_ok());
         let mut none = with("");
@@ -434,6 +468,8 @@ mod tests {
             [[steps]]
             front = "Finder"
             [[steps]]
+            act = { snapshot = "s", node = "n", verb = "invoke", expect_issue = "expired" }
+            [[steps]]
             ask = "what?"
             "#,
         )
@@ -447,6 +483,13 @@ mod tests {
                 },
                 Step::Wait(2.5),
                 Step::Front("Finder".into()),
+                Step::Act {
+                    snapshot: "s".into(),
+                    node: "n".into(),
+                    verb: "invoke".into(),
+                    value: None,
+                    expect_issue: "expired".into(),
+                },
                 Step::Ask("what?".into()),
             ]
         );
