@@ -119,11 +119,14 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   stop/resume failed. The acceptance use cases are merged as of 2026-12-04 (#470, PR #471): the
   `cua-act` scenario, and a runner `act` step that drives the same dispatcher, Guard and ladder
   with a default-deny policy and a store holding no snapshot, so the stale-ref refusal runs
-  weekly without a test app. P6's implementation is complete. Its evidence and follow-ups are
-  kept separate rather than counted as done: a live verified quiet action against a real app
-  (the plan's engine row), #443's first macOS nightly pass, and the grant-editing surface, which
-  stays deferred — grants remain hand-edited in the policy file. A mode is still not a
-  permission: `act` stays behind Guard.
+  weekly without a test app. A live verified quiet action ran on 2026-12-04 against a real
+  WinForms text field in front of the user, through the production `ToolHost` and its foreground
+  gate: the receipt reported rung `uia`, dispatched and verified, with every quiet effect false
+  except `text_changed`; a fresh snapshot showed the written value, the pointer stayed put and
+  the audit held two lines. P6's implementation is complete and its engine acceptance row now
+  has live evidence. What remains is #443's first macOS nightly pass and the grant-editing
+  surface, which stays deferred — grants remain hand-edited in the policy file. A mode is still
+  not a permission: `act` stays behind Guard.
 
 - **Proactive look host** (#403, #405): `ambient-rt::look_host` composes the schedule, interval
   digest, ledger and bubble gate behind a `Judge` port. `poll` is the cheap local check
