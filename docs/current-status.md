@@ -106,8 +106,24 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   / `AXValue` on macOS, locating the node by the identity the snapshot emitted within a bounded
   walk (never by position). `engine::QuietNodeEngine` resolves the reference first, so an expired
   or ambiguous one is refused before dispatch, and `set-value` is verified by one bounded re-read.
-  Nothing calls the sink yet, so the read-only surface is unchanged; the `act` tool, the UI
-  confirmation card and the e-stop surfaces follow.
+  The fourth slice, the `act` tool and its confirmation card, is merged as of 2026-12-03 (#466):
+  `ActTools` resolves the reference, re-runs the capture gate, then invokes the ladder; an
+  irreversible verb returns a single-use ticket to the panel only, the model sees a ticket-free
+  `ActionSummary`, and one run acts at most once. The fifth slice, the e-stop with persisted
+  policy and append-only audit, is merged as of 2026-12-04 (#468, PR #469): `PolicyStore` reads a
+  hand-editable `guard/policy.json` and applies a hand edit live without a restart (one stat per
+  gate call, a re-read only when the file changed), fails closed to default-deny when the file is
+  missing or unreadable, and writes the e-stop through a temporary file and a rename;
+  `AuditLog` appends one `TraceEvent` per JSON line; the fixed Ctrl+Alt+Esc shortcut, the tray
+  item and the panel button share one switch, and `SwitchOutcome` names which part of a
+  stop/resume failed. The acceptance use cases are merged as of 2026-12-04 (#470, PR #471): the
+  `cua-act` scenario, and a runner `act` step that drives the same dispatcher, Guard and ladder
+  with a default-deny policy and a store holding no snapshot, so the stale-ref refusal runs
+  weekly without a test app. P6's implementation is complete. Its evidence and follow-ups are
+  kept separate rather than counted as done: a live verified quiet action against a real app
+  (the plan's engine row), #443's first macOS nightly pass, and the grant-editing surface, which
+  stays deferred — grants remain hand-edited in the policy file. A mode is still not a
+  permission: `act` stays behind Guard.
 
 - **Proactive look host** (#403, #405): `ambient-rt::look_host` composes the schedule, interval
   digest, ledger and bubble gate behind a `Judge` port. `poll` is the cheap local check

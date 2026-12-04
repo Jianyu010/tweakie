@@ -2,7 +2,7 @@
 
 [Documentation updates](../../UPDATES.md)
 
-- Status: Proposed; P0 decisions recorded 2026-12-01; P4 deferred 2026-12-02; P5 complete 2026-12-02; ADR-0004 accepted 2026-12-02; P6 in progress (API-first; Guard and the quiet node engine merged 2026-12-03)
+- Status: Proposed; P0 decisions recorded 2026-12-01; P4 deferred 2026-12-02; P5 complete 2026-12-02; ADR-0004 accepted 2026-12-02; P6 implementation merged 2026-12-04 (#460, #462, #464, #466, #468, #470); its evidence follow-ups (a live verified quiet action, #443's nightly) and the deferred grant-editing surface remain
 - Source RFC: [#210](https://github.com/Jianyu010/tweakie/issues/210) (Stream 6: Workflow Management & Multi-Step Execution)
 - Tracking issue: [#425](https://github.com/Jianyu010/tweakie/issues/425)
 - First batch: [#426](https://github.com/Jianyu010/tweakie/issues/426) (docs), [#427](https://github.com/Jianyu010/tweakie/issues/427)–[#432](https://github.com/Jianyu010/tweakie/issues/432) (P1–P2)
@@ -46,6 +46,10 @@ for P5; its runtime capabilities return only when a real long task or background
 exists. ADR-0004 was accepted on 2026-12-02 with URL + API-key providers as the primary path, so
 P6 orders the API tool-definition path first and defers the Claude Code MCP bridge. P6's first
 slice, the tool-dispatch prep (#460), is merged as of 2026-12-02, and its second, Guard (#462),
-as of 2026-12-03.
+as of 2026-12-03. The quiet node engine (#464), the `act` tool with its confirmation card
+(#466), the e-stop with persisted policy and audit (#468) and the acceptance use cases (#470)
+followed, so P6's implementation is merged as of 2026-12-04. What remains is evidence rather
+than code: a live verified quiet action against a real app, #443's first macOS nightly pass,
+and the grant-editing surface, which stays deferred.
 
 Every child PR states `Part of #210` and `Part of #425`, and passes `make check`; macOS evidence is posted by `make check-mac` CI.
