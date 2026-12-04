@@ -47,6 +47,12 @@ pub trait ActionPolicyPort: Send + Sync {
     /// Persists the e-stop flag, so a restart agrees with the runtime. An implementation that
     /// cannot persist returns an issue; `stop` has still taken effect in this process.
     fn set_stopped(&self, stopped: bool) -> Result<(), Issue>;
+
+    /// Why the policy now in force is the fail-closed default, if it is. Display only: the gate
+    /// never depends on it. A port that keeps no note simply has none.
+    fn note(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The append-only audit log. Guard only appends; where the lines are kept is the port's
@@ -98,6 +104,12 @@ impl Guard {
     /// the gate re-reads both on every call.
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::SeqCst) || self.policy.policy().stopped
+    }
+
+    /// Why the policy currently in force is the fail-closed default, if it is. Display only:
+    /// the gate never depends on it.
+    pub fn policy_note(&self) -> Option<String> {
+        self.policy.note()
     }
 
     /// May `subject` run now? `Allow` spends one action; `NeedsConfirmation` issues a ticket and

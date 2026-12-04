@@ -6,6 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::time::SystemTime;
 
 use contracts::{ActionPolicy, Issue, IssueKind, TraceEvent};
 
@@ -25,40 +26,127 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// or parsed fails closed to default-deny and reports why, so a typo never widens access.
 pub struct PolicyStore {
     path: PathBuf,
-    policy: Mutex<ActionPolicy>,
+    loaded: Mutex<Loaded>,
+}
+
+/// What `policy()` last saw on disk. `stamp` identifies the file version (a check re-reads only
+/// when it changes); `stale` marks a fail-closed fallback after a failed read, so the next call
+/// retries instead of trusting it.
+struct Loaded {
+    policy: ActionPolicy,
+    stamp: Option<Stamp>,
+    note: Option<String>,
+    stale: bool,
+}
+
+/// Cheap identity of a policy file version: its size and modification time. A revoke edit
+/// changes at least one of them; NTFS and APFS timestamps are fine enough for this.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    modified: Option<SystemTime>,
+    len: u64,
 }
 
 impl PolicyStore {
     pub fn open(path: PathBuf) -> (Self, Option<Issue>) {
-        let (policy, note) = match fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice::<ActionPolicy>(&bytes) {
-                Ok(policy) => (policy, None),
-                Err(error) => (
-                    ActionPolicy::default(),
-                    Some(failed(
-                        "the action policy file could not be read, so every action is refused",
-                        error,
-                    )),
-                ),
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                (ActionPolicy::default(), None)
-            }
-            Err(error) => (
-                ActionPolicy::default(),
-                Some(failed(
-                    "the action policy file could not be read, so every action is refused",
-                    error,
-                )),
-            ),
-        };
+        let loaded = Self::load(&path);
+        let note = loaded
+            .note
+            .as_ref()
+            .map(|note| Issue::new(IssueKind::Failed, note.clone()));
         (
             Self {
                 path,
-                policy: Mutex::new(policy),
+                loaded: Mutex::new(loaded),
             },
             note,
         )
+    }
+
+    fn load(path: &Path) -> Loaded {
+        let mut loaded = Loaded {
+            policy: ActionPolicy::default(),
+            stamp: None,
+            note: None,
+            stale: false,
+        };
+        Self::refresh(path, &mut loaded);
+        loaded
+    }
+
+    fn stamp(path: &Path) -> std::io::Result<Option<Stamp>> {
+        match fs::metadata(path) {
+            Ok(meta) => Ok(Some(Stamp {
+                modified: meta.modified().ok(),
+                len: meta.len(),
+            })),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn unreadable(error: impl std::fmt::Display) -> String {
+        format!("the action policy file could not be read, so every action is refused: {error}")
+    }
+
+    /// Re-reads the file when its stamp changed or a previous read failed. A missing file is
+    /// default-deny with no note; a parse or read error is default-deny with a note, so nothing
+    /// ever widens access and the panel can say why.
+    fn refresh(path: &Path, loaded: &mut Loaded) {
+        let stamp = match Self::stamp(path) {
+            Ok(stamp) => stamp,
+            Err(error) => {
+                *loaded = Loaded {
+                    policy: ActionPolicy::default(),
+                    stamp: None,
+                    note: Some(Self::unreadable(error)),
+                    stale: true,
+                };
+                return;
+            }
+        };
+        if !loaded.stale && stamp == loaded.stamp {
+            return;
+        }
+        loaded.stamp = stamp;
+        loaded.stale = false;
+        let Some(_) = stamp else {
+            *loaded = Loaded {
+                policy: ActionPolicy::default(),
+                stamp: None,
+                note: None,
+                stale: false,
+            };
+            return;
+        };
+        match fs::read(path) {
+            Ok(bytes) => match serde_json::from_slice::<ActionPolicy>(&bytes) {
+                Ok(policy) => {
+                    loaded.policy = policy;
+                    loaded.note = None;
+                }
+                Err(error) => {
+                    loaded.policy = ActionPolicy::default();
+                    loaded.note = Some(Self::unreadable(error));
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                *loaded = Loaded {
+                    policy: ActionPolicy::default(),
+                    stamp: None,
+                    note: None,
+                    stale: false,
+                };
+            }
+            Err(error) => {
+                *loaded = Loaded {
+                    policy: ActionPolicy::default(),
+                    stamp,
+                    note: Some(Self::unreadable(error)),
+                    stale: true,
+                };
+            }
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -85,31 +173,30 @@ impl PolicyStore {
 }
 
 impl ActionPolicyPort for PolicyStore {
-    /// The live policy re-reads the file on every call, so a hand edit (a revoked grant, a
-    /// tightened budget, `stopped: true`) takes effect on the next check without a restart. A
-    /// missing file is default-deny, exactly as at startup, so deleting it revokes access
-    /// immediately; a file that does not parse also fails closed. Any other read error keeps the
-    /// last known policy, so a transient lock never flips a working policy.
+    /// The live policy: each call checks the file's stamp (one `metadata` call, no read) and
+    /// re-reads only when it changed, so a hand edit (a revoked grant, a tightened budget,
+    /// `stopped: true`) applies on the next check without a restart. A missing file is
+    /// default-deny, exactly as at startup, so deleting it revokes access immediately; a file
+    /// that cannot be read or parsed fails closed to default-deny with a note, and the next call
+    /// retries a failed read.
     fn policy(&self) -> ActionPolicy {
-        let mut cached = lock(&self.policy);
-        let current = match fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice::<ActionPolicy>(&bytes).unwrap_or_default(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => ActionPolicy::default(),
-            Err(_) => return cached.clone(),
-        };
-        *cached = current.clone();
-        current
+        let mut loaded = lock(&self.loaded);
+        Self::refresh(&self.path, &mut loaded);
+        loaded.policy.clone()
+    }
+
+    fn note(&self) -> Option<String> {
+        lock(&self.loaded).note.clone()
     }
 
     /// Only the e-stop flag is Guard's to write, so the file is re-read first: a policy the user
     /// hand-edited while Tweakie ran keeps its grants, budgets and irreversible list, and the
     /// write replaces the flag alone. A file deleted while Tweakie ran stays deleted-in-effect:
     /// the stop is written over the default-deny policy, never over the remembered grants, so
-    /// deleting the file still revokes access. The in-memory value follows the file; a failed
-    /// write leaves both unchanged, so the panel and the gate keep describing the policy that is
-    /// stored.
+    /// deleting the file still revokes access. A failed write leaves the file unchanged, so the
+    /// panel and the gate keep describing the policy that is stored.
     fn set_stopped(&self, stopped: bool) -> Result<(), Issue> {
-        let mut cached = lock(&self.policy);
+        let mut loaded = lock(&self.loaded);
         let mut stored = match fs::read(&self.path) {
             Ok(bytes) => serde_json::from_slice::<ActionPolicy>(&bytes).map_err(|error| {
                 failed(
@@ -127,7 +214,12 @@ impl ActionPolicyPort for PolicyStore {
         };
         stored.stopped = stopped;
         Self::write(&self.path, &stored)?;
-        *cached = stored;
+        *loaded = Loaded {
+            policy: stored,
+            stamp: Self::stamp(&self.path).ok().flatten(),
+            note: None,
+            stale: false,
+        };
         Ok(())
     }
 }
@@ -247,6 +339,22 @@ mod tests {
     }
 
     #[test]
+    fn the_live_note_follows_the_file() {
+        let dir = TempDir::new("live-note");
+        let path = dir.join("policy.json");
+        fs::write(&path, b"{ half-written").unwrap();
+        let (store, note) = PolicyStore::open(path.clone());
+        assert!(note.is_some());
+        assert!(store.note().is_some());
+        assert_eq!(store.policy(), ActionPolicy::default());
+
+        // Fixing the file clears the fail-closed state and its note without a restart.
+        PolicyStore::write(&path, &granted()).unwrap();
+        assert_eq!(store.policy().grants.len(), 1);
+        assert!(store.note().is_none());
+    }
+
+    #[test]
     fn a_policy_round_trips_and_the_stop_is_stored() {
         let dir = TempDir::new("round-trip");
         let path = dir.join("policy.json");
@@ -351,8 +459,8 @@ mod tests {
         let path = dir.join("policy.json");
         fs::create_dir_all(&path).unwrap();
         let store = PolicyStore {
+            loaded: Mutex::new(PolicyStore::load(&path)),
             path: path.clone(),
-            policy: Mutex::new(ActionPolicy::default()),
         };
         assert!(store.set_stopped(true).is_err());
         assert!(!store.policy().stopped);

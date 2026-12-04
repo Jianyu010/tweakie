@@ -415,15 +415,18 @@ pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
 }
 
 /// The tray's stop/resume title follows the gate, so the one item always names what a click
-/// does next.
-fn refresh_action_item(state: &App) {
-    let stopped = state.guard.stopped();
+/// does next. The caller passes the gate it just read (the panel snapshot reads it for the card
+/// anyway); the title is only rewritten when it changed.
+pub(crate) fn refresh_action_item(state: &App, stopped: bool) {
     if let Some(item) = state.action_item.get() {
-        let _ = item.set_text(if stopped {
+        let title = if stopped {
             tr("tray.actions-resume", "Resume actions")
         } else {
             tr("tray.actions-stop", "Stop actions")
-        });
+        };
+        if item.text().unwrap_or_default() != title {
+            let _ = item.set_text(title);
+        }
     }
 }
 
@@ -439,37 +442,32 @@ pub fn set_actions_stopped(app: &AppHandle, stopped: bool) -> Result<(), String>
         state.guard.resume()
     };
     match &result {
-        // A stored change clears the previous warning, so it never outlives its cause. A
-        // successful `set_stopped` also proves the policy file parses now, so a startup
-        // "actions are unavailable" note is stale and goes too.
-        Ok(()) => {
-            *lock(&state.action_note) = None;
-            *lock(&state.guard_note) = None;
-        }
+        // A stored change clears the previous warning, so it never outlives its cause.
+        Ok(()) => *lock(&state.action_note) = None,
         // The tray and the shortcut have no place to show an error, so the failure becomes a
-        // panel note: a stop that was not stored ends with the process, and a resume that was
-        // not stored leaves actions stopped.
+        // panel note. A stop writes the policy and then the audit, so the note says which part
+        // failed: only a policy that was not stored ends with the process.
         Err(issue) => {
-            // The stop writes the policy and then the audit, so a failure can be either; the
-            // note does not claim which, only that the stop may not survive a restart.
-            let note = if stopped {
-                fill(
-                    &tr(
-                        "panel.estop-save-stop",
-                        "The stop was not fully recorded: {note}. Actions may be allowed again after a restart.",
-                    ),
-                    &[("note", issue.message.as_str())],
-                )
-            } else {
-                fill(
-                    &tr(
-                        "panel.estop-save-resume",
-                        "The resume was not fully recorded: {note}. Actions may stay stopped.",
-                    ),
-                    &[("note", issue.message.as_str())],
-                )
+            let stored = state.guard.policy().stopped == stopped;
+            let note = match (stopped, stored) {
+                (true, true) => tr(
+                    "panel.estop-stop-unaudited",
+                    "The stop is saved, but it could not be audited: {note}.",
+                ),
+                (true, false) => tr(
+                    "panel.estop-stop-unsaved",
+                    "The stop was not saved: {note}. It holds until Tweakie restarts.",
+                ),
+                (false, true) => tr(
+                    "panel.estop-resume-unaudited",
+                    "The resume is saved, but it could not be audited: {note}.",
+                ),
+                (false, false) => tr(
+                    "panel.estop-resume-unsaved",
+                    "The resume was not saved: {note}. Actions stay stopped.",
+                ),
             };
-            *lock(&state.action_note) = Some(note);
+            *lock(&state.action_note) = Some(fill(&note, &[("note", issue.message.as_str())]));
         }
     }
     if stopped {
@@ -479,7 +477,9 @@ pub fn set_actions_stopped(app: &AppHandle, stopped: bool) -> Result<(), String>
         state.cancel_tools();
         clear_action(&state);
     }
-    refresh_action_item(&state);
+    // The live gate, not the requested switch: a failed resume leaves actions stopped, and the
+    // title must still name the click that works.
+    refresh_action_item(&state, state.guard.stopped());
     emit_panel(app);
     result.map_err(|issue| issue.message)
 }

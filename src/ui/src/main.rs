@@ -211,8 +211,9 @@ pub struct App {
     pub hotkey_note: Mutex<Option<String>>,
     /// The action e-stop's fixed shortcut, registered beside the ask hotkey.
     estop_id: Mutex<Option<HotKeyId>>,
-    /// Why the action policy could not be read. Shown in the panel's notes; a failed read means
-    /// every action is refused.
+    /// Why the failed-closed default policy is in force, refreshed from Guard on every panel
+    /// snapshot, so it clears once the file reads again. A set note means every action is
+    /// refused.
     pub guard_note: Mutex<Option<String>>,
     /// Why the e-stop shortcut could not be registered. Separate from [`Self::guard_note`],
     /// because a missing shortcut does not disable actions: the tray and the panel still stop.
@@ -505,6 +506,10 @@ impl App {
         // button describe the same state, and a tool dispatch takes the guard without the
         // session, so this order never deadlocks.
         let actions_stopped = self.guard.stopped();
+        // The notes follow the live policy: a file fixed (or broken) while Tweakie runs is
+        // reflected on the next snapshot, and the tray's title names what a click does next.
+        *lock(&self.guard_note) = self.guard.policy_note();
+        commands::refresh_action_item(self, actions_stopped);
         let session = lock(&self.session);
         let mut snapshot = session.snapshot(self.panel_notes_for(session.run_id()));
         snapshot.vision = vision;
@@ -3512,9 +3517,12 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             }
             "actions" => {
                 let state = app.state::<App>();
-                // One item toggles: a stopped gate resumes, an open gate stops.
-                let stopped = !state.guard.stopped();
-                if let Err(note) = commands::set_actions_stopped(app, stopped) {
+                // One item toggles: a stopped gate resumes, an open gate stops. Read the gate
+                // once so the title and the toggle describe the same state even after a hand
+                // edit changed the policy file.
+                let live = state.guard.stopped();
+                commands::refresh_action_item(&state, live);
+                if let Err(note) = commands::set_actions_stopped(app, !live) {
                     eprintln!("tweakie: {note}");
                 }
             }
