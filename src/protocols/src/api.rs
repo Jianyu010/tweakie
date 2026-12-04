@@ -47,4 +47,6 @@ pub use crate::readers::{
 pub use crate::sensors::{
     capture_context, capture_context_traced, capture_context_with_binding_traced,
 };
-pub use crate::ui_tree::{render_node_detail, render_snapshot_tree, ui_tree_evidence};
+pub use crate::ui_tree::{
+    render_node_detail, render_snapshot_line, render_snapshot_tree, ui_tree_evidence,
+};

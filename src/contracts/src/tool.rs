@@ -51,6 +51,8 @@ pub enum SnapshotScope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolName {
     ContextExpand,
+    /// Goal-directed search of the captured window's accessibility tree (P2-hunt).
+    ContextHunt,
     DesktopSnapshot,
     DesktopRead,
     /// The one write tool (P6): an action on the captured window, behind Guard.
@@ -59,8 +61,9 @@ pub enum ToolName {
 
 impl ToolName {
     /// Every name this build offers, in declaration order.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::ContextExpand,
+        Self::ContextHunt,
         Self::DesktopSnapshot,
         Self::DesktopRead,
         Self::Act,
@@ -70,6 +73,7 @@ impl ToolName {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ContextExpand => "context.expand",
+            Self::ContextHunt => "context.hunt",
             Self::DesktopSnapshot => "desktop.snapshot",
             Self::DesktopRead => "desktop.read",
             Self::Act => "act",
@@ -84,6 +88,8 @@ impl ToolName {
 
 /// The provider-facing name of `context.expand`.
 pub const CONTEXT_EXPAND: &str = ToolName::ContextExpand.as_str();
+/// The provider-facing name of `context.hunt`.
+pub const CONTEXT_HUNT: &str = ToolName::ContextHunt.as_str();
 /// The provider-facing name of `desktop.snapshot`.
 pub const DESKTOP_SNAPSHOT: &str = ToolName::DesktopSnapshot.as_str();
 /// The provider-facing name of `desktop.read`.
@@ -98,6 +104,9 @@ pub const ACT: &str = ToolName::Act.as_str();
 pub enum TweakieTool {
     /// Return the full cached item behind an evidence handle, re-fitted to the budget.
     Expand { handle: EvidenceHandle },
+    /// Search the captured window's accessibility tree for nodes relevant to a goal, and make
+    /// the matching nodes addressable in a fresh snapshot. Read-only: no screenshot or focus read.
+    Hunt { goal: String },
     /// Read the captured (or bound) window's accessibility tree and make its nodes addressable
     /// inside one snapshot. Read-only: no screenshot, pixel or focus read.
     DesktopSnapshot { scope: SnapshotScope },
@@ -119,6 +128,7 @@ impl TweakieTool {
     pub fn name(&self) -> &str {
         match self {
             Self::Expand { .. } => CONTEXT_EXPAND,
+            Self::Hunt { .. } => CONTEXT_HUNT,
             Self::DesktopSnapshot { .. } => DESKTOP_SNAPSHOT,
             Self::DesktopRead { .. } => DESKTOP_READ,
             Self::Act { .. } => ACT,
@@ -165,12 +175,13 @@ mod tests {
 
     #[test]
     fn the_catalog_is_the_only_source_of_tool_names() {
-        assert_eq!(ToolName::ALL.len(), 4);
+        assert_eq!(ToolName::ALL.len(), 5);
         for name in ToolName::ALL {
             assert_eq!(ToolName::parse(name.as_str()), Some(name));
         }
         assert_eq!(ToolName::parse("web.search"), None);
         assert_eq!(CONTEXT_EXPAND, "context.expand");
+        assert_eq!(CONTEXT_HUNT, "context.hunt");
         assert_eq!(DESKTOP_SNAPSHOT, "desktop.snapshot");
         assert_eq!(DESKTOP_READ, "desktop.read");
         assert_eq!(ACT, "act");
@@ -186,6 +197,11 @@ mod tests {
             ToolName::parse(expand.name()),
             Some(ToolName::ContextExpand)
         );
+        let hunt = TweakieTool::Hunt {
+            goal: "the save button".into(),
+        };
+        assert_eq!(hunt.name(), CONTEXT_HUNT);
+        assert_eq!(ToolName::parse(hunt.name()), Some(ToolName::ContextHunt));
         let snapshot = TweakieTool::DesktopSnapshot {
             scope: SnapshotScope::Foreground,
         };

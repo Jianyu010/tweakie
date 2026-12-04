@@ -72,6 +72,7 @@ impl ToolPolicyPort for ToolCatalog {
         match ToolName::parse(call.tool.name()) {
             Some(
                 ToolName::ContextExpand
+                | ToolName::ContextHunt
                 | ToolName::DesktopSnapshot
                 | ToolName::DesktopRead
                 | ToolName::Act,
