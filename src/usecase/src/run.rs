@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use ambient_rt::api::{ActTools, ActionGate, HuntInput, Lane, ToolDispatchPort, hunt};
 use common::Cancel;
 use contracts::{
-    ActionRequest, ActionTarget, AttentionClip, ContextBundle, ContextPacket, IssueKind, NodeId,
-    NodeRef, SnapshotId, ToolCall, ToolCallId, TweakieTool,
+    ActionRequest, ActionTarget, AttentionClip, ContextBundle, ContextPacket, Issue, IssueKind,
+    NodeId, NodeRef, SnapshotId, ToolCall, ToolCallId, TweakieTool,
 };
 use driver::{OsDriver, PauseReason, SnapshotResolver, SnapshotStore};
 use engines::api::{Engines, QuietNodeEngine, quiet_rung};
@@ -437,7 +437,8 @@ fn act_tools(driver: &Arc<dyn OsDriver>, workdir: &Path) -> ActTools {
 
 /// One `act` through the dispatcher, held to the issue kind the case names (spec §5.1). The
 /// target never resolves in a case run, so the call cannot dispatch; the step passes only when
-/// the result says so with exactly that kind.
+/// the result carries exactly one issue, of that kind. A refusal is one issue by contract, so a
+/// second issue of any kind means the result is not the refusal the case claims.
 fn run_act(
     tools: &ActTools,
     snapshot: &str,
@@ -472,11 +473,7 @@ fn run_act(
     {
         return Err(format!("the {verb} act was dispatched; it must be refused"));
     }
-    let Some(issue) = result.issues.first() else {
-        return Err(format!(
-            "the act returned no issue; it must be refused as {expect_issue}"
-        ));
-    };
+    let issue = only_issue(&result.issues, expect_issue)?;
     if issue.kind != expected {
         let kind = serde_json::to_value(issue.kind)
             .ok()
@@ -487,6 +484,19 @@ fn run_act(
         ));
     }
     Ok(())
+}
+
+/// The one issue a refusal must carry. A refusal is one issue by contract, so zero issues means
+/// the call was not refused and a second issue — of any kind — means the result is more than the
+/// refusal the case claims; either way the step fails instead of passing on the first match.
+fn only_issue<'a>(issues: &'a [Issue], expect_issue: &str) -> Result<&'a Issue, String> {
+    let [issue] = issues else {
+        return Err(format!(
+            "the act returned {} issues; it must be refused as `{expect_issue}` alone",
+            issues.len()
+        ));
+    };
+    Ok(issue)
 }
 
 /// The copy's name: the fixture's stem plus the run's tag and the step, same extension. Unique
@@ -778,6 +788,21 @@ mod tests {
         assert!(wrong.contains("expired"), "{wrong}");
         assert!(run_act(&tools, "s", "n", "set-value", None, "gone").is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_refusal_must_be_exactly_one_issue_of_the_named_kind() {
+        let expired = Issue::new(IssueKind::Expired, "the node reference expired");
+        assert!(only_issue(&[], "expired").is_err());
+        assert_eq!(
+            only_issue(std::slice::from_ref(&expired), "expired")
+                .unwrap()
+                .kind,
+            IssueKind::Expired
+        );
+        let two = [expired, Issue::new(IssueKind::PermissionDenied, "no grant")];
+        let wrong = only_issue(&two, "expired").unwrap_err();
+        assert!(wrong.contains("2 issues"), "{wrong}");
     }
 
     #[test]

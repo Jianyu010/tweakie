@@ -4,8 +4,8 @@
   drive the same dispatcher, `Guard` and engine ladder a model's tool call takes: a
   default-deny `PolicyStore`, an append-only `AuditLog` and a snapshot store under the run's
   temp directory, no binding to the user's real app or grants. The step passes only when the
-  tool result carries exactly the named kebab-case `IssueKind` and reports nothing dispatched,
-  so a wrong refusal fails the step instead of passing it.
+  tool result carries exactly one issue, of the named kebab-case `IssueKind`, and reports
+  nothing dispatched, so a wrong or extra refusal fails the step instead of passing it.
   `ref-stale` becomes the scenario's first runnable case (`probation`, weekly, macOS): with no
   snapshot in the store the reference expires before a rung runs, which proves the refusal path
   on any machine without a test app; the other three cases stay documented with notes naming
