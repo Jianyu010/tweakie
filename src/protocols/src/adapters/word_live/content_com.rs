@@ -68,11 +68,10 @@ impl WordContentBackend for ComBackend {
             WordTarget::Paragraph => paragraph_range(&base)?,
             WordTarget::Page => page_range(&document)?,
         };
-        // The story comes from the range actually read: a page target lives in the body even
-        // when the caret sits in a header or footnote.
-        let story = range
-            .integer("StoryType")
-            .unwrap_or_else(|_| selection.integer("StoryType").unwrap_or(0));
+        // The edit gate follows the selection, but the lookback must read the story of the range
+        // actually read: a page target lives in the body even when the caret sits in a header.
+        let story = selection.integer("StoryType").unwrap_or(0);
+        let read_story = range.integer("StoryType").unwrap_or(story);
         let start = u32::try_from(range.integer("Start")?).unwrap_or(0);
         let end = u32::try_from(range.integer("End")?).unwrap_or(0);
         let from = from.unwrap_or(start).clamp(start, end);
@@ -84,7 +83,7 @@ impl WordContentBackend for ComBackend {
         } else {
             String::new()
         };
-        let lookback = lookback(&document, story, from)?;
+        let lookback = lookback(&document, read_story, from)?;
         check(deadline, cancel)?;
         Ok(Some(WordContentSnapshot {
             full_name,

@@ -377,9 +377,10 @@ fn a_slice_that_began_inside_a_key_is_refused_by_its_end_marker() {
 
 #[test]
 fn a_slice_deep_inside_a_key_body_with_no_marker_in_the_window_is_refused() {
-    let backend = FakeContentBackend::with(&"A".repeat(500));
+    let body = "AbCdEf0123456789".repeat(600);
+    let backend = FakeContentBackend::with(&body);
     let mut backend = backend;
-    Arc::get_mut(&mut backend).unwrap().story_before = "A".repeat(LOOKBACK_UNITS as usize + 500);
+    Arc::get_mut(&mut backend).unwrap().story_before = body.clone();
     let reader = WordContentReader::with_backend(backend);
     let error = reader
         .read(
@@ -393,6 +394,54 @@ fn a_slice_deep_inside_a_key_body_with_no_marker_in_the_window_is_refused() {
         .unwrap_err();
     assert_eq!(error.kind, IssueKind::Failed);
     assert!(error.message.contains("private key"));
+}
+
+#[test]
+fn a_slice_that_starts_inside_a_key_header_is_refused() {
+    let backend = FakeContentBackend::with(&format!("ATE KEY-----\n{}", "Ab3d".repeat(600)));
+    let mut backend = backend;
+    Arc::get_mut(&mut backend).unwrap().story_before = "-----BEGIN RSA PRIV".into();
+    let reader = WordContentReader::with_backend(backend);
+    let error = reader
+        .read(
+            &word_context(),
+            None,
+            None,
+            None,
+            None,
+            &common::Cancel::default(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, IssueKind::Failed);
+    assert!(error.message.contains("private key"));
+}
+
+#[test]
+fn a_slice_that_starts_inside_a_certificate_header_is_not_refused() {
+    let backend =
+        FakeContentBackend::with("GIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\ntail");
+    let mut backend = backend;
+    Arc::get_mut(&mut backend).unwrap().story_before = "-----BE".into();
+    let reader = WordContentReader::with_backend(backend);
+    assert!(
+        slice(&reader, None, None)
+            .text
+            .starts_with("GIN CERTIFICATE")
+    );
+}
+
+#[test]
+fn a_blank_or_numeric_lookback_is_not_mistaken_for_a_key_body() {
+    for before in [
+        "\r\n".repeat(LOOKBACK_UNITS as usize),
+        "1234567890123456789012345678901234567890".repeat(250),
+    ] {
+        let backend = FakeContentBackend::with("hello");
+        let mut backend = backend;
+        Arc::get_mut(&mut backend).unwrap().story_before = before;
+        let reader = WordContentReader::with_backend(backend);
+        assert_eq!(slice(&reader, None, None).text, "hello");
+    }
 }
 
 #[test]

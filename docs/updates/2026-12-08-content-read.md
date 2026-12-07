@@ -18,9 +18,11 @@
   label and leaves a certificate that precedes a key in place. A slice that begins inside a key
   is refused as well: the backend reads a bounded lookback window from the target range's own
   story, just before the slice start (never shown to the model), to see whether the block is open
-  there, and a slice carrying a key END with no BEGIN is refused. A window that is nothing but
-  key body without reaching the story start is refused too, so a key longer than the window
-  cannot hide its header beyond it. A ref or cursor is only accepted at a position this reader handed out, so
+  there, a header the window cuts at the slice start is judged together with the slice's first
+  characters, and a slice carrying a key END with no BEGIN is refused. A window that is nothing
+  but key body without reaching the story start is refused too, so a key longer than the window
+  cannot hide its header beyond it; the window counts as key body only when it holds a long
+  mixed-case base64 line, so a blank page or a numeric column does not refuse the read. A ref or cursor is only accepted at a position this reader handed out, so
   a caller cannot invent an offset that starts inside a key body where no header identifies it.
   A ref
   (`word:<sha1 of document id>:<target>:<start>`) names the document without carrying its path, so

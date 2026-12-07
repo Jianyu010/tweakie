@@ -476,24 +476,58 @@ fn begins_inside_private_key(before: &str, text: &str, reached_story_start: bool
     if has_private_marker(text, PEM_END) && !has_private_marker(text, PEM_BEGIN) {
         return true;
     }
+    if let Some(start) = cut_header_start(before) {
+        // The slice completes a header the window cut: judge the joined text, so a private-key
+        // header that only finishes in the slice is seen.
+        let mut joined = before[start..].to_owned();
+        joined.extend(text.chars().take(PEM_LABEL_LEN * 2));
+        if ends_inside_private_key(&joined) {
+            return true;
+        }
+    }
     match private_key_state(before) {
         Some(open) => open,
         None => !reached_story_start && looks_like_key_body(before),
     }
 }
 
-/// Whether every line in the window is what a private-key body holds: base64, an empty line, or
-/// an encryption header. Prose, punctuation or any other PEM header proves a base64 run ended.
+/// Where a PEM header that runs to the end of the window starts: the window ends inside the
+/// `-----BEGIN ` literal or inside the header line, before its closing dashes.
+fn cut_header_start(window: &str) -> Option<usize> {
+    if let Some(len) = (1..PEM_BEGIN.len())
+        .rev()
+        .find(|&len| window.ends_with(&PEM_BEGIN[..len]))
+    {
+        return Some(window.len() - len);
+    }
+    let begin = window.rfind(PEM_BEGIN)?;
+    window[begin + PEM_BEGIN.len()..]
+        .find("-----")
+        .is_none_or(|at| at > PEM_LABEL_LEN)
+        .then_some(begin)
+}
+
+/// Whether the window is key body: every line is base64, blank or an encryption header, and at
+/// least one line looks like wrapped key material (long, mixed-case base64). Blank windows and
+/// numeric or single-case columns are not evidence of a key.
 fn looks_like_key_body(window: &str) -> bool {
-    window.split(['\r', '\n', '\u{b}']).all(|line| {
+    let mut evidence = false;
+    for line in window.split(['\r', '\n', '\u{b}']) {
         let line = line.trim();
-        line.is_empty()
-            || line.starts_with("Proc-Type:")
-            || line.starts_with("DEK-Info:")
-            || line
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
-    })
+        if line.is_empty() || line.starts_with("Proc-Type:") || line.starts_with("DEK-Info:") {
+            continue;
+        }
+        if !line
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+        {
+            return false;
+        }
+        let mixed_case = line.chars().any(|c| c.is_ascii_lowercase())
+            && line.chars().any(|c| c.is_ascii_uppercase());
+        evidence |= line.len() >= 16 && mixed_case;
+    }
+    evidence
 }
 
 /// Whether the last private-key marker in the text is a BEGIN (`Some(true)`, block still open) or
