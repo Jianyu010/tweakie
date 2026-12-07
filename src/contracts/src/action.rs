@@ -57,7 +57,7 @@ pub struct ActionGrant {
     /// `Background` grant never silently accepts an `Inline` request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<ActMode>,
-    /// The grant's own action allowance (A1.6). An authorization always carries one, so a
+    /// The grant's own action allowance. An authorization always carries one, so a
     /// zero policy-wide budget cannot refuse the grant it was given for. `None` (a hand-written
     /// grant) falls back to [`ActionPolicy::budget`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,8 +97,8 @@ pub enum ActionOutcome {
     Done { rung: String, verified: bool },
     /// Irreversible or outside a grant: the user must confirm first.
     NeedsConfirmation(ConfirmTicket),
-    /// No grant covers the action: the panel offers the user a session or always authorization
-    /// (A1.6). Nothing ran and no budget was spent.
+    /// No grant covers the action: the panel offers the user a session or always authorization.
+    /// Nothing ran and no budget was spent.
     NeedsAuthorization,
     /// Nothing changed, and why.
     NotDone(Issue),

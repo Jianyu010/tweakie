@@ -124,15 +124,17 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   gate: the receipt reported rung `uia`, dispatched and verified, with every quiet effect false
   except `text_changed`; a fresh snapshot showed the written value, the pointer stayed put and
   the audit held two lines. P6's implementation is complete and its engine acceptance row now
-  has live evidence. A1.6 adds the authorization card as of 2026-12-07 (#488): with no covering
+  has live evidence. The authorization card arrives as of 2026-12-07 (#488): with no covering
   grant, Guard answers `NeedsAuthorization` instead of a flat denial, and the panel grants the
   app and verb for this conversation or always, each carrying a bounded default budget of three
-  actions per conversation and fifteen per hour. Session grants and pending tickets die with the
-  e-stop or a new conversation; re-authorizing refills the grant's session count but not its
-  hour; an always grant is written through `PolicyStore`, so a zero policy-wide budget never
-  refuses the grant it was given for. What remains is #443's first macOS nightly pass and
-  editing an existing grant's verbs or budget in Settings, which stays deferred — a new grant
-  comes from the card, and the policy file remains hand-editable. A mode is still not a
+  actions per conversation and fifteen per hour. A card for an irreversible verb also carries
+  that action's confirmation, so the user sees one card rather than an authorization followed by
+  a second confirmation card; session grants and pending tickets die with the e-stop or a new
+  conversation; re-authorizing refills the grant's session count but not its hour; an always
+  grant is written through `PolicyStore`, so a zero policy-wide budget never refuses the grant it
+  was given for. What remains is #443's first macOS nightly pass and editing an existing grant's
+  verbs or budget in Settings, which stays deferred — a new grant comes from the card, and the
+  policy file remains hand-editable. A mode is still not a
   permission: `act` stays behind Guard.
 
 - **Proactive look host** (#403, #405): `ambient-rt::look_host` composes the schedule, interval

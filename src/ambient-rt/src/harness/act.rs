@@ -74,6 +74,9 @@ pub struct ActionOffer {
     pub app: String,
     pub mode: ActMode,
     pub report: ActionReport,
+    /// Whether the policy always confirms this verb. The panel shows one merged card instead of
+    /// asking for authorization and then a confirmation.
+    pub irreversible: bool,
 }
 
 /// `act` over one run's engine ladder and snapshot.
@@ -132,6 +135,7 @@ impl ActTools {
                 app,
                 mode,
                 report: report.clone(),
+                irreversible: self.engines.is_irreversible(&request.verb),
             });
         }
         let issues = match &report.outcome {
@@ -599,6 +603,7 @@ mod tests {
         assert!(!summary.dispatched);
         let offer = tools.take_offer().expect("an authorization is offered");
         assert_eq!(offer.app, "com.apple.TextEdit");
+        assert!(!offer.irreversible);
         assert!(matches!(
             offer.report.outcome,
             ActionOutcome::NeedsAuthorization
@@ -621,6 +626,7 @@ mod tests {
         // The full report, with the ticket, is on the UI-only channel.
         let offer = tools.take_offer().expect("a confirmation is offered");
         assert_eq!(offer.app, "com.apple.TextEdit");
+        assert!(offer.irreversible);
         let ActionOutcome::NeedsConfirmation(ticket) = &offer.report.outcome else {
             panic!("the offer carries the ticket");
         };

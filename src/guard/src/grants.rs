@@ -20,8 +20,8 @@ pub(crate) fn mode_name(mode: ActMode) -> &'static str {
 pub(crate) enum Lookup<'a> {
     /// A grant covers the app and verb in exactly this mode.
     Granted(&'a ActionGrant),
-    /// No grant names the app and verb at all: the user may authorize it (A1.6). A grant that
-    /// names them in another mode is not missing; it is a refusal.
+    /// No grant names the app and verb at all: the user may authorize it. A grant that names
+    /// them in another mode is not missing; it is a refusal.
     Missing,
 }
 

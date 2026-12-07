@@ -228,10 +228,21 @@ impl Engines {
         }
     }
 
-    /// The UI-only path behind the authorization card (A1.6): grant the app and verb for the
-    /// chosen scope, then run the action. An irreversible verb still issues its single-use
-    /// confirmation ticket after the grant, exactly as it would for a hand-written grant.
-    /// A failed authorization is reported and nothing runs.
+    /// Whether the active policy always asks the user to confirm this verb, even when a grant
+    /// covers it. The panel uses it to present an authorization and a confirmation as one card.
+    pub fn is_irreversible(&self, verb: &str) -> bool {
+        self.guard
+            .policy()
+            .irreversible
+            .iter()
+            .any(|known| known == verb)
+    }
+
+    /// The UI-only path behind the authorization card: grant the app and verb for the chosen
+    /// scope, then run the action. The user's one click is the whole decision: when the verb is
+    /// irreversible, the ticket it issues is consumed in the same call, so the panel never shows
+    /// an authorization card followed by a second confirmation card. A failed authorization is
+    /// reported and nothing runs.
     pub fn invoke_authorized(
         &self,
         request: &ActionRequest,
@@ -240,7 +251,15 @@ impl Engines {
         scope: AuthorizationScope,
     ) -> ActionReport {
         match self.guard.authorize(app, &request.verb, mode, scope) {
-            Ok(_grant) => self.invoke(request, app, mode),
+            Ok(_grant) => {
+                let report = self.invoke(request, app, mode);
+                match &report.outcome {
+                    ActionOutcome::NeedsConfirmation(ticket) => {
+                        self.invoke_confirmed(request, app, mode, ticket)
+                    }
+                    _ => report,
+                }
+            }
             Err(issue) => not_done(request, mode, issue),
         }
     }
@@ -1060,6 +1079,40 @@ mod tests {
         // applies to it.
         let second = engines.invoke(&click(), "com.apple.TextEdit", ActMode::Inline);
         assert!(matches!(second.outcome, ActionOutcome::Done { .. }));
+    }
+
+    #[test]
+    fn an_authorization_also_confirms_an_irreversible_verb_in_one_click() {
+        let engine = Arc::new(Counting::done());
+        let (engines, _) = guarded(
+            contracts::ActionPolicy {
+                irreversible: vec!["delete".into()],
+                ..contracts::ActionPolicy::default()
+            },
+            vec![Box::new(Shared(Arc::clone(&engine)))],
+        );
+        let delete = request("delete", serde_json::json!({}), None);
+        // One card decision: the grant and the confirmation are consumed together.
+        let report = engines.invoke_authorized(
+            &delete,
+            "com.apple.TextEdit",
+            ActMode::Inline,
+            AuthorizationScope::Session,
+        );
+        assert!(
+            matches!(report.outcome, ActionOutcome::Done { .. }),
+            "{:?}",
+            report.outcome
+        );
+        assert!(report.receipt.dispatched);
+        assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // The standing grant does not skip the confirmation for the next one.
+        let second = engines.invoke(&delete, "com.apple.TextEdit", ActMode::Inline);
+        assert!(matches!(
+            second.outcome,
+            ActionOutcome::NeedsConfirmation(_)
+        ));
+        assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

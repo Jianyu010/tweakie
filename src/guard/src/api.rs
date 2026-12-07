@@ -16,9 +16,9 @@ use crate::confirm::{TicketBook, ticket_fingerprint};
 use crate::grants;
 pub use crate::store::{AuditLog, PolicyStore};
 
-/// The bounded budget every panel authorization carries (A1.6). It is Guard's own default, not
-/// a policy the user edits: the authorization card states it, and the grant enforces it. The
-/// design's example is three actions per conversation, fifteen per hour.
+/// The bounded budget every panel authorization carries. It is Guard's own default, not a policy
+/// the user edits: the authorization card states it, and the grant enforces it. Three actions
+/// per conversation, fifteen per hour.
 pub const DEFAULT_AUTHORIZATION_BUDGET: ActionBudget = ActionBudget {
     per_session: 3,
     per_hour: 15,
@@ -58,8 +58,8 @@ pub enum GuardVerdict {
     /// An irreversible action: the user must confirm this ticket in the panel. Nothing is spent
     /// until the confirmed retry.
     NeedsConfirmation(ConfirmTicket),
-    /// No grant covers this action: the panel offers the user a session or always authorization
-    /// (A1.6). Nothing was spent.
+    /// No grant covers this action: the panel offers the user a session or always authorization.
+    /// Nothing was spent.
     NeedsAuthorization,
 }
 
@@ -86,8 +86,8 @@ pub trait ActionPolicyPort: Send + Sync {
     /// cannot persist returns an issue; `stop` has still taken effect in this process.
     fn set_stopped(&self, stopped: bool) -> Result<(), Issue>;
 
-    /// Persists one "always" authorization (A1.6), replacing the grant that covered the same
-    /// app, verb and mode. On success the next [`Self::policy`] call must already include it.
+    /// Persists one "always" authorization, replacing the grant that covered the same app, verb
+    /// and mode. On success the next [`Self::policy`] call must already include it.
     /// A policy source that cannot store grants returns an issue, and an "always" card is
     /// refused rather than silently downgraded to a session grant.
     fn set_grant(&self, _grant: &ActionGrant) -> Result<(), Issue> {
@@ -114,8 +114,8 @@ pub trait AuditPort: Send + Sync {
 struct Book {
     usage: Usage,
     tickets: TicketBook,
-    /// "This conversation" authorizations (A1.6). They are never persisted and the e-stop
-    /// clears them; "always" grants go through the policy port instead.
+    /// "This conversation" authorizations. They are never persisted and the e-stop clears them;
+    /// "always" grants go through the policy port instead.
     session_grants: Vec<ActionGrant>,
 }
 
@@ -247,7 +247,7 @@ impl Guard {
 
     /// May `subject` run now? `Allow` spends one action; `NeedsConfirmation` issues a ticket and
     /// spends nothing until the confirmed retry; `NeedsAuthorization` spends nothing and asks the
-    /// user to grant the app and verb first (A1.6).
+    /// user to grant the app and verb first.
     pub fn check(&self, subject: Subject<'_>) -> Result<GuardVerdict, Issue> {
         self.check_at(subject, SystemTime::now())
     }
@@ -1106,7 +1106,7 @@ mod tests {
             )
             .unwrap();
         // The default budget is three per conversation, and the zero policy budget no longer
-        // applies to this grant: the exit criterion of A1.6.
+        // applies to this grant: the first write after one authorization is not refused.
         for _ in 0..DEFAULT_AUTHORIZATION_BUDGET.per_session {
             assert_eq!(
                 guard

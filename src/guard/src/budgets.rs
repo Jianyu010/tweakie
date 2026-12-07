@@ -7,8 +7,8 @@ use contracts::{ActMode, ActionBudget, Issue, IssueKind};
 
 const SECS_PER_HOUR: u64 = 3_600;
 
-/// The grant whose own budget bounds an action (A1.6). The key names policy identifiers only,
-/// never a target or content.
+/// The grant whose own budget bounds an action. The key names policy identifiers only, never a
+/// target or content.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct GrantKey {
     pub(crate) app: String,

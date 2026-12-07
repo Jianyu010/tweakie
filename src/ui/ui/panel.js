@@ -28,7 +28,7 @@ const { listen } = TAURI.event;
  *   | { state: "dismissed" }} ActionOutcome
  * @typedef {{ perSession: number, perHour: number }} GrantBudget
  * @typedef {{ app: string, verb: string, target: string, mode: string,
- *   ticket: string | null, needsAuthorization: boolean,
+ *   ticket: string | null, needsAuthorization: boolean, irreversible: boolean,
  *   grantBudget: GrantBudget | null, outcome: ActionOutcome | null }} ActionView
  * @typedef {{ context: ContextSummary, notes: string[], turns: Turn[], pending: string | null,
  *   answer: string, status: string | null, error: string | null, busy: boolean,
@@ -649,8 +649,11 @@ function updateAction() {
   actionDetail.textContent = action.target;
   actionDetail.hidden = action.target === "";
   const pendingTicket = action.ticket != null;
-  // A first write with no grant asks for permission instead of a ticket (A1.6).
+  // A first write with no grant asks for permission instead of a ticket.
   const pendingAuth = action.needsAuthorization === true && action.outcome == null;
+  // An irreversible verb gets one confirmation card: the click grants it for this conversation
+  // and runs the action the card already names, with no standing "always" choice.
+  const mergedConfirm = pendingAuth && action.irreversible === true;
   const pending = pendingTicket || pendingAuth;
   actionQuiet.hidden = !pendingTicket;
   actionButtons.hidden = !pending;
@@ -658,11 +661,19 @@ function updateAction() {
   actionConfirm.disabled = !pendingTicket;
   actionSession.hidden = !pendingAuth;
   actionSession.disabled = !pendingAuth;
-  actionAlways.hidden = !pendingAuth;
-  actionAlways.disabled = !pendingAuth;
+  actionSession.textContent = mergedConfirm
+    ? t("panel.action.confirm-merged", "Confirm")
+    : t("panel.action.session", "This conversation");
+  actionAlways.hidden = !pendingAuth || mergedConfirm;
+  actionAlways.disabled = !pendingAuth || mergedConfirm;
   actionDismiss.disabled = !pending;
   actionAuth.hidden = !pendingAuth;
-  if (pendingAuth) {
+  if (mergedConfirm) {
+    actionAuth.textContent = t(
+      "panel.action.confirm-note",
+      "Confirming runs this action once; it asks again before the next one.",
+    );
+  } else if (pendingAuth) {
     const budget = action.grantBudget;
     actionAuth.textContent = budget
       ? tf(

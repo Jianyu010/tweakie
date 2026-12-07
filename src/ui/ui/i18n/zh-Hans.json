@@ -239,6 +239,8 @@
   "panel.action.dismiss": "不执行",
   "panel.action.session": "本会话",
   "panel.action.always": "始终",
+  "panel.action.confirm-merged": "确认",
+  "panel.action.confirm-note": "确认后执行这一次；下一次执行前仍会询问。",
   "panel.action.auth-note": "允许后不再询问：本会话最多 {session} 次，每小时最多 {hour} 次。",
   "panel.action.auth-note-generic": "允许后不再询问。",
   "panel.action.needs-authorization": "等待你的授权。",

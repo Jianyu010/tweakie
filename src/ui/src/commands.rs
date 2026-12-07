@@ -311,6 +311,7 @@ pub(crate) fn action_view_of(offer: &ActionOffer) -> ActionView {
             _ => None,
         },
         needs_authorization: matches!(offer.report.outcome, ActionOutcome::NeedsAuthorization),
+        irreversible: offer.irreversible,
         grant_budget: matches!(offer.report.outcome, ActionOutcome::NeedsAuthorization).then_some(
             GrantBudgetView {
                 per_session: DEFAULT_AUTHORIZATION_BUDGET.per_session,
@@ -424,10 +425,11 @@ pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
     });
 }
 
-/// The panel's authorization card (A1.6): grant the app and verb for this conversation or
-/// always, then run the action. The click is one card: the grant is written before the action
-/// runs, and an irreversible verb still shows its single-use confirmation afterwards. A failed
-/// grant or a gate that closed while the card was visible reports why and runs nothing.
+/// The panel's authorization card: grant the app and verb for this conversation or always, then
+/// run the action. The click is one card: the grant is written before the action runs, and an
+/// irreversible verb's confirmation is consumed in the same click, so the user never sees an
+/// authorization card followed by a second confirmation card. A failed grant or a gate that
+/// closed while the card was visible reports why and runs nothing.
 #[tauri::command]
 pub fn authorize_action(app: AppHandle, state: State<'_, App>, scope: String) {
     let scope = match scope.as_str() {
@@ -486,30 +488,13 @@ pub fn authorize_action(app: AppHandle, state: State<'_, App>, scope: String) {
         if action.epoch != epoch {
             return;
         }
-        if matches!(report.outcome, ActionOutcome::NeedsConfirmation(_)) {
-            // The grant is in place; the irreversible step still needs its own ticket, so the
-            // card becomes the confirmation exactly as a hand-written grant would.
-            let offer = ActionOffer {
-                request: pending.offer.request.clone(),
-                app: pending.offer.app.clone(),
-                mode: pending.offer.mode,
-                report,
-            };
-            action.pending = Some(PendingAction {
-                offer,
-                engines: pending.engines,
-                gate: pending.gate,
-            });
-            action.last = None;
-        } else {
-            action.pending = None;
-            action.last = Some(ActionView {
-                outcome: Some(action_outcome_view(&report)),
-                ticket: None,
-                needs_authorization: false,
-                ..action_view_of(&pending.offer)
-            });
-        }
+        action.pending = None;
+        action.last = Some(ActionView {
+            outcome: Some(action_outcome_view(&report)),
+            ticket: None,
+            needs_authorization: false,
+            ..action_view_of(&pending.offer)
+        });
         drop(action);
         emit_panel(&app);
     });

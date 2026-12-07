@@ -229,8 +229,8 @@ impl ActionPolicyPort for PolicyStore {
         Ok(())
     }
 
-    /// An "always" authorization (A1.6): re-read the file like `set_stopped`, then replace the
-    /// same app + verb + mode grant with one carrying Guard's budget. A multi-verb grant loses
+    /// An "always" authorization: re-read the file like `set_stopped`, then replace the same
+    /// app + verb + mode grant with one carrying Guard's budget. A multi-verb grant loses
     /// only the authorized verb, so authorizing `click` never widens or revokes `type`. An
     /// absent or out-of-bounds budget is refused before the file is touched, because an
     /// authorization without a bound would be an unlimited permission.

@@ -143,8 +143,11 @@ pub struct ActionView {
     /// Present while the action waits for the user's yes; the UI hands it back to `confirm`.
     pub ticket: Option<String>,
     /// Present while no grant covers the action; the card offers a session or always
-    /// authorization instead of Confirm (A1.6).
+    /// authorization instead of Confirm.
     pub needs_authorization: bool,
+    /// Whether the policy always confirms this verb. Such a card is shown as one confirmation
+    /// (with no standing "always" choice), not as an authorization followed by a second card.
+    pub irreversible: bool,
     /// The bounded budget an authorization would carry, for the card's note.
     pub grant_budget: Option<GrantBudgetView>,
     pub outcome: Option<ActionOutcomeView>,
