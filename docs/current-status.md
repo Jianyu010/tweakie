@@ -192,7 +192,11 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   first open document, and reports path or unsaved display name, `Saved`, page/count,
   sheet/count/selection/used range, slide/count/selection size under an STA thread with the
   caller's deadline and cancellation; it never starts, saves, closes, activates or reads
-  document text. The WPS adapter (#235) reads the same Writer/Spreadsheet/Presentation
+  document text. A separate read-only `WordSelectionReader` (W0.0, #486) is the channel the Word
+  write gate builds on: it reads the current selection's text, the document id and a stable
+  SHA-1 hash through the same ROT/COM rules, distinguishes an empty selection from no document
+  and a non-Word app, and never activates Word, moves the selection or writes. The WPS adapter
+  (#235) reads the same Writer/Spreadsheet/Presentation
   metadata through the `KWPS`/`KET`/`KWPP` ProgIDs (with `Path` empty never leaked as a path) and
   adds a PDF page seam: the path comes from the WPS process command line and the current/total
   from the PDF window's UIA label, with an issue instead of a guessed page for a different tree.

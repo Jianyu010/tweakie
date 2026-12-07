@@ -153,6 +153,17 @@ mod binding {
             }
         }
 
+        /// Like [`Self::text`], but a missing value is the empty string rather than an error:
+        /// Word reports an empty selection's `Range.Text` as an empty or missing value, and that
+        /// is a normal read, not a failure.
+        pub(crate) fn text_or_empty(&self, name: &str) -> Result<String, Issue> {
+            match self.invoke(name, DISPATCH_PROPERTYGET, &mut [])? {
+                Value::Text(text) => Ok(text),
+                Value::Empty => Ok(String::new()),
+                _ => Err(self.type_issue(name, "text")),
+            }
+        }
+
         pub(crate) fn integer(&self, name: &str) -> Result<i32, Issue> {
             match self.invoke(name, DISPATCH_PROPERTYGET, &mut [])? {
                 Value::Int(value) => Ok(value),

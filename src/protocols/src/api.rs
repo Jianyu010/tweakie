@@ -6,6 +6,10 @@ pub use crate::adapters::notepad::{
 pub use crate::adapters::office::{
     OFFICE_COM_TIMEOUT, OFFICE_DIRTY_SOURCE, OfficePositionProvider,
 };
+pub use crate::adapters::word_live::{
+    MAX_SELECTION_CHARS, WORD_LIVE_TIMEOUT, WordDocument, WordLiveRead, WordSelection,
+    WordSelectionReader, selection_hash,
+};
 pub use crate::adapters::wps::{WPS_DIRTY_SOURCE, WPS_TIMEOUT, WpsPositionProvider};
 pub use crate::cdp::{
     BrowserOptions, CDP_TOOL, CdpEndpoint, CdpError, CdpPage, CdpTarget, ChromiumFamily,
