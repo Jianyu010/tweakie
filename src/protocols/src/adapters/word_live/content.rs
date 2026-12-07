@@ -520,6 +520,12 @@ fn private_header_fragment_end(first: &str) -> Option<usize> {
         return (!head.contains(PEM_BEGIN) && !head.contains(PEM_END))
             .then_some(at + PRIVATE_LABEL.len());
     }
+    // A window can begin on the last 1–4 dashes of the label, leaving only dashes on its first
+    // line. That is indistinguishable from a horizontal rule, so the caller still requires body
+    // evidence before refusing.
+    if (1..5).contains(&first.len()) && first.bytes().all(|byte| byte == b'-') {
+        return Some(first.len());
+    }
     (0..=PRIVATE_LABEL.len() - 5)
         .find(|&start| first.starts_with(&PRIVATE_LABEL[start..]))
         .map(|start| PRIVATE_LABEL.len() - start)

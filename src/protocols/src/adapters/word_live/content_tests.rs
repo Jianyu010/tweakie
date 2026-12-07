@@ -448,6 +448,46 @@ fn a_window_that_starts_inside_the_label_with_a_body_is_refused() {
 }
 
 #[test]
+fn a_window_that_starts_in_the_final_dashes_of_the_label_is_refused() {
+    let body = format!("{}Abc", "Ab3d".repeat(2_046));
+    let story = format!("a----\n{body}");
+    assert_eq!(story.len(), LOOKBACK_UNITS as usize + 1);
+    let backend = FakeContentBackend::with(&format!(
+        "{}-----END RSA PRIVATE KEY-----",
+        "b3d4".repeat(400)
+    ));
+    let mut backend = backend;
+    Arc::get_mut(&mut backend).unwrap().story_before = story;
+    let reader = WordContentReader::with_backend(backend);
+    let error = reader
+        .read(
+            &word_context(),
+            None,
+            None,
+            None,
+            None,
+            &common::Cancel::default(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, IssueKind::Failed);
+    assert!(error.message.contains("private key"));
+}
+
+#[test]
+fn a_window_that_starts_in_dashes_before_prose_is_not_refused() {
+    let mut story = String::from("a----\nthe report is due\n");
+    story.push_str(&"word ".repeat(1_633));
+    story.push_str("word");
+    assert_eq!(story.len(), LOOKBACK_UNITS as usize + 1);
+    let backend = FakeContentBackend::with("hello");
+    let mut backend = backend;
+    Arc::get_mut(&mut backend).unwrap().story_before = story;
+    let reader = WordContentReader::with_backend(backend);
+    let slice = slice(&reader, None, None);
+    assert_eq!(slice.text, "hello");
+}
+
+#[test]
 fn a_window_that_cuts_a_prose_mention_of_the_label_is_not_refused() {
     let mut story = String::from("the PRIVATE KEY----- format\n");
     story.push_str(&"word ".repeat(1634));

@@ -20,7 +20,8 @@
   story, just before the slice start (never shown to the model), to see whether the block is open
   there, a header the window cuts at the slice start is judged together with the slice's first
   characters, a window that starts inside a private-key header with no END after it is refused
-  (the window may start inside the label itself — a suffix of `PRIVATE KEY-----` — and the refusal
+  (the window may start inside the label itself — a suffix of `PRIVATE KEY-----` including its
+  final dashes — and the refusal
   requires key-body evidence in the rest of the window, so a prose line that merely mentions the
   label is not refused, while a blank rest stays conservatively refused),
   and a slice carrying a key END with no BEGIN is refused. The shared masking now fails closed:
