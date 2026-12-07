@@ -118,6 +118,9 @@ pub struct PendingAction {
     /// The conversation generation the card was offered in, so an authorization click that
     /// arrives after a new or resumed conversation started is refused instead of granting into it.
     pub generation: u64,
+    /// The last click asked for a standing authorization, but the verb is irreversible now. The
+    /// restored card explains the refusal and disables the standing choice until it is answered.
+    pub always_refused: bool,
 }
 
 /// The panel's action card and the generation it belongs to, under one lock. A clear (a new ask,
@@ -529,7 +532,7 @@ impl App {
     fn action_view(&self) -> Option<ActionView> {
         let action = lock(&self.action);
         if let Some(pending) = &action.pending {
-            return Some(commands::action_view_of(&pending.offer));
+            return Some(commands::pending_view(pending));
         }
         action.last.clone()
     }

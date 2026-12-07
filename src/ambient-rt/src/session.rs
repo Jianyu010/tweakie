@@ -150,6 +150,10 @@ pub struct ActionView {
     pub irreversible: bool,
     /// The bounded budget an authorization would carry, for the card's note.
     pub grant_budget: Option<GrantBudgetView>,
+    /// The last click on this card asked to make the authorization permanent, but the verb is
+    /// irreversible now, so the standing choice is refused. The card says so and disables it;
+    /// the session choice remains.
+    pub always_refused: bool,
     pub outcome: Option<ActionOutcomeView>,
 }
 

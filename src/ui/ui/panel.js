@@ -665,7 +665,9 @@ function updateAction() {
     ? t("panel.action.confirm-merged", "Confirm")
     : t("panel.action.session", "This conversation");
   actionAlways.hidden = !pendingAuth || mergedConfirm;
-  actionAlways.disabled = !pendingAuth || mergedConfirm;
+  // A standing authorization was refused because the verb is irreversible now; keep the choice
+  // visible but disabled so it cannot look unresponsive.
+  actionAlways.disabled = !pendingAuth || mergedConfirm || action.alwaysRefused === true;
   actionDismiss.disabled = !pending;
   actionAuth.hidden = !pendingAuth;
   if (!pendingAuth) actionAuth.textContent = "";
@@ -673,6 +675,11 @@ function updateAction() {
     actionAuth.textContent = t(
       "panel.action.confirm-note",
       "Confirming runs this action once; it asks again before the next one.",
+    );
+  } else if (pendingAuth && action.alwaysRefused === true) {
+    actionAuth.textContent = t(
+      "panel.action.always-refused",
+      "This action must be confirmed each time, so Always is unavailable. Choose This conversation to confirm and authorize it once.",
     );
   } else if (pendingAuth) {
     const budget = action.grantBudget;

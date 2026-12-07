@@ -244,7 +244,7 @@
   "panel.action.auth-note": "允许后不再询问：本会话最多 {session} 次，每小时最多 {hour} 次。",
   "panel.action.auth-note-generic": "允许后不再询问。",
   "panel.action.needs-authorization": "等待你的授权。",
-  "panel.authorize-always-irreversible": "这个操作每次都需要确认，不能选择“始终”。请选择“本会话”来确认并授权这一次。",
+  "panel.action.always-refused": "这个操作每次都需要确认，不能选择“始终”。请选择“本会话”来确认并授权这一次。",
   "panel.action.verb-invoke": "按一下",
   "panel.action.verb-set-value": "设置值",
   "panel.action.done-verified": "已通过 {rung} 完成——已观察到更改。",
