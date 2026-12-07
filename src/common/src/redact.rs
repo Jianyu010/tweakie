@@ -128,6 +128,17 @@ const SECRET_NAMES: [&str; 9] = [
     "pwd",
 ];
 
+/// Names whose colon form is a credential even when the value is all letters. The generic
+/// `token`/`api_key` names stay out, so prose such as "the token: schema is fixed" survives.
+const STRONG_SECRET_NAMES: [&str; 6] = [
+    "client_secret",
+    "access_token",
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+];
+
 /// The shortest value worth masking; a prose "token: the" stays as it is.
 const MIN_SECRET_LEN: usize = 6;
 
@@ -183,9 +194,11 @@ fn mask_assignments(text: &str) -> Option<String> {
             cursor += 1;
         }
         let value = &bytes[value_start..cursor];
-        // Prose writes "token: schema"; a secret value carries a digit, a symbol or quotes.
+        // Prose writes "token: schema"; a secret value carries a digit, a symbol or quotes, or
+        // follows a name that is a credential by itself.
         let looks_secret = quote.is_some()
             || is_assignment
+            || STRONG_SECRET_NAMES.contains(name)
             || value
                 .iter()
                 .any(|byte| byte.is_ascii_digit() || !byte.is_ascii_alphanumeric());
@@ -241,6 +254,22 @@ mod tests {
         assert_eq!(text, "api_key: \"[redacted]\"");
         // A quoted value keeps its quotes, and a short value is prose, not a secret.
         assert_eq!(redact_secrets("token=abc"), ("token=abc".into(), false));
+    }
+
+    #[test]
+    fn a_colon_assignment_to_a_strong_secret_name_masks_a_letter_only_value() {
+        let (text, applied) =
+            redact_secrets("user: alice\npassword: correcthorse\nsecret: mysecretphrase");
+        assert!(applied);
+        assert_eq!(
+            text,
+            "user: alice\npassword: [redacted]\nsecret: [redacted]"
+        );
+        // A generic name with an all-letter value is still prose.
+        assert_eq!(
+            redact_secrets("token: schema"),
+            ("token: schema".into(), false)
+        );
     }
 
     #[test]

@@ -91,6 +91,14 @@ impl WordTarget {
             Self::Page => contracts::ContentKind::Page,
         }
     }
+
+    pub const fn from_target(target: contracts::ContentTarget) -> Self {
+        match target {
+            contracts::ContentTarget::Selection => Self::Selection,
+            contracts::ContentTarget::Paragraph => Self::Paragraph,
+            contracts::ContentTarget::Page => Self::Page,
+        }
+    }
 }
 
 /// The raw read from the platform: one target's bounds and the fetched chunk.
@@ -176,11 +184,14 @@ impl WordContentReader {
         }
     }
 
-    /// Reads one bounded slice. `reference` and `cursor` are the opaque values an earlier read
-    /// returned; a malformed one is refused instead of guessed at.
+    /// Reads one bounded slice. `target` chooses the part when neither a ref nor a cursor names
+    /// one (the selection by default); `reference` and `cursor` are the opaque values an earlier
+    /// read returned. A malformed value, or a target that contradicts the ref or cursor, is
+    /// refused instead of guessed at.
     pub fn read(
         &self,
         context: &ReaderContext,
+        target: Option<WordTarget>,
         reference: Option<&str>,
         cursor: Option<&str>,
         deadline: Option<Instant>,
@@ -189,7 +200,7 @@ impl WordContentReader {
         if office_app(context) != Some(OfficeApp::Word) {
             return Ok(WordContentRead::NotWord);
         }
-        let mut target = WordTarget::Selection;
+        let mut selected = target.unwrap_or(WordTarget::Selection);
         let mut from = None;
         let mut reference_digest = None;
         if let Some(reference) = reference {
@@ -199,8 +210,14 @@ impl WordContentReader {
                     "the ref was not one content.read returned; read again without a ref",
                 )
             })?;
+            if target.is_some_and(|target| target != parsed) {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the ref names a different target than the one asked for",
+                ));
+            }
             reference_digest = Some(digest);
-            target = parsed;
+            selected = parsed;
             from = Some(start);
         }
         if let Some(cursor) = cursor {
@@ -210,15 +227,22 @@ impl WordContentReader {
                     "the cursor was not one content.read returned; read again without it",
                 )
             })?;
-            if reference.is_some() && parsed != target {
+            if target.is_some_and(|target| target != parsed) {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the cursor continues a different target than the one asked for",
+                ));
+            }
+            if reference.is_some() && parsed != selected {
                 return Err(Issue::new(
                     IssueKind::Failed,
                     "the cursor continues a different target than the ref names",
                 ));
             }
-            target = parsed;
+            selected = parsed;
             from = Some(position);
         }
+        let target = selected;
         let backend = Arc::clone(&self.backend);
         let snapshot = run_bounded(
             Arc::clone(&self.busy),
@@ -262,11 +286,19 @@ impl WordContentReader {
             raw = raw.chars().take(MAX_CONTENT_NODE_CHARS).collect();
         }
         let retained_units = raw.encode_utf16().count() as u32;
+        // An empty fetch for a span that is not empty cannot advance a cursor; retrying it would
+        // loop forever, so the read reports that it made no progress instead.
+        if retained_units == 0 && snapshot.from < snapshot.end {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                "Word returned no text at the requested position; the read made no progress",
+            ));
+        }
         let chunk_end = snapshot
             .from
             .saturating_add(retained_units)
             .min(snapshot.end);
-        let next = (chunk_end < snapshot.end).then_some(chunk_end);
+        let next = (chunk_end > snapshot.from && chunk_end < snapshot.end).then_some(chunk_end);
         let (text, redacted) = redact::redact_secrets(&raw);
         let hash =
             super::selection_hash(&document.id, &raw, snapshot.from, chunk_end, next.is_some());

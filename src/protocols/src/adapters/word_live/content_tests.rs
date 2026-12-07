@@ -7,6 +7,8 @@ use crate::readers::ReaderApp;
 struct FakeContentBackend {
     text: String,
     start: u32,
+    /// Extra UTF-16 units the reported end covers beyond the text, for an empty fetch.
+    end_extra: u32,
     story: i32,
     protected: bool,
     read_only: bool,
@@ -20,6 +22,7 @@ impl FakeContentBackend {
         Arc::new(Self {
             text: text.into(),
             start: 120,
+            end_extra: 0,
             story: edit::BODY_STORY,
             protected: false,
             read_only: false,
@@ -30,7 +33,7 @@ impl FakeContentBackend {
     }
 
     fn end(&self) -> u32 {
-        self.start + self.text.encode_utf16().count() as u32
+        self.start + self.text.encode_utf16().count() as u32 + self.end_extra
     }
 }
 
@@ -83,9 +86,19 @@ fn slice(
     reference: Option<&str>,
     cursor: Option<&str>,
 ) -> WordContentSlice {
+    slice_of(reader, None, reference, cursor)
+}
+
+fn slice_of(
+    reader: &WordContentReader,
+    target: Option<WordTarget>,
+    reference: Option<&str>,
+    cursor: Option<&str>,
+) -> WordContentSlice {
     let WordContentRead::Slice(slice) = reader
         .read(
             &word_context(),
+            target,
             reference,
             cursor,
             None,
@@ -156,6 +169,7 @@ fn a_ref_names_its_document_target_and_chunk_and_another_documents_ref_is_refuse
     let error = reader
         .read(
             &word_context(),
+            None,
             Some(&other),
             None,
             None,
@@ -164,6 +178,69 @@ fn a_ref_names_its_document_target_and_chunk_and_another_documents_ref_is_refuse
         .unwrap_err();
     assert_eq!(error.kind, IssueKind::Failed);
     assert!(error.message.contains("another document"));
+}
+
+#[test]
+fn an_explicit_target_reads_that_part_without_a_ref() {
+    let backend = FakeContentBackend::with("page text");
+    let reader = WordContentReader::with_backend(backend.clone());
+    let slice = slice_of(&reader, Some(WordTarget::Page), None, None);
+    assert_eq!(slice.target, WordTarget::Page);
+    assert_eq!(
+        *backend.last.lock().unwrap(),
+        Some((WordTarget::Page, None))
+    );
+}
+
+#[test]
+fn a_target_that_contradicts_its_ref_or_cursor_is_refused() {
+    let backend = FakeContentBackend::with("hello");
+    let reader = WordContentReader::with_backend(backend.clone());
+    let reference = word_ref(r"C:\docs\Report.docx", WordTarget::Paragraph, 120);
+    let error = reader
+        .read(
+            &word_context(),
+            Some(WordTarget::Page),
+            Some(&reference),
+            None,
+            None,
+            &common::Cancel::default(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, IssueKind::Failed);
+    assert!(error.message.contains("different target"));
+    let cursor = word_cursor(WordTarget::Selection, 200);
+    let error = reader
+        .read(
+            &word_context(),
+            Some(WordTarget::Page),
+            None,
+            Some(&cursor),
+            None,
+            &common::Cancel::default(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, IssueKind::Failed);
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn an_empty_fetch_for_a_non_empty_target_is_refused_instead_of_looping() {
+    let mut backend = FakeContentBackend::with("");
+    Arc::get_mut(&mut backend).unwrap().end_extra = 30;
+    let reader = WordContentReader::with_backend(backend);
+    let error = reader
+        .read(
+            &word_context(),
+            None,
+            None,
+            None,
+            None,
+            &common::Cancel::default(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, IssueKind::Failed);
+    assert!(error.message.contains("made no progress"));
 }
 
 #[test]
@@ -179,6 +256,7 @@ fn a_malformed_ref_or_cursor_is_refused_before_any_read() {
         let error = reader
             .read(
                 &word_context(),
+                None,
                 reference,
                 cursor,
                 None,
@@ -202,6 +280,7 @@ fn an_empty_selection_is_empty_not_a_text_node() {
                 None,
                 None,
                 None,
+                None,
                 &common::Cancel::default()
             )
             .unwrap(),
@@ -222,7 +301,7 @@ fn a_non_word_app_costs_no_read() {
     };
     assert_eq!(
         reader
-            .read(&context, None, None, None, &common::Cancel::default())
+            .read(&context, None, None, None, None, &common::Cancel::default())
             .unwrap(),
         WordContentRead::NotWord
     );
@@ -295,6 +374,7 @@ fn a_recognized_word_app_reports_the_content_channel_unsupported() {
     let issue = WordContentReader::new()
         .read(
             &word_context(),
+            None,
             None,
             None,
             None,

@@ -819,7 +819,7 @@ fn content_gate(args: Vec<String>) -> ExitCode {
     let mut first = None;
     for run in 1..=runs {
         let started = Instant::now();
-        let read = match reader.read(&context, None, None, None, &cancel) {
+        let read = match reader.read(&context, None, None, None, None, &cancel) {
             Ok(read) => read,
             Err(issue) => {
                 println!("content gate: the read failed: {}", issue.message);
@@ -868,7 +868,7 @@ fn content_gate(args: Vec<String>) -> ExitCode {
     let first = first.expect("the loop read at least once");
     if let Some(next) = first.next {
         let cursor = word_cursor(first.target, next);
-        match reader.read(&context, None, Some(&cursor), None, &cancel) {
+        match reader.read(&context, None, None, Some(&cursor), None, &cancel) {
             Ok(WordContentRead::Slice(slice))
                 if slice.chunk_start == next && !slice.text.is_empty() =>
             {
@@ -892,7 +892,7 @@ fn content_gate(args: Vec<String>) -> ExitCode {
         println!("content gate: the selection fits one node; no cursor was offered");
     }
     let page_ref = word_ref(&first.document.id, WordTarget::Page, 0);
-    match reader.read(&context, Some(&page_ref), None, None, &cancel) {
+    match reader.read(&context, None, Some(&page_ref), None, None, &cancel) {
         Ok(WordContentRead::Slice(slice)) if !slice.text.is_empty() => println!(
             "content gate: page target {}..{}, {} chars, continues={}",
             slice.chunk_start,
@@ -923,7 +923,7 @@ fn content_gate(args: Vec<String>) -> ExitCode {
             }),
             ..ReaderContext::default()
         };
-        match reader.read(&context, None, None, None, &cancel) {
+        match reader.read(&context, None, None, None, None, &cancel) {
             Ok(WordContentRead::NotWord) => {
                 println!("content gate: a non-Word app answers not-a-workspace")
             }

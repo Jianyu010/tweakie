@@ -13,9 +13,10 @@ use std::time::SystemTime;
 use common::tokens::text_tokens;
 use common::{Cancel, one_line};
 use contracts::{
-    Budget, CaptureMethod, Confidence, ContentNode, ContentRef, ContextBundle, Evidence,
-    EvidenceContent, EvidenceHandle, Issue, IssueKind, Provenance, Redaction, RedactionStatus,
-    SideEffect, Tier, ToolCall, ToolResult, Trust, TweakieTool, WorkspaceId, WorkspaceInfo,
+    Budget, CaptureMethod, Confidence, ContentNode, ContentRef, ContentTarget, ContextBundle,
+    Evidence, EvidenceContent, EvidenceHandle, Issue, IssueKind, Provenance, Redaction,
+    RedactionStatus, SideEffect, Tier, ToolCall, ToolResult, Trust, TweakieTool, WorkspaceId,
+    WorkspaceInfo,
 };
 use model_call::api::AgentToolSpec;
 
@@ -46,6 +47,7 @@ pub trait WorkspaceReadPort: Send + Sync {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContentReadRequest {
     pub workspace: Option<WorkspaceId>,
+    pub target: Option<ContentTarget>,
     pub reference: Option<ContentRef>,
     pub cursor: Option<String>,
 }
@@ -98,11 +100,11 @@ pub fn workspace_current_spec() -> AgentToolSpec {
 pub fn content_read_spec() -> AgentToolSpec {
     AgentToolSpec {
         name: CONTENT_READ.into(),
-        description: "Read a bounded slice of the current workspace: the selection when no \
-                      reference is given, otherwise the node a previous read returned. Returns \
-                      nodes with an opaque ref, the actions each supports, a version and the \
-                      channel used. Large targets are paged by cursor and truncated with a \
-                      marker, never returned whole. Read-only."
+        description: "Read a bounded slice of the current workspace: the selection by default, \
+                      otherwise the paragraph or page `target` names, or the node a previous \
+                      read returned. Returns nodes with an opaque ref, the actions each supports, \
+                      a version and the channel used. Large targets are paged by cursor and \
+                      truncated with a marker, never returned whole. Read-only."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
@@ -111,9 +113,14 @@ pub fn content_read_spec() -> AgentToolSpec {
                     "type": "string",
                     "description": "The workspace id from workspace.current; omit for this ask's workspace."
                 },
+                "target": {
+                    "type": "string",
+                    "enum": ["selection", "paragraph", "page"],
+                    "description": "What to read when no ref or cursor is given: the selection (default), its paragraph, or the current page."
+                },
                 "ref": {
                     "type": "string",
-                    "description": "A node ref from an earlier read; omit to read the current selection."
+                    "description": "A node ref from an earlier read; omit to read the selection or the target."
                 },
                 "cursor": {
                     "type": "string",
@@ -216,6 +223,7 @@ impl ContentTools {
     fn read(&self, call: &ToolCall, cancel: &Cancel) -> ToolResult {
         let TweakieTool::ContentRead {
             workspace,
+            target,
             reference,
             cursor,
         } = &call.tool
@@ -230,6 +238,7 @@ impl ContentTools {
         };
         let request = ContentReadRequest {
             workspace: workspace.clone(),
+            target: *target,
             reference: reference.clone(),
             cursor: cursor.clone(),
         };
@@ -368,6 +377,14 @@ fn field(text: &mut String, name: &str, value: &str) {
 /// are one-lined. Nodes are added until the token cap, and the caller is told when one was cut.
 fn content_block(result: &ContentReadResult) -> (String, bool) {
     let mut block = String::from("schema: tweakie.content-read/0.1\n");
+    // The continuation only follows the last node shown; a node the cap drops has no cursor of
+    // its own, and its position is not skippable — the model re-reads with the ref it sent.
+    let mut suffix = String::new();
+    if let Some(cursor) = &result.cursor {
+        let _ = writeln!(suffix, "cursor: {}", one_line(cursor, MAX_FIELD_CHARS));
+        suffix.push_str("more: yes\n");
+    }
+    let suffix_cost = text_tokens(&suffix);
     let mut spent = text_tokens(&block);
     let mut dropped = false;
     for node in &result.nodes {
@@ -393,6 +410,11 @@ fn content_block(result: &ContentReadResult) -> (String, bool) {
             "anchor: {}",
             one_line(&node.version.target_anchor.0, MAX_FIELD_CHARS)
         );
+        let _ = writeln!(
+            part,
+            "version.hash: {}",
+            one_line(&node.version.target_hash.0, MAX_FIELD_CHARS)
+        );
         let actions = node
             .actions
             .iter()
@@ -415,16 +437,15 @@ fn content_block(result: &ContentReadResult) -> (String, bool) {
         part.push_str(node.text.as_deref().unwrap_or("(empty)"));
         part.push('\n');
         let cost = text_tokens(&part);
-        if spent.saturating_add(cost) > MAX_CONTENT_READ_TOKENS {
+        if spent.saturating_add(cost).saturating_add(suffix_cost) > MAX_CONTENT_READ_TOKENS {
             dropped = true;
             break;
         }
         spent += cost;
         block.push_str(&part);
     }
-    if let Some(cursor) = &result.cursor {
-        let _ = writeln!(block, "cursor: {}", one_line(cursor, MAX_FIELD_CHARS));
-        block.push_str("more: yes\n");
+    if !dropped {
+        block.push_str(&suffix);
     }
     if dropped {
         block.push_str("truncated: yes (token limit)\n");
@@ -682,6 +703,7 @@ mod tests {
         ToolCall {
             id: ToolCallId("call-read".into()),
             tool: TweakieTool::ContentRead {
+                target: None,
                 workspace: None,
                 reference: reference.map(|value| ContentRef(value.into())),
                 cursor: cursor.map(str::to_owned),
@@ -730,6 +752,7 @@ mod tests {
             "kind: text_range",
             "ref: word:ref:selection:120",
             "anchor: text_range:120",
+            "version.hash: sha1:raw",
             "actions: read, replace",
             "source: com",
             "document.dirty: yes",
@@ -780,6 +803,7 @@ mod tests {
             *port.seen.lock().unwrap(),
             Some(ContentReadRequest {
                 workspace: None,
+                target: None,
                 reference: Some(ContentRef("word:ref:page:0".into())),
                 cursor: Some("page:42".into()),
             })
@@ -791,7 +815,7 @@ mod tests {
         let big = "中".repeat(1_400);
         let result = content_tools(ContentRead::Nodes(ContentReadResult {
             nodes: vec![node(&big), node(&big)],
-            cursor: None,
+            cursor: Some("selection:1620".into()),
             redacted: false,
             dirty: None,
         }))
@@ -799,6 +823,8 @@ mod tests {
         let text = evidence_text(&result);
         assert_eq!(text.matches("kind: text_range").count(), 1);
         assert!(text.contains("truncated: yes (token limit)"));
+        // The adapter's cursor continues past the dropped node, so it is withheld.
+        assert!(!text.contains("more: yes"));
         assert_eq!(result.issues[0].kind, IssueKind::Downgraded);
     }
 

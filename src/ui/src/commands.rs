@@ -106,6 +106,7 @@ impl ContentReadPort for LiveWorkspace {
     fn read(&self, request: &ContentReadRequest, cancel: &Cancel) -> ContentRead {
         let read = self.content.read(
             &self.context,
+            request.target.map(protocols::api::WordTarget::from_target),
             request
                 .reference
                 .as_ref()
@@ -3767,6 +3768,7 @@ mod tests {
         let read = ToolCall {
             id: contracts::ToolCallId("call-1".into()),
             tool: TweakieTool::ContentRead {
+                target: None,
                 workspace: None,
                 reference: None,
                 cursor: None,

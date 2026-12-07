@@ -5,8 +5,8 @@
 use serde_json::{Map, Value};
 
 use contracts::{
-    ContentEditRequest, ContentRef, DESKTOP_ACT, EditMode, EditOp, NodeRef, SnapshotScope,
-    TargetVersion, ToolName, TweakieTool, WorkspaceId,
+    ContentEditRequest, ContentRef, ContentTarget, DESKTOP_ACT, EditMode, EditOp, NodeRef,
+    SnapshotScope, TargetVersion, ToolName, TweakieTool, WorkspaceId,
 };
 
 /// The arguments a provider sees for a call.
@@ -15,12 +15,16 @@ pub(crate) fn tool_input(tool: &TweakieTool) -> Value {
         TweakieTool::WorkspaceCurrent => serde_json::json!({}),
         TweakieTool::ContentRead {
             workspace,
+            target,
             reference,
             cursor,
         } => {
             let mut object = Map::new();
             if let Some(workspace) = workspace {
                 object.insert("workspace".into(), workspace.0.clone().into());
+            }
+            if let Some(target) = target {
+                object.insert("target".into(), target.as_str().into());
             }
             if let Some(reference) = reference {
                 object.insert("ref".into(), reference.0.clone().into());
@@ -140,12 +144,17 @@ fn optional_text(object: &Map<String, Value>, key: &str) -> Result<Option<String
     }
 }
 
-/// `content.read`: the workspace, ref and cursor are all optional, but a present one must be a
-/// non-blank string.
+/// `content.read`: the workspace, target, ref and cursor are all optional, but a present one must
+/// be a non-blank string, and a target must name one of the parts a read knows.
 fn parse_content_read(input: &Value) -> Option<TweakieTool> {
     let object = input.as_object()?;
+    let target = match optional_text(object, "target").ok()? {
+        Some(value) => Some(ContentTarget::parse(&value)?),
+        None => None,
+    };
     Some(TweakieTool::ContentRead {
         workspace: optional_text(object, "workspace").ok()?.map(WorkspaceId),
+        target,
         reference: optional_text(object, "ref").ok()?.map(ContentRef),
         cursor: optional_text(object, "cursor").ok()?,
     })
@@ -263,6 +272,7 @@ mod tests {
         assert_eq!(
             tool,
             TweakieTool::ContentRead {
+                target: None,
                 workspace: Some(WorkspaceId("w-1".into())),
                 reference: Some(ContentRef("r-1".into())),
                 cursor: Some("c-1".into()),
@@ -277,16 +287,29 @@ mod tests {
         assert_eq!(
             bare,
             TweakieTool::ContentRead {
+                target: None,
                 workspace: None,
                 reference: None,
                 cursor: None,
             }
         );
         assert_eq!(tool_input(&bare), serde_json::json!({}));
+        let paged = parse_tool("content.read", &serde_json::json!({ "target": "page" }));
+        assert_eq!(
+            paged,
+            TweakieTool::ContentRead {
+                workspace: None,
+                target: Some(ContentTarget::Page),
+                reference: None,
+                cursor: None,
+            }
+        );
+        assert_eq!(tool_input(&paged), serde_json::json!({ "target": "page" }));
         for input in [
             serde_json::json!({ "ref": " " }),
             serde_json::json!({ "ref": 7 }),
             serde_json::json!({ "cursor": {} }),
+            serde_json::json!({ "target": "document" }),
         ] {
             let tool = parse_tool("content.read", &input);
             assert!(
@@ -327,6 +350,7 @@ mod tests {
         assert_eq!(
             read,
             TweakieTool::ContentRead {
+                target: None,
                 workspace: None,
                 reference: None,
                 cursor: None,

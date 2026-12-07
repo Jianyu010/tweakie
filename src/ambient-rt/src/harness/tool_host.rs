@@ -241,6 +241,7 @@ mod tests {
         let read = call(
             &host,
             TweakieTool::ContentRead {
+                target: None,
                 workspace: None,
                 reference: None,
                 cursor: None,

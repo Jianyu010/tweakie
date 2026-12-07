@@ -1050,6 +1050,7 @@ mod tests {
         let call = ToolCall {
             id: ToolCallId("toolu_1".into()),
             tool: TweakieTool::ContentRead {
+                target: None,
                 workspace: None,
                 reference: Some(contracts::ContentRef("r-1".into())),
                 cursor: None,
@@ -1096,6 +1097,7 @@ mod tests {
         let call = ToolCall {
             id: ToolCallId("toolu_2".into()),
             tool: TweakieTool::ContentRead {
+                target: None,
                 workspace: None,
                 reference: Some(contracts::ContentRef("r-gone".into())),
                 cursor: None,
@@ -1247,6 +1249,7 @@ mod tests {
         assert_eq!(
             call.tool,
             TweakieTool::ContentRead {
+                target: None,
                 workspace: None,
                 reference: Some(contracts::ContentRef("r-2".into())),
                 cursor: None
@@ -1276,6 +1279,7 @@ mod tests {
         assert_eq!(
             call.tool,
             TweakieTool::ContentRead {
+                target: None,
                 workspace: None,
                 reference: Some(contracts::ContentRef("r-3".into())),
                 cursor: None
@@ -1305,6 +1309,7 @@ mod tests {
         assert_eq!(
             call.tool,
             TweakieTool::ContentRead {
+                target: None,
                 workspace: None,
                 reference: Some(contracts::ContentRef("r-1".into())),
                 cursor: None
@@ -1382,6 +1387,7 @@ mod tests {
         assert_eq!(
             call.tool,
             TweakieTool::ContentRead {
+                target: None,
                 workspace: None,
                 reference: Some(contracts::ContentRef("r-1".into())),
                 cursor: None
