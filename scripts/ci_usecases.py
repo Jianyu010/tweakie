@@ -388,6 +388,9 @@ def check_case(c: Case) -> list[str]:
     has_look = any("look" in step for step in d.get("steps", []))
     if c.runnable and not expect and not d.get("judge") and not has_look:
         out.append(f"{where}: a runnable case needs `expect`, `judge` or a `look` step")
+    if has_look and (expect or d.get("judge") is not None):
+        # The look path never evaluates these, so accepting them would hide an unchecked claim.
+        out.append(f"{where}: a `look` case takes no `[expect]` or `[judge]`; its `look` step decides")
     judge = d.get("judge")
     if judge is not None:
         out += keys(f"{where} [judge]", judge, {"required_facts": True, "forbidden_claims": False, "min_score": True})
@@ -473,6 +476,16 @@ def check_steps(where: str, c: Case) -> list[str]:
                 out.append(
                     f"{where}: step {i} `look` needs `expect` in {sorted(LOOK_EXPECT)} and an "
                     f"optional `line_contains` list of non-blank strings"
+                )
+            if (
+                isinstance(value, dict)
+                and isinstance(value.get("line_contains"), list)
+                and value["line_contains"]
+                and value.get("expect") != "spoken"
+            ):
+                # Wording is only checkable when the case demands a line.
+                out.append(
+                    f'{where}: step {i} `look.line_contains` needs `look.expect = "spoken"`'
                 )
         elif kind == "ask" and (not isinstance(value, str) or not value.strip()):
             out.append(f"{where}: step {i} `ask` takes the question")

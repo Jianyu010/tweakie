@@ -7,7 +7,9 @@
   the structured verdict, not the model's choice, and records the decision in
   `metrics.look_spoke`, the spoken line in `answer` and the call's wall time in
   `answer_seconds`; an optional `line_contains` list checks wording when a case is pinned to a
-  decision. Two runnable cases pin the look by platform (`look-verdict-macos`,
+  decision, accepted only with `expect = "spoken"`. A look case declares no `[expect]` or
+  `[judge]`: the look path never evaluates them, and accepting them would hide an unchecked
+  claim. Two runnable cases pin the look by platform (`look-verdict-macos`,
   `look-verdict-windows`), both probation and weekly because they need an interactive desktop
   with the recorder and a structured endpoint; a subscription login has none, so the attempt
   reports BLOCKED instead of failing. A third case stays documented: a fixed silent or spoken

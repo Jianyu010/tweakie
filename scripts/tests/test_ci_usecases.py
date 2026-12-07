@@ -111,6 +111,18 @@ def test_a_look_step_is_shaped_and_typed(tmp_path):
     found = problems(tree(tmp_path / "unhashable", ("one", good.replace('expect = "verdict"', "expect = []"))))
     assert any("`look` needs `expect`" in p for p in found)
 
+    wording = good.replace('look = { expect = "verdict" }', 'look = { expect = "verdict", line_contains = ["x"] }')
+    assert any(
+        "`look.line_contains` needs" in p
+        for p in problems(tree(tmp_path / "wording", ("one", wording)))
+    )
+
+    with_expect = case().replace('[[steps]]\nask = "what is this?"', look)
+    assert any(
+        "takes no `[expect]` or `[judge]`" in p
+        for p in problems(tree(tmp_path / "expect", ("one", with_expect)))
+    )
+
     both = base.replace('[[steps]]\nask = "what is this?"', look + '\n[[steps]]\nask = "a?"\n')
     assert any("either `ask` or `look`" in p for p in problems(tree(tmp_path / "both", ("one", both))))
 

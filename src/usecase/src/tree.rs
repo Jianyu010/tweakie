@@ -121,7 +121,7 @@ pub enum Step {
 }
 
 /// Deterministic expectations (spec §7.1); every field is optional.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Expect {
     pub front_app: Option<String>,
@@ -302,6 +302,15 @@ fn shape(file: &CaseFile) -> Result<(), String> {
                     i + 1
                 ));
             }
+            // Wording is only checkable when the case demands a line; against a verdict or
+            // silence the same list would make the case depend on the model's decision, or can
+            // never pass.
+            if !line_contains.is_empty() && expect != "spoken" {
+                return Err(format!(
+                    "step {}: `look.line_contains` needs `look.expect = \"spoken\"`",
+                    i + 1
+                ));
+            }
         }
     }
     let asks: Vec<usize> = file
@@ -328,6 +337,13 @@ fn shape(file: &CaseFile) -> Result<(), String> {
         }
         if !file.setup.recent_activity {
             return Err("a `look` case needs `setup.recent_activity = true`".into());
+        }
+        // The look is the case's whole check; `[expect]` and `[judge]` are never evaluated on
+        // this path, so accepting them would let a case pass with its declarations unchecked.
+        if file.expect != Expect::default() || file.judge.is_some() {
+            return Err(
+                "a `look` case takes no `[expect]` or `[judge]`; its `look` step decides".into(),
+            );
         }
     } else if asks.len() != 1 || Some(asks[0]) != last {
         return Err("a case has exactly one `ask`, as its last step".into());
@@ -542,6 +558,36 @@ mod tests {
             ))
             .is_err(),
             "a blank substring is a case error"
+        );
+        assert!(
+            shape(&with(
+                "recent_activity = true",
+                "[[steps]]\nlook = { expect = \"verdict\", line_contains = [\"price\"] }\n"
+            ))
+            .is_err(),
+            "wording is only checked when the case demands a line"
+        );
+        assert!(
+            shape(&with(
+                "recent_activity = true",
+                "[[steps]]\nlook = { expect = \"spoken\", line_contains = [\"price\"] }\n"
+            ))
+            .is_ok()
+        );
+        // The look path never evaluates these, so accepting them would hide an unchecked claim.
+        assert!(
+            shape(&with(
+                "recent_activity = true",
+                "[expect]\nfront_app = \"TextEdit\"\n\n[[steps]]\nlook = { expect = \"verdict\" }\n"
+            ))
+            .is_err()
+        );
+        assert!(
+            shape(&with(
+                "recent_activity = true",
+                "[judge]\nrequired_facts = [\"a\"]\nmin_score = 0.8\n\n[[steps]]\nlook = { expect = \"verdict\" }\n"
+            ))
+            .is_err()
         );
         // An ask case keeps its own shape.
         assert!(
