@@ -32,7 +32,8 @@
   conversation generation, and an authorization names the generation its card was offered in, so
   its grant can never land in a conversation that did not give it. Only a card that asked for
   authorization answers this command, and an `Always` click is refused when the verb is
-  irreversible at click time even if the card was offered before the policy changed; a standing
+  irreversible at click time even if the card was offered before the policy changed; the refusal
+  is explained in the panel instead of silently redrawing the same button; a standing
   grant never consumes an irreversible verb's confirmation ticket on its own, so the ticket
   stays for its confirmation card. Per-grant counters are dropped once an hour passes with
   nothing left to count, so the bookkeeping stays bounded.

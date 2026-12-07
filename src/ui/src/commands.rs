@@ -458,8 +458,18 @@ pub fn authorize_action(app: AppHandle, state: State<'_, App>, scope: String) {
         // not turn that ticket into a standing grant and run the irreversible action.
         let irreversible_now = pending.engines.is_irreversible(&pending.offer.request.verb);
         if !may_authorize(&pending.offer, irreversible_now, scope) {
+            let always_refused = scope == AuthorizationScope::Always
+                && (pending.offer.irreversible || irreversible_now);
             action.pending = Some(pending);
             drop(action);
+            // A click-time irreversible verb cannot be granted for always; say why the click
+            // was refused instead of redrawing the same enabled button with no feedback.
+            if always_refused {
+                *lock(&state.action_note) = Some(tr(
+                    "panel.authorize-always-irreversible",
+                    "This action must be confirmed each time, so \"Always\" is not available for it. Choose \"This conversation\" to confirm and authorize it once.",
+                ));
+            }
             // The page hides the card's buttons before calling; re-render the restored card so
             // it does not stay un-actionable.
             emit_panel(&app);
