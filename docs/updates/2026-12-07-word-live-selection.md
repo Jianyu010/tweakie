@@ -8,12 +8,15 @@
   id, the range, at most 16K characters of text and a stable `sha1:` content hash; an
   `EmptySelection` for a collapsed range; `NoDocument` when Word is closed or has no open
   document; and `NotWord` for another app, with no COM call made. A longer selection is fetched
-  as a bounded subrange (one character past the cap), so a whole-document selection is never
-  marshaled across processes; `End` still reports the full length and `truncated` says the text
-  was cut. The selection is read through the resolved document's own active window, so the
-  identity and the text cannot come from two documents, and identity-read failures are issues
-  rather than a silent "no document". The hash covers the range bounds and the truncation flag
-  as well as the retained text, so an edit past the cap that shifts the range still changes it.
+  as a bounded subrange of the selection's own range (one character past the cap), so a
+  whole-document selection is never marshaled across processes and a header, footnote or text
+  box selection is not read from the body; `End` still reports the full length and `truncated`
+  says the text was cut. The selection is read through the resolved document's own active
+  window, so the identity and the text cannot come from two documents, and identity-read
+  failures are issues rather than a silent "no document". The hash covers the document id, the
+  range bounds and the truncation flag as well as the retained text, so an edit past the cap
+  that shifts the range still changes it and the same offsets in another document do not
+  collide.
   The read runs on a bounded STA worker with the caller's deadline and cancellation, so a wedged
   Word is abandoned and cannot stack workers. This is observation only — no Guard and no write tool — and it is the channel
   W0.1's read → hash → proposal → accept → apply → undo gate builds on.

@@ -186,19 +186,11 @@ mod binding {
             }
         }
 
-        /// A read-only method call with two integer arguments, such as `Document.Range(Start,
-        /// End)`. COM passes positional arguments in reverse order.
-        pub(crate) fn call_object2(
-            &self,
-            name: &str,
-            first: i32,
-            second: i32,
-        ) -> Result<Self, Issue> {
+        /// A method call with two integer arguments whose result is not used, such as
+        /// `Range.SetRange(Start, End)` on a detached range copy.
+        pub(crate) fn call2(&self, name: &str, first: i32, second: i32) -> Result<(), Issue> {
             let mut args = [integer_argument(second), integer_argument(first)];
-            match self.invoke(name, DISPATCH_METHOD | DISPATCH_PROPERTYGET, &mut args)? {
-                Value::Object(object) => Ok(object),
-                _ => Err(self.type_issue(name, "an object")),
-            }
+            self.invoke(name, DISPATCH_METHOD, &mut args).map(|_| ())
         }
 
         pub(crate) fn call_integer(&self, name: &str, arg: i32) -> Result<i32, Issue> {

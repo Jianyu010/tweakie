@@ -12,8 +12,9 @@
 //! app that is not Word. The read runs on a bounded STA worker like the other live adapters: a
 //! wedged Word is abandoned after [`WORD_LIVE_TIMEOUT`] and cannot grow a worker per read. The
 //! COM binding reads the selection through the resolved document's own active window, and a
-//! selection longer than [`MAX_SELECTION_CHARS`] is fetched as a bounded subrange, so a
-//! whole-document selection is never marshaled across processes.
+//! selection longer than [`MAX_SELECTION_CHARS`] is fetched as a bounded subrange of the
+//! selection's own range (not the document body), so a whole-document selection is never
+//! marshaled across processes.
 //!
 //! The COM binding is Windows-only. Other platforms report `Unsupported` for a recognized Word
 //! app, the same convention as the Office position adapter.
@@ -64,9 +65,10 @@ pub struct WordSelection {
     /// The selection's text, at most [`MAX_SELECTION_CHARS`] characters. Never the whole
     /// document; W2's bounded read is the content-wide channel.
     pub text: String,
-    /// `sha1:<lowercase hex>` of the range bounds, the truncation flag and `text`; see
-    /// [`selection_hash`]. The same selection read twice hashes the same, and an edit past the
-    /// cap that shifts the range changes it.
+    /// `sha1:<lowercase hex>` of the document id, the range bounds, the truncation flag and
+    /// `text`; see [`selection_hash`]. The same selection read twice hashes the same, an edit
+    /// past the cap that shifts the range changes it, and the same offsets in another document
+    /// do not collide.
     pub hash: String,
     /// Whether the selection was longer than [`MAX_SELECTION_CHARS`] and `text` was cut.
     pub truncated: bool,
@@ -93,14 +95,16 @@ pub enum WordLiveRead {
     NotWord,
 }
 
-/// The selection's content hash: lowercase hex SHA-1 of the range bounds, the truncation flag
-/// and the exact text read. Deterministic, so repeated reads of the same selection compare equal
-/// without keeping a history of text. The bounds are part of the input because a retained text
-/// may be a prefix of a longer selection: an edit past the cap that moves the range still changes
-/// the hash, and `truncated` marks the case a hash alone cannot fully describe. W0.1 must compare
-/// the bounds and flag too before treating two hashes as the same selection.
-pub fn selection_hash(text: &str, start: u32, end: u32, truncated: bool) -> String {
-    let material = format!("{start}:{end}:{truncated}:{text}");
+/// The selection's content hash: lowercase hex SHA-1 of the document id, the range bounds, the
+/// truncation flag and the exact text read. Deterministic, so repeated reads of the same
+/// selection compare equal without keeping a history of text. The document id is part of the
+/// input because the same text at the same offsets in another document is a different selection.
+/// The bounds are part of the input because a retained text may be a prefix of a longer
+/// selection: an edit past the cap that moves the range still changes the hash, and `truncated`
+/// marks the case a hash alone cannot fully describe. W0.1 must compare the bounds and flag too
+/// before treating two hashes as the same selection.
+pub fn selection_hash(document: &str, text: &str, start: u32, end: u32, truncated: bool) -> String {
+    let material = format!("{document}:{start}:{end}:{truncated}:{text}");
     let digest = Sha1::digest(material.as_bytes());
     let mut hex = String::with_capacity(5 + digest.len() * 2);
     hex.push_str("sha1:");
@@ -216,10 +220,10 @@ fn into_read(snapshot: WordSnapshot) -> WordLiveRead {
         text = text.chars().take(MAX_SELECTION_CHARS).collect();
     }
     WordLiveRead::Selected(WordSelection {
+        hash: selection_hash(&document.id, &text, snapshot.start, snapshot.end, truncated),
         document,
         start: snapshot.start,
         end: snapshot.end,
-        hash: selection_hash(&text, snapshot.start, snapshot.end, truncated),
         text,
         truncated,
     })
@@ -347,7 +351,10 @@ mod tests {
         assert_eq!(selection.document.saved, Some(false));
         assert_eq!((selection.start, selection.end), (120, 125));
         assert_eq!(selection.text, "hello");
-        assert_eq!(selection.hash, selection_hash("hello", 120, 125, false));
+        assert_eq!(
+            selection.hash,
+            selection_hash(r"C:\Users\example\Report.docx", "hello", 120, 125, false)
+        );
         assert!(!selection.truncated);
         assert_eq!(selection.range_chars(), 5);
     }
@@ -424,6 +431,7 @@ mod tests {
         assert_eq!(
             selection.hash,
             selection_hash(
+                r"C:\Users\example\Report.docx",
                 &"x".repeat(MAX_SELECTION_CHARS),
                 120,
                 120 + MAX_SELECTION_CHARS as u32 + 7,
@@ -488,12 +496,12 @@ mod tests {
     #[test]
     fn the_hash_is_stable_and_names_its_algorithm() {
         assert_eq!(
-            selection_hash("abc", 0, 3, false),
-            "sha1:9358ccc14bb409494ea1dc9fbeac44950426e12b"
+            selection_hash("Report.docx", "abc", 0, 3, false),
+            "sha1:d4f841dbc89bdabb3f5b959a1ac42678a2fd3866"
         );
         assert_eq!(
-            selection_hash("", 0, 0, false),
-            selection_hash("", 0, 0, false)
+            selection_hash("Report.docx", "", 0, 0, false),
+            selection_hash("Report.docx", "", 0, 0, false)
         );
     }
 
@@ -502,12 +510,21 @@ mod tests {
         // The same retained prefix at a shifted range is not the same selection: an edit past
         // the read cap moves `end`, and the hash must change with it.
         assert_ne!(
-            selection_hash("prefix", 10, 16, false),
-            selection_hash("prefix", 10, 17, true)
+            selection_hash("Report.docx", "prefix", 10, 16, false),
+            selection_hash("Report.docx", "prefix", 10, 17, true)
         );
         assert_ne!(
-            selection_hash("prefix", 10, 16, false),
-            selection_hash("prefix", 11, 17, false)
+            selection_hash("Report.docx", "prefix", 10, 16, false),
+            selection_hash("Report.docx", "prefix", 11, 17, false)
+        );
+    }
+
+    #[test]
+    fn the_hash_includes_the_document_so_another_document_does_not_collide() {
+        // The same text at the same offsets in two documents is a different selection.
+        assert_ne!(
+            selection_hash("First.docx", "same", 40, 44, false),
+            selection_hash("Second.docx", "same", 40, 44, false)
         );
     }
 

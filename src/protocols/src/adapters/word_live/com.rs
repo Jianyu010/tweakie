@@ -1,10 +1,9 @@
 //! The Windows COM binding for the Word live-selection read (W0.0).
 //!
 //! `GetActiveObject` attaches only to an already-running Word: there is no `CoCreateInstance`
-//! path, so a closed Word is never started. Every call reads a property or calls Word's
-//! read-only `Document.Range` accessor; `DISPATCH_PROPERTYPUT` is never used and
-//! Open/Save/Close/Activate are never called, so the selection is not moved and the document is
-//! not changed.
+//! path, so a closed Word is never started. Every call reads a property or calls a method on a
+//! detached `Range` copy; `DISPATCH_PROPERTYPUT` is never used and Open/Save/Close/Activate are
+//! never called, so the selection is not moved and the document is not changed.
 
 #[cfg(not(windows))]
 #[path = "unsupported.rs"]
@@ -81,15 +80,18 @@ mod binding {
             check(deadline, cancel)?;
             // A selection longer than the cap is fetched as a bounded subrange (one character
             // past the cap, so the truncation is visible) instead of marshaling the whole range
-            // across processes. `End` still reports the full length to the caller.
+            // across processes. `End` still reports the full length to the caller. The subrange
+            // is a detached copy of the selection's own range moved with `SetRange`: the
+            // offsets are relative to the selection's story, and `Document.Range` would address
+            // the main text story instead (a header or text box selection would read body text).
             let text = if end.saturating_sub(start) > MAX_SELECTION_CHARS as i32 {
                 let bound_end = start
                     .saturating_add(MAX_SELECTION_CHARS as i32)
                     .saturating_add(1)
                     .min(end);
-                document
-                    .call_object2("Range", start, bound_end)?
-                    .text_or_empty("Text")?
+                let sub_range = range.object("Duplicate")?;
+                sub_range.call2("SetRange", start, bound_end)?;
+                sub_range.text_or_empty("Text")?
             } else {
                 range.text_or_empty("Text")?
             };
