@@ -30,7 +30,7 @@ pub enum ActionTarget {
 }
 
 /// Where an action runs.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ActMode {
     /// The user's foreground window, with a visible cursor.
@@ -57,6 +57,11 @@ pub struct ActionGrant {
     /// `Background` grant never silently accepts an `Inline` request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<ActMode>,
+    /// The grant's own action allowance (A1.6). An authorization always carries one, so a
+    /// zero policy-wide budget cannot refuse the grant it was given for. `None` (a hand-written
+    /// grant) falls back to [`ActionPolicy::budget`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<ActionBudget>,
 }
 
 /// How many actions Guard allows before it refuses (P6). Zero means none.
@@ -92,6 +97,9 @@ pub enum ActionOutcome {
     Done { rung: String, verified: bool },
     /// Irreversible or outside a grant: the user must confirm first.
     NeedsConfirmation(ConfirmTicket),
+    /// No grant covers the action: the panel offers the user a session or always authorization
+    /// (A1.6). Nothing ran and no budget was spent.
+    NeedsAuthorization,
     /// Nothing changed, and why.
     NotDone(Issue),
 }
@@ -150,6 +158,9 @@ pub struct ActionSummary {
     /// The action is waiting for the user's confirmation in the panel; nothing ran yet.
     #[serde(default)]
     pub needs_confirmation: bool,
+    /// The action is waiting for the user's authorization in the panel; nothing ran yet.
+    #[serde(default)]
+    pub needs_authorization: bool,
 }
 
 impl ActionSummary {
@@ -164,6 +175,7 @@ impl ActionSummary {
             verified: report.receipt.verified,
             effects: report.receipt.effects,
             needs_confirmation: matches!(report.outcome, ActionOutcome::NeedsConfirmation(_)),
+            needs_authorization: matches!(report.outcome, ActionOutcome::NeedsAuthorization),
         }
     }
 }
@@ -189,6 +201,7 @@ mod tests {
                 app: "com.apple.TextEdit".into(),
                 verbs: vec!["click".into(), "type".into()],
                 mode: None,
+                budget: None,
             }],
             budget: ActionBudget {
                 per_session: 3,
@@ -200,6 +213,51 @@ mod tests {
         let json = serde_json::to_string(&policy).unwrap();
         assert!(!json.contains("\"mode\""), "{json}");
         assert_eq!(serde_json::from_str::<ActionPolicy>(&json).unwrap(), policy);
+    }
+
+    #[test]
+    fn a_grant_budget_round_trips_and_is_omitted_when_absent() {
+        let mut grant = ActionGrant {
+            app: "com.apple.TextEdit".into(),
+            verbs: vec!["click".into()],
+            mode: None,
+            budget: None,
+        };
+        let json = serde_json::to_string(&grant).unwrap();
+        assert!(!json.contains("\"budget\""), "{json}");
+        assert_eq!(serde_json::from_str::<ActionGrant>(&json).unwrap(), grant);
+
+        grant.budget = Some(ActionBudget {
+            per_session: 3,
+            per_hour: 15,
+        });
+        let json = serde_json::to_string(&grant).unwrap();
+        assert_eq!(serde_json::from_str::<ActionGrant>(&json).unwrap(), grant);
+    }
+
+    #[test]
+    fn an_authorization_is_summarized_without_a_ticket() {
+        let request = ActionRequest {
+            verb: "invoke".into(),
+            target: None,
+            args: serde_json::Value::Null,
+        };
+        let report = ActionReport {
+            outcome: ActionOutcome::NeedsAuthorization,
+            receipt: ActionReceipt {
+                rung: String::new(),
+                mode: ActMode::Inline,
+                target: None,
+                dispatched: false,
+                verified: false,
+                effects: ActionEffects::default(),
+                issues: Vec::new(),
+            },
+        };
+        let summary = ActionSummary::of(&request, &report);
+        assert!(summary.needs_authorization);
+        assert!(!summary.needs_confirmation);
+        assert!(!summary.dispatched);
     }
 
     #[test]

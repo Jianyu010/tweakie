@@ -1152,6 +1152,7 @@ mod tests {
                 verified: false,
                 effects: contracts::ActionEffects::default(),
                 needs_confirmation: true,
+                needs_authorization: false,
             }),
         };
         let provider = AnthropicProvider::new("k");

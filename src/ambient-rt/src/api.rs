@@ -50,7 +50,7 @@ pub use crate::presentation::{
 };
 pub use crate::probe_client::{fetch_into, fetch_media};
 pub use crate::session::{
-    ActionOutcomeView, ActionView, PanelState, Session, TurnView, UsageSummary,
+    ActionOutcomeView, ActionView, GrantBudgetView, PanelState, Session, TurnView, UsageSummary,
 };
 pub use crate::tails::{GRACE, PostTail, TAIL_LENGTH, TailSource, Tails, WATCH_LIMIT};
 pub use crate::theme_router::{

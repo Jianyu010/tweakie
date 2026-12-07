@@ -9,7 +9,7 @@ use contracts::{
     ActionTarget, ConfirmTicket, Issue, IssueKind, TraceEvent,
 };
 use driver::{NodeAction, NodeActionRequest, NodeResolution, OsDriver, SnapshotResolver};
-use guard::api::{Guard, GuardVerdict, Subject};
+use guard::api::{AuthorizationScope, Guard, GuardVerdict, Subject};
 
 /// An engine the Tweaker can act through: one rung of its ladder.
 pub trait ActionEngine: Send + Sync {
@@ -220,6 +220,27 @@ impl Engines {
                 outcome: ActionOutcome::NeedsConfirmation(ticket),
                 receipt: receipt(request, mode, ""),
             },
+            Ok(GuardVerdict::NeedsAuthorization) => ActionReport {
+                outcome: ActionOutcome::NeedsAuthorization,
+                receipt: receipt(request, mode, ""),
+            },
+            Err(issue) => not_done(request, mode, issue),
+        }
+    }
+
+    /// The UI-only path behind the authorization card (A1.6): grant the app and verb for the
+    /// chosen scope, then run the action. An irreversible verb still issues its single-use
+    /// confirmation ticket after the grant, exactly as it would for a hand-written grant.
+    /// A failed authorization is reported and nothing runs.
+    pub fn invoke_authorized(
+        &self,
+        request: &ActionRequest,
+        app: &str,
+        mode: ActMode,
+        scope: AuthorizationScope,
+    ) -> ActionReport {
+        match self.guard.authorize(app, &request.verb, mode, scope) {
+            Ok(_grant) => self.invoke(request, app, mode),
             Err(issue) => not_done(request, mode, issue),
         }
     }
@@ -244,6 +265,14 @@ impl Engines {
                 Issue::new(
                     IssueKind::Failed,
                     "a confirmed retry cannot itself need confirmation",
+                ),
+            ),
+            Ok(GuardVerdict::NeedsAuthorization) => not_done(
+                request,
+                mode,
+                Issue::new(
+                    IssueKind::PermissionDenied,
+                    "the grant covering this action was withdrawn",
                 ),
             ),
             Err(issue) => not_done(request, mode, issue),
@@ -348,6 +377,7 @@ fn audit_event(
                     changed_effects(&report.receipt.effects)
                 ),
                 ActionOutcome::NeedsConfirmation(_) => "needs confirmation".to_string(),
+                ActionOutcome::NeedsAuthorization => "needs authorization".to_string(),
                 ActionOutcome::NotDone(issue) => {
                     format!("not done ({:?})", issue.kind)
                 }
@@ -898,6 +928,7 @@ mod tests {
                 app: "com.apple.TextEdit".into(),
                 verbs: verbs.iter().map(|verb| (*verb).into()).collect(),
                 mode: None,
+                budget: None,
             }],
             budget: contracts::ActionBudget {
                 per_session: 5,
@@ -997,19 +1028,38 @@ mod tests {
     }
 
     #[test]
-    fn a_denied_action_never_reaches_the_engine() {
-        let (engines, _) = guarded(contracts::ActionPolicy::default(), Vec::new());
-        // The ladder is empty, so a reached engine would answer Unsupported; a denial from Guard
-        // is a different answer.
+    fn an_ungranted_action_asks_for_authorization_and_never_reaches_the_engine() {
+        let engine = Arc::new(Counting::done());
+        let (engines, _) = guarded(
+            contracts::ActionPolicy::default(),
+            vec![Box::new(Shared(Arc::clone(&engine)))],
+        );
         let report = engines.invoke(&click(), "com.apple.TextEdit", ActMode::Inline);
-        assert!(matches!(
-            report.outcome,
-            ActionOutcome::NotDone(Issue {
-                kind: IssueKind::PermissionDenied,
-                ..
-            })
-        ));
+        assert_eq!(report.outcome, ActionOutcome::NeedsAuthorization);
         assert!(!report.receipt.dispatched);
+        assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn an_authorization_runs_the_first_write_despite_the_zero_policy_budget() {
+        let engine = Arc::new(Counting::done());
+        let (engines, _) = guarded(
+            contracts::ActionPolicy::default(),
+            vec![Box::new(Shared(Arc::clone(&engine)))],
+        );
+        let report = engines.invoke_authorized(
+            &click(),
+            "com.apple.TextEdit",
+            ActMode::Inline,
+            AuthorizationScope::Session,
+        );
+        assert!(matches!(report.outcome, ActionOutcome::Done { .. }));
+        assert!(report.receipt.dispatched);
+        assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // The same grant now lets a plain invoke through; the zero policy budget no longer
+        // applies to it.
+        let second = engines.invoke(&click(), "com.apple.TextEdit", ActMode::Inline);
+        assert!(matches!(second.outcome, ActionOutcome::Done { .. }));
     }
 
     #[test]

@@ -23,10 +23,13 @@ const { listen } = TAURI.event;
  *   hourTokens: number }} Usage
  * @typedef {{ rounds: number, toolCalls: number, inputTokens: number, outputTokens: number }} RunUsage
  * @typedef {{ state: "done", rung: string, dispatched: boolean, verified: boolean }
- *   | { state: "needsConfirmation" } | { state: "notDone", kind: string, message: string }
+ *   | { state: "needsConfirmation" } | { state: "needsAuthorization" }
+ *   | { state: "notDone", kind: string, message: string }
  *   | { state: "dismissed" }} ActionOutcome
+ * @typedef {{ perSession: number, perHour: number }} GrantBudget
  * @typedef {{ app: string, verb: string, target: string, mode: string,
- *   ticket: string | null, outcome: ActionOutcome | null }} ActionView
+ *   ticket: string | null, needsAuthorization: boolean,
+ *   grantBudget: GrantBudget | null, outcome: ActionOutcome | null }} ActionView
  * @typedef {{ context: ContextSummary, notes: string[], turns: Turn[], pending: string | null,
  *   answer: string, status: string | null, error: string | null, busy: boolean,
  *   readOnly: boolean, vision: boolean, reading: boolean, usage: Usage | null,
@@ -65,9 +68,12 @@ const actionCard = $("action-card");
 const actionTitle = $("action-title");
 const actionDetail = $("action-detail");
 const actionQuiet = $("action-quiet");
+const actionAuth = $("action-auth");
 const actionOutcome = $("action-outcome");
 const actionButtons = $("action-buttons");
 const actionConfirm = /** @type {HTMLButtonElement} */ ($("action-confirm"));
+const actionSession = /** @type {HTMLButtonElement} */ ($("action-session"));
+const actionAlways = /** @type {HTMLButtonElement} */ ($("action-always"));
 const actionDismiss = /** @type {HTMLButtonElement} */ ($("action-dismiss"));
 const actionsBtn = /** @type {HTMLButtonElement} */ ($("actions-btn"));
 const actionsStopIcon = $("actions-stop-icon");
@@ -642,11 +648,32 @@ function updateAction() {
   );
   actionDetail.textContent = action.target;
   actionDetail.hidden = action.target === "";
-  const pending = action.ticket != null;
-  actionQuiet.hidden = !pending;
+  const pendingTicket = action.ticket != null;
+  // A first write with no grant asks for permission instead of a ticket (A1.6).
+  const pendingAuth = action.needsAuthorization === true && action.outcome == null;
+  const pending = pendingTicket || pendingAuth;
+  actionQuiet.hidden = !pendingTicket;
   actionButtons.hidden = !pending;
-  actionConfirm.disabled = !pending;
+  actionConfirm.hidden = !pendingTicket;
+  actionConfirm.disabled = !pendingTicket;
+  actionSession.hidden = !pendingAuth;
+  actionSession.disabled = !pendingAuth;
+  actionAlways.hidden = !pendingAuth;
+  actionAlways.disabled = !pendingAuth;
   actionDismiss.disabled = !pending;
+  actionAuth.hidden = !pendingAuth;
+  if (pendingAuth) {
+    const budget = action.grantBudget;
+    actionAuth.textContent = budget
+      ? tf(
+          t(
+            "panel.action.auth-note",
+            "Allowing runs this action without asking again: up to {session} actions in this conversation and {hour} per hour.",
+          ),
+          { session: budget.perSession, hour: budget.perHour },
+        )
+      : t("panel.action.auth-note-generic", "Allowing runs this action without asking again.");
+  }
   const outcome = action.outcome;
   let text = "";
   let warn = false;
@@ -661,6 +688,8 @@ function updateAction() {
       message: outcome.message,
     });
     warn = true;
+  } else if (outcome?.state === "needsAuthorization") {
+    text = t("panel.action.needs-authorization", "Waiting for your permission.");
   } else if (outcome?.state === "dismissed") {
     text = t("panel.action.dismissed", "Dismissed — nothing ran.");
   }
@@ -908,8 +937,18 @@ actionConfirm.onclick = () => {
   actionButtons.hidden = true;
   invoke("confirm_action", { ticket }).catch(() => {});
 };
+actionSession.onclick = () => {
+  if (state?.action?.needsAuthorization !== true) return;
+  actionButtons.hidden = true;
+  invoke("authorize_action", { scope: "session" }).catch(() => {});
+};
+actionAlways.onclick = () => {
+  if (state?.action?.needsAuthorization !== true) return;
+  actionButtons.hidden = true;
+  invoke("authorize_action", { scope: "always" }).catch(() => {});
+};
 actionDismiss.onclick = () => {
-  if (state?.action?.ticket == null) return;
+  if (state?.action == null || state.action.outcome != null) return;
   actionButtons.hidden = true;
   invoke("dismiss_action").catch(() => {});
 };

@@ -5,9 +5,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
     ActionOffer, ActionOutcomeView, ActionView, AgentRun, AgentSessionPort, BubbleOutcome, Cancel,
-    CancelReason, Consent, ContextEngine, ContextExpand, HuntInput, Lane, ModelMode, ModelRouter,
-    PanelState, RunLimits, RunState, RunStep, Session, ToolDispatchPort, ToolHost, ToolPolicyPort,
-    UsageTotals, fallback, hour_start, hunt, tool_specs,
+    CancelReason, Consent, ContextEngine, ContextExpand, GrantBudgetView, HuntInput, Lane,
+    ModelMode, ModelRouter, PanelState, RunLimits, RunState, RunStep, Session, ToolDispatchPort,
+    ToolHost, ToolPolicyPort, UsageTotals, fallback, hour_start, hunt, tool_specs,
 };
 use contracts::{
     ActMode, ActionOutcome, ActionReport, ActionTarget, Budget, ConfirmTicket, ContextBundle,
@@ -15,6 +15,7 @@ use contracts::{
     UsageMode, UsageOutcome, UsageTrigger,
 };
 use driver::{Permission, PermissionState};
+use guard::api::{AuthorizationScope, DEFAULT_AUTHORIZATION_BUDGET};
 use media_manager::api::EvidenceCachePort;
 use model_call::api::{
     AgentChoice, AgentError, AgentOutput, AgentProvider, AgentRound, AnswerStream,
@@ -309,6 +310,13 @@ pub(crate) fn action_view_of(offer: &ActionOffer) -> ActionView {
             ActionOutcome::NeedsConfirmation(ticket) => Some(ticket.0.clone()),
             _ => None,
         },
+        needs_authorization: matches!(offer.report.outcome, ActionOutcome::NeedsAuthorization),
+        grant_budget: matches!(offer.report.outcome, ActionOutcome::NeedsAuthorization).then_some(
+            GrantBudgetView {
+                per_session: DEFAULT_AUTHORIZATION_BUDGET.per_session,
+                per_hour: DEFAULT_AUTHORIZATION_BUDGET.per_hour,
+            },
+        ),
         outcome: None,
     }
 }
@@ -328,6 +336,7 @@ fn action_outcome_view(report: &ActionReport) -> ActionOutcomeView {
             verified: *verified,
         },
         ActionOutcome::NeedsConfirmation(_) => ActionOutcomeView::NeedsConfirmation,
+        ActionOutcome::NeedsAuthorization => ActionOutcomeView::NeedsAuthorization,
         ActionOutcome::NotDone(issue) => ActionOutcomeView::NotDone {
             kind: issue_kind(issue),
             message: issue.message.clone(),
@@ -411,6 +420,97 @@ pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
                 ..action_view_of(&pending.offer)
             });
         }
+        emit_panel(&app);
+    });
+}
+
+/// The panel's authorization card (A1.6): grant the app and verb for this conversation or
+/// always, then run the action. The click is one card: the grant is written before the action
+/// runs, and an irreversible verb still shows its single-use confirmation afterwards. A failed
+/// grant or a gate that closed while the card was visible reports why and runs nothing.
+#[tauri::command]
+pub fn authorize_action(app: AppHandle, state: State<'_, App>, scope: String) {
+    let scope = match scope.as_str() {
+        "session" => AuthorizationScope::Session,
+        "always" => AuthorizationScope::Always,
+        // The page only sends these two; an unknown value leaves the card in place.
+        _ => return,
+    };
+    let (pending, epoch) = {
+        let mut action = lock(&state.action);
+        let Some(pending) = action.pending.take() else {
+            return;
+        };
+        // Keep the row visible while the grant and action run, without the buttons: the card
+        // must not accept a second click or keep offering an authorization it already took.
+        action.last = Some(ActionView {
+            ticket: None,
+            needs_authorization: false,
+            ..action_view_of(&pending.offer)
+        });
+        (pending, action.epoch)
+    };
+    emit_panel(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<App>();
+        let report = match pending.gate.check() {
+            Err(issue) => {
+                let mut action = lock(&state.action);
+                if action.epoch != epoch {
+                    return;
+                }
+                action.pending = None;
+                action.last = Some(ActionView {
+                    outcome: Some(ActionOutcomeView::NotDone {
+                        kind: issue_kind(&issue),
+                        message: issue.message,
+                    }),
+                    ticket: None,
+                    needs_authorization: false,
+                    ..action_view_of(&pending.offer)
+                });
+                drop(action);
+                emit_panel(&app);
+                return;
+            }
+            Ok(()) => pending.engines.invoke_authorized(
+                &pending.offer.request,
+                &pending.offer.app,
+                pending.offer.mode,
+                scope,
+            ),
+        };
+        // Compare and write under the same lock the clear uses, so an outcome finishing as the
+        // card is dropped cannot draw itself into the conversation after it.
+        let mut action = lock(&state.action);
+        if action.epoch != epoch {
+            return;
+        }
+        if matches!(report.outcome, ActionOutcome::NeedsConfirmation(_)) {
+            // The grant is in place; the irreversible step still needs its own ticket, so the
+            // card becomes the confirmation exactly as a hand-written grant would.
+            let offer = ActionOffer {
+                request: pending.offer.request.clone(),
+                app: pending.offer.app.clone(),
+                mode: pending.offer.mode,
+                report,
+            };
+            action.pending = Some(PendingAction {
+                offer,
+                engines: pending.engines,
+                gate: pending.gate,
+            });
+            action.last = None;
+        } else {
+            action.pending = None;
+            action.last = Some(ActionView {
+                outcome: Some(action_outcome_view(&report)),
+                ticket: None,
+                needs_authorization: false,
+                ..action_view_of(&pending.offer)
+            });
+        }
+        drop(action);
         emit_panel(&app);
     });
 }
@@ -935,7 +1035,8 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                                 let mut action = lock(&state.action);
                                 if action.epoch == action_epoch {
                                     match &offer.report.outcome {
-                                        ActionOutcome::NeedsConfirmation(_) => {
+                                        ActionOutcome::NeedsConfirmation(_)
+                                        | ActionOutcome::NeedsAuthorization => {
                                             let engines = tools.engines();
                                             let gate = tools.action_gate();
                                             action.pending = Some(PendingAction {
@@ -1124,6 +1225,9 @@ pub fn new_conversation(app: AppHandle, state: State<'_, App>) {
     // The text ring describes the pages before one look; a new conversation starts with none.
     state.recorder.clear_spans();
     lock(&state.session).new_conversation();
+    // "This conversation" authorizations belong to the conversation that granted them, exactly
+    // as its budget share and pending confirmations do.
+    state.guard.reset_session();
     // Cleared after the session moved on (as in `submit`), so a dispatch pump still holding the
     // old run fails its post-tool run check and cannot draw a card after this.
     clear_action(&state);
@@ -1310,6 +1414,8 @@ pub fn resume(app: AppHandle, state: State<'_, App>, id: String) -> Result<(), S
     } else {
         lock(&state.session).resume_read_only(past);
     }
+    // The resumed conversation never granted the previous one's session authorizations.
+    state.guard.reset_session();
     // Cleared after the session moved on (as in `submit`), so a dispatch pump still holding the
     // old run fails its post-tool run check and cannot draw a card after this.
     clear_action(&state);

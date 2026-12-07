@@ -1,16 +1,48 @@
 //! Session and hourly action accounting: counts only, never content, app names or targets.
 
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use contracts::{ActionBudget, Issue, IssueKind};
+use contracts::{ActMode, ActionBudget, Issue, IssueKind};
 
 const SECS_PER_HOUR: u64 = 3_600;
+
+/// The grant whose own budget bounds an action (A1.6). The key names policy identifiers only,
+/// never a target or content.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct GrantKey {
+    pub(crate) app: String,
+    pub(crate) verb: String,
+    pub(crate) mode: ActMode,
+}
+
+impl GrantKey {
+    pub(crate) fn of(app: &str, verb: &str, mode: ActMode) -> Self {
+        Self {
+            app: app.to_owned(),
+            verb: verb.to_owned(),
+            mode,
+        }
+    }
+}
+
+/// The counters of one grant that carries its own budget.
+#[derive(Debug, Clone, Copy, Default)]
+struct GrantUsage {
+    session_actions: u32,
+    hour_actions: u32,
+    hour_epoch: u64,
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct Usage {
     pub(crate) session_actions: u32,
     pub(crate) hour_actions: u32,
     pub(crate) hour_epoch: u64,
+    /// Counters of grants that carry their own budget. An action bounded by such a grant is
+    /// never checked against the policy-wide budget, so a zero policy budget cannot refuse the
+    /// authorization that was just given.
+    grants: HashMap<GrantKey, GrantUsage>,
 }
 
 impl Usage {
@@ -31,35 +63,85 @@ impl Usage {
             self.hour_epoch = hour;
             self.hour_actions = 0;
         }
+        for usage in self.grants.values_mut() {
+            if hour > usage.hour_epoch {
+                usage.hour_epoch = hour;
+                usage.hour_actions = 0;
+            }
+        }
     }
 
-    /// Refuses when either budget is spent. A zero budget allows nothing, so the default policy
-    /// denies every action.
-    pub(crate) fn check(&self, budget: &ActionBudget) -> Result<(), Issue> {
-        if self.session_actions >= budget.per_session {
-            return Err(Issue::new(
-                IssueKind::OverBudget,
-                "the session's action budget is spent",
-            ));
+    /// Refuses when the budget named by `grant` is spent. `None` checks the policy-wide
+    /// counters; `Some` checks that grant's own counters. A zero budget allows nothing, so
+    /// the default policy denies every action that falls back to it.
+    pub(crate) fn check(
+        &self,
+        budget: &ActionBudget,
+        grant: Option<&GrantKey>,
+    ) -> Result<(), Issue> {
+        match grant {
+            Some(key) => {
+                let usage = self.grants.get(key).copied().unwrap_or_default();
+                refuse_if_spent(budget, usage.session_actions, usage.hour_actions)
+            }
+            None => refuse_if_spent(budget, self.session_actions, self.hour_actions),
         }
-        if self.hour_actions >= budget.per_hour {
-            return Err(Issue::new(
-                IssueKind::OverBudget,
-                "this hour's action budget is spent",
-            ));
-        }
-        Ok(())
     }
 
-    /// Counts one allowed action against both budgets.
-    pub(crate) fn spend(&mut self) {
+    /// Counts one allowed action. The policy-wide counters always move (they are the ledger's
+    /// record), but only an action without its own grant budget is bounded by them; see
+    /// [`Self::check`].
+    pub(crate) fn spend(&mut self, grant: Option<&GrantKey>) {
         self.session_actions = self.session_actions.saturating_add(1);
         self.hour_actions = self.hour_actions.saturating_add(1);
+        if let Some(key) = grant {
+            let hour_epoch = self.hour_epoch;
+            let usage = self.grants.entry(key.clone()).or_insert(GrantUsage {
+                hour_epoch,
+                ..GrantUsage::default()
+            });
+            usage.session_actions = usage.session_actions.saturating_add(1);
+            usage.hour_actions = usage.hour_actions.saturating_add(1);
+        }
     }
 
     pub(crate) fn reset_session(&mut self) {
         self.session_actions = 0;
+        for usage in self.grants.values_mut() {
+            usage.session_actions = 0;
+        }
     }
+
+    /// A fresh authorization of this grant starts its session count over. The hour count stays:
+    /// re-authorizing must not lift the hourly rate limit.
+    pub(crate) fn reset_grant_session(&mut self, key: &GrantKey) {
+        let hour_epoch = self.hour_epoch;
+        let usage = self.grants.entry(key.clone()).or_insert(GrantUsage {
+            hour_epoch,
+            ..GrantUsage::default()
+        });
+        usage.session_actions = 0;
+    }
+}
+
+fn refuse_if_spent(
+    budget: &ActionBudget,
+    session_actions: u32,
+    hour_actions: u32,
+) -> Result<(), Issue> {
+    if session_actions >= budget.per_session {
+        return Err(Issue::new(
+            IssueKind::OverBudget,
+            "the session's action budget is spent",
+        ));
+    }
+    if hour_actions >= budget.per_hour {
+        return Err(Issue::new(
+            IssueKind::OverBudget,
+            "this hour's action budget is spent",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -75,7 +157,7 @@ mod tests {
     #[test]
     fn a_zero_budget_allows_nothing() {
         let usage = Usage::default();
-        let issue = usage.check(&ActionBudget::default()).unwrap_err();
+        let issue = usage.check(&ActionBudget::default(), None).unwrap_err();
         assert_eq!(issue.kind, IssueKind::OverBudget);
     }
 
@@ -87,24 +169,24 @@ mod tests {
             per_hour: 1,
         };
         usage.begin_hour(at(10_000));
-        usage.check(&budget).unwrap();
-        usage.spend();
+        usage.check(&budget, None).unwrap();
+        usage.spend(None);
         // The hour is spent even though the session has room.
         assert_eq!(
-            usage.check(&budget).unwrap_err().kind,
+            usage.check(&budget, None).unwrap_err().kind,
             IssueKind::OverBudget
         );
         usage.begin_hour(at(10_000 + SECS_PER_HOUR));
-        usage.check(&budget).unwrap();
-        usage.spend();
+        usage.check(&budget, None).unwrap();
+        usage.spend(None);
         // The session's second action is now spent too.
         assert_eq!(
-            usage.check(&budget).unwrap_err().kind,
+            usage.check(&budget, None).unwrap_err().kind,
             IssueKind::OverBudget
         );
         usage.begin_hour(at(10_000 + 2 * SECS_PER_HOUR));
         assert_eq!(
-            usage.check(&budget).unwrap_err().kind,
+            usage.check(&budget, None).unwrap_err().kind,
             IssueKind::OverBudget
         );
     }
@@ -117,11 +199,11 @@ mod tests {
             per_hour: 1,
         };
         usage.begin_hour(at(1_000));
-        usage.spend();
-        assert!(usage.check(&budget).is_err());
+        usage.spend(None);
+        assert!(usage.check(&budget, None).is_err());
         usage.begin_hour(at(1_000 + SECS_PER_HOUR));
         assert_eq!(usage.hour_actions, 0);
-        assert!(usage.check(&budget).is_ok());
+        assert!(usage.check(&budget, None).is_ok());
         assert_eq!(usage.session_actions, 1);
     }
 
@@ -133,16 +215,16 @@ mod tests {
             per_hour: 1,
         };
         usage.begin_hour(at(2 * SECS_PER_HOUR + 10));
-        usage.spend();
-        assert!(usage.check(&budget).is_err());
+        usage.spend(None);
+        assert!(usage.check(&budget, None).is_err());
         // The clock moves back an hour: the count stays, so the hour cannot be exceeded.
         usage.begin_hour(at(SECS_PER_HOUR + 10));
         assert_eq!(usage.hour_actions, 1);
-        assert!(usage.check(&budget).is_err());
+        assert!(usage.check(&budget, None).is_err());
         // The next real hour rolls over.
         usage.begin_hour(at(3 * SECS_PER_HOUR + 20));
         assert_eq!(usage.hour_actions, 0);
-        assert!(usage.check(&budget).is_ok());
+        assert!(usage.check(&budget, None).is_ok());
     }
 
     #[test]
@@ -153,12 +235,92 @@ mod tests {
             per_hour: 2,
         };
         usage.begin_hour(at(1_000));
-        usage.spend();
-        usage.spend();
+        usage.spend(None);
+        usage.spend(None);
         usage.reset_session();
         assert_eq!(usage.session_actions, 0);
         assert_eq!(usage.hour_actions, 2);
         // The hour is still spent.
-        assert!(usage.check(&budget).is_err());
+        assert!(usage.check(&budget, None).is_err());
+    }
+
+    fn key(verb: &str) -> GrantKey {
+        GrantKey::of("com.apple.TextEdit", verb, ActMode::Inline)
+    }
+
+    #[test]
+    fn a_grants_own_budget_is_independent_of_the_policy_budget() {
+        let mut usage = Usage::default();
+        let zero = ActionBudget::default();
+        let granted = ActionBudget {
+            per_session: 2,
+            per_hour: 10,
+        };
+        usage.begin_hour(at(1_000));
+        let click = key("click");
+        // The zero policy budget refuses an action that falls back to it...
+        assert_eq!(
+            usage.check(&zero, None).unwrap_err().kind,
+            IssueKind::OverBudget
+        );
+        // ...but never the grant that carries its own budget.
+        usage.check(&granted, Some(&click)).unwrap();
+        usage.spend(Some(&click));
+        usage.check(&granted, Some(&click)).unwrap();
+        usage.spend(Some(&click));
+        assert_eq!(
+            usage.check(&granted, Some(&click)).unwrap_err().kind,
+            IssueKind::OverBudget
+        );
+        // Another grant's counters are untouched.
+        let type_key = key("type");
+        usage.check(&granted, Some(&type_key)).unwrap();
+    }
+
+    #[test]
+    fn a_grants_hour_resets_with_the_hour_and_its_session_count_does_not() {
+        let mut usage = Usage::default();
+        let budget = ActionBudget {
+            per_session: 1,
+            per_hour: 1,
+        };
+        let click = key("click");
+        usage.begin_hour(at(1_000));
+        usage.spend(Some(&click));
+        assert!(usage.check(&budget, Some(&click)).is_err());
+        usage.begin_hour(at(1_000 + SECS_PER_HOUR));
+        // The hour is fresh, but the grant's session action is still spent.
+        assert!(usage.check(&budget, Some(&click)).is_err());
+        usage.reset_grant_session(&click);
+        assert!(usage.check(&budget, Some(&click)).is_ok());
+    }
+
+    #[test]
+    fn reauthorizing_keeps_the_hourly_count() {
+        let mut usage = Usage::default();
+        let budget = ActionBudget {
+            per_session: 5,
+            per_hour: 1,
+        };
+        let click = key("click");
+        usage.begin_hour(at(1_000));
+        usage.spend(Some(&click));
+        usage.reset_grant_session(&click);
+        // The session count is refilled, the hour is not.
+        assert!(usage.check(&budget, Some(&click)).is_err());
+    }
+
+    #[test]
+    fn reset_session_refills_every_grants_session_count() {
+        let mut usage = Usage::default();
+        let budget = ActionBudget {
+            per_session: 1,
+            per_hour: 5,
+        };
+        let click = key("click");
+        usage.begin_hour(at(1_000));
+        usage.spend(Some(&click));
+        usage.reset_session();
+        assert!(usage.check(&budget, Some(&click)).is_ok());
     }
 }

@@ -132,7 +132,7 @@ Evaluation fixtures (read by `usecase eval`, not the case runner):
 
 ### `cua-act` · Act does exactly what was asked, quietly, and says what it cannot prove
 
-One action tool, one policy, one receipt. `act` runs only for an app and verb the hand-edited policy grants, and denies by default; an irreversible verb waits for the confirmation card; a quiet engine changes the value without taking focus or moving the pointer, and the receipt says whether the write was verified; a stale ref is refused instead of retried; and the e-stop refuses every later action and is audited (#425, #466, #468).
+One action tool, one policy, one receipt. `act` runs only for an app and verb the policy or the user's card grants; with no grant the panel first offers a bounded "this conversation / always" authorization, a wrong mode is still denied, and an irreversible verb waits for its confirmation card; a quiet engine changes the value without taking focus or moving the pointer, and the receipt says whether the write was verified; a stale ref is refused instead of retried; and the e-stop refuses every later action and is audited (#425, #466, #468, #488).
 
 Family `cua-act` · floor `weekly` · status `active` · guards #466
 

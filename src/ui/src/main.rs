@@ -703,7 +703,9 @@ impl App {
             self.cancel_tools();
             self.evidence_cache.clear();
             lock(&self.session).clear_for_policy_change();
-            // A card offered under the revoked policy must not survive the conversation reset.
+            // A card and a conversation grant offered under the revoked policy must not survive
+            // the conversation reset.
+            self.guard.reset_session();
             commands::clear_action(self);
         }
     }
@@ -1067,7 +1069,9 @@ fn open_ask(app: AppHandle, open: AskOpen) {
         let change = lock(&state.policy_change);
         if state.driver.capture_policy_revision() != policy_revision {
             lock(&state.session).clear_for_policy_change();
-            // A card offered under the revoked policy must not survive it.
+            // A card and a conversation grant offered under the revoked policy must not survive
+            // it.
+            state.guard.reset_session();
             commands::clear_action(&state);
             drop(change);
             show_panel_with_prefill(&app, prefill);
@@ -1128,8 +1132,10 @@ fn open_ask(app: AppHandle, open: AskOpen) {
         // The clip goes with the session: the hunt's Attention step reads it on submit, after the
         // panel is up (#4).
         lock(&state.session).reset_with_payload(context, clip, payload);
-        // This is a new conversation: the previous one's action card — and the confirmation it
-        // still offered — goes with it. `submit` cannot clear an offer the panel was opened over.
+        // This is a new conversation: the previous one's session authorizations and budget share
+        // go with it, and so do its action card and the confirmation it still offered. `submit`
+        // cannot clear an offer the panel was opened over.
+        state.guard.reset_session();
         commands::clear_action(&state);
         if let AskOpen::Bubble(remark) = &open {
             lock(&state.session).resume_from_bubble(remark, &observation);
@@ -3548,6 +3554,7 @@ fn main() {
             commands::cancel,
             commands::confirm_action,
             commands::dismiss_action,
+            commands::authorize_action,
             commands::set_action_estop,
             commands::close_panel,
             commands::new_conversation,

@@ -136,7 +136,7 @@ impl ActTools {
         }
         let issues = match &report.outcome {
             ActionOutcome::Done { .. } => report.receipt.issues.clone(),
-            ActionOutcome::NeedsConfirmation(_) => Vec::new(),
+            ActionOutcome::NeedsConfirmation(_) | ActionOutcome::NeedsAuthorization => Vec::new(),
             ActionOutcome::NotDone(issue) => std::iter::once(issue.clone())
                 .chain(report.receipt.issues.iter().cloned())
                 .collect(),
@@ -315,6 +315,7 @@ mod tests {
                 app: "com.apple.TextEdit".into(),
                 verbs: verbs.iter().map(|verb| (*verb).into()).collect(),
                 mode: None,
+                budget: None,
             }],
             budget: ActionBudget {
                 per_session: 5,
@@ -585,13 +586,23 @@ mod tests {
     }
 
     #[test]
-    fn an_ungranted_verb_is_refused_without_dispatch() {
+    fn an_ungranted_verb_offers_authorization_without_dispatch() {
         let (tools, control) = tools(ActionPolicy::default(), found());
         let result = tools.call(&act_call(node_request("invoke")), &Cancel::default());
         assert_eq!(control.calls.load(Ordering::SeqCst), 0);
-        assert_eq!(result.issues[0].kind, IssueKind::PermissionDenied);
+        // Waiting for the user's authorization is an outcome, not an error the model must
+        // handle, and nothing reaches the engine.
+        assert!(result.issues.is_empty());
         let summary = result.action.expect("an act result carries a summary");
+        assert!(summary.needs_authorization);
+        assert!(!summary.needs_confirmation);
         assert!(!summary.dispatched);
+        let offer = tools.take_offer().expect("an authorization is offered");
+        assert_eq!(offer.app, "com.apple.TextEdit");
+        assert!(matches!(
+            offer.report.outcome,
+            ActionOutcome::NeedsAuthorization
+        ));
     }
 
     #[test]
