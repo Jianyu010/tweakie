@@ -33,7 +33,7 @@ pub struct Evidence {
     pub estimate_tokens: Option<u64>,
 }
 
-/// Opaque id the agent passes to `context.expand` to drill down.
+/// Opaque id the evidence cache mints for an item, passed back to resolve it whole.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EvidenceHandle(pub String);
 

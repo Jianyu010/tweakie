@@ -29,9 +29,8 @@ const TRUNCATED: &str = "… ui tree truncated";
 
 /// Read the foreground window's UI tree through `driver` and wrap it as evidence.
 ///
-/// `handle` is minted by the caller: resolving it (`context.expand`) needs the evidence cache
-/// that lands with the tool registry (#6). Errors become an [`Issue`] with the driver's message,
-/// never a hard failure (spec §6 rule 8).
+/// `handle` is minted by the caller; the evidence cache resolves it. Errors become an [`Issue`]
+/// with the driver's message, never a hard failure (spec §6 rule 8).
 pub fn ui_tree_evidence(
     driver: &dyn OsDriver,
     request: &UiTreeRequest,
@@ -122,8 +121,8 @@ pub fn render_snapshot_tree(root: &UiNode) -> (String, bool) {
 }
 
 /// One node as the `desktop.snapshot` line a model can reference, without indentation, or
-/// `None` when the node carries nothing a model could use. `context.hunt` shows its matches in
-/// this exact form, so the escaping and `[-]` rules stay in one place.
+/// `None` when the node carries nothing a model could use. Snapshot results use this exact
+/// form, so the escaping and `[-]` rules stay in one place.
 pub fn render_snapshot_line(node: &UiNode) -> Option<String> {
     line_for(node, true)
 }

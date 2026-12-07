@@ -1028,9 +1028,9 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                     return;
                 }
                 // Permission before execution: a refused call becomes a result the model can
-                // read, and the dispatcher is not called (P2 §7.1). `context.expand` only reads
-                // this ask's cache and is bounded, so the default token suffices; P6's Guard
-                // brings the cancellation channel with the side-effecting tools (#432 review F2).
+                // read, and the dispatcher is not called (P2 §7.1). The read tools are bounded,
+                // so the default token suffices; P6's Guard brings the cancellation channel with
+                // the side-effecting tools (#432 review F2).
                 let action_epoch = lock(&state.action).epoch;
                 // The run's own token: cancelled by a stop, a close, a reset or a newer ask, so a
                 // tool that had not started refuses instead of acting after the ask ended.
