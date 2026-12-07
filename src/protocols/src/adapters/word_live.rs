@@ -1,19 +1,20 @@
-//! Word's live selection read (part of #205).
+//! Word's live selection read and edit channel (part of #205).
 //!
-//! This adapter proves Tweakie can see the current Word buffer before the
-//! read → hash → proposal → accept → apply → undo gate is built on it. This adapter reads the one thing
-//! the metadata-only Office position adapter deliberately does not: the selection's text. It
-//! attaches to an already-running Word through the ROT and reads `ActiveDocument` identity and
-//! `Selection.Range`'s `Start`, `End` and `Text`. It never starts Word, activates it, moves the
-//! selection or writes; the COM binding has no property put and no Open/Save/Close/Activate path.
+//! [`WordSelectionReader`] reads the one thing the metadata-only Office position adapter
+//! deliberately does not: the selection's text. It attaches to an already-running Word through
+//! the ROT and reads `ActiveDocument` identity and `Selection.Range`'s `Start`, `End` and `Text`.
+//! The read never starts Word, activates it, moves the selection or writes. [`edit::WordEditor`]
+//! is the one write channel beside it: it applies an accepted replacement to the hashed span and
+//! undoes it, behind the read → hash → proposal → apply gate in [`edit`]. Neither starts Word,
+//! activates it, opens, saves or closes a document.
 //!
-//! Observation only: no Guard, no write tool. [`WordSelectionReader::read`] distinguishes a
-//! non-empty selection, an empty/collapsed selection, Word with no open document, and a focused
-//! app that is not Word. The read runs on a bounded STA worker like the other live adapters: a
-//! wedged Word is abandoned after [`WORD_LIVE_TIMEOUT`] and cannot grow a worker per read. The
-//! COM binding reads the selection through the resolved document's own active window, and a
-//! selection longer than the UTF-16 read bound around [`MAX_SELECTION_CHARS`] is fetched as a
-//! bounded subrange of the selection's own range (not the document body), so a whole-document
+//! The read is observation only: no Guard, no write tool. [`WordSelectionReader::read`]
+//! distinguishes a non-empty selection, an empty/collapsed selection, Word with no open document,
+//! and a focused app that is not Word. The read runs on a bounded STA worker like the other live
+//! adapters: a wedged Word is abandoned after [`WORD_LIVE_TIMEOUT`] and cannot grow a worker per
+//! read. The COM binding reads the selection through the resolved document's own active window,
+//! and a selection longer than the UTF-16 read bound around [`MAX_SELECTION_CHARS`] is fetched as
+//! a bounded subrange of the selection's own range (not the document body), so a whole-document
 //! selection is never marshaled across processes.
 //!
 //! The COM binding is Windows-only. Other platforms report `Unsupported` for a recognized Word
@@ -32,6 +33,7 @@ use super::office::{OfficeApp, office_app};
 use crate::readers::ReaderContext;
 
 mod com;
+pub mod edit;
 
 /// The longest a single live read may wait for Word, even without a caller deadline.
 pub const WORD_LIVE_TIMEOUT: Duration = Duration::from_millis(2_000);
@@ -48,6 +50,32 @@ pub const MAX_SELECTION_CHARS: usize = 16 * 1024;
 /// surrogate pair.
 #[cfg_attr(not(windows), allow(dead_code))]
 const READ_BOUND_UNITS: u32 = MAX_SELECTION_CHARS as u32 * 2 + 2;
+
+/// The document id for Word's own identity properties: the rooted `FullName` when saved, the web
+/// location for an online document, else the display name. Never derived from a window title.
+pub(crate) fn document_id_of(full_name: &str, path_hint: &str, name: &str) -> String {
+    let identity = document_identity(full_name, path_hint, name);
+    identity
+        .path
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned())
+        .or_else(|| identity.url.clone())
+        .or_else(|| identity.display_name.clone())
+        .unwrap_or_else(|| name.to_owned())
+}
+
+/// Cut a fetched text to [`MAX_SELECTION_CHARS`], reporting whether anything was cut. Word's
+/// positions count UTF-16 units and the read bound holds more units than the character cap even
+/// for surrogate pairs, so a text cut here is always a whole character and `true` means the
+/// selection continued past the retained text.
+fn bounded_text(text: String) -> (String, bool) {
+    let mut text = text;
+    let truncated = text.chars().count() > MAX_SELECTION_CHARS;
+    if truncated {
+        text = text.chars().take(MAX_SELECTION_CHARS).collect();
+    }
+    (text, truncated)
+}
 
 /// The open document a selection read belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,13 +246,7 @@ impl Default for WordSelectionReader {
 /// properties, never from a title; a never-saved document keeps its display name.
 fn into_read(snapshot: WordSnapshot) -> WordLiveRead {
     let identity = document_identity(&snapshot.full_name, &snapshot.path_hint, &snapshot.name);
-    let id = identity
-        .path
-        .as_ref()
-        .map(|path| path.to_string_lossy().into_owned())
-        .or_else(|| identity.url.clone())
-        .or_else(|| identity.display_name.clone())
-        .unwrap_or_else(|| snapshot.name.clone());
+    let id = document_id_of(&snapshot.full_name, &snapshot.path_hint, &snapshot.name);
     let document = WordDocument {
         id,
         display_name: identity.display_name,
@@ -233,17 +255,7 @@ fn into_read(snapshot: WordSnapshot) -> WordLiveRead {
     if snapshot.text.is_empty() || snapshot.end <= snapshot.start {
         return WordLiveRead::EmptySelection(document);
     }
-    let mut text = snapshot.text;
-    let chars = text.chars().count();
-    // Word's positions count UTF-16 code units, and the read bound holds enough units for the
-    // whole character cap even if every character is a surrogate pair. A selection that runs
-    // past the bound therefore always fetches more than the cap in characters, so `truncated`
-    // is simply "the text is longer than the cap and is cut here"; the cut is at a whole
-    // character, so it never splits a surrogate pair.
-    let truncated = chars > MAX_SELECTION_CHARS;
-    if truncated {
-        text = text.chars().take(MAX_SELECTION_CHARS).collect();
-    }
+    let (text, truncated) = bounded_text(snapshot.text);
     WordLiveRead::Selected(WordSelection {
         hash: selection_hash(&document.id, &text, snapshot.start, snapshot.end, truncated),
         document,

@@ -2,12 +2,13 @@
 //!
 //! Late binding keeps each adapter dependent on only the property names it reads, without a
 //! generated type library. The helpers here attach to an already-running automation server
-//! (`GetActiveObject`) and read properties or call read-only methods; there is no
-//! `CoCreateInstance`, no property put and no Open/Save/Close/Activate path, so an adapter using
-//! them can never start an app or change a document.
+//! (`GetActiveObject`) and read properties or call methods; the one property put,
+//! [`Object::put_text`], exists only for the Word edit channel's `Range.Text` write. There is no
+//! `CoCreateInstance` and no Open/Save/Close/Activate path, so an adapter using these helpers can
+//! never start an app or otherwise change a document.
 
 #[cfg(windows)]
-pub(crate) use binding::{Object, Session, attach_clsid, attach_progid, check};
+pub(crate) use binding::{Object, Session, attach_clsid, attach_progid, check, check_op};
 
 #[cfg(windows)]
 mod binding {
@@ -17,13 +18,13 @@ mod binding {
     use contracts::{Issue, IssueKind};
     use windows::Win32::System::Com::{
         CLSIDFromProgID, COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize, DISPATCH_FLAGS,
-        DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPPARAMS, IDispatch,
+        DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPPARAMS, IDispatch,
     };
-    use windows::Win32::System::Ole::GetActiveObject;
+    use windows::Win32::System::Ole::{DISPID_PROPERTYPUT, GetActiveObject};
     use windows::Win32::System::Variant::{
         VARIANT, VT_BOOL, VT_BSTR, VT_DISPATCH, VT_EMPTY, VT_I2, VT_I4, VT_NULL, VariantClear,
     };
-    use windows::core::{GUID, IUnknown, Interface, PCWSTR};
+    use windows::core::{BSTR, GUID, IUnknown, Interface, PCWSTR};
 
     /// `IID_NULL` is not exported by the generated bindings; IDispatch uses it for the
     /// property/method interface when late binding.
@@ -201,12 +202,73 @@ mod binding {
             }
         }
 
-        fn invoke(
+        /// A no-argument method whose result is not used, such as `Application.Undo`.
+        pub(crate) fn call(&self, name: &str) -> Result<(), Issue> {
+            self.invoke(name, DISPATCH_METHOD, &mut []).map(|_| ())
+        }
+
+        /// A method with one text argument, such as `UndoRecord.StartCustomRecord(name)`.
+        pub(crate) fn call_text(&self, name: &str, arg: &str) -> Result<(), Issue> {
+            let mut args = [text_argument(arg)];
+            self.invoke(name, DISPATCH_METHOD, &mut args).map(|_| ())
+        }
+
+        /// A property or method with two integer arguments whose result is an object, such as
+        /// `Document.Range(Start, End)`.
+        pub(crate) fn call2_object(
             &self,
             name: &str,
-            flags: DISPATCH_FLAGS,
-            args: &mut [VARIANT],
-        ) -> Result<Value, Issue> {
+            first: i32,
+            second: i32,
+        ) -> Result<Self, Issue> {
+            let mut args = [integer_argument(second), integer_argument(first)];
+            match self.invoke(name, DISPATCH_METHOD | DISPATCH_PROPERTYGET, &mut args)? {
+                Value::Object(object) => Ok(object),
+                _ => Err(self.type_issue(name, "an object")),
+            }
+        }
+
+        /// Write a text property (`DISPATCH_PROPERTYPUT`). This is the one write helper; callers
+        /// gate and bound it above this layer.
+        pub(crate) fn put_text(&self, name: &str, value: &str) -> Result<(), Issue> {
+            let dispid = self.dispid(name)?;
+            let mut arg = text_argument(value);
+            let mut named = DISPID_PROPERTYPUT;
+            let params = DISPPARAMS {
+                rgvarg: &mut arg,
+                rgdispidNamedArgs: &mut named,
+                cArgs: 1,
+                cNamedArgs: 1,
+            };
+            let outcome = unsafe {
+                self.dispatch.Invoke(
+                    dispid,
+                    &IID_NULL,
+                    0,
+                    DISPATCH_PROPERTYPUT,
+                    &params,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            unsafe {
+                let _ = VariantClear(&mut arg);
+            }
+            outcome.map_err(|error| {
+                Issue::new(
+                    IssueKind::Failed,
+                    format!(
+                        "{} could not write {name} (HRESULT {:#010x})",
+                        self.label,
+                        error.code().0 as u32
+                    ),
+                )
+            })?;
+            Ok(())
+        }
+
+        fn dispid(&self, name: &str) -> Result<i32, Issue> {
             let mut dispid = 0;
             let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
             let pointer = PCWSTR(wide.as_ptr());
@@ -224,6 +286,27 @@ mod binding {
                     ),
                 )
             })?;
+            Ok(dispid)
+        }
+
+        fn invoke(
+            &self,
+            name: &str,
+            flags: DISPATCH_FLAGS,
+            args: &mut [VARIANT],
+        ) -> Result<Value, Issue> {
+            // Clear the arguments on the lookup-failure path too: a text argument owns a BSTR.
+            let dispid = match self.dispid(name) {
+                Ok(dispid) => dispid,
+                Err(issue) => {
+                    for arg in args {
+                        unsafe {
+                            let _ = VariantClear(arg);
+                        }
+                    }
+                    return Err(issue);
+                }
+            };
             let params = DISPPARAMS {
                 rgvarg: args.as_mut_ptr(),
                 rgdispidNamedArgs: std::ptr::null_mut(),
@@ -294,6 +377,17 @@ mod binding {
         variant
     }
 
+    /// A `VT_BSTR` argument. The caller frees it with `VariantClear` after the call returns.
+    fn text_argument(value: &str) -> VARIANT {
+        let mut variant = VARIANT::default();
+        unsafe {
+            let inner = &mut *variant.Anonymous.Anonymous;
+            inner.vt = VT_BSTR;
+            inner.Anonymous.bstrVal = std::mem::ManuallyDrop::new(BSTR::from(value));
+        }
+        variant
+    }
+
     fn take_value(value: &ManagedVariant, label: &'static str) -> Result<Value, Issue> {
         unsafe {
             let variant = &value.0.Anonymous.Anonymous;
@@ -321,16 +415,26 @@ mod binding {
         cancel: &Cancel,
         label: &str,
     ) -> Result<(), Issue> {
+        check_op(deadline, cancel, label, "read")
+    }
+
+    /// [`check`] for a call that is not a read, so its note names what was abandoned.
+    pub(crate) fn check_op(
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+        label: &str,
+        operation: &str,
+    ) -> Result<(), Issue> {
         if cancel.is_cancelled() {
             return Err(Issue::new(
                 IssueKind::Cancelled,
-                format!("the {label} live read was cancelled"),
+                format!("the {label} live {operation} was cancelled"),
             ));
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(Issue::new(
                 IssueKind::OverBudget,
-                format!("the {label} live read ran out of time"),
+                format!("the {label} live {operation} ran out of time"),
             ));
         }
         Ok(())
