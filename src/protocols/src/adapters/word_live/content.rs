@@ -70,6 +70,10 @@ pub enum WordTarget {
     Selection,
     Paragraph,
     Page,
+    /// The paragraph the selection touches and its two neighbours: the bounded window the
+    /// proactive packet reads. Internal to a caller that passes the target directly; it is not
+    /// parsed from a tool argument, a ref or a cursor, so a model cannot steer the window.
+    ParagraphWindow,
 }
 
 impl WordTarget {
@@ -78,6 +82,7 @@ impl WordTarget {
             Self::Selection => "selection",
             Self::Paragraph => "paragraph",
             Self::Page => "page",
+            Self::ParagraphWindow => "window",
         }
     }
 
@@ -86,6 +91,7 @@ impl WordTarget {
             "selection" => Some(Self::Selection),
             "paragraph" => Some(Self::Paragraph),
             "page" => Some(Self::Page),
+            // Not a parseable target: the window is only ever requested directly.
             _ => None,
         }
     }
@@ -93,7 +99,7 @@ impl WordTarget {
     pub const fn kind(self) -> contracts::ContentKind {
         match self {
             Self::Selection => contracts::ContentKind::TextRange,
-            Self::Paragraph => contracts::ContentKind::Paragraph,
+            Self::Paragraph | Self::ParagraphWindow => contracts::ContentKind::Paragraph,
             Self::Page => contracts::ContentKind::Page,
         }
     }

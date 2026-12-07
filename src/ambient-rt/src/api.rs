@@ -37,11 +37,12 @@ pub use crate::hunt::{HuntInput, fallback, hunt};
 pub use crate::judge_schedule::{Digest, JudgeSchedule, LookSignals, MIN_LOOK_GAP, NotDueReason};
 pub use crate::lanes::Lane;
 pub use crate::ledger::{
-    DEFAULT_DETAIL_KEEP, DEFAULT_RETAIN_HOURS, HourTotals, Ledger, UsageTotals, hour_start,
+    DEFAULT_DETAIL_KEEP, DEFAULT_RETAIN_HOURS, HourTotals, Ledger, Reservation, UsageTotals,
+    hour_start,
 };
 pub use crate::look_diagnostics::{
     BubbleDelivery, JudgeAnswer, JudgeObservation, LookBudget, LookCounts, LookDiagnostics,
-    LookObservation, LookStage, MAX_ENTRIES, PollReason, RETAIN,
+    LookObservation, LookStage, MAX_ENTRIES, PacketObservation, PollReason, RETAIN,
 };
 pub use crate::look_host::{
     Judge, JudgePrompt, Look, LookHost, LookInput, LookOutcome, MAX_IN_FLIGHT, Poll, SAID_RECENTLY,
@@ -65,6 +66,11 @@ pub use crate::theme_router::{
     evidence_from_event,
 };
 pub use crate::wiring::system_proxy;
+pub use crate::work_packet::{
+    DEFAULT_INPUT_TOKENS, HARD_INPUT_TOKENS, MAX_NODE_CHARS, MAX_NODES, MAX_OUTPUT_TOKENS,
+    MAX_PACKET_SPANS, MAX_RECENT_ACTIONS, MAX_SELECTION_CHARS, PacketSlice, PacketSource,
+    RenderedPacket, SliceKind, WorkPacket, WorkspaceIdentity, reservation_for,
+};
 pub use crate::worker_router::{
     TaskExecutor, TaskFailure, TaskId, TaskOutcome, TaskReport, TaskSpec, WorkerConfig,
     WorkerRouter,

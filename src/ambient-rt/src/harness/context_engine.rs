@@ -199,7 +199,7 @@ fn fence_attribute(value: &str) -> String {
 /// Text as it may sit inside the fence: no angle bracket (so no tag can be forged) and no
 /// control character but the newline and tab that keep a tree or a selection readable —
 /// the same rule the agent-bridge renderer applies.
-fn fence_safe(content: &str) -> String {
+pub(crate) fn fence_safe(content: &str) -> String {
     content
         .chars()
         .map(|c| {

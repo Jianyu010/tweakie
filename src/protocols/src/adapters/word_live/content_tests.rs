@@ -253,6 +253,25 @@ fn an_explicit_target_reads_that_part_without_a_ref() {
 }
 
 #[test]
+fn the_window_target_is_direct_only_and_reads_as_a_paragraph() {
+    let backend = FakeContentBackend::with("three paragraphs");
+    let reader = WordContentReader::with_backend(backend.clone());
+    let slice = slice_of(&reader, Some(WordTarget::ParagraphWindow), None, None);
+    assert_eq!(slice.target, WordTarget::ParagraphWindow);
+    assert_eq!(slice.target.kind(), contracts::ContentKind::Paragraph);
+    assert_eq!(
+        *backend.last.lock().unwrap(),
+        Some((WordTarget::ParagraphWindow, None))
+    );
+    // A model cannot ask for it through a target string, a ref or a cursor.
+    assert_eq!(WordTarget::parse("window"), None);
+    assert_ne!(
+        WordTarget::ParagraphWindow.as_str(),
+        WordTarget::Paragraph.as_str()
+    );
+}
+
+#[test]
 fn a_target_that_contradicts_its_ref_or_cursor_is_refused() {
     let backend = FakeContentBackend::with("hello");
     let reader = WordContentReader::with_backend(backend.clone());

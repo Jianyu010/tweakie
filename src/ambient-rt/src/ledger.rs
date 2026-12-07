@@ -41,6 +41,16 @@ pub struct HourTotals {
     pub tokens: u64,
 }
 
+/// Tokens set aside for a call that has not been charged yet. It holds the hour it was taken
+/// from so a settle after midnight still releases the right bucket; a leaked reservation (a
+/// worker that dies without settling) expires with its hour's pruning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reservation {
+    pub at: SystemTime,
+    pub mode: UsageMode,
+    pub tokens: u64,
+}
+
 /// One period's counts for one mode, summed from the hourly buckets. The Settings usage view
 /// reads it; only counts, never content (spec §7.1).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -82,6 +92,9 @@ pub struct Ledger {
     /// `None` means memory only: restarting forgets the buckets.
     store: Option<UsageStore>,
     buckets: BTreeMap<(u64, UsageMode), UsageBucket>,
+    /// Tokens set aside for calls in flight, per `(hour, mode)`. Memory only: a reservation is
+    /// only meaningful while the worker that took it is alive.
+    reservations: BTreeMap<(u64, UsageMode), u64>,
     recent: VecDeque<UsageRecord>,
     detail_keep: usize,
     retain_hours: u64,
@@ -123,6 +136,7 @@ impl Ledger {
                 .into_iter()
                 .map(|bucket| ((bucket.hour, bucket.mode), bucket))
                 .collect(),
+            reservations: BTreeMap::new(),
             recent: VecDeque::new(),
             detail_keep: DEFAULT_DETAIL_KEEP,
             retain_hours,
@@ -145,6 +159,7 @@ impl Ledger {
         Self {
             store: None,
             buckets: BTreeMap::new(),
+            reservations: BTreeMap::new(),
             recent: VecDeque::new(),
             detail_keep: DEFAULT_DETAIL_KEEP,
             retain_hours: DEFAULT_RETAIN_HOURS,
@@ -286,9 +301,50 @@ impl Ledger {
         totals.calls < JUDGE_MAX_CALLS_PER_HOUR && totals.tokens < JUDGE_MAX_TOKENS_PER_HOUR
     }
 
+    /// Sets `tokens` aside for the call about to start, if the hour's bucket can still afford
+    /// it once the charge and every other live reservation are counted. `None` means the call
+    /// must not start: a look that cannot reserve stays silent rather than overspending and
+    /// reporting afterwards.
+    pub fn try_reserve(
+        &mut self,
+        at: SystemTime,
+        mode: UsageMode,
+        tokens: u64,
+        cap: u64,
+    ) -> Option<Reservation> {
+        let hour = hour_start(at);
+        let spent = self.bucket(hour, mode).total_tokens();
+        let held = self.reserved_tokens(hour, mode);
+        if spent.saturating_add(held).saturating_add(tokens) > cap {
+            return None;
+        }
+        *self.reservations.entry((hour, mode)).or_default() += tokens;
+        Some(Reservation { at, mode, tokens })
+    }
+
+    /// Gives a reservation back. The settle path releases before it charges, so only the actual
+    /// usage counts against the hour.
+    pub fn release_reservation(&mut self, reservation: Reservation) {
+        let hour = hour_start(reservation.at);
+        let key = (hour, reservation.mode);
+        if let Some(held) = self.reservations.get_mut(&key) {
+            *held = held.saturating_sub(reservation.tokens);
+            if *held == 0 {
+                self.reservations.remove(&key);
+            }
+        }
+    }
+
+    /// Tokens set aside for `(hour, mode)` by calls still in flight.
+    pub fn reserved_tokens(&self, hour: u64, mode: UsageMode) -> u64 {
+        self.reservations.get(&(hour, mode)).copied().unwrap_or(0)
+    }
+
     /// Removes buckets whose hour starts before `before_hour`, in memory and on disk.
     pub fn prune_before(&mut self, before_hour: u64) -> Vec<Issue> {
         self.buckets.retain(|(hour, _), _| *hour >= before_hour);
+        self.reservations
+            .retain(|(hour, _), _| *hour >= before_hour);
         let mut issues = Vec::new();
         if let Some(store) = self.store.as_mut() {
             issues.extend(store.prune(before_hour));
@@ -308,6 +364,7 @@ impl Ledger {
         let buckets = self.buckets.len();
         let calls = self.recent.len();
         self.buckets.clear();
+        self.reservations.clear();
         self.recent.clear();
         let mut issues = Vec::new();
         if let Some(store) = self.store.as_mut() {
@@ -495,6 +552,66 @@ mod tests {
         assert!(!ledger.within_hour_budget(at(hour + 3), 700));
         assert!(!ledger.within_hour_budget(at(hour + 3), 699));
         assert!(ledger.within_hour_budget(at(hour + 3_600 + 3), 1));
+    }
+
+    #[test]
+    fn a_reservation_is_refused_when_the_hour_cannot_afford_it() {
+        let hour = current_hour();
+        let mut ledger = Ledger::memory();
+        ledger.charge(record(hour + 1, UsageMode::Proactive, 17_000, 0));
+
+        assert!(
+            ledger
+                .try_reserve(at(hour + 2), UsageMode::Proactive, 3_500, 20_000)
+                .is_none(),
+            "17k charged plus a 3.5k reservation would pass the 20k cap"
+        );
+        let reservation = ledger
+            .try_reserve(at(hour + 2), UsageMode::Proactive, 3_000, 20_000)
+            .expect("exactly at the cap still fits");
+        // The reservation is not spending; the bucket still shows 17k until the call charges.
+        assert_eq!(
+            ledger
+                .hour_totals_for(at(hour + 2), UsageMode::Proactive)
+                .tokens,
+            17_000
+        );
+        ledger.release_reservation(reservation);
+        assert_eq!(
+            ledger
+                .hour_totals_for(at(hour + 2), UsageMode::Proactive)
+                .tokens,
+            17_000
+        );
+    }
+
+    #[test]
+    fn reservations_hold_until_released_and_expire_with_their_hour() {
+        let hour = current_hour();
+        let mut ledger = Ledger::memory();
+        let first = ledger
+            .try_reserve(at(hour + 1), UsageMode::Proactive, 3_500, 5_000)
+            .expect("an empty hour affords it");
+        assert!(
+            ledger
+                .try_reserve(at(hour + 2), UsageMode::Proactive, 2_000, 5_000)
+                .is_none(),
+            "the first call's hold counts against the same cap"
+        );
+        assert_eq!(ledger.reserved_tokens(hour, UsageMode::Proactive), 3_500);
+
+        ledger.release_reservation(first);
+        assert_eq!(ledger.reserved_tokens(hour, UsageMode::Proactive), 0);
+        assert!(
+            ledger
+                .try_reserve(at(hour + 2), UsageMode::Proactive, 5_000, 5_000)
+                .is_some(),
+            "the released hold frees the cap"
+        );
+
+        // A worker that never releases leaks only its hour: pruning drops the hold.
+        ledger.prune_before(hour + SECONDS_PER_HOUR);
+        assert_eq!(ledger.reserved_tokens(hour, UsageMode::Proactive), 0);
     }
 
     #[test]

@@ -66,6 +66,7 @@ impl WordContentBackend for ComBackend {
         let range = match target {
             WordTarget::Selection => base,
             WordTarget::Paragraph => paragraph_range(&base)?,
+            WordTarget::ParagraphWindow => paragraph_window(&document, &base)?,
             WordTarget::Page => page_range(&document)?,
         };
         // The edit gate follows the selection, but the lookback must read the story of the range
@@ -149,6 +150,25 @@ fn paragraph_range(range: &Object) -> Result<Object, Issue> {
     let paragraph = paragraphs.call_object("Item", 1)?;
     paragraph.object("Range")
 }
+
+/// The touched paragraph and its neighbours, as one detached range. `Range.Previous`/`Next` with
+/// `wdParagraph` (4) return the neighbouring paragraph, or a collapsed range at the story's edge,
+/// which extends nothing.
+fn paragraph_window(document: &Object, selection: &Object) -> Result<Object, Issue> {
+    let current = paragraph_range(selection)?;
+    let start = current.integer("Start")?;
+    let end = current.integer("End")?;
+    let previous = current.call2_object("Previous", WDPARAGRAPH, 1)?;
+    let next = current.call2_object("Next", WDPARAGRAPH, 1)?;
+    let lo = u32::try_from(previous.integer("Start")?.min(start)).unwrap_or(0);
+    let hi = u32::try_from(next.integer("End")?.max(end)).unwrap_or(0);
+    let window = document.object("Range")?;
+    choose(&window, lo, hi)?;
+    Ok(window)
+}
+
+/// Word's `wdParagraph` unit.
+const WDPARAGRAPH: i32 = 4;
 
 /// `ActiveDocument.Bookmarks.Item("\page").Range`: the page containing the selection.
 fn page_range(document: &Object) -> Result<Object, Issue> {

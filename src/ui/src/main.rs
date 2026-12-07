@@ -3010,16 +3010,21 @@ fn start_companion_loop(app: AppHandle) {
                             )
                         };
                         if let Poll::Due(look) = polled {
+                            // The packet's identity and action kinds come from the ring the look
+                            // was scheduled from; the live slice is read by the worker after its
+                            // front re-check, not from this possibly stale copy.
+                            let packet = proactive::PacketInput::from_ring(&ring.events, epoch);
                             look_generation = look_generation.wrapping_add(1).max(1);
                             look_running.store(look_generation, Ordering::Release);
                             look_started_at = Some(std::time::Instant::now());
                             proactive::spawn_look(
                                 &app,
                                 look_host.clone(),
-                                look,
+                                *look,
                                 ring.policy_revision,
                                 look_generation,
                                 look_running.clone(),
+                                packet,
                             );
                         }
                     }
