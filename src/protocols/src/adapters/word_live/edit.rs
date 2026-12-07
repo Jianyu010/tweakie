@@ -14,9 +14,10 @@
 //! elsewhere. A selection longer than the read cap is refused too, because the read only saw its
 //! first [`MAX_SELECTION_CHARS`] characters while the write would replace the whole span.
 //!
-//! Once the write has begun it is never abandoned by the caller: [`super::super::live::WritePermit`]
-//! makes the worker ask before the one side-effecting call, and a granted write is waited for so
-//! a timed-out edit cannot land after the caller already reported failure.
+//! The worker asks for [`super::super::live::WritePermit`] as late as possible, immediately
+//! before `Range.Text`, and the caller grants it only while it is still waiting. Once granted,
+//! the caller waits for the result up to the settle cap; only a wedged app past that cap gets an
+//! error, and it states that the write may still run rather than pretending it did not.
 //!
 //! The COM binding is Windows-only. Other platforms report `Unsupported` for a recognized Word
 //! app, the same convention as the read.

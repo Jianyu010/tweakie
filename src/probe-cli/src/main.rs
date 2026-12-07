@@ -514,6 +514,7 @@ fn word_gate(args: Vec<String>) -> ExitCode {
             focus_changes += 1;
         }
         let undo_moved = undo_receipt.effects.selection_known
+            && receipt.effects.selection_known
             && (
                 undo_receipt.effects.selection_start,
                 undo_receipt.effects.selection_end,

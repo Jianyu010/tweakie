@@ -382,9 +382,11 @@ impl WritePermit {
     }
 }
 
-/// [`run_bounded_op`] for one commit-point write. Before the write the caller can abandon the
-/// worker (the permit is never granted); after the write has begun the caller waits for the
-/// result, so a timed-out call never returns while the text can still land.
+/// [`run_bounded_op`] for one commit-point write. Before the worker asks, the caller can abandon
+/// it (the permit is never granted). After it asks, the caller grants only while it is still
+/// waiting and then waits for the result, so a deadline or cancellation cannot abandon a write
+/// that is about to run; only a wedged app past [`WRITE_SETTLE_TIMEOUT`] gets an error, and that
+/// error says the write may still run.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_bounded_write<T, F>(
     busy: Arc<AtomicBool>,

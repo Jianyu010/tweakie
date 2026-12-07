@@ -66,14 +66,6 @@ mod binding {
             if let Some(reason) = gate(&edit, &observed) {
                 return Ok(refused(reason));
             }
-            check(deadline, cancel, "edit")?;
-            if !permit.begin() {
-                return Err(Issue::new(
-                    IssueKind::Cancelled,
-                    "the Word edit was not started because its caller stopped waiting",
-                ));
-            }
-
             // One custom record groups the write. The active document and the full gate are
             // re-read after the record starts, so a document switch, a moved selection, a new
             // composition or a changed span between the first check and the record is refused
@@ -88,6 +80,14 @@ mod binding {
             let observed = observe(&document, &id, &edit)?;
             if let Some(reason) = gate(&edit, &observed) {
                 return Ok(refused(reason));
+            }
+            // Ask to write as late as possible: only the foreground read and the range creation
+            // remain between the granted permit and `Range.Text`.
+            if !permit.begin() {
+                return Err(Issue::new(
+                    IssueKind::Cancelled,
+                    "the Word edit was not started because its caller stopped waiting",
+                ));
             }
             let focus_before = foreground();
             let target = document.call2_object("Range", edit.start as i32, edit.end as i32)?;
