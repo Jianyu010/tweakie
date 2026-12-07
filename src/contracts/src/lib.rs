@@ -6,6 +6,7 @@
 mod action;
 mod attention;
 mod budget;
+mod content;
 mod evidence;
 mod hunt;
 mod identity;
@@ -29,6 +30,11 @@ pub use attention::{
     FocusHypothesis, FocusTarget, Frame, FrameTier, TailKind,
 };
 pub use budget::Budget;
+pub use content::{
+    ContentAction, ContentEditRequest, ContentKind, ContentNode, ContentRef, ContentSource,
+    ContentValue, DocumentId, EditMode, EditOp, EditRequestRefusal, TargetAnchor, TargetHash,
+    TargetVersion, WorkspaceId,
+};
 pub use evidence::{
     CaptureMethod, Confidence, Evidence, EvidenceContent, EvidenceHandle, Image, ImageRegion,
     Provenance, Redaction, RedactionStatus, Tier, Trust,
@@ -64,8 +70,9 @@ pub use router::{
     ModelCallOrigin, ModelMode, ModelRouteKind, RouteDecision, RoutingEvidence, ThemeSessionId,
 };
 pub use tool::{
-    ACT, CONTEXT_EXPAND, CONTEXT_HUNT, DESKTOP_READ, DESKTOP_SNAPSHOT, SideEffect, SnapshotScope,
-    ToolCall, ToolCallId, ToolManifest, ToolName, ToolResult, TweakieTool,
+    CONTENT_EDIT, CONTENT_READ, DESKTOP_ACT, DESKTOP_READ, DESKTOP_SNAPSHOT, SideEffect,
+    SnapshotScope, ToolCall, ToolCallId, ToolManifest, ToolName, ToolResult, TweakieTool,
+    WORKSPACE_CURRENT,
 };
 pub use trace::TraceEvent;
 pub use usage::{UsageBucket, UsageMode, UsageOutcome, UsageRecord, UsageTrigger};

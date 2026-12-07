@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
 
 use common::Cancel;
 use contracts::{
-    ACT, ActMode, ActionEffects, ActionOutcome, ActionReceipt, ActionReport, ActionRequest,
-    ActionSummary, ActionTarget, ContextBundle, Issue, IssueKind, SideEffect, ToolCall, ToolResult,
-    TweakieTool,
+    ActMode, ActionEffects, ActionOutcome, ActionReceipt, ActionReport, ActionRequest,
+    ActionSummary, ActionTarget, ContextBundle, DESKTOP_ACT, Issue, IssueKind, SideEffect,
+    ToolCall, ToolResult, TweakieTool,
 };
 use driver::{NodeResolution, SnapshotResolver};
 use engines::api::Engines;
@@ -21,10 +21,10 @@ use model_call::api::AgentToolSpec;
 use crate::harness::desktop::ActionGate;
 use crate::harness::tool_dispatch::ToolDispatchPort;
 
-/// The provider-facing declaration of `act`.
-pub fn act_spec() -> AgentToolSpec {
+/// The provider-facing declaration of `desktop.act`.
+pub fn desktop_act_spec() -> AgentToolSpec {
     AgentToolSpec {
-        name: ACT.into(),
+        name: DESKTOP_ACT.into(),
         description: "Act on the window this ask captured, through the quiet accessibility \
                       engine. One action per run. Name a verb (`invoke` presses the node; \
                       `set-value` writes a string value) and a node from the current \
@@ -184,10 +184,13 @@ impl ActTools {
 
 impl ToolDispatchPort for ActTools {
     fn call(&self, call: &ToolCall, cancel: &Cancel) -> ToolResult {
-        let TweakieTool::Act { request } = &call.tool else {
+        let TweakieTool::DesktopAct { request } = &call.tool else {
             return ToolResult::failed(
                 call.id.clone(),
-                Issue::new(IssueKind::Unsupported, "the act dispatcher runs only act"),
+                Issue::new(
+                    IssueKind::Unsupported,
+                    "the desktop.act dispatcher runs only desktop.act",
+                ),
             );
         };
         if cancel.is_cancelled() {
@@ -518,7 +521,7 @@ mod tests {
     fn act_call(request: ActionRequest) -> ToolCall {
         ToolCall {
             id: ToolCallId("call-act".into()),
-            tool: TweakieTool::Act { request },
+            tool: TweakieTool::DesktopAct { request },
         }
     }
 

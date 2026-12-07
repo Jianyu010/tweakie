@@ -3,7 +3,7 @@
 //! A call is routed by its catalog name ([`contracts::ToolName`]) to the handler that owns it.
 //! Handlers see only their own typed calls, and every malformed or unoffered name is answered
 //! here in one place, so adding a tool means adding a handler beside these — not another route
-//! string in every layer. Nothing in the host acts: P6's `act` joins it behind Guard.
+//! string in every layer. Nothing in the host acts: `desktop.act` joins it behind Guard.
 
 use std::sync::{Arc, Mutex};
 
@@ -14,12 +14,13 @@ use engines::api::{Engines, QuietNodeEngine, quiet_rung};
 use guard::api::Guard;
 
 use crate::harness::act::{ActTools, ActionOffer};
+use crate::harness::content::ContentTools;
 use crate::harness::desktop::{ActionGate, DesktopBinding, DesktopTools};
-use crate::harness::tool_dispatch::{ContextExpand, ToolDispatchPort};
+use crate::harness::tool_dispatch::ToolDispatchPort;
 
 /// Every handler one run can reach, behind one [`ToolDispatchPort`].
 pub struct ToolHost {
-    expand: ContextExpand,
+    content: ContentTools,
     desktop: DesktopTools,
     act: ActTools,
     gate: ActionGate,
@@ -27,7 +28,6 @@ pub struct ToolHost {
 
 impl ToolHost {
     pub fn new(
-        expand: ContextExpand,
         driver: Arc<dyn OsDriver>,
         policy: CapturePolicy,
         binding: Option<DesktopBinding>,
@@ -54,7 +54,7 @@ impl ToolHost {
             Arc::new(Mutex::new(None)),
         );
         Self {
-            expand,
+            content: ContentTools,
             desktop: DesktopTools::new(driver, policy, binding, snapshots),
             act,
             gate,
@@ -105,11 +105,11 @@ impl ToolDispatchPort for ToolHost {
             );
         }
         match tool {
-            ToolName::ContextExpand => self.expand.call(call, cancel),
-            ToolName::ContextHunt | ToolName::DesktopSnapshot | ToolName::DesktopRead => {
-                self.desktop.call(call, cancel)
+            ToolName::WorkspaceCurrent | ToolName::ContentRead | ToolName::ContentEdit => {
+                self.content.call(call, cancel)
             }
-            ToolName::Act => self.act.call(call, cancel),
+            ToolName::DesktopSnapshot | ToolName::DesktopRead => self.desktop.call(call, cancel),
+            ToolName::DesktopAct => self.act.call(call, cancel),
         }
     }
 }
@@ -118,10 +118,7 @@ impl ToolDispatchPort for ToolHost {
 mod tests {
     use std::sync::Arc;
 
-    use contracts::{
-        Budget, EvidenceHandle, IssueKind, SnapshotScope, TargetModel, ToolCallId, TweakieTool,
-    };
-    use media_manager::api::EvidenceCache;
+    use contracts::{IssueKind, SnapshotScope, ToolCallId, TweakieTool};
 
     use super::*;
 
@@ -152,12 +149,6 @@ mod tests {
 
     fn host() -> ToolHost {
         ToolHost::new(
-            ContextExpand {
-                cache: Arc::new(EvidenceCache::new()),
-                budget: Budget::default(),
-                target: TargetModel::default(),
-                supports_images: false,
-            },
             Arc::new(driver::UnsupportedDriver),
             CapturePolicy::default(),
             None,
@@ -177,7 +168,7 @@ mod tests {
 
     #[test]
     fn a_catalog_tool_with_bad_arguments_is_told_what_was_wrong() {
-        for name in [contracts::CONTEXT_EXPAND, contracts::DESKTOP_READ] {
+        for name in [contracts::CONTENT_READ, contracts::DESKTOP_READ] {
             let result = call(
                 &host(),
                 TweakieTool::Unknown {
@@ -215,15 +206,18 @@ mod tests {
     #[test]
     fn each_catalog_tool_reaches_its_own_handler() {
         let host = host();
-        // `context.expand` reaches the cache: a missing handle is an expired item, not an
-        // unoffered tool.
-        let expand = call(
+        // The content handler answers a read as unsupported until an adapter is wired, naming
+        // the tool — not the pre-dispatch "not one Tweakie offers".
+        let read = call(
             &host,
-            TweakieTool::Expand {
-                handle: EvidenceHandle("h-missing".into()),
+            TweakieTool::ContentRead {
+                workspace: None,
+                reference: None,
+                cursor: None,
             },
         );
-        assert_eq!(expand.issues[0].kind, IssueKind::Expired);
+        assert_eq!(read.issues[0].kind, IssueKind::Unsupported);
+        assert!(read.issues[0].message.contains("content.read"));
 
         // `desktop.snapshot` reaches the desktop handler: with no binding it is refused for
         // that reason, not as an unoffered tool.
@@ -235,21 +229,11 @@ mod tests {
         );
         assert_eq!(snapshot.issues[0].kind, IssueKind::PermissionDenied);
         assert!(snapshot.issues[0].message.contains("binding"));
-
-        // `context.hunt` reaches the same desktop handler.
-        let hunt = call(
-            &host,
-            TweakieTool::Hunt {
-                goal: "save button".into(),
-            },
-        );
-        assert_eq!(hunt.issues[0].kind, IssueKind::PermissionDenied);
-        assert!(hunt.issues[0].message.contains("binding"));
     }
 
     #[test]
-    fn act_reaches_its_own_handler_and_explains_its_target() {
-        let act = |target| TweakieTool::Act {
+    fn desktop_act_reaches_its_own_handler_and_explains_its_target() {
+        let act = |target| TweakieTool::DesktopAct {
             request: contracts::ActionRequest {
                 verb: "invoke".into(),
                 target,

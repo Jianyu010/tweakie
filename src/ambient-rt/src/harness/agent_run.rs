@@ -315,7 +315,7 @@ impl AgentRun {
         // The run's one action is already spent (P6): a second `act` is answered with this note
         // rather than run. The first act also closes the tools when it completes, so this is the
         // clearer answer for a call that raced the closing round.
-        if self.act_used && matches!(call.tool, TweakieTool::Act { .. }) {
+        if self.act_used && matches!(call.tool, TweakieTool::DesktopAct { .. }) {
             return vec![RunStep::Issue(Issue::new(
                 IssueKind::Unsupported,
                 "one action per run; this act is not run",
@@ -350,7 +350,7 @@ impl AgentRun {
             return self.finalize(FinalizeReason::WallLimit);
         }
         self.tool_calls_used += 1;
-        if matches!(call.tool, TweakieTool::Act { .. }) {
+        if matches!(call.tool, TweakieTool::DesktopAct { .. }) {
             self.act_used = true;
         }
         self.pending_call = Some(call.clone());
@@ -410,7 +410,7 @@ impl AgentRun {
             return vec![RunStep::Failed(issue)];
         }
         self.pending_call = None;
-        let acted = matches!(call.tool, TweakieTool::Act { .. });
+        let acted = matches!(call.tool, TweakieTool::DesktopAct { .. });
         self.messages.push(AgentMessage::AssistantToolCall(call));
         self.messages.push(AgentMessage::ToolResult(result));
         self.state = RunState::AwaitingModel;
@@ -465,10 +465,10 @@ impl AgentRun {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use contracts::{EvidenceHandle, ToolCallId};
+    use contracts::ToolCallId;
 
     fn tool_specs() -> Vec<AgentToolSpec> {
-        vec![crate::harness::tool_dispatch::context_expand_spec()]
+        vec![crate::harness::desktop::desktop_snapshot_spec()]
     }
 
     fn start(mode: ModelMode, support: ToolSupport, limits: RunLimits) -> AgentRun {
@@ -491,11 +491,11 @@ mod tests {
         )
     }
 
-    fn call(id: &str, handle: &str) -> ToolCall {
+    fn call(id: &str, _handle: &str) -> ToolCall {
         ToolCall {
             id: ToolCallId(id.into()),
-            tool: TweakieTool::Expand {
-                handle: EvidenceHandle(handle.into()),
+            tool: TweakieTool::DesktopSnapshot {
+                scope: contracts::SnapshotScope::Foreground,
             },
         }
     }
@@ -544,7 +544,7 @@ mod tests {
         let mut run = looping();
         let first = run.take_round().expect("round 0");
         assert_eq!(first.round, 0);
-        assert!(first.tools.iter().any(|t| t.name == "context.expand"));
+        assert!(first.tools.iter().any(|t| t.name == "desktop.snapshot"));
         let first_bundle = Arc::clone(first.bundle.as_ref().expect("round 0 carries the bundle"));
         let first_history = Arc::clone(first.history.as_ref().expect("round 0 carries history"));
 
@@ -936,7 +936,7 @@ mod tests {
     fn act_call(id: &str) -> ToolCall {
         ToolCall {
             id: ToolCallId(id.into()),
-            tool: TweakieTool::Act {
+            tool: TweakieTool::DesktopAct {
                 request: contracts::ActionRequest {
                     verb: "invoke".into(),
                     target: None,

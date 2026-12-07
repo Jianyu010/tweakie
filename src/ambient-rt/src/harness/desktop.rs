@@ -11,9 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use common::Cancel;
 use contracts::{
-    ACT, Budget, CaptureMethod, Confidence, ContextBundle, Evidence, EvidenceContent,
-    EvidenceHandle, Issue, IssueKind, NodeRef, Provenance, Redaction, RedactionStatus, SideEffect,
-    SnapshotId, SnapshotScope, Tier, ToolCall, ToolResult, Trust, TweakieTool,
+    Budget, CaptureMethod, Confidence, ContextBundle, Evidence, EvidenceContent, EvidenceHandle,
+    Issue, IssueKind, NodeRef, Provenance, Redaction, RedactionStatus, SideEffect, SnapshotId,
+    SnapshotScope, Tier, ToolCall, ToolResult, Trust, TweakieTool,
 };
 use driver::{
     CapturePolicy, DriverError, Exclusion, NodeResolution, OsDriver, SnapshotResolver,
@@ -23,7 +23,7 @@ use model_call::api::AgentToolSpec;
 
 use crate::harness::tool_dispatch::ToolDispatchPort;
 
-pub use contracts::{CONTEXT_HUNT, DESKTOP_READ, DESKTOP_SNAPSHOT};
+pub use contracts::{DESKTOP_ACT, DESKTOP_READ, DESKTOP_SNAPSHOT};
 
 /// The process and window an ask captured. The tools never read another window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,30 +35,6 @@ pub struct DesktopBinding {
     pub window: Option<WindowId>,
     /// The process creation stamp sampled with the capture, where the platform reports one.
     pub started_at: Option<u64>,
-}
-
-/// The provider-facing declaration of `context.hunt`.
-pub fn context_hunt_spec() -> AgentToolSpec {
-    AgentToolSpec {
-        name: CONTEXT_HUNT.into(),
-        description: "Search the captured window's accessibility tree for elements relevant to \
-                      a goal, without a new screen capture. Returns one snapshot id and up to 8 \
-                      matching element lines; a line starting with [id] can be read with \
-                      desktop.read. Read-only: it never screenshots, focuses or moves the \
-                      pointer."
-            .into(),
-        input_schema: serde_json::json!({
-            "type": "object",
-            "properties": {
-                "goal": {
-                    "type": "string",
-                    "description": "Words describing what to find, such as \"save button\"."
-                }
-            },
-            "required": ["goal"]
-        }),
-        side_effect: SideEffect::ReadsUserState,
-    }
 }
 
 /// The provider-facing declaration of `desktop.snapshot`.
@@ -101,15 +77,16 @@ pub fn desktop_read_spec() -> AgentToolSpec {
     }
 }
 
-/// The tools an `AgentRun` offers: the P2 expand and hunt, P5's two reads and P6's one write,
-/// in the catalog's order.
+/// The tools an `AgentRun` offers, in the catalog's order: the three content tools over the
+/// bound workspace, P5's two reads and P6's one write as the desktop fallback.
 pub fn tool_specs() -> Vec<AgentToolSpec> {
     vec![
-        crate::harness::tool_dispatch::context_expand_spec(),
-        context_hunt_spec(),
+        crate::harness::content::workspace_current_spec(),
+        crate::harness::content::content_read_spec(),
+        crate::harness::content::content_edit_spec(),
         desktop_snapshot_spec(),
         desktop_read_spec(),
-        crate::harness::act::act_spec(),
+        crate::harness::act::desktop_act_spec(),
     ]
 }
 
@@ -299,104 +276,6 @@ impl DesktopTools {
         }
     }
 
-    /// `context.hunt(goal)`: one accessibility read of the bound window, filtered by the goal.
-    /// The matching nodes replace the current snapshot, so the references it returns resolve with
-    /// `desktop.read` and an older snapshot expires. No screenshot, no reader, no second window.
-    fn hunt(&self, call: &ToolCall, cancel: &Cancel, goal: &str) -> ToolResult {
-        if cancel.is_cancelled() {
-            return cancelled(call);
-        }
-        if goal.trim().is_empty() {
-            return ToolResult::failed(
-                call.id.clone(),
-                Issue::new(IssueKind::Failed, "context.hunt needs a goal to look for"),
-            );
-        }
-        let Some(binding) = &self.binding else {
-            return ToolResult::failed(
-                call.id.clone(),
-                Issue::new(
-                    IssueKind::PermissionDenied,
-                    "context.hunt needs the app and window this ask captured; this conversation \
-                     has no live binding",
-                ),
-            );
-        };
-        if let Err(issue) = self.check_binding(binding, CONTEXT_HUNT) {
-            return ToolResult::failed(call.id.clone(), issue);
-        }
-        let request = UiTreeRequest {
-            expected_pid: Some(binding.pid),
-            expected_window: binding.window,
-            expected_started_at: binding.started_at,
-            ..UiTreeRequest::default()
-        };
-        let root = match self.driver.ui_tree(&request) {
-            Ok(root) => root,
-            Err(error) => return ToolResult::failed(call.id.clone(), issue_from(error)),
-        };
-        let now = SystemTime::now();
-        let id = next_snapshot_id(now);
-        let tree_truncated = any_truncated(&root);
-        let (matches, total) = hunt_matches(&root, goal);
-        let mut issues = Vec::new();
-        if tree_truncated {
-            issues.push(Issue::new(
-                IssueKind::Downgraded,
-                "the accessibility tree was truncated; unlisted nodes cannot be read",
-            ));
-        }
-        if total > matches.len() {
-            issues.push(Issue::new(
-                IssueKind::Downgraded,
-                format!(
-                    "context.hunt shows the first {} of {total} matching nodes",
-                    matches.len()
-                ),
-            ));
-        }
-        let mut text = format!("snapshot {}\n", id.0);
-        if matches.is_empty() {
-            text.push_str("no accessible node matched the goal\n");
-        } else {
-            text.push_str(&format!("matches {}/{total}\n", matches.len()));
-            for line in &matches {
-                text.push_str(line);
-                text.push('\n');
-            }
-        }
-        let evidence = evidence(
-            CONTEXT_HUNT,
-            root.name.as_deref(),
-            text,
-            EvidenceHandle(format!("snapshot:{}", id.0)),
-            tree_truncated,
-        );
-        let snapshot = UiSnapshot {
-            id,
-            window: binding.window,
-            pid: binding.pid,
-            started_at: binding.started_at,
-            captured_at: now,
-            root,
-            truncated: tree_truncated,
-            issues: issues.clone(),
-            max_depth: request.max_depth,
-            max_nodes: request.max_nodes,
-        };
-        self.snapshots.replace(snapshot);
-        ToolResult {
-            id: call.id.clone(),
-            bundle: ContextBundle {
-                evidence: vec![evidence],
-                return_tail: None,
-            },
-            issues,
-            cached: false,
-            action: None,
-        }
-    }
-
     /// The policy, pause and process/window checks shared by both tools. The driver's own
     /// `ui_tree` applies the foreground/source rule at snapshot time; `desktop.read` adds it
     /// explicitly through [`Self::check_foreground`].
@@ -463,13 +342,13 @@ impl ActionGate {
                 "this conversation captured no app to act in",
             ));
         }
-        check_binding(&*self.driver, &self.policy, binding, ACT)?;
-        check_foreground(&*self.driver, &self.policy, binding, ACT)
+        check_binding(&*self.driver, &self.policy, binding, DESKTOP_ACT)?;
+        check_foreground(&*self.driver, &self.policy, binding, DESKTOP_ACT)
     }
 }
 
 /// The capture policy, pause and process/window checks `desktop.snapshot`, `desktop.read` and
-/// `act` all run before touching the bound window. Shared so a write can never reach a window a
+/// `desktop.act` all run before touching the bound window. Shared so a write can never reach a window a
 /// read would refuse: a changed allowlist, a paused capture, a closed window or a reused pid
 /// refuses both.
 pub(crate) fn check_binding(
@@ -560,7 +439,6 @@ pub(crate) fn check_foreground(
 impl ToolDispatchPort for DesktopTools {
     fn call(&self, call: &ToolCall, cancel: &Cancel) -> ToolResult {
         match &call.tool {
-            TweakieTool::Hunt { goal } => self.hunt(call, cancel, goal),
             TweakieTool::DesktopSnapshot { scope } => self.snapshot(call, cancel, *scope),
             TweakieTool::DesktopRead { reference } => self.read(call, cancel, reference),
             // `ToolHost` routes by the catalog name before dispatch, so this handler never
@@ -570,8 +448,7 @@ impl ToolDispatchPort for DesktopTools {
                 call.id.clone(),
                 Issue::new(
                     IssueKind::Unsupported,
-                    "the desktop read dispatcher runs only context.hunt, desktop.snapshot and \
-                     desktop.read",
+                    "the desktop read dispatcher runs only desktop.snapshot and desktop.read",
                 ),
             ),
         }
@@ -602,94 +479,6 @@ fn next_snapshot_id(now: SystemTime) -> SnapshotId {
 
 fn any_truncated(node: &UiNode) -> bool {
     node.truncated || node.children.iter().any(any_truncated)
-}
-
-/// The most matches `context.hunt` returns in one answer; the cap is what keeps the result
-/// bounded when a goal word appears on every row of a table.
-const MAX_HUNT_MATCHES: usize = 8;
-
-struct HuntMatch {
-    line: String,
-    /// How many distinct goal words this node contains.
-    score: usize,
-    depth: usize,
-    /// Depth-first order, so equal matches rank the same way on every run.
-    order: usize,
-}
-
-/// The goal words, lower-cased and split on anything that is not a letter or digit. Matching is
-/// a case-insensitive substring test, so `save` finds `Save`, `Save as` and `Unsaved`.
-fn goal_tokens(goal: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    for token in goal.to_lowercase().split(|c: char| !c.is_alphanumeric()) {
-        if !token.is_empty() && !tokens.iter().any(|seen: &String| seen == token) {
-            tokens.push(token.to_owned());
-        }
-    }
-    tokens
-}
-
-/// The addressable nodes whose role, platform role, name or value contain a goal word, best
-/// match first. A node with no printable identity cannot be referenced by `desktop.read`, so it
-/// is neither listed nor counted.
-fn hunt_matches(root: &UiNode, goal: &str) -> (Vec<String>, usize) {
-    let tokens = goal_tokens(goal);
-    if tokens.is_empty() {
-        return (Vec::new(), 0);
-    }
-    let mut found = Vec::new();
-    let mut order = 0;
-    collect_hunt_matches(root, 0, &tokens, &mut order, &mut found);
-    let total = found.len();
-    found.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then(a.depth.cmp(&b.depth))
-            .then(a.order.cmp(&b.order))
-    });
-    found.truncate(MAX_HUNT_MATCHES);
-    (found.into_iter().map(|m| m.line).collect(), total)
-}
-
-fn collect_hunt_matches(
-    node: &UiNode,
-    depth: usize,
-    tokens: &[String],
-    order: &mut usize,
-    out: &mut Vec<HuntMatch>,
-) {
-    let index = *order;
-    *order += 1;
-    let score = hunt_score(node, tokens);
-    if score > 0
-        && let Some(line) = protocols::api::render_snapshot_line(node)
-        && !line.starts_with("[-] ")
-    {
-        out.push(HuntMatch {
-            line,
-            score,
-            depth,
-            order: index,
-        });
-    }
-    for child in &node.children {
-        collect_hunt_matches(child, depth + 1, tokens, order, out);
-    }
-}
-
-fn hunt_score(node: &UiNode, tokens: &[String]) -> usize {
-    let haystack = format!(
-        "{:?} {} {} {}",
-        node.role,
-        node.platform_role,
-        node.name.as_deref().unwrap_or_default(),
-        node.value.as_deref().unwrap_or_default(),
-    )
-    .to_lowercase();
-    tokens
-        .iter()
-        .filter(|token| haystack.contains(token.as_str()))
-        .count()
 }
 
 /// The note for a reference that no longer resolves, keeping the P5 wording per reason.
@@ -976,10 +765,6 @@ mod tests {
         SnapshotId(id.into())
     }
 
-    fn hunt_call(tools: &DesktopTools, goal: &str) -> ToolResult {
-        call(tools, TweakieTool::Hunt { goal: goal.into() })
-    }
-
     fn read(tools: &DesktopTools, snapshot: &SnapshotId, node: &str) -> ToolResult {
         call(
             tools,
@@ -1232,146 +1017,6 @@ mod tests {
             &cancel,
         );
         assert_eq!(result.issues[0].kind, IssueKind::Cancelled);
-        assert_eq!(fake.reads.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn a_hunt_lists_addressable_matches_and_the_references_read_back() {
-        let mut root = node(UiRole::Window, "Notes", "uia-rt:1.0", false);
-        let mut save = node(UiRole::Button, "Save", "uia-rt:1.1", false);
-        save.value = Some("primary".into());
-        root.children = vec![
-            node(UiRole::StaticText, "Line 1", "uia-rt:1.4", false),
-            node(UiRole::StaticText, "Save line", "position:r/1", true),
-            save,
-            node(UiRole::Button, "Save as…", "uia-rt:1.2", false),
-        ];
-        let fake = std::sync::Arc::new(Fake::new(root));
-        let tools = tools(&fake);
-
-        let hunted = hunt_call(&tools, "SAVE");
-        assert!(hunted.issues.is_empty(), "{:?}", hunted.issues);
-        assert_eq!(fake.reads.load(Ordering::Relaxed), 1);
-        let request = fake.requests.lock().unwrap()[0];
-        assert_eq!(request.expected_pid, Some(PID));
-        assert_eq!(request.expected_window, Some(WINDOW));
-        assert_eq!(request.expected_started_at, Some(1_000));
-        let body = text(&hunted);
-        assert!(body.starts_with("snapshot "), "{body}");
-        assert!(body.contains("matches 2/2"), "{body}");
-        assert!(body.contains("[uia-rt:1.1] Button \"Save\""), "{body}");
-        assert!(body.contains("[uia-rt:1.2] Button \"Save as…\""), "{body}");
-        // A node without a printable identity is not offered as a reference.
-        assert!(!body.contains("Save line"), "{body}");
-
-        let id = snapshot_id(&hunted);
-        let read = read(&tools, &id, "uia-rt:1.1");
-        assert!(read.issues.is_empty(), "{:?}", read.issues);
-        assert!(text(&read).contains("name: \"Save\""), "{}", text(&read));
-        assert_eq!(fake.performed.load(Ordering::Relaxed), 0);
-        assert_eq!(fake.reads.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn a_hunt_ranks_the_node_with_the_most_goal_words_first() {
-        let mut root = node(UiRole::Window, "Editor", "uia-rt:1.0", false);
-        root.children = vec![
-            node(UiRole::Button, "Document", "uia-rt:1.1", false),
-            node(UiRole::Button, "Save document", "uia-rt:1.2", false),
-            node(UiRole::Button, "Save", "uia-rt:1.3", false),
-        ];
-        let fake = std::sync::Arc::new(Fake::new(root));
-        let tools = tools(&fake);
-
-        let body = text(&hunt_call(&tools, "save document")).to_owned();
-        let lines: Vec<&str> = body.lines().filter(|line| line.starts_with('[')).collect();
-        assert_eq!(lines.len(), 3, "{body}");
-        assert!(lines[0].contains("Save document"), "{body}");
-    }
-
-    #[test]
-    fn a_hunt_with_no_match_says_so_and_replaces_the_snapshot() {
-        let fake = std::sync::Arc::new(Fake::new(tree()));
-        let tools = tools(&fake);
-        let first = snapshot_id(&snapshot(&tools));
-
-        let hunted = hunt_call(&tools, "unfindable");
-        assert!(hunted.issues.is_empty(), "{:?}", hunted.issues);
-        assert!(
-            text(&hunted).contains("no accessible node matched the goal"),
-            "{}",
-            text(&hunted)
-        );
-        let id = snapshot_id(&hunted);
-        assert_ne!(first, id, "a hunt takes a fresh snapshot");
-        // Like `desktop.snapshot`, a new snapshot expires the older references.
-        assert_eq!(
-            read(&tools, &first, "uia-rt:1.1").issues[0].kind,
-            IssueKind::Expired
-        );
-    }
-
-    #[test]
-    fn a_hunt_caps_the_match_list_and_says_how_many_were_left_out() {
-        let mut root = node(UiRole::Window, "Table", "uia-rt:1.0", false);
-        root.children = (0..12)
-            .map(|i| {
-                node(
-                    UiRole::Button,
-                    &format!("Row {i}"),
-                    &format!("uia-rt:2.{i}"),
-                    false,
-                )
-            })
-            .collect();
-        let fake = std::sync::Arc::new(Fake::new(root));
-        let tools = tools(&fake);
-
-        let hunted = hunt_call(&tools, "row");
-        let text = text(&hunted);
-        assert!(text.contains("matches 8/12"), "{text}");
-        assert_eq!(text.lines().filter(|line| line.starts_with('[')).count(), 8);
-        assert_eq!(hunted.issues.len(), 1);
-        assert_eq!(hunted.issues[0].kind, IssueKind::Downgraded);
-        assert!(
-            hunted.issues[0].message.contains("first 8 of 12"),
-            "{:?}",
-            hunted.issues[0]
-        );
-    }
-
-    #[test]
-    fn a_hunt_without_a_binding_an_empty_goal_or_a_cancelled_run_reads_nothing() {
-        let fake = std::sync::Arc::new(Fake::new(tree()));
-        fake.policy.set(vec![APP.into()]);
-        let unbound = DesktopTools::new(
-            fake.clone(),
-            fake.policy.clone(),
-            None,
-            std::sync::Arc::new(SnapshotStore::new()),
-        );
-        let hunted = hunt_call(&unbound, "save");
-        assert_eq!(hunted.issues[0].kind, IssueKind::PermissionDenied);
-        assert!(hunted.issues[0].message.contains("binding"));
-        assert_eq!(fake.reads.load(Ordering::Relaxed), 0);
-
-        let tools = tools(&fake);
-        let empty = hunt_call(&tools, "  ");
-        assert_eq!(empty.issues[0].kind, IssueKind::Failed);
-        assert_eq!(fake.reads.load(Ordering::Relaxed), 0);
-
-        let cancel = Cancel::default();
-        cancel.cancel();
-        let cancelled = tools.call(
-            &ToolCall {
-                id: ToolCallId("call-1".into()),
-                tool: TweakieTool::Hunt {
-                    goal: "save".into(),
-                },
-            },
-            &cancel,
-        );
-        assert_eq!(cancelled.issues[0].kind, IssueKind::Cancelled);
         assert_eq!(fake.reads.load(Ordering::Relaxed), 0);
     }
 }
