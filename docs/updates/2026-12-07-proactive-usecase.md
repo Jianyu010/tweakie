@@ -22,6 +22,9 @@
   and gate plumbing is checkable without a model call; the judge's budget is clamped to the
   attempt's remaining wall limit. The use-case spec (§5.1, §6.2, §6.3, §8) and
   `scripts/ci_usecases.py` validate the step's shape. Unit tests cover the decision checks, the
-  warning and the tree rules; no live run is recorded yet.
+  warning and the tree rules. A live run was recorded on 2026-12-07 (Windows, a local
+  OpenAI-compatible gateway at loopback): the case passed, the judge chose silence
+  (`look_spoke: false`) and the call took 1.46 s (#482).
   - Closes [#480](https://github.com/Jianyu010/tweakie/issues/480), part of
-    [#210](https://github.com/Jianyu010/tweakie/issues/210).
+    [#210](https://github.com/Jianyu010/tweakie/issues/210); live evidence in
+    [#482](https://github.com/Jianyu010/tweakie/issues/482).
