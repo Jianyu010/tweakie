@@ -183,9 +183,10 @@ impl Guard {
     /// (persisted through the policy port). Outstanding confirmation tickets die with any
     /// re-authorization, and the grant's session count starts over; its hourly count does not.
     ///
-    /// Each step can fail apart. A persisted "always" grant is written before the audit line; a
-    /// failed audit still refuses the card rather than run unlogged consent, and an idempotent
-    /// retry leaves one grant, not two.
+    /// The card is refused, never half-applied: the stop is re-checked under the book lock, the
+    /// audit line is written before the grant is stored, and an "always" store that fails is
+    /// audited and returns an error, so a standing grant never appears without its audit line.
+    /// An idempotent retry leaves one grant, not two.
     pub fn authorize(
         &self,
         app: &str,
@@ -213,22 +214,27 @@ impl Guard {
             mode: Some(mode),
             budget: Some(DEFAULT_AUTHORIZATION_BUDGET),
         };
-        if scope == AuthorizationScope::Always {
-            self.policy.set_grant(&grant)?;
-        }
-        self.audit_event(&format!(
-            "the user authorized `{verb}` for `{app}` in {} mode ({}, {} per conversation / {} per hour)",
-            grants::mode_name(mode),
-            scope.name(),
-            DEFAULT_AUTHORIZATION_BUDGET.per_session,
-            DEFAULT_AUTHORIZATION_BUDGET.per_hour,
-        ))?;
         {
             let mut book = self.book();
             // Re-read under the lock, like `check`: a stop that landed after the fast-path read
-            // above must not be granted through.
+            // above must not be granted through. The audit and the stored grant happen here so
+            // a stop cannot interleave between the check and the effect.
             if self.stop.load(Ordering::SeqCst) || policy.stopped {
                 return Err(stopped_issue());
+            }
+            self.audit_event(&format!(
+                "the user authorized `{verb}` for `{app}` in {} mode ({}, {} per conversation / {} per hour)",
+                grants::mode_name(mode),
+                scope.name(),
+                DEFAULT_AUTHORIZATION_BUDGET.per_session,
+                DEFAULT_AUTHORIZATION_BUDGET.per_hour,
+            ))?;
+            if scope == AuthorizationScope::Always
+                && let Err(issue) = self.policy.set_grant(&grant)
+            {
+                let _ = self
+                    .audit_event("the standing authorization was not stored; the card is refused");
+                return Err(issue);
             }
             book.tickets.clear_pending();
             book.usage

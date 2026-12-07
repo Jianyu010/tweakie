@@ -7,14 +7,17 @@
   for this conversation and consumes the action's confirmation ticket in the same step, so the
   user never gets an authorization card followed by a second confirmation card. Every
   authorization is a real `ActionGrant` with its own budget, so a zero policy-wide budget can no
-  longer refuse the first write after the user says yes; per-grant counters are separate from the
-  global budget, and a hand-written grant without a budget keeps falling back to the policy
-  budget.
+  longer refuse the first write after the user says yes; a card-authorized action moves only its
+  grant's counters and never consumes the policy-wide allowance a hand-written grant falls back
+  on, and a hand-written grant without a budget keeps using the policy budget.
 
   Session grants live in Guard's book: the e-stop and a new or resumed conversation clear them
   along with the conversation's budget share and pending tickets, while the persisted "always"
   grant survives. Re-authorizing refills the grant's session count but keeps its hourly count, so
-  clicking the card again cannot lift the rate limit. `Always` is written through the policy port
+  clicking the card again cannot lift the rate limit. An authorization is refused rather than
+  half-applied: the stop is re-checked under Guard's book lock, the audit line is written before
+  the grant is stored, and an `Always` store that fails is audited and reports the error, so a
+  standing grant never outlives a refused card. `Always` is written through the policy port
   (atomically, replacing only the granted verb in that app and mode) and must carry a non-zero,
   bounded budget; an unbounded stored authorization is refused before the file is touched. An
   irreversible verb's ticket is issued and consumed inside the same authorization click, so one

@@ -88,20 +88,24 @@ impl Usage {
         }
     }
 
-    /// Counts one allowed action. The policy-wide counters always move (they are the ledger's
-    /// record), but only an action without its own grant budget is bounded by them; see
-    /// [`Self::check`].
+    /// Counts one allowed action. Only an action that falls back to the policy-wide budget moves
+    /// the policy-wide counters; a grant with its own budget is counted against that grant alone,
+    /// so card-authorized actions never consume a hand-written grant's fallback allowance.
     pub(crate) fn spend(&mut self, grant: Option<&GrantKey>) {
-        self.session_actions = self.session_actions.saturating_add(1);
-        self.hour_actions = self.hour_actions.saturating_add(1);
-        if let Some(key) = grant {
-            let hour_epoch = self.hour_epoch;
-            let usage = self.grants.entry(key.clone()).or_insert(GrantUsage {
-                hour_epoch,
-                ..GrantUsage::default()
-            });
-            usage.session_actions = usage.session_actions.saturating_add(1);
-            usage.hour_actions = usage.hour_actions.saturating_add(1);
+        match grant {
+            Some(key) => {
+                let hour_epoch = self.hour_epoch;
+                let usage = self.grants.entry(key.clone()).or_insert(GrantUsage {
+                    hour_epoch,
+                    ..GrantUsage::default()
+                });
+                usage.session_actions = usage.session_actions.saturating_add(1);
+                usage.hour_actions = usage.hour_actions.saturating_add(1);
+            }
+            None => {
+                self.session_actions = self.session_actions.saturating_add(1);
+                self.hour_actions = self.hour_actions.saturating_add(1);
+            }
         }
     }
 
@@ -308,6 +312,35 @@ mod tests {
         usage.reset_grant_session(&click);
         // The session count is refilled, the hour is not.
         assert!(usage.check(&budget, Some(&click)).is_err());
+    }
+
+    #[test]
+    fn a_budgeted_grant_does_not_consume_the_policy_wide_allowance() {
+        let mut usage = Usage::default();
+        let policy = ActionBudget {
+            per_session: 2,
+            per_hour: 10,
+        };
+        let granted = ActionBudget {
+            per_session: 1,
+            per_hour: 10,
+        };
+        let click = key("click");
+        usage.begin_hour(at(1_000));
+        usage.spend(Some(&click));
+        // The hand-written grant that falls back to the policy budget still has both actions.
+        usage.check(&policy, None).unwrap();
+        usage.spend(None);
+        usage.check(&policy, None).unwrap();
+        usage.spend(None);
+        assert!(usage.check(&policy, None).is_err());
+        // The policy-wide counters saw only the fallback actions.
+        assert_eq!(usage.session_actions, 2);
+        assert_eq!(usage.hour_actions, 2);
+        assert_eq!(
+            usage.check(&granted, Some(&click)).unwrap_err().kind,
+            IssueKind::OverBudget
+        );
     }
 
     #[test]
