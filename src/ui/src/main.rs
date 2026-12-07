@@ -21,9 +21,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
     ActionGate, ActionOffer, ActionView, AnalysisResult, BubbleOutcome, Cancel, Consent,
-    DesktopBinding, InteractionKind, Ledger, LookHost, LookInput, LookSignals, ModelCallOrigin,
-    ModelMode, ModelRouter, PanelState, Poll, PostTail, Session, Tails, WindowFrame,
-    current_body_hash, focus_started_at, system_proxy,
+    DesktopBinding, GateDecision, InteractionKind, Ledger, LookHost, LookInput, LookSignals,
+    ModelCallOrigin, ModelMode, ModelRouter, PanelState, Poll, PollReason, PostTail, Session,
+    Tails, WindowFrame, current_body_hash, focus_started_at, system_proxy,
 };
 use contracts::{AttentionTail, ModelRouteKind, OutputGrade, ScreenRect};
 use driver::{DisplayId, DriverError, HotKey, HotKeyId, InputEvent, Key, Modifiers, OsDriver};
@@ -2878,53 +2878,86 @@ fn start_companion_loop(app: AppHandle) {
                     .focused_app
                     .as_deref()
                     .is_some_and(|id| state.capture_allows(id));
-                if proactive.enabled
-                    && consent_granted
-                    && judge_ready
-                    && allowed
+                // The loop's own gates run before the host can poll (R1): name the first refusal
+                // so "the cat was silent" has a layer and a reason, and change nothing about the
+                // order or the decisions themselves.
+                let skip_reason = if !proactive.enabled {
+                    Some(PollReason::Gated(GateDecision::Off))
+                } else if !consent_granted {
+                    Some(PollReason::Gated(GateDecision::Consent))
+                } else if !judge_ready {
+                    Some(PollReason::JudgeUnavailable)
+                } else if !allowed {
+                    Some(PollReason::Excluded)
+                } else if !state.recording_wanted() {
                     // The Recorder may still be running while `set_recording(false)` is
                     // unwinding: without this a look could start after the user turned recent
                     // activity off (#420 F6).
-                    && state.recording_wanted()
-                    && let Some(ring) = state
+                    Some(PollReason::RecordingOff)
+                } else {
+                    None
+                };
+                let ring = if skip_reason.is_none() {
+                    state
                         .recorder
                         .look_ring(Duration::from_secs(proactive.event_window_secs()))
-                {
-                    let now_at = SystemTime::now();
-                    let focus_at = focus_started_at(&ring.events);
-                    let body_hash = current_body_hash(&ring.spans, focus_at);
-                    let polled = {
-                        // Lock order host -> session -> gate, as the judge worker's settle holds
-                        // them; the reverse would deadlock against it.
+                } else {
+                    None
+                };
+                let now_at = SystemTime::now();
+                match (skip_reason, ring) {
+                    (Some(reason), _) => {
+                        // Lock order host -> session, as poll and settle hold them.
                         let mut host = lock(&look_host);
                         let session = lock(&state.session);
-                        let gate = lock(&state.gate);
-                        host.poll(
+                        host.note_skip(now_at, reason, session.ledger(), &proactive);
+                    }
+                    (None, None) => {
+                        let mut host = lock(&look_host);
+                        let session = lock(&state.session);
+                        host.note_skip(
+                            now_at,
+                            PollReason::NoInterval,
                             session.ledger(),
-                            &gate,
-                            LookInput {
-                                now: now_at,
-                                signals: LookSignals {
-                                    events: &ring.events,
-                                    body_hash,
-                                },
-                                spans: &ring.spans,
-                                ring_since: ring.since,
-                                rules: &proactive,
-                                paused: ring.paused,
-                                allowed,
-                            },
-                        )
-                    };
-                    if let Poll::Due(look) = polled {
-                        look_running.store(true, Ordering::Release);
-                        proactive::spawn_look(
-                            &app,
-                            look_host.clone(),
-                            look,
-                            ring.policy_revision,
-                            look_running.clone(),
+                            &proactive,
                         );
+                    }
+                    (None, Some(ring)) => {
+                        let focus_at = focus_started_at(&ring.events);
+                        let body_hash = current_body_hash(&ring.spans, focus_at);
+                        let polled = {
+                            // Lock order host -> session -> gate, as the judge worker's settle
+                            // holds them; the reverse would deadlock against it.
+                            let mut host = lock(&look_host);
+                            let session = lock(&state.session);
+                            let gate = lock(&state.gate);
+                            host.poll(
+                                session.ledger(),
+                                &gate,
+                                LookInput {
+                                    now: now_at,
+                                    signals: LookSignals {
+                                        events: &ring.events,
+                                        body_hash,
+                                    },
+                                    spans: &ring.spans,
+                                    ring_since: ring.since,
+                                    rules: &proactive,
+                                    paused: ring.paused,
+                                    allowed,
+                                },
+                            )
+                        };
+                        if let Poll::Due(look) = polled {
+                            look_running.store(true, Ordering::Release);
+                            proactive::spawn_look(
+                                &app,
+                                look_host.clone(),
+                                look,
+                                ring.policy_revision,
+                                look_running.clone(),
+                            );
+                        }
                     }
                 }
             }

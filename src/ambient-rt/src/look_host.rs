@@ -25,6 +25,9 @@ use crate::bubble_gate::{BubbleGate, GateDecision, topic_key};
 use crate::digest::IntervalDigest;
 use crate::judge_schedule::{JudgeSchedule, LookSignals};
 use crate::ledger::Ledger;
+use crate::look_diagnostics::{
+    BubbleDelivery, JudgeAnswer, LookBudget, LookDiagnostics, PollReason,
+};
 
 /// How many spoken lines the judge is told it said. The spec's `said_recently` row (§4.2): the
 /// last three remarks, so a repetition is recognizable without carrying the conversation.
@@ -135,11 +138,13 @@ impl LookOutcome {
     }
 }
 
-/// The host state: the schedule and the last spoken lines. No thread, no clock, no I/O.
+/// The host state: the schedule, the last spoken lines and the retained diagnostic timeline.
+/// No thread, no clock, no I/O.
 #[derive(Debug, Clone)]
 pub struct LookHost {
     schedule: JudgeSchedule,
     said_recently: VecDeque<String>,
+    diagnostics: LookDiagnostics,
 }
 
 impl LookHost {
@@ -147,6 +152,7 @@ impl LookHost {
         Self {
             schedule: JudgeSchedule::new(rules),
             said_recently: VecDeque::new(),
+            diagnostics: LookDiagnostics::new(),
         }
     }
 
@@ -162,29 +168,73 @@ impl LookHost {
         self.said_recently.iter().cloned().collect()
     }
 
+    /// The retained, metadata-only timeline of why each check did or did not look (R1).
+    pub fn diagnostics(&self) -> &LookDiagnostics {
+        &self.diagnostics
+    }
+
+    /// Drops the retained timeline; the schedule and the spoken lines are untouched.
+    pub fn clear_diagnostics(&mut self) {
+        self.diagnostics.clear();
+    }
+
+    /// Records a check the caller skipped before calling [`Self::poll`] (switch, consent, no
+    /// judge, recording stopped, no ring). The caller owns those checks, so it must report them
+    /// here for "why silent" to have an answer; this changes no state and runs no decision.
+    pub fn note_skip(
+        &mut self,
+        now: SystemTime,
+        reason: PollReason,
+        ledger: &Ledger,
+        rules: &ProactiveRules,
+    ) {
+        self.diagnostics
+            .record_poll(now, reason, budget_state(ledger, now, rules));
+    }
+
     /// Cheap check: pause/exclusion, then the bubble gate, the hourly bucket and the schedule.
     /// The gate is consulted before the schedule so a look that cannot speak does not consume a
-    /// call, and the topic is the one the bubble would be deduplicated against.
+    /// call, and the topic is the one the bubble would be deduplicated against. Every path
+    /// records its reason in the diagnostics timeline.
     pub fn poll(&mut self, ledger: &Ledger, gate: &BubbleGate, input: LookInput<'_>) -> Poll {
+        let budget = budget_state(ledger, input.now, input.rules);
         if input.paused {
+            self.diagnostics
+                .record_poll(input.now, PollReason::Paused, budget);
             return Poll::Paused;
         }
         if !input.allowed {
+            self.diagnostics
+                .record_poll(input.now, PollReason::Excluded, budget);
             return Poll::Excluded;
         }
         let topic = look_topic(input.signals.events);
         match gate.allow(input.now, &topic) {
             GateDecision::Allow => {}
-            decision => return Poll::Gated(decision),
+            decision => {
+                self.diagnostics
+                    .record_poll(input.now, PollReason::Gated(decision), budget);
+                return Poll::Gated(decision);
+            }
         }
         if !within_rules_budget(ledger, input.now, input.rules) {
+            self.diagnostics
+                .record_poll(input.now, PollReason::OverBudget, budget);
             return Poll::OverBudget;
         }
-        let Some(digest) = self.schedule.due(input.now, input.signals) else {
-            return Poll::NotDue;
-        };
-        let interval = digest.digest(input.ring_since, input.spans);
-        Poll::Due(look_from(input.now, interval, topic, &self.said_recently))
+        match self.schedule.check(input.now, input.signals) {
+            Err(reason) => {
+                self.diagnostics
+                    .record_poll(input.now, PollReason::NotDue(reason), budget);
+                Poll::NotDue
+            }
+            Ok(digest) => {
+                let interval = digest.digest(input.ring_since, input.spans);
+                self.diagnostics
+                    .record_poll(input.now, PollReason::Due, budget);
+                Poll::Due(look_from(input.now, interval, topic, &self.said_recently))
+            }
+        }
     }
 
     /// Record the judge's answer: charge the proactive bucket, and release the line through the
@@ -209,6 +259,25 @@ impl LookHost {
             }
             Err(issue) => (None, None, Some(issue)),
         };
+        // The diagnostic answer is taken before the release below mutates the gate: a line the
+        // judge wanted but the user did not see is still "wanted", and why it was withheld is
+        // what the timeline must keep.
+        let answer = if issue.is_some() {
+            JudgeAnswer::Error
+        } else if candidate.is_some() {
+            JudgeAnswer::Spoke
+        } else {
+            JudgeAnswer::Silent
+        };
+        let bubble = candidate.as_ref().map(|_| {
+            if !shown {
+                BubbleDelivery::Unplaced
+            } else if gate.allow(at, &look.topic) == GateDecision::Allow {
+                BubbleDelivery::Shown
+            } else {
+                BubbleDelivery::Gated
+            }
+        });
         // A line is released only if the UI placed it and the gate still allows this topic now; a
         // switch turned off during the call wins over the answer it bought.
         let line = match candidate {
@@ -250,6 +319,7 @@ impl LookHost {
             }
             _ => (0, 0),
         };
+        let charged = input_tokens.saturating_add(output_tokens);
         ledger.charge(UsageRecord {
             at,
             mode: UsageMode::Proactive,
@@ -263,6 +333,11 @@ impl LookHost {
             outcome,
             latency_ms,
         });
+        self.diagnostics
+            .record_judge(at, answer, latency_ms, charged);
+        if let Some(outcome) = bubble {
+            self.diagnostics.record_bubble(at, outcome);
+        }
         LookOutcome {
             topic: look.topic.clone(),
             verdict,
@@ -309,6 +384,18 @@ pub fn current_body_hash(spans: &[TextSpan], focus_since: Option<SystemTime>) ->
         .rev()
         .find(|span| focus_since.is_none_or(|focus| span.at >= focus))
         .map(|span| span.hash)
+}
+
+/// The proactive hour's spend and the `[proactive]` caps, for the diagnostics timeline. A cap of
+/// zero is recorded as zero (the rules refuse the look before the schedule sees it).
+fn budget_state(ledger: &Ledger, at: SystemTime, rules: &ProactiveRules) -> LookBudget {
+    let totals = ledger.hour_totals_for(at, UsageMode::Proactive);
+    LookBudget {
+        calls: totals.calls,
+        tokens: totals.tokens,
+        max_calls: u64::try_from(rules.max_calls_per_hour).unwrap_or(u64::MAX),
+        max_tokens: u64::try_from(rules.max_tokens_per_hour).unwrap_or(u64::MAX),
+    }
 }
 
 /// The `[proactive]` call and token caps for the current UTC hour. The ledger keeps the shared
@@ -360,7 +447,9 @@ mod tests {
     use contracts::{AttentionEventKind, BodyAnchor, IssueKind, TargetKey};
     use rules::ProactiveRules;
 
+    use crate::judge_schedule::NotDueReason;
     use crate::ledger::hour_start;
+    use crate::look_diagnostics::{JudgeObservation, LookStage};
 
     /// Test time inside the current UTC hour: the ledger prunes older hours when it charges, so
     /// an epoch-based fixture would lose every record.
@@ -508,6 +597,11 @@ mod tests {
                 allowed: true,
             },
         )
+    }
+
+    /// The newest retained diagnostic stage, for the "why was that check silent" assertions.
+    fn last_stage(host: &LookHost) -> &LookStage {
+        &host.diagnostics().last().expect("a retained line").stage
     }
 
     /// The schedule's first check only starts the clock; the second, one interval later, is due
@@ -855,6 +949,323 @@ mod tests {
                 .calls,
             1,
             "only the first look was charged"
+        );
+    }
+
+    #[test]
+    fn poll_retains_the_schedule_reason() {
+        let rules = rules();
+        let ledger = Ledger::memory();
+        let gate = open_gate(&rules);
+        let mut host = LookHost::new(&rules);
+        let start = [focus(at(0), "com.apple.Safari", "Docs")];
+
+        assert_eq!(
+            check(&mut host, &ledger, &gate, &rules, at(0), &start, &[]),
+            Poll::NotDue
+        );
+        assert!(matches!(
+            last_stage(&host),
+            LookStage::Poll(PollReason::NotDue(NotDueReason::FirstCheck))
+        ));
+
+        assert_eq!(
+            check(&mut host, &ledger, &gate, &rules, at(60), &start, &[]),
+            Poll::NotDue
+        );
+        assert!(matches!(
+            last_stage(&host),
+            LookStage::Poll(PollReason::NotDue(NotDueReason::IntervalNotElapsed))
+        ));
+
+        assert_eq!(
+            check(&mut host, &ledger, &gate, &rules, at(900), &start, &[]),
+            Poll::NotDue
+        );
+        assert!(matches!(
+            last_stage(&host),
+            LookStage::Poll(PollReason::NotDue(NotDueReason::EmptyUpdate))
+        ));
+
+        let interval = [focus(at(0), "com.apple.Safari", "Docs"), click(at(800))];
+        assert!(matches!(
+            check(&mut host, &ledger, &gate, &rules, at(900), &interval, &[]),
+            Poll::Due(_)
+        ));
+        assert!(matches!(
+            last_stage(&host),
+            LookStage::Poll(PollReason::Due)
+        ));
+        let counts = host.diagnostics().counts();
+        assert_eq!((counts.polls, counts.not_due, counts.due), (4, 3, 1));
+    }
+
+    #[test]
+    fn poll_retains_the_outer_gate_reasons() {
+        let rules = rules();
+        let ledger = Ledger::memory();
+        let start = [focus(at(0), "com.apple.Safari", "Docs")];
+        let mut host = LookHost::new(&rules);
+
+        let off = BubbleGate::new(ProactiveRules {
+            enabled: false,
+            ..rules.clone()
+        });
+        assert!(matches!(
+            check(&mut host, &ledger, &off, &rules, at(0), &start, &[]),
+            Poll::Gated(GateDecision::Off)
+        ));
+        assert!(matches!(
+            last_stage(&host),
+            LookStage::Poll(PollReason::Gated(GateDecision::Off))
+        ));
+
+        let gate = open_gate(&rules);
+        let input = |paused, allowed| LookInput {
+            now: at(0),
+            signals: LookSignals {
+                events: &start,
+                body_hash: None,
+            },
+            spans: &[],
+            ring_since: at(0),
+            rules: &rules,
+            paused,
+            allowed,
+        };
+        assert_eq!(host.poll(&ledger, &gate, input(true, true)), Poll::Paused);
+        assert!(matches!(
+            last_stage(&host),
+            LookStage::Poll(PollReason::Paused)
+        ));
+        assert_eq!(
+            host.poll(&ledger, &gate, input(false, false)),
+            Poll::Excluded
+        );
+        assert!(matches!(
+            last_stage(&host),
+            LookStage::Poll(PollReason::Excluded)
+        ));
+
+        let zero = ProactiveRules {
+            max_calls_per_hour: 0,
+            ..rules.clone()
+        };
+        let zero_gate = open_gate(&zero);
+        let mut zero_host = LookHost::new(&zero);
+        assert_eq!(
+            check(
+                &mut zero_host,
+                &Ledger::memory(),
+                &zero_gate,
+                &zero,
+                at(900),
+                &start,
+                &[]
+            ),
+            Poll::OverBudget
+        );
+        assert!(matches!(
+            last_stage(&zero_host),
+            LookStage::Poll(PollReason::OverBudget)
+        ));
+    }
+
+    #[test]
+    fn a_caller_skip_is_retained_with_the_budget() {
+        let rules = rules();
+        let ledger = Ledger::memory();
+        let mut host = LookHost::new(&rules);
+        host.note_skip(at(0), PollReason::JudgeUnavailable, &ledger, &rules);
+
+        let last = host.diagnostics().last().unwrap();
+        assert!(matches!(
+            &last.stage,
+            LookStage::Poll(PollReason::JudgeUnavailable)
+        ));
+        assert_eq!(
+            last.budget,
+            Some(LookBudget {
+                calls: 0,
+                tokens: 0,
+                max_calls: 6,
+                max_tokens: 20_000,
+            })
+        );
+
+        host.note_skip(at(1), PollReason::RecordingOff, &ledger, &rules);
+        host.note_skip(at(2), PollReason::NoInterval, &ledger, &rules);
+        assert_eq!(host.diagnostics().counts().skipped, 3);
+        host.clear_diagnostics();
+        assert!(host.diagnostics().last().is_none());
+    }
+
+    #[test]
+    fn settle_retains_the_judge_and_bubble_layers() {
+        let rules = rules();
+        let mut gate = open_gate(&rules);
+        let mut ledger = Ledger::memory();
+        let mut host = LookHost::new(&rules);
+        let judge = FakeJudge::speaking("look here");
+
+        let look = due_look(&mut host, &ledger, &gate, &rules);
+        let outcome = host.settle(
+            &look,
+            Settlement {
+                result: judge.judge(&look.prompt),
+                model: judge.model(),
+                latency_ms: 9,
+                ledger: &mut ledger,
+                gate: &mut gate,
+                at: at(901),
+                shown: true,
+            },
+        );
+        assert!(outcome.spoke());
+
+        let observations: Vec<_> = host
+            .diagnostics()
+            .observations()
+            .iter()
+            .rev()
+            .take(2)
+            .collect();
+        // Newest first: the bubble line follows the judge line, so observations[0] is the bubble.
+        assert_eq!(
+            observations[0].stage,
+            LookStage::Bubble(BubbleDelivery::Shown)
+        );
+        match &observations[1].stage {
+            LookStage::Judge(judge) => {
+                assert_eq!(judge.answer, JudgeAnswer::Spoke);
+                assert_eq!(judge.latency_ms, 9);
+                assert!(judge.tokens > 0);
+            }
+            other => panic!("expected the judge layer, got {other:?}"),
+        }
+        assert_eq!(host.diagnostics().counts().judge_spoke, 1);
+        assert_eq!(host.diagnostics().counts().bubble_shown, 1);
+    }
+
+    #[test]
+    fn settle_retains_a_bubble_the_user_did_not_see() {
+        let rules = rules();
+        let mut gate = open_gate(&rules);
+        let mut ledger = Ledger::memory();
+        let mut host = LookHost::new(&rules);
+        let judge = FakeJudge::speaking("look here");
+
+        let look = due_look(&mut host, &ledger, &gate, &rules);
+        host.settle(
+            &look,
+            Settlement {
+                result: judge.judge(&look.prompt),
+                model: judge.model(),
+                latency_ms: 1,
+                ledger: &mut ledger,
+                gate: &mut gate,
+                at: at(901),
+                shown: false,
+            },
+        );
+        let counts = host.diagnostics().counts();
+        assert_eq!((counts.judge_spoke, counts.bubble_suppressed), (1, 1));
+        assert_eq!(
+            last_stage(&host),
+            &LookStage::Bubble(BubbleDelivery::Unplaced)
+        );
+    }
+
+    #[test]
+    fn settle_retains_a_gate_that_closed_during_the_call() {
+        let rules = rules();
+        let mut gate = open_gate(&rules);
+        let mut ledger = Ledger::memory();
+        let mut host = LookHost::new(&rules);
+        let judge = FakeJudge::speaking("look here");
+
+        let look = due_look(&mut host, &ledger, &gate, &rules);
+        // The switch turns off while the model call is in flight.
+        gate.set_enabled(false);
+        host.settle(
+            &look,
+            Settlement {
+                result: judge.judge(&look.prompt),
+                model: judge.model(),
+                latency_ms: 1,
+                ledger: &mut ledger,
+                gate: &mut gate,
+                at: at(901),
+                shown: true,
+            },
+        );
+        assert_eq!(last_stage(&host), &LookStage::Bubble(BubbleDelivery::Gated));
+        assert_eq!(host.diagnostics().counts().bubble_suppressed, 1);
+    }
+
+    #[test]
+    fn settle_retains_silence_and_errors_without_a_bubble_line() {
+        let rules = rules();
+        let mut gate = open_gate(&rules);
+        let mut ledger = Ledger::memory();
+        let mut host = LookHost::new(&rules);
+
+        let look = due_look(&mut host, &ledger, &gate, &rules);
+        host.settle(
+            &look,
+            Settlement {
+                result: Ok(Verdict {
+                    speak: false,
+                    line: String::new(),
+                    why: "quiet".into(),
+                }),
+                model: Some("mock-model".into()),
+                latency_ms: 3,
+                ledger: &mut ledger,
+                gate: &mut gate,
+                at: at(901),
+                shown: true,
+            },
+        );
+        assert!(matches!(
+            last_stage(&host),
+            LookStage::Judge(JudgeObservation {
+                answer: JudgeAnswer::Silent,
+                ..
+            })
+        ));
+
+        // The previous look was at 900; the interval and the ten-minute gap are both satisfied
+        // at 1800, with a click inside the new interval to carry.
+        let interval = [click(at(1_700))];
+        let look = match check(&mut host, &ledger, &gate, &rules, at(1_800), &interval, &[]) {
+            Poll::Due(look) => look,
+            other => panic!("expected a second due look, got {other:?}"),
+        };
+        host.settle(
+            &look,
+            Settlement {
+                result: Err(Issue::new(IssueKind::Failed, "no answer")),
+                model: None,
+                latency_ms: 5,
+                ledger: &mut ledger,
+                gate: &mut gate,
+                at: at(1_801),
+                shown: true,
+            },
+        );
+        assert!(matches!(
+            last_stage(&host),
+            LookStage::Judge(JudgeObservation {
+                answer: JudgeAnswer::Error,
+                tokens: 0,
+                ..
+            })
+        ));
+        let counts = host.diagnostics().counts();
+        assert_eq!(
+            (counts.judge_silent, counts.judge_error, counts.bubble_shown),
+            (1, 1, 0)
         );
     }
 
