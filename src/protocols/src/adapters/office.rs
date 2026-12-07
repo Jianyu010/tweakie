@@ -225,7 +225,7 @@ impl DocumentPositionProvider for OfficePositionProvider {
 
 /// The Office automation server behind the focused app, from its executable name, AppUserModelID
 /// or macOS bundle id. WPS and other suites are deliberately not claimed here.
-fn office_app(context: &ReaderContext) -> Option<OfficeApp> {
+pub(crate) fn office_app(context: &ReaderContext) -> Option<OfficeApp> {
     let id = context.app_id().unwrap_or_default().to_ascii_lowercase();
     let executable = id.rsplit(['\\', '/']).next().unwrap_or(&id);
     match executable {

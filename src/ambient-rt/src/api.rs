@@ -31,10 +31,14 @@ pub use crate::harness::workflow_management::{
     AmbientAnalysis, AmbientTask, FlowOutcome, MetadataPort, WorkflowManagement,
 };
 pub use crate::hunt::{HuntInput, expand, fallback, hunt};
-pub use crate::judge_schedule::{Digest, JudgeSchedule, LookSignals, MIN_LOOK_GAP};
+pub use crate::judge_schedule::{Digest, JudgeSchedule, LookSignals, MIN_LOOK_GAP, NotDueReason};
 pub use crate::lanes::Lane;
 pub use crate::ledger::{
     DEFAULT_DETAIL_KEEP, DEFAULT_RETAIN_HOURS, HourTotals, Ledger, UsageTotals, hour_start,
+};
+pub use crate::look_diagnostics::{
+    BubbleDelivery, JudgeAnswer, JudgeObservation, LookBudget, LookCounts, LookDiagnostics,
+    LookObservation, LookStage, MAX_ENTRIES, PollReason, RETAIN,
 };
 pub use crate::look_host::{
     Judge, JudgePrompt, Look, LookHost, LookInput, LookOutcome, Poll, SAID_RECENTLY, SYSTEM_TOKENS,

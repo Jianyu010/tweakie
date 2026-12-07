@@ -153,6 +153,17 @@ mod binding {
             }
         }
 
+        /// Like [`Self::text`], but a missing value is the empty string rather than an error:
+        /// Word reports an empty selection's `Range.Text` as an empty or missing value, and that
+        /// is a normal read, not a failure.
+        pub(crate) fn text_or_empty(&self, name: &str) -> Result<String, Issue> {
+            match self.invoke(name, DISPATCH_PROPERTYGET, &mut [])? {
+                Value::Text(text) => Ok(text),
+                Value::Empty => Ok(String::new()),
+                _ => Err(self.type_issue(name, "text")),
+            }
+        }
+
         pub(crate) fn integer(&self, name: &str) -> Result<i32, Issue> {
             match self.invoke(name, DISPATCH_PROPERTYGET, &mut [])? {
                 Value::Int(value) => Ok(value),
@@ -173,6 +184,13 @@ mod binding {
                 Value::Object(object) => Ok(object),
                 _ => Err(self.type_issue(name, "an object")),
             }
+        }
+
+        /// A method call with two integer arguments whose result is not used, such as
+        /// `Range.SetRange(Start, End)` on a detached range copy.
+        pub(crate) fn call2(&self, name: &str, first: i32, second: i32) -> Result<(), Issue> {
+            let mut args = [integer_argument(second), integer_argument(first)];
+            self.invoke(name, DISPATCH_METHOD, &mut args).map(|_| ())
         }
 
         pub(crate) fn call_integer(&self, name: &str, arg: i32) -> Result<i32, Issue> {

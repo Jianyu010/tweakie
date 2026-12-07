@@ -158,7 +158,10 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   accepted as an ADR; the host is wired, and `usecases/proactive/` (#480) drives it through the
   production schedule, gate and ledger with a real structured judge. A live look was recorded on
   2026-12-07 (Windows, a local OpenAI-compatible gateway): the case passed, the judge chose
-  silence, and the call took 1.5 s (#482). The app's own live run is still unrecorded.
+  silence, and the call took 1.5 s (#482). The app's own live run is still unrecorded. R1
+  diagnostics (#484) add a metadata-only 24 h timeline under the host: each check records the
+  caller's outer gate, the schedule's `NotDue` reason, the judge's answer and the bubble's
+  delivery, without changing any trigger, gate or budget decision.
 - **Static model modes and call origins** (#391, [ADR-0011](adr/0011-static-model-modes-and-call-origins.md), `Proposed`):
   `contracts` carries `ModelCallOrigin` (`Explicit` / `Proactive`) and `ModelMode` (`SingleTurn` /
   `AgentLoop`) as two separate axes. `ModelRouter::resolve_mode` is the one pure decision table:
@@ -201,7 +204,11 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   first open document, and reports path or unsaved display name, `Saved`, page/count,
   sheet/count/selection/used range, slide/count/selection size under an STA thread with the
   caller's deadline and cancellation; it never starts, saves, closes, activates or reads
-  document text. The WPS adapter (#235) reads the same Writer/Spreadsheet/Presentation
+  document text. A separate read-only `WordSelectionReader` (#486) is the channel the Word
+  write gate builds on: it reads the current selection's text, the document id and a stable
+  SHA-1 hash through the same ROT/COM rules, distinguishes an empty selection from no document
+  and a non-Word app, and never activates Word, moves the selection or writes. The WPS adapter
+  (#235) reads the same Writer/Spreadsheet/Presentation
   metadata through the `KWPS`/`KET`/`KWPP` ProgIDs (with `Path` empty never leaked as a path) and
   adds a PDF page seam: the path comes from the WPS process command line and the current/total
   from the PDF window's UIA label, with an issue instead of a guessed page for a different tree.
