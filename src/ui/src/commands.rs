@@ -475,11 +475,12 @@ pub fn authorize_action(app: AppHandle, state: State<'_, App>, scope: String) {
                 emit_panel(&app);
                 return;
             }
-            Ok(()) => pending.engines.invoke_authorized(
+            Ok(()) => pending.engines.invoke_authorized_in(
                 &pending.offer.request,
                 &pending.offer.app,
                 pending.offer.mode,
                 scope,
+                pending.generation,
             ),
         };
         // Compare and write under the same lock the clear uses, so an outcome finishing as the
@@ -1028,6 +1029,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                                                 offer,
                                                 engines,
                                                 gate,
+                                                generation: state.guard.session_generation(),
                                             });
                                             action.last = None;
                                         }

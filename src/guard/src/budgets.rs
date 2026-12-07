@@ -69,6 +69,12 @@ impl Usage {
                 usage.hour_actions = 0;
             }
         }
+        // An entry with no live count carries nothing: its hourly count belongs to an older hour
+        // and its session count is zero (a fresh authorization or a reset cleared it). Dropping it
+        // keeps the map bounded by the grants used this hour instead of every grant ever used; a
+        // later spend recreates it. An entry ahead of the clock keeps its counts (see above).
+        self.grants
+            .retain(|_, usage| usage.session_actions > 0 || usage.hour_actions > 0);
     }
 
     /// Refuses when the budget named by `grant` is spent. `None` checks the policy-wide
@@ -341,6 +347,22 @@ mod tests {
             usage.check(&granted, Some(&click)).unwrap_err().kind,
             IssueKind::OverBudget
         );
+    }
+
+    #[test]
+    fn the_next_hour_drops_grants_that_no_longer_count_anything() {
+        let mut usage = Usage::default();
+        usage.begin_hour(at(1_000));
+        let authorized = key("click");
+        usage.reset_grant_session(&authorized);
+        let spent = key("type");
+        usage.spend(Some(&spent));
+        usage.begin_hour(at(1_000 + SECS_PER_HOUR));
+        // An authorization that was never used carries nothing; a spent grant keeps its
+        // session count until a reset clears it.
+        assert!(!usage.grants.contains_key(&authorized));
+        assert!(usage.grants.contains_key(&spent));
+        assert_eq!(usage.grants.get(&spent).unwrap().session_actions, 1);
     }
 
     #[test]

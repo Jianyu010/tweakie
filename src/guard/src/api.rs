@@ -102,6 +102,14 @@ pub trait ActionPolicyPort: Send + Sync {
     fn note(&self) -> Option<String> {
         None
     }
+
+    /// Whether the live policy is the fail-closed default because its source could not be read
+    /// or parsed. The gate refuses every action in that state instead of treating the empty
+    /// default as a policy that merely grants nothing. A port that always has a policy reports
+    /// `false`.
+    fn fail_closed(&self) -> bool {
+        false
+    }
 }
 
 /// The append-only audit log. Guard only appends; where the lines are kept is the port's
@@ -142,6 +150,10 @@ pub struct Guard {
     /// Counts stops. A resume that was requested before the latest stop is refused, so a resume
     /// thread that merely acquires the lock later cannot clear a newer stop.
     stop_rev: AtomicU64,
+    /// Counts session resets (a new or resumed conversation, and the e-stop that clears session
+    /// grants). An authorization names the generation its card was offered in, so a click that
+    /// arrives after the conversation moved on cannot grant into the new one.
+    session_generation: AtomicU64,
     /// Serializes stop and resume.
     estop: Mutex<()>,
     /// Budget counters and tickets share one lock: consuming a ticket and spending its budget
@@ -156,6 +168,7 @@ impl Guard {
             audit,
             stop: AtomicBool::new(false),
             stop_rev: AtomicU64::new(0),
+            session_generation: AtomicU64::new(0),
             estop: Mutex::new(()),
             book: Mutex::new(Book::default()),
         }
@@ -194,6 +207,26 @@ impl Guard {
         mode: ActMode,
         scope: AuthorizationScope,
     ) -> Result<ActionGrant, Issue> {
+        self.authorize_in(
+            app,
+            verb,
+            mode,
+            scope,
+            self.session_generation.load(Ordering::SeqCst),
+        )
+    }
+
+    /// [`Self::authorize`] for a card offered in conversation `generation`: the click is refused
+    /// if the conversation moved on while the card was visible, so its session grant never lands
+    /// in a conversation that did not grant it.
+    pub fn authorize_in(
+        &self,
+        app: &str,
+        verb: &str,
+        mode: ActMode,
+        scope: AuthorizationScope,
+        generation: u64,
+    ) -> Result<ActionGrant, Issue> {
         if app.trim().is_empty() {
             return Err(Issue::new(
                 IssueKind::PermissionDenied,
@@ -206,6 +239,7 @@ impl Guard {
                 "the action names no verb to authorize",
             ));
         }
+        self.refuse_unavailable()?;
         let policy = self.policy.policy();
         self.refuse_while_stopped(&policy)?;
         let grant = ActionGrant {
@@ -221,6 +255,15 @@ impl Guard {
             // a stop cannot interleave between the check and the effect.
             if self.stop.load(Ordering::SeqCst) || policy.stopped {
                 return Err(stopped_issue());
+            }
+            // Read under the book lock this reset moves the generation under: a reset that lands
+            // after this check finds the grant here and clears it, and one that lands before
+            // refuses this click.
+            if self.session_generation.load(Ordering::SeqCst) != generation {
+                return Err(Issue::new(
+                    IssueKind::PermissionDenied,
+                    "the conversation changed before the authorization was answered",
+                ));
             }
             self.audit_event(&format!(
                 "the user authorized `{verb}` for `{app}` in {} mode ({}, {} per conversation / {} per hour)",
@@ -271,6 +314,7 @@ impl Guard {
     /// Appends the will-act line. An audit that cannot write refuses the dispatch (fail closed),
     /// and an e-stop set since `check` also refuses here.
     pub fn preflight(&self, event: &TraceEvent) -> Result<(), Issue> {
+        self.refuse_unavailable()?;
         self.refuse_while_stopped(&self.policy.policy())?;
         self.audit.append(event.clone())
     }
@@ -283,12 +327,19 @@ impl Guard {
 
     /// Ends the conversation: its share of the budget, its grants and its pending confirmations.
     /// The hour counters keep following the hour epoch, so a new conversation cannot lift a rate
-    /// limit. A persisted "always" grant is untouched.
+    /// limit. A persisted "always" grant is untouched. The session generation moves, so a card
+    /// offered in the old conversation cannot be answered into the new one.
     pub fn reset_session(&self) {
         let mut book = self.book();
         book.usage.reset_session();
         book.tickets.clear_pending();
         book.session_grants.clear();
+        self.session_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The conversation generation a card's authorization belongs to; see [`Self::reset_session`].
+    pub fn session_generation(&self) -> u64 {
+        self.session_generation.load(Ordering::SeqCst)
     }
 
     /// The e-stop: set the runtime flag, cancel outstanding confirmations, persist the stop and
@@ -312,6 +363,7 @@ impl Guard {
             let mut book = self.book();
             book.tickets.clear_pending();
             book.session_grants.clear();
+            self.session_generation.fetch_add(1, Ordering::SeqCst);
         }
         let persisted = self.policy.set_stopped(true);
         let audited = self.audit_event("the action e-stop is set");
@@ -379,6 +431,7 @@ impl Guard {
         now: SystemTime,
         ticket_now: Instant,
     ) -> Result<GuardVerdict, Issue> {
+        self.refuse_unavailable()?;
         let policy = self.policy.policy();
         self.refuse_while_stopped(&policy)?;
         let (request, app, mode) = action_parts(subject)?;
@@ -429,6 +482,7 @@ impl Guard {
         now: SystemTime,
         ticket_now: Instant,
     ) -> Result<GuardVerdict, Issue> {
+        self.refuse_unavailable()?;
         let policy = self.policy.policy();
         self.refuse_while_stopped(&policy)?;
         let (request, app, mode) = action_parts(subject)?;
@@ -463,6 +517,19 @@ impl Guard {
     fn refuse_while_stopped(&self, policy: &ActionPolicy) -> Result<(), Issue> {
         if self.stop.load(Ordering::SeqCst) || policy.stopped {
             return Err(stopped_issue());
+        }
+        Ok(())
+    }
+
+    /// A policy file that could not be read or parsed is not "a policy that grants nothing":
+    /// the empty default would otherwise turn every action into an authorization card, hiding
+    /// the persisted e-stop and irreversible list it failed to load.
+    fn refuse_unavailable(&self) -> Result<(), Issue> {
+        if self.policy.fail_closed() {
+            return Err(Issue::new(
+                IssueKind::PermissionDenied,
+                "the action policy could not be read, so every action is refused",
+            ));
         }
         Ok(())
     }
@@ -529,6 +596,7 @@ mod tests {
     struct TestPolicy {
         policy: Mutex<ActionPolicy>,
         fail_persist: AtomicBool,
+        fail_closed: AtomicBool,
         persisted: Mutex<Vec<bool>>,
     }
 
@@ -537,8 +605,13 @@ mod tests {
             Self {
                 policy: Mutex::new(policy),
                 fail_persist: AtomicBool::new(false),
+                fail_closed: AtomicBool::new(false),
                 persisted: Mutex::new(Vec::new()),
             }
+        }
+
+        fn set_fail_closed(&self, value: bool) {
+            self.fail_closed.store(value, Ordering::SeqCst);
         }
 
         fn take_persisted(&self) -> Vec<bool> {
@@ -549,6 +622,10 @@ mod tests {
     impl ActionPolicyPort for TestPolicy {
         fn policy(&self) -> ActionPolicy {
             self.policy.lock().unwrap().clone()
+        }
+
+        fn fail_closed(&self) -> bool {
+            self.fail_closed.load(Ordering::SeqCst)
         }
 
         fn set_stopped(&self, stopped: bool) -> Result<(), Issue> {
@@ -678,6 +755,54 @@ mod tests {
                 .unwrap(),
             GuardVerdict::Allow
         );
+    }
+
+    #[test]
+    fn an_unreadable_policy_refuses_instead_of_offering_authorization() {
+        let (guard, policy_port, _) = guard(ActionPolicy::default());
+        policy_port.set_fail_closed(true);
+        let request = click_request();
+        // The empty fallback is not a policy that merely grants nothing: the gate must not turn
+        // it into an authorization card over a lost e-stop and irreversible list.
+        let issue = guard
+            .check_at(action(&request, ActMode::Inline), t0())
+            .unwrap_err();
+        assert_eq!(issue.kind, IssueKind::PermissionDenied);
+        let issue = guard
+            .authorize(
+                "com.apple.TextEdit",
+                "click",
+                ActMode::Inline,
+                AuthorizationScope::Session,
+            )
+            .unwrap_err();
+        assert_eq!(issue.kind, IssueKind::PermissionDenied);
+    }
+
+    #[test]
+    fn a_card_answered_after_the_conversation_moved_on_grants_nothing() {
+        let (guard, _, audit) = guard(ActionPolicy::default());
+        let offered_in = guard.session_generation();
+        guard.reset_session();
+        let issue = guard
+            .authorize_in(
+                "com.apple.TextEdit",
+                "click",
+                ActMode::Inline,
+                AuthorizationScope::Session,
+                offered_in,
+            )
+            .unwrap_err();
+        assert_eq!(issue.kind, IssueKind::PermissionDenied);
+        // Nothing was granted and nothing was written to the audit log as an authorization.
+        let request = click_request();
+        assert_eq!(
+            guard
+                .check_at(action(&request, ActMode::Inline), t0())
+                .unwrap(),
+            GuardVerdict::NeedsAuthorization
+        );
+        assert!(audit.events.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -195,6 +195,14 @@ impl ActionPolicyPort for PolicyStore {
         loaded.note.clone()
     }
 
+    /// A note exists only for a read or parse failure (a missing file is plain default-deny),
+    /// so the gate refuses rather than offering to authorize over the empty fallback.
+    fn fail_closed(&self) -> bool {
+        let mut loaded = lock(&self.loaded);
+        Self::refresh(&self.path, &mut loaded);
+        loaded.note.is_some()
+    }
+
     /// Only the e-stop flag is Guard's to write, so the file is re-read first: a policy the user
     /// hand-edited while Tweakie ran keeps its grants, budgets and irreversible list, and the
     /// write replaces the flag alone. A file deleted while Tweakie ran stays deleted-in-effect:
@@ -416,6 +424,8 @@ mod tests {
         assert!(note.is_none());
         assert_eq!(store.policy(), ActionPolicy::default());
         assert!(!store.policy().stopped);
+        // Default-deny is the policy, not a failure: the gate may still offer an authorization.
+        assert!(!store.fail_closed());
     }
 
     #[test]
@@ -426,6 +436,8 @@ mod tests {
         let (store, note) = PolicyStore::open(path);
         assert!(note.is_some());
         assert_eq!(store.policy(), ActionPolicy::default());
+        // The empty fallback must refuse actions rather than offer to authorize over it.
+        assert!(store.fail_closed());
     }
 
     #[test]
@@ -437,11 +449,13 @@ mod tests {
         assert!(note.is_some());
         assert!(store.note().is_some());
         assert_eq!(store.policy(), ActionPolicy::default());
+        assert!(store.fail_closed());
 
         // Fixing the file clears the fail-closed state and its note without a restart.
         PolicyStore::write(&path, &granted()).unwrap();
         assert_eq!(store.policy().grants.len(), 1);
         assert!(store.note().is_none());
+        assert!(!store.fail_closed());
     }
 
     #[test]

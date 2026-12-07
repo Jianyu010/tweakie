@@ -115,6 +115,9 @@ pub struct PendingAction {
     pub engines: Arc<Engines>,
     /// Re-checks the capture gates at click time: the confirmation may age on screen.
     pub gate: ActionGate,
+    /// The conversation generation the card was offered in, so an authorization click that
+    /// arrives after a new or resumed conversation started is refused instead of granting into it.
+    pub generation: u64,
 }
 
 /// The panel's action card and the generation it belongs to, under one lock. A clear (a new ask,

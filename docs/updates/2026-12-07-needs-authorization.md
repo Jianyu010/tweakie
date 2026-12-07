@@ -25,6 +25,12 @@
   `needs_authorization`, and its one-line render tells the model the user is being asked for
   authorization rather than that the action failed; the new `authorize_action` command is the
   only path that writes a grant from the UI, and the card's note is cleared when the card is no
-  longer an authorization.
+  longer an authorization. A policy file that cannot be read or parsed still fails closed: the
+  gate refuses the action instead of offering to authorize over the empty default that lost the
+  persisted e-stop and irreversible list, and the panel's note explains why. A click that arrives
+  after a new or resumed conversation started is refused as well: each session reset moves a
+  conversation generation, and an authorization names the generation its card was offered in, so
+  its grant can never land in a conversation that did not give it. Per-grant counters are
+  dropped once an hour passes with nothing left to count, so the bookkeeping stays bounded.
   - Refs [#488](https://github.com/Jianyu010/tweakie/issues/488), part of #205 and the
     prerequisite for the Word end-to-end apply step.

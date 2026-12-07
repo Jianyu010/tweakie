@@ -250,7 +250,23 @@ impl Engines {
         mode: ActMode,
         scope: AuthorizationScope,
     ) -> ActionReport {
-        match self.guard.authorize(app, &request.verb, mode, scope) {
+        self.invoke_authorized_in(request, app, mode, scope, self.guard.session_generation())
+    }
+
+    /// [`Self::invoke_authorized`] for a card offered in conversation `generation`: a click that
+    /// arrives after the conversation moved on is refused before anything is granted or run.
+    pub fn invoke_authorized_in(
+        &self,
+        request: &ActionRequest,
+        app: &str,
+        mode: ActMode,
+        scope: AuthorizationScope,
+        generation: u64,
+    ) -> ActionReport {
+        match self
+            .guard
+            .authorize_in(app, &request.verb, mode, scope, generation)
+        {
             Ok(_grant) => {
                 let report = self.invoke(request, app, mode);
                 match &report.outcome {
