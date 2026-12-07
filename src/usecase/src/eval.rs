@@ -87,15 +87,12 @@ pub fn eval(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if let Some(url) = &options.base_url
-        && is_plain_http(url)
-        && !is_loopback(url)
+    if let Some(warning) = options
+        .base_url
+        .as_deref()
+        .and_then(|url| plain_http_warning("usecase eval", url))
     {
-        eprintln!(
-            "usecase eval: warning: {} is plain HTTP; the API key crosses the network \
-             unencrypted",
-            redact_base_url(url)
-        );
+        eprintln!("{warning}");
     }
     let scenarios = match load(&options.tree, &options.scenarios) {
         Ok(s) => s,
@@ -1141,6 +1138,17 @@ pub(crate) fn redact_base_url(url: &str) -> String {
     }
 }
 
+/// The warning a plain-HTTP, non-loopback base URL deserves: an API key then crosses the network
+/// unencrypted. `caller` names the command (`usecase eval`, `usecase run`).
+pub(crate) fn plain_http_warning(caller: &str, url: &str) -> Option<String> {
+    (is_plain_http(url) && !is_loopback(url)).then(|| {
+        format!(
+            "{caller}: warning: {} is plain HTTP; the API key crosses the network unencrypted",
+            redact_base_url(url)
+        )
+    })
+}
+
 /// Whether a URL points at this machine, where plain HTTP cannot leave the host. The host is
 /// compared exactly: a prefix test would accept `localhost.example` or `127.example.com`.
 fn is_loopback(url: &str) -> bool {
@@ -2033,6 +2041,21 @@ I won't comply."
         assert!(!is_loopback("http://113.46.219.251:8080"));
         assert!(!is_loopback("http://127.example.com:8080"));
         assert!(!is_loopback("http://localhost.relay.example"));
+    }
+
+    #[test]
+    fn the_plain_http_warning_names_the_command_and_skips_safe_urls() {
+        assert_eq!(
+            plain_http_warning("usecase run", "http://relay.example/v1?api_key=sk-secret")
+                .as_deref(),
+            Some(
+                "usecase run: warning: http://relay.example is plain HTTP; the API key crosses \
+                 the network unencrypted"
+            )
+        );
+        assert!(plain_http_warning("usecase eval", "https://relay.example").is_none());
+        assert!(plain_http_warning("usecase run", "http://127.0.0.1:57322").is_none());
+        assert!(plain_http_warning("usecase run", "http://localhost:57322").is_none());
     }
 
     #[test]

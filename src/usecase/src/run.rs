@@ -574,39 +574,6 @@ fn look_and_check(site: LookSite<'_>, state: &mut LookRun) -> Attempt {
             Metrics::default(),
         );
     };
-    // The judge is the answering provider's own structured endpoint, the same connection the
-    // app's proactive look uses. A subscription login has none, so the attempt is blocked rather
-    // than failed: the machine cannot answer this case.
-    let agent = match agents.answer.as_ref() {
-        Some(provider) => match provider.structured() {
-            Ok(agent) => agent,
-            Err(issue) => {
-                return failed(
-                    repeat,
-                    &format!("BLOCKED (no structured judge: {})", issue.message),
-                    None::<String>,
-                    Metrics::default(),
-                );
-            }
-        },
-        None => {
-            return failed(
-                repeat,
-                "BLOCKED (no agent)",
-                None::<String>,
-                Metrics::default(),
-            );
-        }
-    };
-    let budgets = rules::RuleSet::default().budgets;
-    let judge = LookJudge {
-        agent,
-        budget: Budget {
-            time: Some(Duration::from_secs(budgets.oneshot_model_time_secs.max(1))),
-            tokens: Some(budgets.oneshot_model_max_tokens.max(1)),
-            ..Budget::default()
-        },
-    };
     let waited = Instant::now();
     let mut ring = match recorder.look_ring(attention_window()) {
         Some(ring) => ring,
@@ -712,6 +679,53 @@ fn look_and_check(site: LookSite<'_>, state: &mut LookRun) -> Attempt {
                 );
             }
         }
+    };
+    // The attempt's remaining wall limit bounds the call too: steps, wait and judge share one
+    // `budget_minutes` (spec §5).
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return failed(
+            repeat,
+            "FAIL",
+            Some(format!(
+                "the {} min budget ran out before the judge call",
+                case.file.budget_minutes
+            )),
+            Metrics::default(),
+        );
+    }
+    // The look is due: the ring, schedule and gate have done their part, so a machine that cannot
+    // judge reports BLOCKED here rather than before the poll. `--no-agent` relies on this to prove
+    // the step's plumbing without spending a model call (#480).
+    let blocked = |why: String| {
+        let mut attempt = failed(
+            repeat,
+            &format!("BLOCKED ({why})"),
+            None::<String>,
+            Metrics::default(),
+        );
+        attempt.notes = vec!["the look came due; no judge call was made".into()];
+        attempt
+    };
+    // The judge is the answering provider's own structured endpoint, the same connection the
+    // app's proactive look uses. A subscription login has none, so the attempt is blocked rather
+    // than failed: the machine cannot answer this case.
+    let agent = match agents.answer.as_ref() {
+        Some(provider) => match provider.structured() {
+            Ok(agent) => agent,
+            Err(issue) => return blocked(format!("no structured judge: {}", issue.message)),
+        },
+        None => return blocked("no agent".into()),
+    };
+    let budgets = rules::RuleSet::default().budgets;
+    let judge = LookJudge {
+        agent,
+        budget: Budget {
+            // A slow endpoint cannot run past the attempt's deadline either.
+            time: Some(Duration::from_secs(budgets.oneshot_model_time_secs.max(1)).min(left)),
+            tokens: Some(budgets.oneshot_model_max_tokens.max(1)),
+            ..Budget::default()
+        },
     };
     let started = Instant::now();
     let result = judge.judge(&look.prompt);

@@ -90,7 +90,18 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        "run" => run_all(&options, &cases),
+        "run" => {
+            // The same warning `eval` prints: a remote plain-HTTP gateway sends the key in
+            // cleartext, and a loopback one cannot leave the host.
+            if let Some(warning) = options
+                .base_url
+                .as_deref()
+                .and_then(|url| eval::plain_http_warning("usecase run", url))
+            {
+                eprintln!("{warning}");
+            }
+            run_all(&options, &cases)
+        }
         other => {
             eprintln!("unknown command `{other}`\n{USAGE}");
             ExitCode::from(2)
