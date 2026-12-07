@@ -367,11 +367,13 @@ pub(crate) const WRITE_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The worker asks; the caller answers `true` only while it is still waiting. Once the caller
 /// times out or is cancelled it drops the answer channel, so `begin` returns `false` and the
 /// worker must not write. Once `begin` returns `true` the caller never abandons the worker early.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct WritePermit {
     ask: Option<mpsc::Sender<()>>,
     answer: mpsc::Receiver<bool>,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 impl WritePermit {
     /// Whether the caller is still waiting and the side effect may run.
     pub(crate) fn begin(mut self) -> bool {
