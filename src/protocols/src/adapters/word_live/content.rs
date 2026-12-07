@@ -473,6 +473,11 @@ fn cut_at_node_bound(text: &str) -> String {
 /// is nothing but key body and did not reach the story start — a key longer than the window would
 /// otherwise hide its BEGIN beyond it.
 fn begins_inside_private_key(before: &str, text: &str, reached_story_start: bool) -> bool {
+    // The window itself can start inside the header, before any complete marker; an END later in
+    // the window would otherwise make it look closed while the slice still begins in the key.
+    if starts_inside_key_header(before) && private_key_state(before).is_none() {
+        return true;
+    }
     if has_private_marker(text, PEM_END) && !has_private_marker(text, PEM_BEGIN) {
         return true;
     }
@@ -489,6 +494,20 @@ fn begins_inside_private_key(before: &str, text: &str, reached_story_start: bool
         Some(open) => open,
         None => !reached_story_start && looks_like_key_body(before),
     }
+}
+
+/// Whether the window begins in the middle of a private-key header: its first line is the
+/// remainder of one, with no BEGIN of its own and no END before the label.
+fn starts_inside_key_header(window: &str) -> bool {
+    let first_line = window
+        .split(['\r', '\n', '\u{b}'])
+        .next()
+        .unwrap_or_default();
+    let Some(key_at) = first_line.find("PRIVATE KEY-----") else {
+        return false;
+    };
+    let head = &first_line[..key_at];
+    !head.contains(PEM_BEGIN) && !head.contains(PEM_END)
 }
 
 /// Where a PEM header that runs to the end of the window starts: the window ends inside the

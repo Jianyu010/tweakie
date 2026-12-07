@@ -19,7 +19,9 @@
   is refused as well: the backend reads a bounded lookback window from the target range's own
   story, just before the slice start (never shown to the model), to see whether the block is open
   there, a header the window cuts at the slice start is judged together with the slice's first
-  characters, and a slice carrying a key END with no BEGIN is refused. A window that is nothing
+  characters, a window that starts inside a private-key header with no END after it is refused,
+  and a slice carrying a key END with no BEGIN is refused. The shared masking now fails closed:
+  an unterminated private-key block is masked to the end of the text, never returned raw. A window that is nothing
   but key body without reaching the story start is refused too, so a key longer than the window
   cannot hide its header beyond it; the window counts as key body only when it holds a long
   mixed-case base64 line, so a blank page or a numeric column does not refuse the read. A ref or cursor is only accepted at a position this reader handed out, so

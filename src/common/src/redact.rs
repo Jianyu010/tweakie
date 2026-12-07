@@ -39,14 +39,28 @@ fn mask_private_keys(text: &str) -> Option<String> {
             rest = &rest[after_header..];
             continue;
         }
+        // A block with no matching END is masked to the end rather than failed open: a
+        // truncated key body is exactly what must not travel in clear text.
         let Some(end_at) = rest[after_header..].find("-----END ") else {
+            out.push_str(&rest[..begin]);
+            out.push_str("[redacted private key]");
+            rest = "";
+            changed = true;
             break;
         };
         let end_label_at = after_header + end_at + "-----END ".len();
         let Some(end_label_len) = rest[end_label_at..].find("-----") else {
+            out.push_str(&rest[..begin]);
+            out.push_str("[redacted private key]");
+            rest = "";
+            changed = true;
             break;
         };
         if !rest[end_label_at..end_label_at + end_label_len].contains("PRIVATE KEY") {
+            out.push_str(&rest[..begin]);
+            out.push_str("[redacted private key]");
+            rest = "";
+            changed = true;
             break;
         }
         let block_end = end_label_at + end_label_len + "-----".len();
@@ -347,6 +361,13 @@ mod tests {
             "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n\
              [redacted private key]"
         );
+    }
+
+    #[test]
+    fn an_unterminated_private_key_is_masked_to_the_end() {
+        let (text, applied) = redact_secrets("before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEow");
+        assert!(applied);
+        assert_eq!(text, "before\n[redacted private key]");
     }
 
     #[test]

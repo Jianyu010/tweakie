@@ -397,6 +397,45 @@ fn a_slice_deep_inside_a_key_body_with_no_marker_in_the_window_is_refused() {
 }
 
 #[test]
+fn a_window_that_starts_inside_a_key_header_is_refused() {
+    let fragment = "GIN RSA PRIVATE KEY-----\n";
+    let body = "Ab3d".repeat(2041) + "Ab";
+    let backend = FakeContentBackend::with(&format!(
+        "{}-----END RSA PRIVATE KEY-----",
+        "b3d4".repeat(400)
+    ));
+    let mut backend = backend;
+    Arc::get_mut(&mut backend).unwrap().story_before = format!("-----BE{fragment}{body}");
+    let reader = WordContentReader::with_backend(backend);
+    let error = reader
+        .read(
+            &word_context(),
+            None,
+            None,
+            None,
+            None,
+            &common::Cancel::default(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, IssueKind::Failed);
+    assert!(error.message.contains("private key"));
+}
+
+#[test]
+fn a_window_inside_a_header_of_a_key_closed_before_the_slice_is_not_refused() {
+    let mut story = String::from("-----BEGIN RSA PRIVATE KEY-----\n");
+    story.push_str(&"Ab3d".repeat(200));
+    story.push_str("\n-----END RSA PRIVATE KEY-----\n");
+    let pad = LOOKBACK_UNITS as usize + 6 - story.len();
+    story.push_str(&"z".repeat(pad));
+    let backend = FakeContentBackend::with("hello");
+    let mut backend = backend;
+    Arc::get_mut(&mut backend).unwrap().story_before = story;
+    let reader = WordContentReader::with_backend(backend);
+    assert_eq!(slice(&reader, None, None).text, "hello");
+}
+
+#[test]
 fn a_slice_that_starts_inside_a_key_header_is_refused() {
     let backend = FakeContentBackend::with(&format!("ATE KEY-----\n{}", "Ab3d".repeat(600)));
     let mut backend = backend;
