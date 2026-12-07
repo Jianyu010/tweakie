@@ -131,7 +131,8 @@ pub struct LookCounts {
     pub not_due: u64,
     pub paused: u64,
     pub excluded: u64,
-    /// Gate refusals, both before and after the call.
+    /// Gate refusals on the poll line, before the judge call. A bubble the gate re-refuses
+    /// while the call is in flight is counted in [`Self::bubble_suppressed`] instead.
     pub gated: u64,
     pub over_budget: u64,
     /// Pre-poll skips: no judge, recording off, or no ring.
@@ -192,7 +193,8 @@ impl LookDiagnostics {
         });
     }
 
-    /// The retained timeline, oldest first.
+    /// The retained timeline, oldest first, as of the last recorded line. Retention is applied
+    /// on write; this view does not itself drop entries.
     pub fn observations(&self) -> &VecDeque<LookObservation> {
         &self.observations
     }
@@ -202,7 +204,8 @@ impl LookDiagnostics {
         self.observations.back()
     }
 
-    /// Counts over exactly the retained window.
+    /// Counts over the retained lines. Retention is applied when a line is recorded, so a reader
+    /// that outlives the one-day window without a new write sees the lines as of that last write.
     pub fn counts(&self) -> LookCounts {
         let mut counts = LookCounts::default();
         for observation in &self.observations {
