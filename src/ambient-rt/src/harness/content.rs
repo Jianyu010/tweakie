@@ -3,20 +3,23 @@
 //! The names are part of the catalog from this build on, so the model sees one fixed six-tool
 //! surface and no adapter invents its own. `workspace.current` answers from the injected
 //! metadata read and never renders body text; `content.read` answers from the injected bounded
-//! read with the 2,000-token cap owned here. `content.edit` is still answered with an
-//! `Unsupported` note — never fabricated content and never a silent success.
+//! read with the 2,000-token cap owned here. `content.edit(mode=propose)` re-reads the target,
+//! checks the version the model saw and holds a bounded proposal in this run; nothing is written
+//! until an apply, which is still an `Unsupported` note — never fabricated content and never a
+//! silent success.
 
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use common::tokens::text_tokens;
 use common::{Cancel, one_line};
 use contracts::{
-    Budget, CaptureMethod, Confidence, ContentNode, ContentRef, ContentTarget, ContextBundle,
-    Evidence, EvidenceContent, EvidenceHandle, Issue, IssueKind, Provenance, Redaction,
-    RedactionStatus, SideEffect, Tier, ToolCall, ToolResult, Trust, TweakieTool, WorkspaceId,
-    WorkspaceInfo,
+    Budget, CaptureMethod, Confidence, ContentEditRequest, ContentNode, ContentRef, ContentTarget,
+    ContextBundle, EditMode, EditOp, Evidence, EvidenceContent, EvidenceHandle, Issue, IssueKind,
+    Provenance, Redaction, RedactionStatus, SideEffect, TargetVersion, Tier, ToolCall, ToolResult,
+    Trust, TweakieTool, WorkspaceId, WorkspaceInfo,
 };
 use model_call::api::AgentToolSpec;
 
@@ -26,6 +29,15 @@ pub use contracts::{CONTENT_EDIT, CONTENT_READ, WORKSPACE_CURRENT};
 
 /// The most tokens one `content.read` result may spend, header and text together.
 pub const MAX_CONTENT_READ_TOKENS: u64 = 2_000;
+
+/// How long a proposal stays usable before the runtime drops it.
+pub const PROPOSAL_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// The most proposals one run holds; the oldest makes room for a new one.
+pub const MAX_PROPOSALS: usize = 32;
+
+/// The most characters of removed and added text one proposal receipt carries.
+pub const MAX_DIFF_CHARS: usize = 2_000;
 
 /// What `workspace.current` found. An absent workspace or document is an ordinary answer; only
 /// an unreadable app is an error.
@@ -71,6 +83,76 @@ pub enum ContentRead {
     NoDocument,
     NotWorkspace,
     Failed(Issue),
+}
+
+/// One proposal the run holds: the target it was made against, the op and the full value. A
+/// proposal writes nothing; an apply (a later build) consumes it.
+#[derive(Debug, Clone, PartialEq)]
+struct Proposal {
+    id: String,
+    reference: ContentRef,
+    op: EditOp,
+    value: String,
+    version: TargetVersion,
+    created_at: SystemTime,
+}
+
+/// The run's proposals, pruned by age and bounded in count so a model cannot grow them without
+/// limit.
+#[derive(Debug)]
+struct ProposalStore {
+    next: u64,
+    entries: VecDeque<Proposal>,
+}
+
+impl ProposalStore {
+    fn new() -> Self {
+        Self {
+            next: 0,
+            entries: VecDeque::new(),
+        }
+    }
+
+    /// Drop expired proposals and return a fresh id for the new one.
+    fn insert(
+        &mut self,
+        reference: ContentRef,
+        op: EditOp,
+        value: String,
+        version: TargetVersion,
+        now: SystemTime,
+    ) -> String {
+        self.prune(now);
+        while self.entries.len() >= MAX_PROPOSALS {
+            self.entries.pop_front();
+        }
+        self.next += 1;
+        let id = format!("proposal-{}", self.next);
+        self.entries.push_back(Proposal {
+            id: id.clone(),
+            reference,
+            op,
+            value,
+            version,
+            created_at: now,
+        });
+        id
+    }
+
+    /// The proposal the apply path will consume; proposals expire on lookup.
+    #[allow(dead_code)]
+    fn get(&mut self, id: &str, now: SystemTime) -> Option<&Proposal> {
+        self.prune(now);
+        self.entries.iter().find(|proposal| proposal.id == id)
+    }
+
+    fn prune(&mut self, now: SystemTime) {
+        self.entries
+            .retain(|proposal| match now.duration_since(proposal.created_at) {
+                Ok(age) => age < PROPOSAL_TTL,
+                Err(_) => false,
+            });
+    }
 }
 
 /// Reads one bounded slice of the ask's bound workspace. The adapter owns paging and the
@@ -176,16 +258,22 @@ pub fn content_edit_spec() -> AgentToolSpec {
 }
 
 /// The handlers for the three content tools. `workspace.current` and `content.read` answer from
-/// the injected reads; `content.edit` is still `Unsupported` until its adapter lands. The edit's
-/// own precondition is checked first, so the model learns the real reason it cannot run.
+/// the injected reads; `content.edit(mode=propose)` answers from the same bounded read and holds
+/// the proposal here. An apply is still `Unsupported` until its adapter lands. The edit's own
+/// precondition is checked first, so the model learns the real reason it cannot run.
 pub struct ContentTools {
     workspace: Arc<dyn WorkspaceReadPort>,
     content: Arc<dyn ContentReadPort>,
+    proposals: std::sync::Mutex<ProposalStore>,
 }
 
 impl ContentTools {
     pub fn new(workspace: Arc<dyn WorkspaceReadPort>, content: Arc<dyn ContentReadPort>) -> Self {
-        Self { workspace, content }
+        Self {
+            workspace,
+            content,
+            proposals: std::sync::Mutex::new(ProposalStore::new()),
+        }
     }
 
     fn current(&self, call: &ToolCall, cancel: &Cancel) -> ToolResult {
@@ -326,6 +414,280 @@ impl ContentTools {
             ContentRead::Failed(issue) => ToolResult::failed(call.id.clone(), issue),
         }
     }
+
+    fn edit(&self, call: &ToolCall, cancel: &Cancel) -> ToolResult {
+        let TweakieTool::ContentEdit { request } = &call.tool else {
+            return ToolResult::failed(
+                call.id.clone(),
+                Issue::new(
+                    IssueKind::Failed,
+                    "`content.edit` was not the call that arrived",
+                ),
+            );
+        };
+        match request.mode {
+            EditMode::Propose => self.propose(call, request, cancel),
+            EditMode::Apply => ToolResult::failed(
+                call.id.clone(),
+                Issue::new(
+                    IssueKind::Unsupported,
+                    "`content.edit` in apply mode has no write adapter in this build; a proposal \
+                     changes nothing and is held for a later authorized apply",
+                ),
+            ),
+        }
+    }
+
+    /// Build a proposal from a fresh bounded read of the target. The read checks the ref was one
+    /// `content.read` returned, so a made-up or foreign ref never produces a diff.
+    fn propose(
+        &self,
+        call: &ToolCall,
+        request: &ContentEditRequest,
+        cancel: &Cancel,
+    ) -> ToolResult {
+        if request.op == EditOp::Insert && request.value.is_empty() {
+            return ToolResult::failed(
+                call.id.clone(),
+                Issue::new(
+                    IssueKind::Failed,
+                    "the proposed insert is empty; nothing would be inserted",
+                ),
+            );
+        }
+        if let Some(version) = &request.expected_version
+            && !version.is_well_formed()
+        {
+            return ToolResult::failed(
+                call.id.clone(),
+                Issue::new(
+                    IssueKind::Failed,
+                    "the expected_version of a proposal must name a workspace, document, anchor \
+                     and hash",
+                ),
+            );
+        }
+        let read = self.content.read(
+            &ContentReadRequest {
+                workspace: None,
+                target: None,
+                reference: Some(request.reference.clone()),
+                cursor: None,
+            },
+            cancel,
+        );
+        let result = match read {
+            ContentRead::Nodes(result) => result,
+            ContentRead::Empty => {
+                return ToolResult::failed(
+                    call.id.clone(),
+                    Issue::new(
+                        IssueKind::Unsupported,
+                        "the target is empty; there is no text to edit",
+                    ),
+                );
+            }
+            ContentRead::NoDocument => {
+                return ToolResult::failed(
+                    call.id.clone(),
+                    Issue::new(
+                        IssueKind::Unsupported,
+                        "the bound workspace has no open document",
+                    ),
+                );
+            }
+            ContentRead::NotWorkspace => {
+                return ToolResult::failed(
+                    call.id.clone(),
+                    Issue::new(
+                        IssueKind::Unsupported,
+                        "this ask was not captured over a document workspace",
+                    ),
+                );
+            }
+            ContentRead::Failed(issue) => return ToolResult::failed(call.id.clone(), issue),
+        };
+        let Some(node) = result.nodes.first() else {
+            return ToolResult::failed(
+                call.id.clone(),
+                Issue::new(IssueKind::Unsupported, "the target returned no node"),
+            );
+        };
+        if !node.declares(request.op.action()) {
+            let actions = node
+                .actions
+                .iter()
+                .map(|action| action.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return ToolResult::failed(
+                call.id.clone(),
+                Issue::new(
+                    IssueKind::Unsupported,
+                    format!(
+                        "the target does not declare `{}`; it declares {actions}",
+                        request.op.action().as_str()
+                    ),
+                ),
+            );
+        }
+        if let Some(expected) = &request.expected_version
+            && !expected.matches(&node.version)
+        {
+            return ToolResult::failed(
+                call.id.clone(),
+                Issue::new(
+                    IssueKind::Failed,
+                    "the target changed since expected_version was read; read it again and \
+                     propose again",
+                ),
+            );
+        }
+        let original = match request.op {
+            EditOp::Replace => match node.text.clone() {
+                Some(text) => text,
+                None => {
+                    return ToolResult::failed(
+                        call.id.clone(),
+                        Issue::new(
+                            IssueKind::Unsupported,
+                            "the target carries no text to replace",
+                        ),
+                    );
+                }
+            },
+            EditOp::Insert => String::new(),
+        };
+        if request.op == EditOp::Replace && original == request.value {
+            return ToolResult::failed(
+                call.id.clone(),
+                Issue::new(
+                    IssueKind::Failed,
+                    "the proposed text is identical to the target; nothing would change",
+                ),
+            );
+        }
+        let (diff, truncated) = diff_block(&original, &request.value);
+        let id = self
+            .proposals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                request.reference.clone(),
+                request.op,
+                request.value.clone(),
+                node.version.clone(),
+                SystemTime::now(),
+            );
+        let text = proposal_receipt(&id, node, request.op, &diff);
+        ToolResult {
+            id: call.id.clone(),
+            bundle: ContextBundle {
+                evidence: vec![Evidence {
+                    handle: EvidenceHandle(format!("proposal:{id}")),
+                    tier: Tier::Text,
+                    content: EvidenceContent::Text(text),
+                    provenance: Provenance {
+                        tool: CONTENT_EDIT.into(),
+                        source: Some(node.version.document_id.0.clone()),
+                        at: SystemTime::now(),
+                        method: CaptureMethod::Adapter,
+                        confidence: Confidence::High,
+                    },
+                    trust: Trust::Untrusted,
+                    redaction: Redaction {
+                        status: RedactionStatus::None,
+                    },
+                    cost: Budget::default(),
+                    estimate_tokens: None,
+                }],
+                return_tail: None,
+            },
+            issues: truncated
+                .then(|| {
+                    Issue::new(
+                        IssueKind::Downgraded,
+                        "the diff was cut at its size limit; the proposal id still names the \
+                         full value, so an apply would write it whole",
+                    )
+                })
+                .into_iter()
+                .collect(),
+            cached: false,
+            // A proposal grants nothing: an apply is a separate, authorized action.
+            action: None,
+        }
+    }
+}
+
+/// The parts of the original and the value between their common start and end, so a small edit
+/// in a long target shows as a small diff.
+fn trim_common(original: &str, value: &str) -> (String, String) {
+    let old: Vec<char> = original.chars().collect();
+    let new: Vec<char> = value.chars().collect();
+    let mut prefix = 0;
+    while prefix < old.len() && prefix < new.len() && old[prefix] == new[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old.len() - prefix
+        && suffix < new.len() - prefix
+        && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    (
+        old[prefix..old.len() - suffix].iter().collect(),
+        new[prefix..new.len() - suffix].iter().collect(),
+    )
+}
+
+fn cut_chars(text: &str, max: usize) -> (String, bool) {
+    if text.chars().count() <= max {
+        return (text.to_owned(), false);
+    }
+    let mut cut: String = text.chars().take(max).collect();
+    cut.push_str(" [...]");
+    (cut, true)
+}
+
+fn push_side(out: &mut String, marker: &str, text: &str) {
+    for line in text.split('\n') {
+        let _ = writeln!(out, "{marker}{line}");
+    }
+}
+
+/// The removed and added text, each side cut at its half of [`MAX_DIFF_CHARS`].
+fn diff_block(original: &str, value: &str) -> (String, bool) {
+    let (removed, added) = trim_common(original, value);
+    let mut out = String::new();
+    let mut truncated = false;
+    if !removed.is_empty() {
+        let (text, cut) = cut_chars(&removed, MAX_DIFF_CHARS / 2);
+        push_side(&mut out, "- ", &text);
+        truncated |= cut;
+    }
+    let (text, cut) = cut_chars(&added, MAX_DIFF_CHARS / 2);
+    push_side(&mut out, "+ ", &text);
+    truncated |= cut;
+    (out, truncated)
+}
+
+/// The receipt the model reads for a proposal: what it is bound to and what would change.
+fn proposal_receipt(id: &str, node: &ContentNode, op: EditOp, diff: &str) -> String {
+    let mut text = String::from("schema: tweakie.content-edit/0.1\n");
+    field(&mut text, "proposal.id", id);
+    field(&mut text, "mode", EditMode::Propose.as_str());
+    field(&mut text, "op", op.as_str());
+    field(&mut text, "document.id", &node.version.document_id.0);
+    field(&mut text, "ref", &node.reference.0);
+    field(&mut text, "anchor", &node.version.target_anchor.0);
+    field(&mut text, "version.hash", &node.version.target_hash.0);
+    field(&mut text, "source", node.source.as_str());
+    field(&mut text, "effects", "none");
+    text.push_str("diff:\n");
+    text.push_str(diff);
+    text
 }
 
 impl ToolDispatchPort for ContentTools {
@@ -347,9 +709,10 @@ impl ToolDispatchPort for ContentTools {
                 Issue::new(IssueKind::Failed, refusal.message()),
             );
         }
-        match call.tool {
+        match &call.tool {
             TweakieTool::WorkspaceCurrent => return self.current(call, cancel),
             TweakieTool::ContentRead { .. } => return self.read(call, cancel),
+            TweakieTool::ContentEdit { .. } => return self.edit(call, cancel),
             _ => {}
         }
         let name = call.tool.name();
@@ -898,5 +1261,227 @@ mod tests {
         let result =
             tools(WorkspaceRead::Found(info("report.docx"))).call(&workspace_current(), &cancel);
         assert_eq!(result.issues[0].kind, IssueKind::Cancelled);
+    }
+
+    fn propose_request(value: &str) -> ContentEditRequest {
+        ContentEditRequest {
+            reference: ContentRef("word:ref:selection:120".into()),
+            op: EditOp::Replace,
+            value: value.into(),
+            mode: EditMode::Propose,
+            expected_version: None,
+            proposal_id: None,
+        }
+    }
+
+    fn nodes_tools(text: &str) -> (ContentTools, Arc<FakeContent>) {
+        let port = Arc::new(FakeContent {
+            read: ContentRead::Nodes(ContentReadResult {
+                nodes: vec![node(text)],
+                cursor: None,
+                redacted: false,
+                dirty: Some(true),
+            }),
+            seen: Mutex::new(None),
+        });
+        let tools = ContentTools::new(
+            Arc::new(FakeWorkspace(WorkspaceRead::NotWorkspace)),
+            port.clone(),
+        );
+        (tools, port)
+    }
+
+    #[test]
+    fn a_proposal_returns_an_id_a_bounded_diff_and_no_effect() {
+        let (tools, port) = nodes_tools("hello world");
+        let result = tools.call(&edit(propose_request("hello there")), &Cancel::default());
+        assert!(result.issues.is_empty());
+        assert!(result.action.is_none(), "a proposal grants nothing");
+        let text = evidence_text(&result);
+        for expected in [
+            "proposal.id: proposal-1",
+            "mode: propose",
+            "op: replace",
+            "ref: word:ref:selection:120",
+            "anchor: text_range:120",
+            "version.hash: sha1:raw",
+            "effects: none",
+            "- world",
+            "+ there",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in {text:?}");
+        }
+        // The proposal re-reads through the ref the model sent, never a fresh target.
+        assert_eq!(
+            *port.seen.lock().unwrap(),
+            Some(ContentReadRequest {
+                workspace: None,
+                target: None,
+                reference: Some(ContentRef("word:ref:selection:120".into())),
+                cursor: None,
+            })
+        );
+    }
+
+    #[test]
+    fn each_proposal_gets_a_new_id() {
+        let (tools, _) = nodes_tools("hello world");
+        let first =
+            evidence_text(&tools.call(&edit(propose_request("hello there")), &Cancel::default()));
+        let second =
+            evidence_text(&tools.call(&edit(propose_request("hello again")), &Cancel::default()));
+        assert!(first.contains("proposal.id: proposal-1"));
+        assert!(second.contains("proposal.id: proposal-2"));
+        assert!(second.contains("+ again"));
+    }
+
+    fn node_version() -> TargetVersion {
+        node("hello").version
+    }
+
+    #[test]
+    fn a_proposal_echoing_the_current_version_is_accepted_and_a_stale_one_is_refused() {
+        let (tools, _) = nodes_tools("hello");
+        let mut matching = propose_request("bye");
+        matching.expected_version = Some(node_version());
+        let result = tools.call(&edit(matching), &Cancel::default());
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
+
+        let mut stale = propose_request("bye");
+        stale.expected_version = Some(TargetVersion {
+            target_hash: TargetHash("sha1:old".into()),
+            ..node_version()
+        });
+        let result = tools.call(&edit(stale), &Cancel::default());
+        assert_eq!(result.issues[0].kind, IssueKind::Failed);
+        assert!(result.issues[0].message.contains("changed"));
+        assert!(result.bundle.evidence.is_empty());
+    }
+
+    #[test]
+    fn a_malformed_expected_version_is_refused_before_the_read() {
+        let (tools, port) = nodes_tools("hello");
+        let mut request = propose_request("bye");
+        request.expected_version = Some(TargetVersion {
+            target_hash: TargetHash(" ".into()),
+            ..node_version()
+        });
+        let result = tools.call(&edit(request), &Cancel::default());
+        assert_eq!(result.issues[0].kind, IssueKind::Failed);
+        assert!(result.issues[0].message.contains("must name"));
+        assert!(port.seen.lock().unwrap().is_none(), "the read never ran");
+    }
+
+    #[test]
+    fn a_proposal_for_an_undeclared_action_is_refused() {
+        let mut read_only = node("hello");
+        read_only.actions = vec![ContentAction::Read];
+        let tools = content_tools(ContentRead::Nodes(ContentReadResult {
+            nodes: vec![read_only],
+            cursor: None,
+            redacted: false,
+            dirty: None,
+        }));
+        let result = tools.call(&edit(propose_request("bye")), &Cancel::default());
+        assert_eq!(result.issues[0].kind, IssueKind::Unsupported);
+        assert!(result.issues[0].message.contains("replace"));
+        assert!(result.bundle.evidence.is_empty());
+    }
+
+    #[test]
+    fn an_identical_replacement_and_an_empty_insert_propose_nothing() {
+        let (tools, _) = nodes_tools("hello");
+        let result = tools.call(&edit(propose_request("hello")), &Cancel::default());
+        assert_eq!(result.issues[0].kind, IssueKind::Failed);
+        assert!(result.issues[0].message.contains("identical"));
+
+        let mut insert = propose_request("");
+        insert.op = EditOp::Insert;
+        let result = tools.call(&edit(insert), &Cancel::default());
+        assert_eq!(result.issues[0].kind, IssueKind::Failed);
+        assert!(result.issues[0].message.contains("empty"));
+    }
+
+    #[test]
+    fn an_insert_proposes_only_added_text() {
+        let mut insertable = node("hello");
+        insertable.actions.push(ContentAction::Insert);
+        let tools = content_tools(ContentRead::Nodes(ContentReadResult {
+            nodes: vec![insertable],
+            cursor: None,
+            redacted: false,
+            dirty: None,
+        }));
+        let mut request = propose_request("world");
+        request.op = EditOp::Insert;
+        let text = evidence_text(&tools.call(&edit(request), &Cancel::default()));
+        assert!(text.contains("op: insert"));
+        assert!(text.contains("+ world"));
+        assert!(!text.contains("\n- "));
+    }
+
+    #[test]
+    fn a_large_diff_is_cut_at_its_size_limit_and_still_held() {
+        let (tools, _) = nodes_tools("short");
+        let big = "word ".repeat(2_000);
+        let result = tools.call(&edit(propose_request(&big)), &Cancel::default());
+        let text = evidence_text(&result);
+        assert!(text.contains("[...]"));
+        assert!(text.chars().count() < MAX_DIFF_CHARS + 1_000);
+        assert_eq!(result.issues[0].kind, IssueKind::Downgraded);
+        assert!(text.contains("proposal.id: proposal-1"));
+    }
+
+    #[test]
+    fn an_empty_target_and_a_missing_document_are_ordinary_notes() {
+        for read in [
+            ContentRead::Empty,
+            ContentRead::NoDocument,
+            ContentRead::NotWorkspace,
+        ] {
+            let result =
+                content_tools(read).call(&edit(propose_request("bye")), &Cancel::default());
+            assert!(result.bundle.evidence.is_empty());
+            assert_eq!(result.issues[0].kind, IssueKind::Unsupported);
+        }
+    }
+
+    #[test]
+    fn proposals_expire_and_the_store_stays_bounded() {
+        let mut store = ProposalStore::new();
+        let now = SystemTime::now();
+        let version = node_version();
+        let expired_at = now
+            .checked_sub(PROPOSAL_TTL + Duration::from_secs(1))
+            .unwrap();
+        let expired = store.insert(
+            ContentRef("r-1".into()),
+            EditOp::Replace,
+            "v".into(),
+            version.clone(),
+            expired_at,
+        );
+        assert!(store.get(&expired, now).is_none());
+        assert!(store.get("proposal-unknown", now).is_none());
+
+        let held = store.insert(
+            ContentRef("r-2".into()),
+            EditOp::Replace,
+            "v".into(),
+            version.clone(),
+            now,
+        );
+        assert_eq!(store.get(&held, now).map(|p| p.value.as_str()), Some("v"));
+        for _ in 0..=MAX_PROPOSALS {
+            store.insert(
+                ContentRef("r-3".into()),
+                EditOp::Replace,
+                "v".into(),
+                version.clone(),
+                now,
+            );
+        }
+        assert_eq!(store.entries.len(), MAX_PROPOSALS);
+        assert!(store.get(&held, now).is_none(), "the oldest made room");
     }
 }
