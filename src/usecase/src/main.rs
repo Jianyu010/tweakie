@@ -239,20 +239,21 @@ fn run_all(o: &Options, cases: &[tree::Case]) -> ExitCode {
     let started_at = common_time(SystemTime::now());
     let run_id = format!("{}-{}", o.tier, started_at.replace([':', '-'], ""));
     let driver = current_driver();
+    // The judge speaks the same language as the answer unless a judge model is pinned, and only
+    // when both are the same backend: a model id belongs to its backend, so handing the answer's
+    // id to a different judge backend would fail where the backend's own default works.
+    let judge_model = o
+        .judge_model
+        .clone()
+        .or_else(|| (o.judge == o.agent).then(|| o.model.clone()).flatten());
     let agents = Agents {
         answer: o
             .agent
             .and_then(|c| provider(driver.as_ref(), c, o.model.clone(), o.base_url.clone())),
-        judge: o.agent.and(o.judge).and_then(|c| {
-            provider(
-                driver.as_ref(),
-                c,
-                // The judge speaks the same language as the answer unless a judge model is
-                // pinned; an OpenAI-compatible backend has no default model at all.
-                o.judge_model.clone().or_else(|| o.model.clone()),
-                o.base_url.clone(),
-            )
-        }),
+        judge: o
+            .agent
+            .and(o.judge)
+            .and_then(|c| provider(driver.as_ref(), c, judge_model.clone(), o.base_url.clone())),
     };
     if o.agent.is_some() && agents.answer.is_none() {
         eprintln!("usecase: the agent is not configured; run with --no-agent or set it up");
@@ -332,7 +333,8 @@ fn run_all(o: &Options, cases: &[tree::Case]) -> ExitCode {
         base_url: o.base_url.as_deref().map(eval::redact_base_url),
         judge: o.agent.and(o.judge).map(|j| JudgeInfo {
             agent: label(j),
-            model: o.judge_model.clone(),
+            // The effective model, not just the flag: run.json names what the judge really used.
+            model: judge_model,
             rubric_version: judge::RUBRIC_VERSION,
         }),
         started_at,

@@ -455,6 +455,9 @@ def check_steps(where: str, c: Case) -> list[str]:
             if (
                 not isinstance(value, dict)
                 or set(value) - {"expect", "line_contains"}
+                # Check the type first: a table or array in `expect` is unhashable, and the
+                # membership test would raise instead of reporting the mistake.
+                or not isinstance(value.get("expect"), str)
                 or value.get("expect") not in LOOK_EXPECT
                 or (
                     "line_contains" in value
