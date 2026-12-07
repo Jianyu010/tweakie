@@ -21,7 +21,10 @@ mod binding {
 
     use crate::adapters::dispatch::{self, Session};
 
-    use super::super::{READ_BOUND_UNITS, WordSelectionBackend, WordSnapshot};
+    use super::super::{
+        READ_BOUND_UNITS, WordSelectionBackend, WordSnapshot, WordWorkspaceBackend,
+        WordWorkspaceSnapshot,
+    };
 
     /// The Word application's CLSID.
     const WORD_CLSID: GUID = GUID::from_u128(0x000209FF_0000_0000_C000_000000000046);
@@ -102,6 +105,67 @@ mod binding {
                 start: u32::try_from(start).unwrap_or(0),
                 end: u32::try_from(end).unwrap_or(0),
                 text,
+            }))
+        }
+    }
+
+    impl WordWorkspaceBackend for ComBackend {
+        fn read(
+            &self,
+            deadline: Option<Instant>,
+            cancel: &Cancel,
+        ) -> Result<Option<WordWorkspaceSnapshot>, Issue> {
+            let _session = Session::enter("Word")?;
+            let Some(application) = dispatch::attach_clsid(&WORD_CLSID, "Word")? else {
+                return Ok(None);
+            };
+            check(deadline, cancel)?;
+            let documents = application.object("Documents")?;
+            if documents.integer("Count")? <= 0 {
+                return Ok(None);
+            }
+            let document = application.object("ActiveDocument").map_err(|error| {
+                Issue::new(
+                    IssueKind::Failed,
+                    format!(
+                        "Word has a document open but its active document could not be read: {}",
+                        error.message
+                    ),
+                )
+            })?;
+            check(deadline, cancel)?;
+            let full_name = document.text_or_empty("FullName")?;
+            let path_hint = document.text_or_empty("Path")?;
+            let name = document.text("Name")?;
+            if full_name.trim().is_empty() && name.trim().is_empty() {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "Word has a document open but reported no identity for it",
+                ));
+            }
+            let saved = document.boolean("Saved").ok();
+            // Read through the document's own active window, so the pair stays one document.
+            let window = document.object("ActiveWindow")?;
+            let selection = window.object("Selection")?;
+            let story = selection.integer("StoryType").unwrap_or(0);
+            let range = selection.object("Range")?;
+            let start = u32::try_from(range.integer("Start")?).unwrap_or(0);
+            let end = u32::try_from(range.integer("End")?).unwrap_or(0);
+            // An unreadable protection state is reported as protected and read-only: the
+            // workspace then offers only `read`, instead of guessing that a write is allowed.
+            let protected = document.integer("ProtectionType").ok() != Some(-1);
+            let read_only = document.boolean("ReadOnly").unwrap_or(true);
+            check(deadline, cancel)?;
+            Ok(Some(WordWorkspaceSnapshot {
+                full_name,
+                path_hint,
+                name,
+                saved,
+                start,
+                end,
+                story,
+                protected,
+                read_only,
             }))
         }
     }

@@ -7,7 +7,7 @@ use ambient_rt::api::{
     ActionOffer, ActionOutcomeView, ActionView, AgentRun, AgentSessionPort, BubbleOutcome, Cancel,
     CancelReason, Consent, ContextEngine, GrantBudgetView, HuntInput, Lane, ModelMode, ModelRouter,
     PanelState, RunLimits, RunState, RunStep, Session, ToolDispatchPort, ToolHost, ToolPolicyPort,
-    UsageTotals, fallback, hour_start, hunt, tool_specs,
+    UsageTotals, WorkspaceRead, WorkspaceReadPort, fallback, hour_start, hunt, tool_specs,
 };
 use contracts::{
     ActMode, ActionOutcome, ActionReport, ActionTarget, Budget, ConfirmTicket, ContextBundle,
@@ -67,6 +67,36 @@ impl AgentSessionPort for ProviderAgentPort {
 /// can say exactly what was wrong (#431 review F1). `act` is not a permission here — Guard gates
 /// it inside the engine registry, so a granted verb is still required for it to run.
 struct ToolCatalog;
+
+/// The ask's live workspace metadata: the Word document in the app this conversation captured.
+/// It reads through the same bounded STA worker as the other live Word reads; a non-Word
+/// capture answers `NotWorkspace` without a COM call.
+struct LiveWorkspace {
+    reader: protocols::api::WordWorkspaceReader,
+    context: protocols::api::ReaderContext,
+}
+
+impl LiveWorkspace {
+    fn for_packet(packet: &contracts::ContextPacket) -> Self {
+        Self {
+            reader: protocols::api::WordWorkspaceReader::new(),
+            context: protocols::api::context_from_capture(packet, None),
+        }
+    }
+}
+
+impl WorkspaceReadPort for LiveWorkspace {
+    fn current(&self, cancel: &Cancel) -> WorkspaceRead {
+        match self.reader.read(&self.context, None, cancel) {
+            Ok(protocols::api::WordWorkspaceRead::Document(workspace)) => {
+                WorkspaceRead::Found(workspace.into())
+            }
+            Ok(protocols::api::WordWorkspaceRead::NoDocument) => WorkspaceRead::NoDocument,
+            Ok(protocols::api::WordWorkspaceRead::NotWord) => WorkspaceRead::NotWorkspace,
+            Err(issue) => WorkspaceRead::Failed(issue),
+        }
+    }
+}
 
 impl ToolPolicyPort for ToolCatalog {
     fn allow(&self, call: &ToolCall, _budget: Budget) -> Result<(), Issue> {
@@ -987,6 +1017,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             state.driver.clone(),
             state.driver.capture_policy(),
             lock(&state.session).desktop_binding().cloned(),
+            Arc::new(LiveWorkspace::for_packet(&packet)),
             Arc::clone(&state.guard),
         );
         let policy = ToolCatalog;
@@ -4180,6 +4211,12 @@ mod tests {
                 Ok(())
             }
         }
+        struct NoWorkspace;
+        impl WorkspaceReadPort for NoWorkspace {
+            fn current(&self, _: &Cancel) -> WorkspaceRead {
+                WorkspaceRead::NotWorkspace
+            }
+        }
         let tools = ToolHost::new(
             driver.clone(),
             driver.capture_policy(),
@@ -4189,6 +4226,7 @@ mod tests {
                 window: app.window,
                 started_at,
             }),
+            Arc::new(NoWorkspace),
             Arc::new(guard::api::Guard::new(
                 Arc::new(Deny),
                 Arc::new(NoAudit) as Arc<dyn guard::api::AuditPort>,

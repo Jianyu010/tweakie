@@ -12,8 +12,9 @@ pub use crate::adapters::word_live::edit::{
     WordUndoReceipt,
 };
 pub use crate::adapters::word_live::{
-    MAX_SELECTION_CHARS, WORD_LIVE_TIMEOUT, WordDocument, WordLiveRead, WordSelection,
-    WordSelectionReader, selection_hash,
+    MAX_SELECTION_CHARS, WORD_LIVE_TIMEOUT, WORD_WORKSPACE_ID, WordCaret, WordDocument,
+    WordLiveRead, WordSelection, WordSelectionReader, WordWorkspace, WordWorkspaceRead,
+    WordWorkspaceReader, selection_hash,
 };
 pub use crate::adapters::wps::{WPS_DIRTY_SOURCE, WPS_TIMEOUT, WpsPositionProvider};
 pub use crate::cdp::{

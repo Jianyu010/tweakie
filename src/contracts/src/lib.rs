@@ -33,7 +33,7 @@ pub use budget::Budget;
 pub use content::{
     ContentAction, ContentEditRequest, ContentKind, ContentNode, ContentRef, ContentSource,
     ContentValue, DocumentId, EditMode, EditOp, EditRequestRefusal, TargetAnchor, TargetHash,
-    TargetVersion, WorkspaceId,
+    TargetVersion, WorkspaceId, WorkspaceInfo, WorkspaceSelection,
 };
 pub use evidence::{
     CaptureMethod, Confidence, Evidence, EvidenceContent, EvidenceHandle, Image, ImageRegion,
