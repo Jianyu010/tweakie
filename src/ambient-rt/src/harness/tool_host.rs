@@ -14,7 +14,7 @@ use engines::api::{Engines, QuietNodeEngine, quiet_rung};
 use guard::api::Guard;
 
 use crate::harness::act::{ActTools, ActionOffer};
-use crate::harness::content::ContentTools;
+use crate::harness::content::{ContentTools, WorkspaceReadPort};
 use crate::harness::desktop::{ActionGate, DesktopBinding, DesktopTools};
 use crate::harness::tool_dispatch::ToolDispatchPort;
 
@@ -31,6 +31,7 @@ impl ToolHost {
         driver: Arc<dyn OsDriver>,
         policy: CapturePolicy,
         binding: Option<DesktopBinding>,
+        workspace: Arc<dyn WorkspaceReadPort>,
         guard: Arc<Guard>,
     ) -> Self {
         // One snapshot store per run: `desktop.snapshot` writes it, `desktop.read` resolves
@@ -54,7 +55,7 @@ impl ToolHost {
             Arc::new(Mutex::new(None)),
         );
         Self {
-            content: ContentTools,
+            content: ContentTools::new(workspace),
             desktop: DesktopTools::new(driver, policy, binding, snapshots),
             act,
             gate,
@@ -147,11 +148,21 @@ mod tests {
         Arc::new(Guard::new(Arc::new(NoPolicy), Arc::new(NoAudit)))
     }
 
+    /// No workspace adapter: `workspace.current` answers that this ask has none.
+    struct NoWorkspace;
+
+    impl WorkspaceReadPort for NoWorkspace {
+        fn current(&self, _: &Cancel) -> crate::harness::content::WorkspaceRead {
+            crate::harness::content::WorkspaceRead::NotWorkspace
+        }
+    }
+
     fn host() -> ToolHost {
         ToolHost::new(
             Arc::new(driver::UnsupportedDriver),
             CapturePolicy::default(),
             None,
+            Arc::new(NoWorkspace),
             guard(),
         )
     }
@@ -208,6 +219,10 @@ mod tests {
         let host = host();
         // The content handler answers a read as unsupported until an adapter is wired, naming
         // the tool — not the pre-dispatch "not one Tweakie offers".
+        let current = call(&host, TweakieTool::WorkspaceCurrent);
+        assert_eq!(current.issues[0].kind, IssueKind::Unsupported);
+        assert!(current.issues[0].message.contains("document workspace"));
+
         let read = call(
             &host,
             TweakieTool::ContentRead {

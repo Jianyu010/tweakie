@@ -25,7 +25,10 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use common::Cancel;
-use contracts::Issue;
+use contracts::{
+    ContentAction, ContentKind, ContentSource, DocumentId, Issue, WorkspaceId, WorkspaceInfo,
+    WorkspaceSelection,
+};
 use sha1::{Digest, Sha1};
 
 use super::live::{document_identity, fresh_guards, run_bounded};
@@ -118,6 +121,73 @@ impl WordSelection {
     pub fn range_chars(&self) -> u32 {
         self.end.saturating_sub(self.start)
     }
+}
+
+/// The workspace id Word documents are read under; the document id names the file.
+pub const WORD_WORKSPACE_ID: &str = "word";
+
+/// The selection's bounds and caret, without its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WordCaret {
+    pub start: u32,
+    pub end: u32,
+    pub caret: u32,
+}
+
+/// One open Word document's metadata: what `workspace.current` returns. No selection text is
+/// read, and the selection is never moved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WordWorkspace {
+    pub document: WordDocument,
+    pub selection: WordCaret,
+    /// Word's protection type is not "no protection".
+    pub protected: bool,
+    pub read_only: bool,
+    /// The selection sits in the main text story, where `Document.Range` addresses the same
+    /// text the selection does.
+    pub body_story: bool,
+}
+
+impl WordWorkspace {
+    /// Protected and read-only documents offer no write capability. An unreadable state is
+    /// reported as secure, so the conservative answer is the one the model receives.
+    pub fn secure(&self) -> bool {
+        self.protected || self.read_only
+    }
+}
+
+impl From<WordWorkspace> for WorkspaceInfo {
+    fn from(workspace: WordWorkspace) -> Self {
+        let secure = workspace.secure();
+        let mut actions = vec![ContentAction::Read];
+        if workspace.body_story && !secure {
+            actions.push(ContentAction::Replace);
+            actions.push(ContentAction::Insert);
+        }
+        Self {
+            workspace_id: WorkspaceId(WORD_WORKSPACE_ID.into()),
+            document_id: DocumentId(workspace.document.id.clone()),
+            kind: ContentKind::Document,
+            label: workspace.document.display_name.clone(),
+            dirty: workspace.document.saved.map(|saved| !saved),
+            secure,
+            selection: Some(WorkspaceSelection {
+                start: workspace.selection.start,
+                end: workspace.selection.end,
+                caret: workspace.selection.caret,
+            }),
+            actions,
+            source: ContentSource::Com,
+        }
+    }
+}
+
+/// What one metadata read found: the same three cases as a selection read, with no text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WordWorkspaceRead {
+    Document(WordWorkspace),
+    NoDocument,
+    NotWord,
 }
 
 /// What one live read found.
@@ -239,6 +309,106 @@ impl WordSelectionReader {
 impl Default for WordSelectionReader {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The plain-data result of one metadata read. No `Text` field exists, so a binding cannot
+/// return the selection's text through this path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct WordWorkspaceSnapshot {
+    pub full_name: String,
+    pub path_hint: String,
+    pub name: String,
+    pub saved: Option<bool>,
+    pub start: u32,
+    pub end: u32,
+    pub story: i32,
+    pub protected: bool,
+    pub read_only: bool,
+}
+
+/// The platform read behind [`WordWorkspaceReader`]. `Ok(None)` is Word with no open document.
+pub(crate) trait WordWorkspaceBackend: Send + Sync {
+    fn read(
+        &self,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<WordWorkspaceSnapshot>, Issue>;
+}
+
+/// A read-only Word workspace reader: identity, dirty/secure state and selection/caret
+/// metadata. It reads no body text and never moves the selection.
+pub struct WordWorkspaceReader {
+    backend: Arc<dyn WordWorkspaceBackend>,
+    busy: Arc<AtomicBool>,
+}
+
+impl WordWorkspaceReader {
+    pub fn new() -> Self {
+        Self {
+            backend: Arc::new(com::ComBackend),
+            busy: fresh_guards::<1>().into_iter().next().expect("one guard"),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_backend(backend: Arc<dyn WordWorkspaceBackend>) -> Self {
+        Self {
+            backend,
+            busy: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Reads the open Word document's metadata. A non-Word app costs no COM call.
+    pub fn read(
+        &self,
+        context: &ReaderContext,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<WordWorkspaceRead, Issue> {
+        if office_app(context) != Some(OfficeApp::Word) {
+            return Ok(WordWorkspaceRead::NotWord);
+        }
+        let backend = Arc::clone(&self.backend);
+        let snapshot = run_bounded(
+            Arc::clone(&self.busy),
+            "Word",
+            WORD_LIVE_TIMEOUT,
+            deadline,
+            cancel,
+            "tweakie-word-workspace",
+            move |limit, worker_cancel| backend.read(limit, &worker_cancel),
+        )?;
+        Ok(match snapshot {
+            Some(snapshot) => WordWorkspaceRead::Document(into_workspace(snapshot)),
+            None => WordWorkspaceRead::NoDocument,
+        })
+    }
+}
+
+impl Default for WordWorkspaceReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn into_workspace(snapshot: WordWorkspaceSnapshot) -> WordWorkspace {
+    let identity = document_identity(&snapshot.full_name, &snapshot.path_hint, &snapshot.name);
+    let document = WordDocument {
+        id: document_id_of(&snapshot.full_name, &snapshot.path_hint, &snapshot.name),
+        display_name: identity.display_name,
+        saved: snapshot.saved,
+    };
+    WordWorkspace {
+        selection: WordCaret {
+            start: snapshot.start,
+            end: snapshot.end,
+            caret: snapshot.end,
+        },
+        body_story: snapshot.story == edit::BODY_STORY,
+        protected: snapshot.protected,
+        read_only: snapshot.read_only,
+        document,
     }
 }
 
@@ -649,6 +819,138 @@ mod tests {
         );
     }
 
+    #[derive(Default)]
+    struct FakeWorkspaceBackend {
+        snapshot: Mutex<Option<WordWorkspaceSnapshot>>,
+        calls: AtomicUsize,
+    }
+
+    impl FakeWorkspaceBackend {
+        fn with(snapshot: WordWorkspaceSnapshot) -> Arc<Self> {
+            Arc::new(Self {
+                snapshot: Mutex::new(Some(snapshot)),
+                ..Self::default()
+            })
+        }
+    }
+
+    impl WordWorkspaceBackend for FakeWorkspaceBackend {
+        fn read(
+            &self,
+            _: Option<Instant>,
+            _: &Cancel,
+        ) -> Result<Option<WordWorkspaceSnapshot>, Issue> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.snapshot.lock().unwrap().clone())
+        }
+    }
+
+    fn workspace_snapshot() -> WordWorkspaceSnapshot {
+        WordWorkspaceSnapshot {
+            full_name: r"C:\Users\example\Report.docx".into(),
+            path_hint: r"C:\Users\example".into(),
+            name: "Report.docx".into(),
+            saved: Some(false),
+            start: 120,
+            end: 125,
+            story: edit::BODY_STORY,
+            protected: false,
+            read_only: false,
+        }
+    }
+
+    fn workspace_read(reader: &WordWorkspaceReader) -> WordWorkspace {
+        let WordWorkspaceRead::Document(workspace) = reader
+            .read(&word_context(), None, &Cancel::default())
+            .expect("the fake backend reads")
+        else {
+            panic!("a document");
+        };
+        workspace
+    }
+
+    #[test]
+    fn workspace_metadata_carries_identity_state_and_capabilities() {
+        let reader =
+            WordWorkspaceReader::with_backend(FakeWorkspaceBackend::with(workspace_snapshot()));
+        let workspace = workspace_read(&reader);
+        assert_eq!(workspace.document.id, r"C:\Users\example\Report.docx");
+        assert_eq!(workspace.document.saved, Some(false));
+        assert_eq!(
+            workspace.selection,
+            WordCaret {
+                start: 120,
+                end: 125,
+                caret: 125,
+            }
+        );
+        let info = WorkspaceInfo::from(workspace);
+        assert_eq!(info.workspace_id.0, WORD_WORKSPACE_ID);
+        assert_eq!(info.document_id.0, r"C:\Users\example\Report.docx");
+        assert_eq!(info.dirty, Some(true));
+        assert!(!info.secure);
+        assert_eq!(
+            info.actions,
+            vec![
+                ContentAction::Read,
+                ContentAction::Replace,
+                ContentAction::Insert
+            ]
+        );
+    }
+
+    #[test]
+    fn a_protected_or_non_body_workspace_offers_only_read() {
+        let reader =
+            WordWorkspaceReader::with_backend(FakeWorkspaceBackend::with(WordWorkspaceSnapshot {
+                protected: true,
+                ..workspace_snapshot()
+            }));
+        let info = WorkspaceInfo::from(workspace_read(&reader));
+        assert!(info.secure);
+        assert_eq!(info.actions, vec![ContentAction::Read]);
+
+        let reader =
+            WordWorkspaceReader::with_backend(FakeWorkspaceBackend::with(WordWorkspaceSnapshot {
+                story: 6,
+                ..workspace_snapshot()
+            }));
+        let info = WorkspaceInfo::from(workspace_read(&reader));
+        assert!(!info.secure);
+        assert_eq!(info.actions, vec![ContentAction::Read]);
+    }
+
+    #[test]
+    fn an_unreadable_dirty_flag_stays_unknown() {
+        let reader =
+            WordWorkspaceReader::with_backend(FakeWorkspaceBackend::with(WordWorkspaceSnapshot {
+                saved: None,
+                ..workspace_snapshot()
+            }));
+        let info = WorkspaceInfo::from(workspace_read(&reader));
+        assert_eq!(info.dirty, None);
+    }
+
+    #[test]
+    fn no_document_and_not_word_are_distinct_and_a_non_word_app_costs_no_read() {
+        let backend = Arc::new(FakeWorkspaceBackend::default());
+        let reader = WordWorkspaceReader::with_backend(backend.clone());
+        assert_eq!(
+            reader
+                .read(&word_context(), None, &Cancel::default())
+                .unwrap(),
+            WordWorkspaceRead::NoDocument
+        );
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            reader
+                .read(&ReaderContext::default(), None, &Cancel::default())
+                .unwrap(),
+            WordWorkspaceRead::NotWord
+        );
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn a_recognized_word_app_reports_the_channel_unsupported() {
@@ -658,5 +960,11 @@ mod tests {
             .unwrap_err();
         assert_eq!(issue.kind, IssueKind::Unsupported);
         assert!(issue.message.contains("COM on Windows"));
+
+        let issue = WordWorkspaceReader::new()
+            .read(&word_context(), None, &Cancel::default())
+            .unwrap_err();
+        assert_eq!(issue.kind, IssueKind::Unsupported);
+        assert!(issue.message.contains("workspace metadata"));
     }
 }

@@ -72,6 +72,8 @@ pub struct ContentRef(pub String);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContentKind {
+    /// A whole editable document, such as a Word file.
+    Document,
     TextRange,
     Paragraph,
     Table,
@@ -83,6 +85,26 @@ pub enum ContentKind {
     Field,
     Button,
     Link,
+}
+
+impl ContentKind {
+    /// The serde name, so an evidence block spells a kind exactly as the protocol does.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Document => "document",
+            Self::TextRange => "text_range",
+            Self::Paragraph => "paragraph",
+            Self::Table => "table",
+            Self::Cell => "cell",
+            Self::Slide => "slide",
+            Self::Message => "message",
+            Self::Thread => "thread",
+            Self::Page => "page",
+            Self::Field => "field",
+            Self::Button => "button",
+            Self::Link => "link",
+        }
+    }
 }
 
 /// A node's typed value. `text` is the plain rendering; the value carries the structured form.
@@ -103,6 +125,16 @@ pub enum ContentAction {
     Insert,
 }
 
+impl ContentAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Replace => "replace",
+            Self::Insert => "insert",
+        }
+    }
+}
+
 /// The channel a read actually used. A receipt records it; the model never chooses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -112,6 +144,18 @@ pub enum ContentSource {
     Dom,
     Ax,
     Input,
+}
+
+impl ContentSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Api => "api",
+            Self::Com => "com",
+            Self::Dom => "dom",
+            Self::Ax => "ax",
+            Self::Input => "input",
+        }
+    }
 }
 
 /// One bounded read result. `revision` is for display and diagnosis only; it is not part of
@@ -137,6 +181,47 @@ pub struct ContentNode {
 impl ContentNode {
     /// Whether the node declares this action. A caller must refuse an undeclared one instead of
     /// blind-trying it.
+    pub fn declares(&self, action: ContentAction) -> bool {
+        self.actions.contains(&action)
+    }
+}
+
+/// Where the caret and selection sit in the workspace, in the adapter's own position units.
+/// Metadata only: the text is a separate, bounded read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceSelection {
+    /// The selection start; equal to `end` for a collapsed selection.
+    pub start: u32,
+    /// The selection end, one past the last selected unit.
+    pub end: u32,
+    /// The caret's position; the adapter reports where it actually is.
+    pub caret: u32,
+}
+
+/// What `workspace.current` returns: the bound workspace's identity and state, never its body
+/// text. `dirty` is `None` when the app could not report it; `secure` is conservative — an
+/// unknown protection state is reported as secure, so no write capability is offered.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceInfo {
+    pub workspace_id: WorkspaceId,
+    pub document_id: DocumentId,
+    pub kind: ContentKind,
+    /// A display name the app reports, when it is not already the document id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirty: Option<bool>,
+    pub secure: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<WorkspaceSelection>,
+    pub actions: Vec<ContentAction>,
+    pub source: ContentSource,
+}
+
+impl WorkspaceInfo {
+    /// Whether the adapter declared this action for the workspace.
     pub fn declares(&self, action: ContentAction) -> bool {
         self.actions.contains(&action)
     }
@@ -349,6 +434,80 @@ mod tests {
             ..base
         };
         assert_eq!(propose.refusal(), None);
+    }
+
+    #[test]
+    fn workspace_metadata_round_trips_and_declares_only_its_actions() {
+        let info = WorkspaceInfo {
+            workspace_id: WorkspaceId("word".into()),
+            document_id: DocumentId("doc-1".into()),
+            kind: ContentKind::Document,
+            label: Some("Document1".into()),
+            dirty: None,
+            secure: true,
+            selection: Some(WorkspaceSelection {
+                start: 4,
+                end: 4,
+                caret: 4,
+            }),
+            actions: vec![ContentAction::Read],
+            source: ContentSource::Com,
+        };
+        let json = serde_json::to_value(&info).unwrap();
+        assert_eq!(json["kind"], "document");
+        assert_eq!(json["selection"]["caret"], 4);
+        assert!(
+            json.get("dirty").is_none(),
+            "an unknown dirty state is omitted"
+        );
+        assert_eq!(serde_json::from_value::<WorkspaceInfo>(json).unwrap(), info);
+        assert!(info.declares(ContentAction::Read));
+        assert!(!info.declares(ContentAction::Replace));
+    }
+
+    #[test]
+    fn as_str_spells_a_value_exactly_as_serde_does() {
+        for kind in [
+            ContentKind::Document,
+            ContentKind::TextRange,
+            ContentKind::Paragraph,
+            ContentKind::Table,
+            ContentKind::Cell,
+            ContentKind::Slide,
+            ContentKind::Message,
+            ContentKind::Thread,
+            ContentKind::Page,
+            ContentKind::Field,
+            ContentKind::Button,
+            ContentKind::Link,
+        ] {
+            assert_eq!(
+                serde_json::to_value(kind).unwrap(),
+                serde_json::Value::String(kind.as_str().into())
+            );
+        }
+        for action in [
+            ContentAction::Read,
+            ContentAction::Replace,
+            ContentAction::Insert,
+        ] {
+            assert_eq!(
+                serde_json::to_value(action).unwrap(),
+                serde_json::Value::String(action.as_str().into())
+            );
+        }
+        for source in [
+            ContentSource::Api,
+            ContentSource::Com,
+            ContentSource::Dom,
+            ContentSource::Ax,
+            ContentSource::Input,
+        ] {
+            assert_eq!(
+                serde_json::to_value(source).unwrap(),
+                serde_json::Value::String(source.as_str().into())
+            );
+        }
     }
 
     #[test]

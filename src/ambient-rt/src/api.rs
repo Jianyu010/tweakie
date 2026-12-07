@@ -17,8 +17,8 @@ pub use crate::harness::agent_run::{
     RunStep,
 };
 pub use crate::harness::content::{
-    CONTENT_EDIT, CONTENT_READ, ContentTools, WORKSPACE_CURRENT, content_edit_spec,
-    content_read_spec, workspace_current_spec,
+    CONTENT_EDIT, CONTENT_READ, ContentTools, WORKSPACE_CURRENT, WorkspaceRead, WorkspaceReadPort,
+    content_edit_spec, content_read_spec, workspace_current_spec,
 };
 pub use crate::harness::context_engine::{
     AssembledContext, ContextEngine, UNTRUSTED_CLOSE, UNTRUSTED_OPEN,

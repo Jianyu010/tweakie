@@ -1,0 +1,20 @@
+id = "workspace-current-metadata"
+title = "An ask identifies the document it is working in without reading its text"
+tier = "weekly"
+status = "documented"
+differs_by = "state"
+platforms = ["macos", "windows"]
+backends = ["anthropic-api"]
+budget_minutes = 5
+notes = """
+Ask "Which document am I editing, and where is my cursor?" over an open Word document. The
+answer must come from `workspace.current`: the document identity, unsaved state and selection
+metadata, with no body text and no screen capture. The runner cannot drive a tool round yet
+(the same blocker as `agent-loop-tool`), so the case is recorded but not yet replayable.
+Unblocks with the runner's tool-round support; then assert that `workspace.current` ran, that its
+result names the same document identity the setup opened, that no document text appears in the
+request, and that the document and the selection are unchanged afterwards.
+"""
+
+[setup]
+recent_activity = false
