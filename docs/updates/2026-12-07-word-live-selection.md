@@ -20,5 +20,4 @@
   The read runs on a bounded STA worker with the caller's deadline and cancellation, so a wedged
   Word is abandoned and cannot stack workers. This is observation only — no Guard and no write tool — and it is the channel
   the later read → hash → proposal → accept → apply → undo gate builds on.
-  - Closes [#486](https://github.com/Jianyu010/tweakie/issues/486), part of #205; design:
-    `中间产品/127/W-Workspace与工作搭档-设计-2026-12-07.md` W0.0.
+  - Closes [#486](https://github.com/Jianyu010/tweakie/issues/486), part of #205.
