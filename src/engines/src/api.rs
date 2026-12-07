@@ -239,10 +239,12 @@ impl Engines {
     }
 
     /// The UI-only path behind the authorization card: grant the app and verb for the chosen
-    /// scope, then run the action. The user's one click is the whole decision: when the verb is
-    /// irreversible, the ticket it issues is consumed in the same call, so the panel never shows
-    /// an authorization card followed by a second confirmation card. A failed authorization is
-    /// reported and nothing runs.
+    /// scope, then run the action. For a conversation grant, the user's one click is the whole
+    /// decision: when the verb is irreversible, the ticket it issues is consumed in the same
+    /// call, so the panel never shows an authorization card followed by a second confirmation
+    /// card. A standing grant never confirms on its own; an irreversible verb reached that way
+    /// keeps its ticket for the confirmation card. A failed authorization is reported and
+    /// nothing runs.
     pub fn invoke_authorized(
         &self,
         request: &ActionRequest,
@@ -270,7 +272,12 @@ impl Engines {
             Ok(_grant) => {
                 let report = self.invoke(request, app, mode);
                 match &report.outcome {
-                    ActionOutcome::NeedsConfirmation(ticket) => {
+                    // The merged card is the conversation-scoped click. A standing grant never
+                    // confirms an irreversible verb on its own: if the verb became irreversible
+                    // after the card, the ticket is left for its own confirmation card.
+                    ActionOutcome::NeedsConfirmation(ticket)
+                        if scope == AuthorizationScope::Session =>
+                    {
                         self.invoke_confirmed(request, app, mode, ticket)
                     }
                     _ => report,
@@ -921,14 +928,20 @@ mod tests {
         assert!(!report.receipt.verified);
     }
 
-    struct TestPolicy(contracts::ActionPolicy);
+    struct TestPolicy(Mutex<contracts::ActionPolicy>);
 
     impl guard::api::ActionPolicyPort for TestPolicy {
         fn policy(&self) -> contracts::ActionPolicy {
-            self.0.clone()
+            self.0.lock().unwrap().clone()
         }
 
-        fn set_stopped(&self, _: bool) -> Result<(), Issue> {
+        fn set_stopped(&self, stopped: bool) -> Result<(), Issue> {
+            self.0.lock().unwrap().stopped = stopped;
+            Ok(())
+        }
+
+        fn set_grant(&self, grant: &contracts::ActionGrant) -> Result<(), Issue> {
+            self.0.lock().unwrap().grants.push(grant.clone());
             Ok(())
         }
     }
@@ -980,7 +993,7 @@ mod tests {
     ) -> (Engines, Arc<TestAudit>) {
         let audit = Arc::new(TestAudit::default());
         let guard = Arc::new(Guard::new(
-            Arc::new(TestPolicy(policy)),
+            Arc::new(TestPolicy(Mutex::new(policy))),
             Arc::clone(&audit) as Arc<dyn guard::api::AuditPort>,
         ));
         (Engines::new(guard, engines), audit)
@@ -1132,6 +1145,33 @@ mod tests {
     }
 
     #[test]
+    fn a_standing_authorization_never_confirms_an_irreversible_verb_by_itself() {
+        // If the verb became irreversible after the card, an "always" click must not consume the
+        // ticket: the confirmation card is the only way the action runs.
+        let engine = Arc::new(Counting::done());
+        let (engines, _) = guarded(
+            contracts::ActionPolicy {
+                irreversible: vec!["delete".into()],
+                ..contracts::ActionPolicy::default()
+            },
+            vec![Box::new(Shared(Arc::clone(&engine)))],
+        );
+        let delete = request("delete", serde_json::json!({}), None);
+        let report = engines.invoke_authorized(
+            &delete,
+            "com.apple.TextEdit",
+            ActMode::Inline,
+            AuthorizationScope::Always,
+        );
+        assert!(
+            matches!(report.outcome, ActionOutcome::NeedsConfirmation(_)),
+            "{:?}",
+            report.outcome
+        );
+        assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn an_irreversible_verb_needs_confirmation_and_never_dispatches() {
         let engine = Arc::new(Counting::done());
         let (engines, _) = guarded(
@@ -1176,7 +1216,7 @@ mod tests {
         let audit = Arc::new(TestAudit::default());
         *audit.fail_after.lock().unwrap() = Some(0);
         let guard = Arc::new(Guard::new(
-            Arc::new(TestPolicy(policy(&["invoke"], &[]))),
+            Arc::new(TestPolicy(Mutex::new(policy(&["invoke"], &[])))),
             Arc::clone(&audit) as Arc<dyn guard::api::AuditPort>,
         ));
         let engines = Engines::new(guard, vec![Box::new(Shared(Arc::clone(&engine)))]);
@@ -1198,7 +1238,7 @@ mod tests {
         let audit = Arc::new(TestAudit::default());
         *audit.fail_after.lock().unwrap() = Some(1);
         let guard = Arc::new(Guard::new(
-            Arc::new(TestPolicy(policy(&["invoke"], &[]))),
+            Arc::new(TestPolicy(Mutex::new(policy(&["invoke"], &[])))),
             Arc::clone(&audit) as Arc<dyn guard::api::AuditPort>,
         ));
         let engines = Engines::new(guard, vec![Box::new(Shared(Arc::clone(&engine)))]);

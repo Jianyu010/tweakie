@@ -30,7 +30,11 @@
   persisted e-stop and irreversible list, and the panel's note explains why. A click that arrives
   after a new or resumed conversation started is refused as well: each session reset moves a
   conversation generation, and an authorization names the generation its card was offered in, so
-  its grant can never land in a conversation that did not give it. Per-grant counters are
-  dropped once an hour passes with nothing left to count, so the bookkeeping stays bounded.
+  its grant can never land in a conversation that did not give it. Only a card that asked for
+  authorization answers this command, and an `Always` click is refused when the verb is
+  irreversible at click time even if the card was offered before the policy changed; a standing
+  grant never consumes an irreversible verb's confirmation ticket on its own, so the ticket
+  stays for its confirmation card. Per-grant counters are dropped once an hour passes with
+  nothing left to count, so the bookkeeping stays bounded.
   - Refs [#488](https://github.com/Jianyu010/tweakie/issues/488), part of #205 and the
     prerequisite for the Word end-to-end apply step.

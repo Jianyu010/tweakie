@@ -323,11 +323,13 @@ pub(crate) fn action_view_of(offer: &ActionOffer) -> ActionView {
 }
 
 /// Whether an authorization click may answer `offer`: only a card that asked for authorization,
-/// and `Always` only when the card offered that standing choice. An irreversible verb's card is
-/// the single merged confirmation and names no standing choice.
-fn may_authorize(offer: &ActionOffer, scope: AuthorizationScope) -> bool {
+/// and `Always` only when no confirmation is due. `irreversible_now` is read at click time, so a
+/// policy edit after the card cannot turn an "always" click into an unconfirmed irreversible
+/// run; an irreversible verb's card is the single merged confirmation and names no standing
+/// choice.
+fn may_authorize(offer: &ActionOffer, irreversible_now: bool, scope: AuthorizationScope) -> bool {
     matches!(offer.report.outcome, ActionOutcome::NeedsAuthorization)
-        && !(scope == AuthorizationScope::Always && offer.irreversible)
+        && !(scope == AuthorizationScope::Always && (offer.irreversible || irreversible_now))
 }
 
 fn issue_kind(issue: &Issue) -> String {
@@ -454,8 +456,13 @@ pub fn authorize_action(app: AppHandle, state: State<'_, App>, scope: String) {
         // Only a card that asked for authorization can be answered here. A confirmation card's
         // Confirm consumes its single-use ticket through `confirm_action`; a direct call must
         // not turn that ticket into a standing grant and run the irreversible action.
-        if !may_authorize(&pending.offer, scope) {
+        let irreversible_now = pending.engines.is_irreversible(&pending.offer.request.verb);
+        if !may_authorize(&pending.offer, irreversible_now, scope) {
             action.pending = Some(pending);
+            drop(action);
+            // The page hides the card's buttons before calling; re-render the restored card so
+            // it does not stay un-actionable.
+            emit_panel(&app);
             return;
         }
         // Keep the row visible while the grant and action run, without the buttons: the card
@@ -3626,16 +3633,20 @@ mod tests {
             ActionOutcome::NeedsConfirmation(ConfirmTicket("t".into())),
             true,
         );
-        assert!(!may_authorize(&confirm, AuthorizationScope::Session));
-        assert!(!may_authorize(&confirm, AuthorizationScope::Always));
+        assert!(!may_authorize(&confirm, true, AuthorizationScope::Session));
+        assert!(!may_authorize(&confirm, true, AuthorizationScope::Always));
         let auth = offer(ActionOutcome::NeedsAuthorization, false);
-        assert!(may_authorize(&auth, AuthorizationScope::Session));
-        assert!(may_authorize(&auth, AuthorizationScope::Always));
+        assert!(may_authorize(&auth, false, AuthorizationScope::Session));
+        assert!(may_authorize(&auth, false, AuthorizationScope::Always));
         // An irreversible authorization card is the one merged confirmation: it names no
         // standing choice, so a direct "always" call is refused.
         let merged = offer(ActionOutcome::NeedsAuthorization, true);
-        assert!(may_authorize(&merged, AuthorizationScope::Session));
-        assert!(!may_authorize(&merged, AuthorizationScope::Always));
+        assert!(may_authorize(&merged, true, AuthorizationScope::Session));
+        assert!(!may_authorize(&merged, true, AuthorizationScope::Always));
+        // The verb becoming irreversible after the card is enough to refuse "always", even if
+        // the card was offered as an ordinary authorization.
+        assert!(!may_authorize(&auth, true, AuthorizationScope::Always));
+        assert!(may_authorize(&auth, true, AuthorizationScope::Session));
     }
 
     fn named(id: &str, label: &str) -> AllowedApp {
