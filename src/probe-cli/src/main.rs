@@ -322,8 +322,10 @@ fn word_gate(args: Vec<String>) -> ExitCode {
     let mut undos = Vec::new();
     let mut applied = 0usize;
     let mut restored = 0usize;
+    let mut verified = 0usize;
     let mut focus_changes = 0usize;
     let mut selection_moves = 0usize;
+    let mut undo_selection_moves = 0usize;
     let mut refused = false;
     let mut authorized = false;
 
@@ -474,16 +476,17 @@ fn word_gate(args: Vec<String>) -> ExitCode {
         if receipt.hash.is_none() {
             println!(
                 "word gate: run {run}: the edit applied but its span could not be read back; \
-                 the undo cannot verify the pre-state"
+                 the undo will refuse because the pre-state cannot be verified"
             );
         }
         if receipt.effects.focus_changed {
             focus_changes += 1;
         }
-        let moved = (
-            receipt.effects.selection_start,
-            receipt.effects.selection_end,
-        ) != (selection.start, selection.end);
+        let moved = receipt.effects.selection_known
+            && (
+                receipt.effects.selection_start,
+                receipt.effects.selection_end,
+            ) != (selection.start, selection.end);
         if moved {
             selection_moves += 1;
         }
@@ -510,13 +513,31 @@ fn word_gate(args: Vec<String>) -> ExitCode {
         if undo_receipt.effects.focus_changed {
             focus_changes += 1;
         }
+        let undo_moved = undo_receipt.effects.selection_known
+            && (
+                undo_receipt.effects.selection_start,
+                undo_receipt.effects.selection_end,
+            ) != (
+                receipt.effects.selection_start,
+                receipt.effects.selection_end,
+            );
+        if undo_moved {
+            undo_selection_moves += 1;
+        }
         if undo_receipt.restored {
             restored += 1;
         }
+        if receipt.hash.is_some()
+            && undo_receipt.pre_state_verified
+            && undo_receipt.hash.is_some()
+            && undo_receipt.restored
+        {
+            verified += 1;
+        }
         println!(
             "word gate: run {run}: read {:.1} ms, edit {:.1} ms, undo {:.1} ms; edit {} chars -> \
-             {} chars, focus changed={}, selection {}=({}..{}); undo restored={} pre-state \
-             verified={}",
+             {} chars, focus changed={}, selection {}=({}..{}) known={}; undo restored={} \
+             pre-state verified={} selection {}=({}..{}) known={}",
             millis(read_time),
             millis(edit_time),
             millis(undo_time),
@@ -526,13 +547,18 @@ fn word_gate(args: Vec<String>) -> ExitCode {
             if moved { "moved" } else { "kept" },
             receipt.effects.selection_start,
             receipt.effects.selection_end,
+            receipt.effects.selection_known,
             undo_receipt.restored,
-            undo_receipt.pre_state_verified
+            undo_receipt.pre_state_verified,
+            if undo_moved { "moved" } else { "kept" },
+            undo_receipt.effects.selection_start,
+            undo_receipt.effects.selection_end,
+            undo_receipt.effects.selection_known
         );
         if !undo_receipt.restored {
             println!(
                 "word gate: the undo did not restore the span (hash {})",
-                undo_receipt.hash
+                undo_receipt.hash.as_deref().unwrap_or("unreadable")
             );
             break;
         }
@@ -543,8 +569,9 @@ fn word_gate(args: Vec<String>) -> ExitCode {
     let (edit50, edit95) = percentiles(edits);
     let (undo50, undo95) = percentiles(undos);
     println!(
-        "word gate: applied={applied} restored={restored} refused={refused} focus changes={focus_changes} \
-         selection moved={selection_moves}"
+        "word gate: applied={applied} restored={restored} verified={verified} refused={refused} \
+         focus changes={focus_changes} selection moved={selection_moves} undo selection \
+         moved={undo_selection_moves}"
     );
     println!(
         "word gate: read p50={:.1} ms p95={:.1} ms; edit p50={:.1} ms p95={:.1} ms; undo p50={:.1} ms p95={:.1} ms",
@@ -555,7 +582,9 @@ fn word_gate(args: Vec<String>) -> ExitCode {
         millis(undo50),
         millis(undo95)
     );
-    if applied > 0 && restored == applied && !refused && restored == runs {
+    // Every run must be proven end to end: the tangent read back after the write and the
+    // original read back after the undo. A run whose hashes could not be read is not evidence.
+    if applied > 0 && restored == applied && verified == runs && !refused {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

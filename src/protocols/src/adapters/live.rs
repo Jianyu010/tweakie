@@ -356,6 +356,171 @@ where
     }
 }
 
+/// How long a caller waits for a write whose worker has already asked to start. A write that
+/// passes the permit cannot be abandoned safely: Word may be in the middle of `Range.Text`, and
+/// the caller must not report failure while the text can still land. The settle cap only bounds
+/// a wedged app; reaching it reports that the write may have run.
+pub(crate) const WRITE_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The worker's permission to begin its one side-effecting call.
+///
+/// The worker asks; the caller answers `true` only while it is still waiting. Once the caller
+/// times out or is cancelled it drops the answer channel, so `begin` returns `false` and the
+/// worker must not write. Once `begin` returns `true` the caller never abandons the worker early.
+pub(crate) struct WritePermit {
+    ask: Option<mpsc::Sender<()>>,
+    answer: mpsc::Receiver<bool>,
+}
+
+impl WritePermit {
+    /// Whether the caller is still waiting and the side effect may run.
+    pub(crate) fn begin(mut self) -> bool {
+        let asked = self.ask.take().is_some_and(|ask| ask.send(()).is_ok());
+        asked && matches!(self.answer.recv(), Ok(true))
+    }
+}
+
+/// [`run_bounded_op`] for one commit-point write. Before the write the caller can abandon the
+/// worker (the permit is never granted); after the write has begun the caller waits for the
+/// result, so a timed-out call never returns while the text can still land.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_bounded_write<T, F>(
+    busy: Arc<AtomicBool>,
+    app: &'static str,
+    operation: &'static str,
+    timeout: Duration,
+    deadline: Option<Instant>,
+    cancel: &Cancel,
+    worker_name: &str,
+    work: F,
+) -> WorkerResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(Option<Instant>, Cancel, WritePermit) -> WorkerResult<T> + Send + 'static,
+{
+    if cancel.is_cancelled() {
+        return Err(Issue::new(
+            IssueKind::Cancelled,
+            format!("the {app} live {operation} was cancelled before it started"),
+        ));
+    }
+    let now = Instant::now();
+    let limit = deadline
+        .map(|deadline| deadline.min(now + timeout))
+        .unwrap_or(now + timeout);
+    if limit <= now {
+        return Err(Issue::new(
+            IssueKind::OverBudget,
+            format!("no time remains for a {app} live {operation}"),
+        ));
+    }
+    let wait = limit.duration_since(now);
+    if busy.swap(true, Ordering::AcqRel) {
+        return Err(Issue::new(
+            IssueKind::Downgraded,
+            format!(
+                "a previous {app} live {operation} is still waiting for the app; it was not retried"
+            ),
+        ));
+    }
+    let worker_busy = Arc::clone(&busy);
+    let worker_cancel = cancel.clone();
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    let (answer_tx, answer_rx) = mpsc::channel::<bool>();
+    let (result_tx, result_rx) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name(worker_name.into())
+        .spawn(move || {
+            let result = {
+                let _reset = BusyReset(worker_busy);
+                let permit = WritePermit {
+                    ask: Some(ready_tx),
+                    answer: answer_rx,
+                };
+                work(Some(limit), worker_cancel, permit)
+            };
+            let _ = result_tx.send(result);
+        });
+    if let Err(error) = spawned {
+        busy.store(false, Ordering::Release);
+        return Err(Issue::new(
+            IssueKind::Failed,
+            format!("the {app} live {operation} could not start a worker: {error}"),
+        ));
+    }
+    let mut started: Option<Instant> = None;
+    loop {
+        let now = Instant::now();
+        if let Some(started) = started {
+            if now >= started + WRITE_SETTLE_TIMEOUT {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    format!(
+                        "the {app} live {operation} did not report back within {} ms after it \
+                         began; it may still be running, so read the target before retrying",
+                        WRITE_SETTLE_TIMEOUT.as_millis()
+                    ),
+                ));
+            }
+            let wait = (started + WRITE_SETTLE_TIMEOUT - now).min(Duration::from_millis(25));
+            match result_rx.recv_timeout(wait) {
+                Ok(result) => return result,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(Issue::new(
+                        IssueKind::Failed,
+                        format!("the {app} live {operation} stopped without a result"),
+                    ));
+                }
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err(Issue::new(
+                IssueKind::Cancelled,
+                format!("the {app} live {operation} was cancelled before it started"),
+            ));
+        }
+        if now >= limit {
+            return Err(Issue::new(
+                IssueKind::OverBudget,
+                format!(
+                    "the {app} app did not answer within {} ms; the {operation} was not started",
+                    wait.as_millis()
+                ),
+            ));
+        }
+        match ready_rx.recv_timeout((limit - now).min(Duration::from_millis(25))) {
+            Ok(()) => {
+                // The worker is waiting for this answer. A cancellation that arrived here still
+                // wins because the write has not begun; otherwise grant it and wait for the
+                // result even past the deadline.
+                if cancel.is_cancelled() {
+                    return Err(Issue::new(
+                        IssueKind::Cancelled,
+                        format!("the {app} live {operation} was cancelled before it started"),
+                    ));
+                }
+                let _ = answer_tx.send(true);
+                started = Some(Instant::now());
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                // The worker finished without asking to write; its result is already on the way.
+                match result_rx.recv_timeout(Duration::from_millis(25)) {
+                    Ok(result) => return result,
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Err(Issue::new(
+                            IssueKind::Failed,
+                            format!("the {app} live {operation} stopped without a result"),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct BusyReset(Arc<AtomicBool>);
 
 impl Drop for BusyReset {
@@ -429,6 +594,56 @@ mod tests {
         assert_eq!(identity.path, None);
         assert!(identity.unsaved);
         assert_eq!(identity.display_name.as_deref(), Some("Book1"));
+    }
+
+    #[test]
+    fn a_worker_that_has_not_asked_to_write_is_abandoned_without_writing() {
+        let busy = Arc::new(AtomicBool::new(false));
+        let wrote = Arc::new(AtomicBool::new(false));
+        let worker_wrote = Arc::clone(&wrote);
+        let started = Instant::now();
+        let result: WorkerResult<()> = run_bounded_write(
+            Arc::clone(&busy),
+            "Example",
+            "edit",
+            Duration::from_millis(30),
+            None,
+            &Cancel::default(),
+            "tweakie-test-write",
+            move |_, _, permit| {
+                std::thread::sleep(Duration::from_millis(120));
+                if permit.begin() {
+                    worker_wrote.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(result.unwrap_err().kind, IssueKind::OverBudget);
+        assert!(started.elapsed() < Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!wrote.load(Ordering::SeqCst));
+        assert!(!busy.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_permitted_write_is_waited_for_past_the_timeout() {
+        let busy = Arc::new(AtomicBool::new(false));
+        let result: WorkerResult<&'static str> = run_bounded_write(
+            Arc::clone(&busy),
+            "Example",
+            "edit",
+            Duration::from_millis(30),
+            None,
+            &Cancel::default(),
+            "tweakie-test-write",
+            |_, _, permit| {
+                assert!(permit.begin());
+                std::thread::sleep(Duration::from_millis(80));
+                Ok("done")
+            },
+        );
+        assert_eq!(result.unwrap(), "done");
+        assert!(!busy.load(Ordering::Acquire));
     }
 
     #[test]

@@ -4,13 +4,19 @@
 //! applied to the exact span a read hashed, then undone by one `Document.Undo`. The gate is
 //! checked twice — once before the undo record starts and again after it starts — and the write
 //! is refused, never half-applied, when the document changed, the span text changed, the Word
-//! selection moved, or the user is composing with an input method. A refusal is an outcome, not
-//! an error: the caller falls back to a read and a suggestion.
+//! selection moved, the selection left the body story, or the user is composing with an input
+//! method. A refusal is an outcome, not an error: the caller falls back to a read and a
+//! suggestion.
 //!
 //! The edit targets body text at the read selection's offsets. A selection in a header, footnote
 //! or text box has story-relative offsets that do not address the same text through
-//! `Document.Range`, so its hash check fails and the edit is refused rather than written
-//! elsewhere.
+//! `Document.Range`; its story type is checked and the edit is refused rather than written
+//! elsewhere. A selection longer than the read cap is refused too, because the read only saw its
+//! first [`MAX_SELECTION_CHARS`] characters while the write would replace the whole span.
+//!
+//! Once the write has begun it is never abandoned by the caller: [`super::super::live::WritePermit`]
+//! makes the worker ask before the one side-effecting call, and a granted write is waited for so
+//! a timed-out edit cannot land after the caller already reported failure.
 //!
 //! The COM binding is Windows-only. Other platforms report `Unsupported` for a recognized Word
 //! app, the same convention as the read.
@@ -22,17 +28,20 @@ use std::time::{Duration, Instant};
 use common::Cancel;
 use contracts::{Issue, IssueKind};
 
-use super::super::live::{fresh_guards, run_bounded_op};
+use super::super::live::{WritePermit, fresh_guards, run_bounded_write};
 use super::super::office::{OfficeApp, office_app};
 use super::{MAX_SELECTION_CHARS, WordSelection, selection_hash};
 use crate::readers::ReaderContext;
 
 mod com;
 
-/// The longest a single live edit or undo may wait for Word. A write is abandoned exactly like a
-/// read: the worker keeps the app's guard until it returns, so a wedged Word cannot grow a
-/// thread per edit.
+/// The longest a single live edit or undo may wait for Word before its worker asks to write.
+/// Once the write has begun the caller waits longer (see
+/// [`super::super::live::WRITE_SETTLE_TIMEOUT`]) rather than abandon text that can still land.
 pub const WORD_WRITE_TIMEOUT: Duration = Duration::from_millis(2_000);
+
+/// Word's `wdMainTextStory`: the story whose offsets `Document.Range` addresses.
+pub(crate) const BODY_STORY: i32 = 1;
 
 /// An accepted replacement for one read selection. The hash and the bounds are the target: the
 /// editor applies only while `Document.Range(start, end)` still hashes to `expected_hash`.
@@ -48,6 +57,9 @@ pub struct WordEdit {
     pub expected_hash: String,
     /// The text that replaces the span, at most [`MAX_SELECTION_CHARS`] characters.
     pub replacement: String,
+    /// The read hit its character cap. The hash covers only the visible prefix while `end`
+    /// still names the full span, so replacing it would discard text the caller never saw.
+    pub truncated: bool,
 }
 
 impl WordEdit {
@@ -59,6 +71,7 @@ impl WordEdit {
             end: selection.end,
             expected_hash: selection.hash.clone(),
             replacement,
+            truncated: selection.truncated,
         }
     }
 }
@@ -72,12 +85,19 @@ pub enum WordEditReason {
     NoDocument,
     /// The active Word document is not the one the selection was read from.
     DocumentChanged,
+    /// The selection is outside the main body text (a header, footnote or text box).
+    NotBodyText,
+    /// The read was cut at its character cap, so the write would replace text it never saw.
+    TruncatedSelection,
     /// The text at the accepted span changed since it was read.
     TargetChanged,
     /// The Word selection moved away from the accepted span.
     SelectionMoved,
     /// The user is composing text with an input method.
     ImeComposing,
+    /// An undo was asked for without a verified post-edit hash, so it could take back a user's
+    /// later edit instead of this one.
+    UnverifiedUndo,
 }
 
 impl WordEditReason {
@@ -88,9 +108,19 @@ impl WordEditReason {
             Self::DocumentChanged => {
                 "the active Word document changed since the selection was read"
             }
+            Self::NotBodyText => {
+                "the Word selection is not in the document body; only body text can be edited"
+            }
+            Self::TruncatedSelection => {
+                "the selection was longer than the read cap and was not fully read; it was not \
+                 edited"
+            }
             Self::TargetChanged => "the text at the accepted span changed since it was read",
             Self::SelectionMoved => "the Word selection moved since it was read",
             Self::ImeComposing => "the user is composing text with an input method",
+            Self::UnverifiedUndo => {
+                "the applied text could not be verified after the edit, so it was not undone"
+            }
         }
     }
 }
@@ -116,6 +146,9 @@ impl WordEditRefusal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WordEditEffects {
     pub focus_changed: bool,
+    /// Whether Word reported its selection after the write. When it did not, the bounds repeat
+    /// the pre-call selection and mean nothing observed.
+    pub selection_known: bool,
     /// The Word selection after the write.
     pub selection_start: u32,
     pub selection_end: u32,
@@ -168,12 +201,13 @@ impl WordUndo {
 }
 
 /// What one undo found. `restored` says the read span's hash came back after exactly one undo;
-/// `pre_state_verified` says the post-edit span still matched before the undo ran.
+/// `pre_state_verified` says the post-edit span still matched before the undo ran. `hash` is
+/// `None` when the span could not be read back, so restore cannot be claimed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WordUndoReceipt {
     pub restored: bool,
     pub pre_state_verified: bool,
-    pub hash: String,
+    pub hash: Option<String>,
     pub effects: WordEditEffects,
 }
 
@@ -188,6 +222,8 @@ pub enum WordUndoOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EditObservations {
     pub document_id: String,
+    /// The selection's Word story type; only [`BODY_STORY`] is addressable by span offsets.
+    pub story: i32,
     /// The hash of the accepted span now.
     pub span_hash: String,
     pub selection_start: u32,
@@ -197,12 +233,15 @@ pub(crate) struct EditObservations {
 
 /// The first reason `edit` must not be applied, or `None` to apply. Composing is checked before
 /// the hash because a composition string is not committed text yet: the hash can still match
-/// while the user is mid-word. The document identity comes first, so a moved span in another
-/// document is reported as the document change it is.
+/// while the user is mid-word. The document identity comes first, then the story: a header
+/// selection's offsets can hash the same characters while addressing a different range.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn gate(edit: &WordEdit, observed: &EditObservations) -> Option<WordEditReason> {
     if observed.document_id != edit.document_id {
         return Some(WordEditReason::DocumentChanged);
+    }
+    if observed.story != BODY_STORY {
+        return Some(WordEditReason::NotBodyText);
     }
     if observed.composing {
         return Some(WordEditReason::ImeComposing);
@@ -232,6 +271,7 @@ pub(crate) trait WordEditBackend: Send + Sync {
         edit: WordEdit,
         deadline: Option<Instant>,
         cancel: &Cancel,
+        permit: WritePermit,
     ) -> Result<WordEditOutcome, Issue>;
 
     fn undo(
@@ -239,11 +279,14 @@ pub(crate) trait WordEditBackend: Send + Sync {
         undo: WordUndo,
         deadline: Option<Instant>,
         cancel: &Cancel,
+        permit: WritePermit,
     ) -> Result<WordUndoOutcome, Issue>;
 }
 
-/// The only live Word write channel. Both calls run on a bounded STA worker; a wedged Word is
-/// abandoned after [`WORD_WRITE_TIMEOUT`] and gates the next call until its worker returns.
+/// The only live Word write channel. Both calls run on a bounded STA worker; a worker that has
+/// not asked to write is abandoned after [`WORD_WRITE_TIMEOUT`] and gates the next call until it
+/// returns. A worker that has asked is answered and waited for, so a reported failure never
+/// overlaps a write that may still land.
 pub struct WordEditor {
     backend: Arc<dyn WordEditBackend>,
     busy: Arc<AtomicBool>,
@@ -279,6 +322,11 @@ impl WordEditor {
                 WordEditReason::NotWord,
             )));
         }
+        if edit.truncated {
+            return Ok(WordEditOutcome::Refused(WordEditRefusal::new(
+                WordEditReason::TruncatedSelection,
+            )));
+        }
         if edit.replacement.chars().count() > MAX_SELECTION_CHARS {
             return Err(Issue::new(
                 IssueKind::OverBudget,
@@ -290,7 +338,7 @@ impl WordEditor {
         }
         let backend = Arc::clone(&self.backend);
         let edit = edit.clone();
-        run_bounded_op(
+        run_bounded_write(
             Arc::clone(&self.busy),
             "Word",
             "edit",
@@ -298,7 +346,7 @@ impl WordEditor {
             deadline,
             cancel,
             "tweakie-word-edit",
-            move |limit, worker_cancel| backend.apply(edit, limit, &worker_cancel),
+            move |limit, worker_cancel, permit| backend.apply(edit, limit, &worker_cancel, permit),
         )
     }
 
@@ -316,9 +364,16 @@ impl WordEditor {
                 WordEditReason::NotWord,
             )));
         }
+        if undo.applied_hash.is_none() {
+            // Without the post-edit hash the span cannot be proven still ours, so one undo could
+            // take back a user's later edit instead.
+            return Ok(WordUndoOutcome::Refused(WordEditRefusal::new(
+                WordEditReason::UnverifiedUndo,
+            )));
+        }
         let backend = Arc::clone(&self.backend);
         let undo = undo.clone();
-        run_bounded_op(
+        run_bounded_write(
             Arc::clone(&self.busy),
             "Word",
             "undo",
@@ -326,7 +381,7 @@ impl WordEditor {
             deadline,
             cancel,
             "tweakie-word-undo",
-            move |limit, worker_cancel| backend.undo(undo, limit, &worker_cancel),
+            move |limit, worker_cancel, permit| backend.undo(undo, limit, &worker_cancel, permit),
         )
     }
 }
@@ -353,7 +408,10 @@ mod tests {
         /// The next undo answer.
         undo: Mutex<Option<WordUndoOutcome>>,
         calls: AtomicUsize,
+        /// Work before the worker asks to write.
         delay: Duration,
+        /// Work after the worker is allowed to write.
+        post_permit_delay: Duration,
     }
 
     impl FakeBackend {
@@ -369,18 +427,22 @@ mod tests {
         fn apply(
             &self,
             _: WordEdit,
-            deadline: Option<Instant>,
-            cancel: &Cancel,
+            _: Option<Instant>,
+            _: &Cancel,
+            permit: WritePermit,
         ) -> Result<WordEditOutcome, Issue> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if !self.delay.is_zero() {
                 std::thread::sleep(self.delay);
             }
-            if cancel.is_cancelled() {
-                return Err(Issue::new(IssueKind::Cancelled, "cancelled in the worker"));
+            if !permit.begin() {
+                return Err(Issue::new(
+                    IssueKind::Cancelled,
+                    "the caller stopped waiting",
+                ));
             }
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                return Err(Issue::new(IssueKind::OverBudget, "deadline in the worker"));
+            if !self.post_permit_delay.is_zero() {
+                std::thread::sleep(self.post_permit_delay);
             }
             Ok(self
                 .apply
@@ -397,7 +459,14 @@ mod tests {
             _: WordUndo,
             _: Option<Instant>,
             _: &Cancel,
+            permit: WritePermit,
         ) -> Result<WordUndoOutcome, Issue> {
+            if !permit.begin() {
+                return Err(Issue::new(
+                    IssueKind::Cancelled,
+                    "the caller stopped waiting",
+                ));
+            }
             Ok(self
                 .undo
                 .lock()
@@ -443,6 +512,7 @@ mod tests {
         let edit = edit();
         EditObservations {
             document_id: edit.document_id.clone(),
+            story: BODY_STORY,
             span_hash: edit.expected_hash.clone(),
             selection_start: edit.start,
             selection_end: edit.end,
@@ -475,6 +545,15 @@ mod tests {
             gate(&edit(), &observed),
             Some(WordEditReason::DocumentChanged)
         );
+    }
+
+    #[test]
+    fn a_selection_outside_the_body_story_refuses() {
+        let observed = EditObservations {
+            story: 6,
+            ..observations()
+        };
+        assert_eq!(gate(&edit(), &observed), Some(WordEditReason::NotBodyText));
     }
 
     #[test]
@@ -520,6 +599,7 @@ mod tests {
             hash: None,
             effects: WordEditEffects {
                 focus_changed: false,
+                selection_known: true,
                 selection_start: 0,
                 selection_end: 0,
             },
@@ -544,6 +624,7 @@ mod tests {
             hash: Some("sha1:applied".into()),
             effects: WordEditEffects {
                 focus_changed: false,
+                selection_known: true,
                 selection_start: 132,
                 selection_end: 132,
             },
@@ -614,7 +695,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hung_worker_is_abandoned_and_the_next_edit_is_not_stacked() {
+    fn a_worker_that_never_asked_to_write_is_abandoned_and_not_stacked() {
         let backend = Arc::new(FakeBackend {
             apply: Mutex::new(Some(WordEditOutcome::Applied(WordEditReceipt {
                 document_id: r"C:\Users\example\Report.docx".into(),
@@ -623,6 +704,7 @@ mod tests {
                 hash: None,
                 effects: WordEditEffects {
                     focus_changed: false,
+                    selection_known: true,
                     selection_start: 132,
                     selection_end: 132,
                 },
@@ -636,7 +718,7 @@ mod tests {
             .apply(&word_context(), &edit(), Some(deadline), &Cancel::default())
             .unwrap_err();
         assert_eq!(issue.kind, IssueKind::OverBudget);
-        assert!(issue.message.contains("edit was abandoned"));
+        assert!(issue.message.contains("was not started"));
 
         let issue = editor
             .apply(&word_context(), &edit(), None, &Cancel::default())
@@ -650,6 +732,97 @@ mod tests {
                 .unwrap(),
             WordEditOutcome::Applied(_)
         ));
+    }
+
+    #[test]
+    fn a_permitted_write_is_waited_out_past_the_deadline() {
+        let backend = Arc::new(FakeBackend {
+            apply: Mutex::new(Some(WordEditOutcome::Applied(WordEditReceipt {
+                document_id: r"C:\Users\example\Report.docx".into(),
+                start: 120,
+                end: 132,
+                hash: Some("sha1:applied".into()),
+                effects: WordEditEffects {
+                    focus_changed: false,
+                    selection_known: true,
+                    selection_start: 132,
+                    selection_end: 132,
+                },
+            }))),
+            post_permit_delay: Duration::from_millis(150),
+            ..FakeBackend::default()
+        });
+        let editor = WordEditor::with_backend(backend);
+        let deadline = Instant::now() + Duration::from_millis(30);
+        let outcome = editor
+            .apply(&word_context(), &edit(), Some(deadline), &Cancel::default())
+            .expect("a write that began is reported, not abandoned");
+        assert!(matches!(outcome, WordEditOutcome::Applied(_)));
+    }
+
+    #[test]
+    fn a_cancelled_apply_that_never_asked_to_write_never_starts_one() {
+        let backend = Arc::new(FakeBackend {
+            delay: Duration::from_millis(150),
+            ..FakeBackend::default()
+        });
+        let editor = WordEditor::with_backend(backend);
+        let cancel = Cancel::default();
+        let worker_cancel = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            worker_cancel.cancel();
+        });
+        let issue = editor
+            .apply(&word_context(), &edit(), None, &cancel)
+            .unwrap_err();
+        assert_eq!(issue.kind, IssueKind::Cancelled);
+        assert!(issue.message.contains("before it started"));
+    }
+
+    #[test]
+    fn a_truncated_selection_is_refused_before_the_worker() {
+        let backend = FakeBackend::with_apply(WordEditOutcome::Refused(WordEditRefusal::new(
+            WordEditReason::TargetChanged,
+        )));
+        let editor = WordEditor::with_backend(backend.clone());
+        let mut selection = selection();
+        selection.truncated = true;
+        let edit = WordEdit::from_selection(&selection, "x".into());
+        assert!(edit.truncated);
+        let outcome = editor
+            .apply(&word_context(), &edit, None, &Cancel::default())
+            .expect("a truncation refusal is an outcome");
+        assert_eq!(
+            outcome,
+            WordEditOutcome::Refused(WordEditRefusal::new(WordEditReason::TruncatedSelection))
+        );
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn an_undo_without_an_applied_hash_is_refused_before_the_worker() {
+        let editor = WordEditor::with_backend(Arc::new(FakeBackend::default()));
+        let receipt = WordEditReceipt {
+            document_id: edit().document_id,
+            start: 120,
+            end: 132,
+            hash: None,
+            effects: WordEditEffects {
+                focus_changed: false,
+                selection_known: true,
+                selection_start: 132,
+                selection_end: 132,
+            },
+        };
+        let undo = WordUndo::for_edit(&edit(), &receipt);
+        let outcome = editor
+            .undo(&word_context(), &undo, None, &Cancel::default())
+            .expect("an unverified undo is an outcome");
+        assert_eq!(
+            outcome,
+            WordUndoOutcome::Refused(WordEditRefusal::new(WordEditReason::UnverifiedUndo))
+        );
     }
 
     #[test]
@@ -695,9 +868,10 @@ mod tests {
                 document_id: edit().document_id,
                 start: 120,
                 end: 132,
-                hash: None,
+                hash: Some("sha1:applied".into()),
                 effects: WordEditEffects {
                     focus_changed: false,
+                    selection_known: true,
                     selection_start: 132,
                     selection_end: 132,
                 },
