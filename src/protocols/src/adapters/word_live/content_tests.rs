@@ -1,0 +1,306 @@
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use super::*;
+use crate::readers::ReaderApp;
+
+struct FakeContentBackend {
+    text: String,
+    start: u32,
+    story: i32,
+    protected: bool,
+    read_only: bool,
+    saved: Option<bool>,
+    calls: AtomicUsize,
+    last: Mutex<Option<(WordTarget, Option<u32>)>>,
+}
+
+impl FakeContentBackend {
+    fn with(text: &str) -> Arc<Self> {
+        Arc::new(Self {
+            text: text.into(),
+            start: 120,
+            story: edit::BODY_STORY,
+            protected: false,
+            read_only: false,
+            saved: Some(true),
+            calls: AtomicUsize::new(0),
+            last: Mutex::new(None),
+        })
+    }
+
+    fn end(&self) -> u32 {
+        self.start + self.text.encode_utf16().count() as u32
+    }
+}
+
+impl WordContentBackend for FakeContentBackend {
+    fn read(
+        &self,
+        target: WordTarget,
+        from: Option<u32>,
+        _: Option<Instant>,
+        _: &common::Cancel,
+    ) -> Result<Option<WordContentSnapshot>, Issue> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        *self.last.lock().unwrap() = Some((target, from));
+        let from = from.unwrap_or(self.start).clamp(self.start, self.end());
+        let offset = (from - self.start) as usize;
+        let text: String = self
+            .text
+            .chars()
+            .skip(offset)
+            .take(CHUNK_UNITS as usize)
+            .collect();
+        Ok(Some(WordContentSnapshot {
+            full_name: r"C:\docs\Report.docx".into(),
+            path_hint: r"C:\docs".into(),
+            name: "Report.docx".into(),
+            saved: self.saved,
+            start: self.start,
+            end: self.end(),
+            from,
+            text,
+            story: self.story,
+            protected: self.protected,
+            read_only: self.read_only,
+        }))
+    }
+}
+
+fn word_context() -> ReaderContext {
+    ReaderContext {
+        app: Some(ReaderApp {
+            id: Some("WINWORD.EXE".into()),
+            ..ReaderApp::default()
+        }),
+        ..ReaderContext::default()
+    }
+}
+
+fn slice(
+    reader: &WordContentReader,
+    reference: Option<&str>,
+    cursor: Option<&str>,
+) -> WordContentSlice {
+    let WordContentRead::Slice(slice) = reader
+        .read(
+            &word_context(),
+            reference,
+            cursor,
+            None,
+            &common::Cancel::default(),
+        )
+        .expect("the fake backend reads")
+    else {
+        panic!("a slice");
+    };
+    slice
+}
+
+#[test]
+fn a_selection_slice_carries_identity_bounds_and_a_raw_hash() {
+    let backend = FakeContentBackend::with("hello");
+    let reader = WordContentReader::with_backend(backend.clone());
+    let slice = slice(&reader, None, None);
+    assert_eq!(slice.document.id, r"C:\docs\Report.docx");
+    assert_eq!(slice.target, WordTarget::Selection);
+    assert_eq!((slice.start, slice.end), (120, 125));
+    assert_eq!((slice.chunk_start, slice.chunk_end), (120, 125));
+    assert_eq!(slice.text, "hello");
+    assert!(!slice.redacted);
+    assert_eq!(
+        slice.hash,
+        super::super::selection_hash(r"C:\docs\Report.docx", "hello", 120, 125, false)
+    );
+    assert!(slice.editable);
+    assert_eq!(slice.next, None);
+    assert_eq!(
+        *backend.last.lock().unwrap(),
+        Some((WordTarget::Selection, None))
+    );
+}
+
+#[test]
+fn a_long_target_pages_by_cursor_without_returning_the_whole_text() {
+    let text = "x".repeat(4_000);
+    let backend = FakeContentBackend::with(&text);
+    let reader = WordContentReader::with_backend(backend.clone());
+    let first = slice(&reader, None, None);
+    assert_eq!(first.text.chars().count(), MAX_CONTENT_NODE_CHARS);
+    assert_eq!(first.chunk_start, 120);
+    assert_eq!(first.chunk_end, 120 + MAX_CONTENT_NODE_CHARS as u32);
+    let next = first.next.expect("the target continues");
+    assert_eq!(next, first.chunk_end);
+
+    let cursor = word_cursor(WordTarget::Selection, next);
+    let second = slice(&reader, None, Some(&cursor));
+    assert_eq!(second.chunk_start, next);
+    assert!(second.text.starts_with('x'));
+    assert_eq!(
+        *backend.last.lock().unwrap(),
+        Some((WordTarget::Selection, Some(next)))
+    );
+}
+
+#[test]
+fn a_ref_names_its_document_target_and_chunk_and_another_documents_ref_is_refused() {
+    let backend = FakeContentBackend::with("hello");
+    let reader = WordContentReader::with_backend(backend.clone());
+    let reference = word_ref(r"C:\docs\Report.docx", WordTarget::Paragraph, 120);
+    let slice = slice(&reader, Some(&reference), None);
+    assert_eq!(slice.target, WordTarget::Paragraph);
+    assert_eq!(slice.chunk_start, 120);
+
+    let other = word_ref(r"C:\docs\Other.docx", WordTarget::Selection, 0);
+    let error = reader
+        .read(
+            &word_context(),
+            Some(&other),
+            None,
+            None,
+            &common::Cancel::default(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, IssueKind::Failed);
+    assert!(error.message.contains("another document"));
+}
+
+#[test]
+fn a_malformed_ref_or_cursor_is_refused_before_any_read() {
+    let backend = FakeContentBackend::with("hello");
+    let reader = WordContentReader::with_backend(backend.clone());
+    for (reference, cursor) in [
+        (Some("content-node-1"), None),
+        (None, Some("selection")),
+        (None, Some("page:not-a-number")),
+        (Some("word:short:selection:0"), None),
+    ] {
+        let error = reader
+            .read(
+                &word_context(),
+                reference,
+                cursor,
+                None,
+                &common::Cancel::default(),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind, IssueKind::Failed, "{reference:?} {cursor:?}");
+    }
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn an_empty_selection_is_empty_not_a_text_node() {
+    let mut backend = FakeContentBackend::with("");
+    Arc::get_mut(&mut backend).unwrap().start = 40;
+    let reader = WordContentReader::with_backend(backend);
+    assert_eq!(
+        reader
+            .read(
+                &word_context(),
+                None,
+                None,
+                None,
+                &common::Cancel::default()
+            )
+            .unwrap(),
+        WordContentRead::Empty
+    );
+}
+
+#[test]
+fn a_non_word_app_costs_no_read() {
+    let backend = FakeContentBackend::with("hello");
+    let reader = WordContentReader::with_backend(backend.clone());
+    let context = ReaderContext {
+        app: Some(ReaderApp {
+            id: Some("notepad.exe".into()),
+            ..ReaderApp::default()
+        }),
+        ..ReaderContext::default()
+    };
+    assert_eq!(
+        reader
+            .read(&context, None, None, None, &common::Cancel::default())
+            .unwrap(),
+        WordContentRead::NotWord
+    );
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn recognized_secrets_are_masked_but_the_version_hash_covers_the_raw_text() {
+    let raw = "user=alice password=hunter2 tail";
+    let backend = FakeContentBackend::with(raw);
+    let reader = WordContentReader::with_backend(backend.clone());
+    let slice = slice(&reader, None, None);
+    assert!(slice.redacted);
+    assert_eq!(slice.text, "user=alice password=[redacted] tail");
+    assert_eq!(
+        slice.hash,
+        super::super::selection_hash(
+            r"C:\docs\Report.docx",
+            raw,
+            120,
+            120 + raw.encode_utf16().count() as u32,
+            false
+        )
+    );
+}
+
+#[test]
+fn a_protected_or_non_body_document_offers_no_edit_capability() {
+    let mut backend = FakeContentBackend::with("hello");
+    Arc::get_mut(&mut backend).unwrap().protected = true;
+    let reader = WordContentReader::with_backend(backend);
+    assert!(!slice(&reader, None, None).editable);
+
+    let mut backend = FakeContentBackend::with("hello");
+    Arc::get_mut(&mut backend).unwrap().read_only = true;
+    let reader = WordContentReader::with_backend(backend);
+    assert!(!slice(&reader, None, None).editable);
+
+    let mut backend = FakeContentBackend::with("hello");
+    Arc::get_mut(&mut backend).unwrap().story = 6;
+    let reader = WordContentReader::with_backend(backend);
+    assert!(!slice(&reader, None, None).editable);
+}
+
+#[test]
+fn targets_spell_their_kind_and_opaque_values() {
+    assert_eq!(
+        WordTarget::Selection.kind(),
+        contracts::ContentKind::TextRange
+    );
+    assert_eq!(
+        WordTarget::Paragraph.kind(),
+        contracts::ContentKind::Paragraph
+    );
+    assert_eq!(WordTarget::Page.kind(), contracts::ContentKind::Page);
+    let reference = word_ref("doc", WordTarget::Page, 7);
+    let (digest, target, start) = parse_word_ref(&reference).expect("a well-formed ref");
+    assert_eq!(digest, document_digest("doc"));
+    assert_eq!(target, WordTarget::Page);
+    assert_eq!(start, 7);
+    assert_eq!(
+        parse_word_cursor(&word_cursor(WordTarget::Paragraph, 9)),
+        Some((WordTarget::Paragraph, 9))
+    );
+}
+
+#[cfg(not(windows))]
+#[test]
+fn a_recognized_word_app_reports_the_content_channel_unsupported() {
+    let issue = WordContentReader::new()
+        .read(
+            &word_context(),
+            None,
+            None,
+            None,
+            &common::Cancel::default(),
+        )
+        .unwrap_err();
+    assert_eq!(issue.kind, IssueKind::Unsupported);
+    assert!(issue.message.contains("COM on Windows"));
+}

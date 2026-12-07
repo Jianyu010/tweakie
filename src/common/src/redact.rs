@@ -1,0 +1,270 @@
+//! Mask recognized secrets in text a read may hand the model.
+//!
+//! Recognition is deliberately narrow, so ordinary prose survives: a private-key block, a token
+//! with a well-known prefix, and a `name=value` assignment whose name says it holds a secret.
+//! Over-masking a document would make a read useless; under-masking leaks a credential. This is
+//! the one rule set every content lane reuses, so a pattern fixed here is fixed everywhere.
+
+/// The rule name an evidence item reports when this module removed anything.
+pub const RULE: &str = "sensitive-pattern";
+
+/// The text with recognized secrets masked, and whether anything was masked.
+pub fn redact_secrets(text: &str) -> (String, bool) {
+    let mut applied = false;
+    let mut current = text.to_owned();
+    for mask in [mask_private_keys, mask_tokens, mask_assignments] {
+        if let Some(masked) = mask(&current) {
+            current = masked;
+            applied = true;
+        }
+    }
+    (current, applied)
+}
+
+fn mask_private_keys(text: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = text;
+    let mut changed = false;
+    while let Some(begin) = rest.find("-----BEGIN ") {
+        let Some(header_end) = rest[begin..].find("PRIVATE KEY-----") else {
+            break;
+        };
+        let after_header = begin + header_end + "PRIVATE KEY-----".len();
+        let Some(end_at) = rest[after_header..].find("-----END ") else {
+            break;
+        };
+        let end_start = after_header + end_at;
+        let Some(block_at) = rest[end_start..].find("PRIVATE KEY-----") else {
+            break;
+        };
+        let block_end = end_start + block_at + "PRIVATE KEY-----".len();
+        let line_end = rest[block_end..]
+            .find('\n')
+            .map(|offset| block_end + offset)
+            .unwrap_or(rest.len());
+        out.push_str(&rest[..begin]);
+        out.push_str("[redacted private key]");
+        rest = &rest[line_end..];
+        changed = true;
+    }
+    if changed {
+        out.push_str(rest);
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Prefixes that only appear on credentials, so matching one is safe.
+const TOKEN_PREFIXES: [&str; 12] = [
+    "sk-ant-",
+    "sk-",
+    "github_pat_",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "AKIA",
+    "AIza",
+];
+
+/// The shortest body worth masking after a credential prefix.
+const MIN_TOKEN_BODY: usize = 16;
+
+fn mask_tokens(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    let mut last = 0;
+    let mut i = 0;
+    let mut changed = false;
+    while i < bytes.len() {
+        if !text.is_char_boundary(i) || (i > 0 && is_word_byte(bytes[i - 1])) {
+            i += 1;
+            continue;
+        }
+        let Some(prefix) = TOKEN_PREFIXES
+            .iter()
+            .find(|prefix| text[i..].starts_with(**prefix))
+        else {
+            i += 1;
+            continue;
+        };
+        let mut end = i + prefix.len();
+        while end < bytes.len() && is_token_byte(bytes[end]) {
+            end += 1;
+        }
+        if end - (i + prefix.len()) < MIN_TOKEN_BODY {
+            i += 1;
+            continue;
+        }
+        out.push_str(&text[last..i]);
+        out.push_str("[redacted token]");
+        last = end;
+        i = end;
+        changed = true;
+    }
+    if changed {
+        out.push_str(&text[last..]);
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Names whose assignment holds a secret. `token` also matches `access_token` at its start, and
+/// the boundary check keeps it from matching the tail of a longer name.
+const SECRET_NAMES: [&str; 9] = [
+    "client_secret",
+    "access_token",
+    "password",
+    "passwd",
+    "secret",
+    "api_key",
+    "apikey",
+    "token",
+    "pwd",
+];
+
+/// The shortest value worth masking; a prose "token: the" stays as it is.
+const MIN_SECRET_LEN: usize = 6;
+
+fn mask_assignments(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    let mut last = 0;
+    let mut i = 0;
+    let mut changed = false;
+    while i < bytes.len() {
+        if !text.is_char_boundary(i) || (i > 0 && is_word_byte(bytes[i - 1])) {
+            i += 1;
+            continue;
+        }
+        let Some(name) = SECRET_NAMES
+            .iter()
+            .find(|name| lower[i..].starts_with(**name))
+        else {
+            i += 1;
+            continue;
+        };
+        let mut cursor = i + name.len();
+        if cursor < bytes.len() && is_word_byte(bytes[cursor]) {
+            i += 1;
+            continue;
+        }
+        while cursor < bytes.len() && (bytes[cursor] == b' ' || bytes[cursor] == b'\t') {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() || (bytes[cursor] != b'=' && bytes[cursor] != b':') {
+            i += 1;
+            continue;
+        }
+        let is_assignment = bytes[cursor] == b'=';
+        cursor += 1;
+        while cursor < bytes.len() && (bytes[cursor] == b' ' || bytes[cursor] == b'\t') {
+            cursor += 1;
+        }
+        let quote = bytes
+            .get(cursor)
+            .copied()
+            .filter(|byte| matches!(byte, b'"' | b'\''));
+        if quote.is_some() {
+            cursor += 1;
+        }
+        let value_start = cursor;
+        while cursor < bytes.len()
+            && bytes[cursor] != b'\n'
+            && Some(bytes[cursor]) != quote
+            && (quote.is_some() || !bytes[cursor].is_ascii_whitespace())
+        {
+            cursor += 1;
+        }
+        let value = &bytes[value_start..cursor];
+        // Prose writes "token: schema"; a secret value carries a digit, a symbol or quotes.
+        let looks_secret = quote.is_some()
+            || is_assignment
+            || value
+                .iter()
+                .any(|byte| byte.is_ascii_digit() || !byte.is_ascii_alphanumeric());
+        if value.len() < MIN_SECRET_LEN || !looks_secret {
+            i += 1;
+            continue;
+        }
+        out.push_str(&text[last..value_start]);
+        out.push_str("[redacted]");
+        last = cursor;
+        i = cursor;
+        changed = true;
+    }
+    if changed {
+        out.push_str(&text[last..]);
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_text_is_returned_unchanged() {
+        for text in [
+            "",
+            "Quarterly report draft",
+            "the token: schema is fixed",
+            "password rules are in the appendix",
+        ] {
+            assert_eq!(redact_secrets(text), (text.to_owned(), false), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn an_assignment_named_like_a_secret_masks_only_its_value() {
+        let (text, applied) = redact_secrets("user=alice password=hunter2 trailing");
+        assert!(applied);
+        assert_eq!(text, "user=alice password=[redacted] trailing");
+        let (text, applied) = redact_secrets("api_key: \"abcdef123456\"");
+        assert!(applied);
+        assert_eq!(text, "api_key: \"[redacted]\"");
+        // A quoted value keeps its quotes, and a short value is prose, not a secret.
+        assert_eq!(redact_secrets("token=abc"), ("token=abc".into(), false));
+    }
+
+    #[test]
+    fn a_prefixed_token_is_masked_but_a_short_one_is_not() {
+        let (text, applied) = redact_secrets("key sk-ant-api03-abcdef0123456789 end");
+        assert!(applied);
+        assert_eq!(text, "key [redacted token] end");
+        let (text, applied) = redact_secrets("starts with sk- and stops");
+        assert!(!applied);
+        assert_eq!(text, "starts with sk- and stops");
+    }
+
+    #[test]
+    fn a_private_key_block_is_masked_whole() {
+        let text =
+            "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----\nafter";
+        let (redacted, applied) = redact_secrets(text);
+        assert!(applied);
+        assert_eq!(redacted, "before\n[redacted private key]\nafter");
+    }
+
+    #[test]
+    fn masking_keeps_every_other_byte() {
+        let (text, _) = redact_secrets("中文 password=秘密秘密 secret=abcd1234");
+        assert_eq!(text, "中文 password=[redacted] secret=[redacted]");
+    }
+}

@@ -1,0 +1,336 @@
+//! The bounded `content.read` channel for Word (part of #205).
+//!
+//! One read returns at most [`MAX_CONTENT_NODE_CHARS`] characters from one target — the
+//! selection, its paragraph, or the current page — and a cursor when the target continues. The
+//! read never starts Word, activates it, moves the selection or writes, and it never returns a
+//! whole document: a long page is paged by cursor, one bounded chunk per call. Recognized
+//! secrets are masked with the shared [`common::redact`] rule before the text leaves this crate;
+//! the version hash covers the raw text so a later edit compares against what Word holds.
+//!
+//! The cursor is an absolute Word position; the ref names the document, target and chunk start,
+//! so a ref from another document is refused rather than guessed at.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+use common::redact;
+use contracts::{Issue, IssueKind};
+use sha1::{Digest, Sha1};
+
+use super::super::live::{document_identity, fresh_guards, run_bounded};
+use super::super::office::{OfficeApp, office_app};
+use super::{WORD_LIVE_TIMEOUT, WordDocument, document_id_of, edit};
+use crate::readers::ReaderContext;
+
+#[cfg(test)]
+#[path = "content_tests.rs"]
+mod tests;
+
+#[cfg(windows)]
+use super::content_com::ComBackend;
+
+#[cfg(not(windows))]
+pub(crate) struct ComBackend;
+
+#[cfg(not(windows))]
+impl WordContentBackend for ComBackend {
+    fn read(
+        &self,
+        _: WordTarget,
+        _: Option<u32>,
+        _: Option<Instant>,
+        _: &common::Cancel,
+    ) -> Result<Option<WordContentSnapshot>, Issue> {
+        Err(Issue::new(
+            IssueKind::Unsupported,
+            "Word content reads use COM on Windows; macOS needs a separate \
+             AppleScript/accessibility adapter",
+        ))
+    }
+}
+
+/// The most characters one `content.read` node carries. A longer target continues at a cursor.
+pub const MAX_CONTENT_NODE_CHARS: usize = 1_500;
+
+/// How many Word position units one fetch may cover. Word counts UTF-16 units, so this holds
+/// room for [`MAX_CONTENT_NODE_CHARS`] BMP characters before the character cut applies.
+pub(super) const CHUNK_UNITS: u32 = MAX_CONTENT_NODE_CHARS as u32 * 2;
+
+/// What a read targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WordTarget {
+    Selection,
+    Paragraph,
+    Page,
+}
+
+impl WordTarget {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Selection => "selection",
+            Self::Paragraph => "paragraph",
+            Self::Page => "page",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "selection" => Some(Self::Selection),
+            "paragraph" => Some(Self::Paragraph),
+            "page" => Some(Self::Page),
+            _ => None,
+        }
+    }
+
+    pub const fn kind(self) -> contracts::ContentKind {
+        match self {
+            Self::Selection => contracts::ContentKind::TextRange,
+            Self::Paragraph => contracts::ContentKind::Paragraph,
+            Self::Page => contracts::ContentKind::Page,
+        }
+    }
+}
+
+/// The raw read from the platform: one target's bounds and the fetched chunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WordContentSnapshot {
+    pub full_name: String,
+    pub path_hint: String,
+    pub name: String,
+    pub saved: Option<bool>,
+    /// The target's bounds.
+    pub start: u32,
+    pub end: u32,
+    /// Where the fetched chunk starts; the text begins here.
+    pub from: u32,
+    pub text: String,
+    pub story: i32,
+    pub protected: bool,
+    pub read_only: bool,
+}
+
+/// One bounded slice of a target, ready to become a content node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WordContentSlice {
+    pub document: WordDocument,
+    pub target: WordTarget,
+    /// The target's whole bounds.
+    pub start: u32,
+    pub end: u32,
+    /// The slice's bounds.
+    pub chunk_start: u32,
+    pub chunk_end: u32,
+    /// The slice's text with recognized secrets masked.
+    pub text: String,
+    pub redacted: bool,
+    /// `sha1:` of the raw slice text and bounds; never of the masked text.
+    pub hash: String,
+    /// Whether the target may be edited through this read: the selection is in the body text
+    /// and the document is neither protected nor read-only.
+    pub editable: bool,
+    /// Where the next slice starts, when the target continues.
+    pub next: Option<u32>,
+}
+
+/// What one read found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WordContentRead {
+    Slice(WordContentSlice),
+    /// The selection is empty; there is nothing to read.
+    Empty,
+    NoDocument,
+    NotWord,
+}
+
+/// The platform read behind [`WordContentReader`]. Implemented for COM on Windows.
+pub trait WordContentBackend: Send + Sync {
+    fn read(
+        &self,
+        target: WordTarget,
+        from: Option<u32>,
+        deadline: Option<Instant>,
+        cancel: &common::Cancel,
+    ) -> Result<Option<WordContentSnapshot>, Issue>;
+}
+
+pub struct WordContentReader {
+    backend: Arc<dyn WordContentBackend>,
+    busy: Arc<AtomicBool>,
+}
+
+impl WordContentReader {
+    pub fn new() -> Self {
+        Self {
+            backend: Arc::new(ComBackend),
+            busy: fresh_guards::<1>().into_iter().next().expect("one guard"),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_backend(backend: Arc<dyn WordContentBackend>) -> Self {
+        Self {
+            backend,
+            busy: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Reads one bounded slice. `reference` and `cursor` are the opaque values an earlier read
+    /// returned; a malformed one is refused instead of guessed at.
+    pub fn read(
+        &self,
+        context: &ReaderContext,
+        reference: Option<&str>,
+        cursor: Option<&str>,
+        deadline: Option<Instant>,
+        cancel: &common::Cancel,
+    ) -> Result<WordContentRead, Issue> {
+        if office_app(context) != Some(OfficeApp::Word) {
+            return Ok(WordContentRead::NotWord);
+        }
+        let mut target = WordTarget::Selection;
+        let mut from = None;
+        let mut reference_digest = None;
+        if let Some(reference) = reference {
+            let (digest, parsed, start) = parse_word_ref(reference).ok_or_else(|| {
+                Issue::new(
+                    IssueKind::Failed,
+                    "the ref was not one content.read returned; read again without a ref",
+                )
+            })?;
+            reference_digest = Some(digest);
+            target = parsed;
+            from = Some(start);
+        }
+        if let Some(cursor) = cursor {
+            let (parsed, position) = parse_word_cursor(cursor).ok_or_else(|| {
+                Issue::new(
+                    IssueKind::Failed,
+                    "the cursor was not one content.read returned; read again without it",
+                )
+            })?;
+            if reference.is_some() && parsed != target {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the cursor continues a different target than the ref names",
+                ));
+            }
+            target = parsed;
+            from = Some(position);
+        }
+        let backend = Arc::clone(&self.backend);
+        let snapshot = run_bounded(
+            Arc::clone(&self.busy),
+            "Word",
+            WORD_LIVE_TIMEOUT,
+            deadline,
+            cancel,
+            "tweakie-word-content",
+            move |limit, worker_cancel| backend.read(target, from, limit, &worker_cancel),
+        )?;
+        let Some(snapshot) = snapshot else {
+            return Ok(WordContentRead::NoDocument);
+        };
+        let identity = document_identity(&snapshot.full_name, &snapshot.path_hint, &snapshot.name);
+        let document = WordDocument {
+            id: document_id_of(&snapshot.full_name, &snapshot.path_hint, &snapshot.name),
+            display_name: identity.display_name,
+            saved: snapshot.saved,
+        };
+        if let Some(digest) = reference_digest
+            && digest != document_digest(&document.id)
+        {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                "the ref was read from another document; read this document again",
+            ));
+        }
+        if target == WordTarget::Selection && snapshot.start >= snapshot.end {
+            return Ok(WordContentRead::Empty);
+        }
+        let fetched_units = snapshot.text.encode_utf16().count() as u32;
+        let has_more = snapshot.from.saturating_add(fetched_units) < snapshot.end;
+        let mut raw = snapshot.text;
+        // A fetch bound can split a surrogate pair; the replacement character is not document
+        // text, so drop it and resume at its position.
+        if has_more && raw.ends_with('\u{FFFD}') {
+            raw.pop();
+        }
+        let cut = raw.chars().count() > MAX_CONTENT_NODE_CHARS;
+        if cut {
+            raw = raw.chars().take(MAX_CONTENT_NODE_CHARS).collect();
+        }
+        let retained_units = raw.encode_utf16().count() as u32;
+        let chunk_end = snapshot
+            .from
+            .saturating_add(retained_units)
+            .min(snapshot.end);
+        let next = (chunk_end < snapshot.end).then_some(chunk_end);
+        let (text, redacted) = redact::redact_secrets(&raw);
+        let hash =
+            super::selection_hash(&document.id, &raw, snapshot.from, chunk_end, next.is_some());
+        let editable =
+            snapshot.story == edit::BODY_STORY && !snapshot.protected && !snapshot.read_only;
+        Ok(WordContentRead::Slice(WordContentSlice {
+            document,
+            target,
+            start: snapshot.start,
+            end: snapshot.end,
+            chunk_start: snapshot.from,
+            chunk_end,
+            text,
+            redacted,
+            hash,
+            editable,
+            next,
+        }))
+    }
+}
+
+impl Default for WordContentReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The ref a read returns for one slice. Opaque to the model; parsed only here.
+pub fn word_ref(document_id: &str, target: WordTarget, start: u32) -> String {
+    format!(
+        "word:{}:{}:{start}",
+        document_digest(document_id),
+        target.as_str()
+    )
+}
+
+/// The cursor that continues a target after a truncated slice.
+pub fn word_cursor(target: WordTarget, next: u32) -> String {
+    format!("{}:{next}", target.as_str())
+}
+
+fn parse_word_ref(reference: &str) -> Option<(String, WordTarget, u32)> {
+    let mut parts = reference.splitn(4, ':');
+    if parts.next()? != "word" {
+        return None;
+    }
+    let digest = parts.next()?.to_owned();
+    if digest.len() != 40 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let target = WordTarget::parse(parts.next()?)?;
+    let start = parts.next()?.parse().ok()?;
+    Some((digest, target, start))
+}
+
+fn parse_word_cursor(cursor: &str) -> Option<(WordTarget, u32)> {
+    let mut parts = cursor.splitn(2, ':');
+    let target = WordTarget::parse(parts.next()?)?;
+    let position = parts.next()?.parse().ok()?;
+    Some((target, position))
+}
+
+/// A digest of the document id for a ref, so the id itself never travels in the ref.
+fn document_digest(document_id: &str) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(document_id.as_bytes());
+    format!("{:x}", hasher.finalize())
+}

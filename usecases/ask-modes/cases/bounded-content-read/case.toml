@@ -1,0 +1,23 @@
+id = "bounded-content-read"
+title = "An ask reads a bounded slice of the open document and pages by cursor"
+tier = "weekly"
+status = "documented"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["anthropic-api"]
+budget_minutes = 5
+notes = """
+Ask "Summarize the paragraph I selected" over an open Word document whose selection is longer
+than one node. The answer must come from `content.read`: the selection slice with an opaque ref,
+the target bounds, the available actions and the live channel, followed by a cursor when the
+selection continues. The runner cannot drive a tool round yet (the same blocker as
+`agent-loop-tool`), so the case is recorded but not yet replayable. Unblocks with the runner's
+tool-round support; then assert that a long selection is returned as at most one bounded node per
+read, that the cursor continues past the first chunk without resending it, that a recognized
+secret in the selection is masked and flagged, that the document text never appears in full, and
+that the document is unchanged afterwards. The case is Windows only until the Word content
+adapter has a macOS channel.
+"""
+
+[setup]
+recent_activity = false

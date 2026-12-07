@@ -1,0 +1,29 @@
+- 2026-12-08 — **`content.read` returns one bounded slice and never a whole document (#496)**.
+  The shared `common::redact` module masks recognized secrets (private-key blocks, token prefixes,
+  `name=value` assignments) before any text leaves the adapter, and the same module will serve the
+  context packet. The Word adapter reads the selection, its paragraph or the page containing it
+  through the existing bounded STA worker, clamps a requested position into the target's bounds
+  and fetches at most `MAX_CONTENT_NODE_CHARS` (1,500) characters; the reader then cuts at the
+  character boundary so a fetch never splits a surrogate pair, trims a trailing replacement
+  character, and offers a cursor (`<target>:<position>`) when the target continues. A ref
+  (`word:<sha1 of document id>:<target>:<start>`) names the document without carrying its path, so
+  a ref from another document is refused rather than guessed at. The version hash covers the raw
+  text and bounds, never the masked text, so a later edit compares against what Word holds.
+
+  Each node carries its ref, kind, text, the actions it supports (`read`, plus `replace` and
+  `insert` only when the selection is in the body text and the document is neither protected nor
+  read-only), a version and `source: com`. The model receives one untrusted text evidence block
+  with the workspace and document ids, kind, ref, anchor, actions, source, unsaved state and
+  `freshness: live`, capped at 2,000 tokens with a `truncated: yes (token limit)` marker and a
+  `Downgraded` issue when a later node was dropped. Four outcomes stay distinguishable — a slice,
+  an empty selection, no open document and a capture that is not a document workspace — and none
+  of them fabricates content or triggers an authorization card. An unreadable app keeps its
+  `Failed` issue.
+
+  `probe-cli content-gate [--runs N]` measures the selection read's p50/p95, follows a returned
+  cursor once, reads the current page through a ref and checks the non-Word answer once; it prints
+  bounds, counts, flags and timings only, never the document path, name or text. Acceptance is
+  pinned by unit tests for bounded paging, ref and cursor parsing, cross-document refusal,
+  redaction with raw-text hashing, the edit-capability gate, the token cap and all four states,
+  plus the local format, lint, workspace test, layer, i18n and use-case gates.
+  - Refs [#496](https://github.com/Jianyu010/tweakie/issues/496), part of #205.

@@ -4,6 +4,7 @@
 mod cancel;
 mod clock;
 pub mod counters;
+pub mod redact;
 mod text;
 pub mod tokens;
 

@@ -213,6 +213,16 @@ mod binding {
             self.invoke(name, DISPATCH_METHOD, &mut args).map(|_| ())
         }
 
+        /// A property or method with one text argument whose result is an object, such as
+        /// `Bookmarks.Item("\page")`.
+        pub(crate) fn call_text_object(&self, name: &str, arg: &str) -> Result<Self, Issue> {
+            let mut args = [text_argument(arg)];
+            match self.invoke(name, DISPATCH_METHOD | DISPATCH_PROPERTYGET, &mut args)? {
+                Value::Object(object) => Ok(object),
+                _ => Err(self.type_issue(name, "an object")),
+            }
+        }
+
         /// A property or method with two integer arguments whose result is an object, such as
         /// `Document.Range(Start, End)`.
         pub(crate) fn call2_object(

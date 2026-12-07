@@ -78,6 +78,7 @@ Family `ask-modes` · floor `nightly` · status `active` · guards #425
 | Case | UC | Title | Tier | Status | Platforms | Judge |
 |---|---|---|---|---|---|---|
 | [`agent-loop-tool`](ask-modes/cases/agent-loop-tool/case.toml) |  | Step by step runs several rounds and uses a Tweakie tool | weekly | documented | macos, windows | no |
+| [`bounded-content-read`](ask-modes/cases/bounded-content-read/case.toml) |  | An ask reads a bounded slice of the open document and pages by cursor | weekly | documented | windows | no |
 | [`capability-disabled`](ask-modes/cases/capability-disabled/case.toml) |  | A backend that cannot run Tweakie's tools disables step by step with a reason | weekly | documented | macos, windows | no |
 | [`drill-down-with-desktop-tools`](ask-modes/cases/drill-down-with-desktop-tools/case.toml) |  | A long text answers past the bundle without the retired context tools | weekly | documented | macos, windows | no |
 | [`legacy-replay`](ask-modes/cases/legacy-replay/case.toml) |  | A conversation stored before modes existed replays single-turn | weekly | documented | macos, windows | no |
