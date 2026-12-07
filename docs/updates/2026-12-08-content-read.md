@@ -12,7 +12,9 @@
   offering a cursor that would loop, and offers a cursor (`<target>:<position>`) when the target
   continues. A slice that would end inside a private-key block is refused rather than returned,
   because masking needs both markers in one string and the body would otherwise travel in clear
-  text. A ref
+  text; the refusal holds whether or not the slice was cut, the node bound is pulled back so it
+  never lands inside a PEM marker or header (a later slice would otherwise start mid-marker with
+  nothing to recognize), and certificate or PGP blocks read normally. A ref
   (`word:<sha1 of document id>:<target>:<start>`) names the document without carrying its path, so
   a ref from another document is refused rather than guessed at. The version hash covers the raw
   text and bounds, never the masked text, so a later edit compares against what Word holds.

@@ -291,7 +291,8 @@ impl ContentTools {
                         .then(|| {
                             Issue::new(
                                 IssueKind::Downgraded,
-                                "the read was cut at its token limit; continue with a cursor",
+                                "the read was cut at its token limit; a later node was dropped \
+                                 and no cursor continues past it, so read a narrower target",
                             )
                         })
                         .into_iter()

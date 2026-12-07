@@ -281,19 +281,18 @@ impl WordContentReader {
         if has_more && raw.ends_with('\u{FFFD}') {
             raw.pop();
         }
-        let cut = raw.chars().count() > MAX_CONTENT_NODE_CHARS;
-        if cut {
-            let head: String = raw.chars().take(MAX_CONTENT_NODE_CHARS).collect();
-            // Redaction needs both markers in one string; a node that ends inside a key would
-            // return the header and most of the body in clear text, so the read refuses instead.
-            if cuts_into_private_key(&head) {
-                return Err(Issue::new(
-                    IssueKind::Failed,
-                    "the node bound falls inside a private key; read a target that does not \
-                     contain it",
-                ));
-            }
-            raw = head;
+        if raw.chars().count() > MAX_CONTENT_NODE_CHARS {
+            raw = cut_at_node_bound(&raw);
+        }
+        // A target or node whose bounds end inside a private-key block cannot be masked, because
+        // masking needs both markers in one string, so the read refuses rather than returning the
+        // body in clear text. This holds whether or not the node was cut.
+        if ends_inside_private_key(&raw) {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                "the node bound falls inside a private key or its header; read a target that \
+                 does not contain it",
+            ));
         }
         let retained_units = raw.encode_utf16().count() as u32;
         // An empty fetch for a span that is not empty cannot advance a cursor; retrying it would
@@ -336,21 +335,65 @@ impl Default for WordContentReader {
     }
 }
 
-/// Whether the text opens a private-key block it does not close. An incomplete header (the cut
-/// fell inside it) counts too: the body after it would otherwise be read without a marker.
-fn cuts_into_private_key(text: &str) -> bool {
-    let Some(begin) = text.rfind("-----BEGIN ") else {
-        return false;
-    };
-    let Some(header) = text[begin..].find("PRIVATE KEY-----") else {
-        return true;
-    };
-    let after = begin + header + "PRIVATE KEY-----".len();
-    let Some(end) = text[after..].find("-----END ") else {
-        return true;
-    };
-    let end = after + end;
-    !text[end..].contains("PRIVATE KEY-----")
+const PEM_BEGIN: &str = "-----BEGIN ";
+const PEM_END: &str = "-----END ";
+const PEM_LABEL_LEN: usize = 40;
+
+/// The node cut, pulled back so it never ends inside a PEM beginning marker or header line.
+/// Otherwise the next slice would start mid-marker, carry no `-----BEGIN ` of its own, and the
+/// private-key guard would never see it.
+fn cut_at_node_bound(text: &str) -> String {
+    let mut head: String = text.chars().take(MAX_CONTENT_NODE_CHARS).collect();
+    // Ends inside the `-----BEGIN ` literal itself.
+    if let Some(len) = (1..PEM_BEGIN.len())
+        .rev()
+        .find(|&len| head.ends_with(&PEM_BEGIN[..len]))
+    {
+        head.truncate(head.len() - len);
+    }
+    // Ends inside a header line, before its closing dashes.
+    if let Some(begin) = head.rfind(PEM_BEGIN)
+        && head[begin + PEM_BEGIN.len()..]
+            .find("-----")
+            .is_none_or(|at| at > PEM_LABEL_LEN)
+    {
+        head.truncate(begin);
+    }
+    head
+}
+
+/// Whether the text opens a PEM block it does not close. Only private-key labels count, so a
+/// certificate, PGP or other PEM block reads normally; an unclosed header refuses because its
+/// label cannot be told apart from a private key's.
+fn ends_inside_private_key(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(begin) = rest.find(PEM_BEGIN) {
+        let label_at = begin + PEM_BEGIN.len();
+        let Some(label_len) = rest[label_at..].find("-----") else {
+            return true;
+        };
+        if label_len > PEM_LABEL_LEN {
+            return true;
+        }
+        let label = &rest[label_at..label_at + label_len];
+        let after = label_at + label_len + "-----".len();
+        if !label.contains("PRIVATE KEY") {
+            rest = &rest[after..];
+            continue;
+        }
+        let Some(end_at) = rest[after..].find(PEM_END) else {
+            return true;
+        };
+        let end_label_at = after + end_at + PEM_END.len();
+        let Some(end_label_len) = rest[end_label_at..].find("-----") else {
+            return true;
+        };
+        if !rest[end_label_at..end_label_at + end_label_len].contains("PRIVATE KEY") {
+            return true;
+        }
+        rest = &rest[end_label_at + end_label_len + "-----".len()..];
+    }
+    false
 }
 
 /// The ref a read returns for one slice. Opaque to the model; parsed only here.

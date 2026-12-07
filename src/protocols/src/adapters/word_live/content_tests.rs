@@ -351,6 +351,68 @@ fn a_private_key_longer_than_the_node_bound_is_refused_instead_of_leaking() {
 }
 
 #[test]
+fn a_target_that_ends_inside_a_private_key_is_refused_even_without_a_cut() {
+    let text = "-----BEGIN RSA PRIVATE KEY-----\nMIIEow";
+    let backend = FakeContentBackend::with(text);
+    let reader = WordContentReader::with_backend(backend);
+    let error = reader
+        .read(
+            &word_context(),
+            None,
+            None,
+            None,
+            None,
+            &common::Cancel::default(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, IssueKind::Failed);
+    assert!(error.message.contains("private key"));
+}
+
+#[test]
+fn a_key_marker_straddling_the_node_bound_never_leaks_a_later_slice() {
+    let text = format!(
+        "{}{}\n{}\n-----END RSA PRIVATE KEY-----",
+        "x".repeat(MAX_CONTENT_NODE_CHARS - 5),
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "A".repeat(2_000)
+    );
+    let backend = FakeContentBackend::with(&text);
+    let reader = WordContentReader::with_backend(backend);
+    let first = slice(&reader, None, None);
+    assert!(!first.text.contains("-----B"));
+    assert!(first.next.is_some());
+    let cursor = word_cursor(WordTarget::Selection, first.next.unwrap());
+    let error = reader
+        .read(
+            &word_context(),
+            None,
+            None,
+            Some(&cursor),
+            None,
+            &common::Cancel::default(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, IssueKind::Failed);
+    assert!(error.message.contains("private key"));
+}
+
+#[test]
+fn a_long_certificate_or_pgp_block_is_not_mistaken_for_a_private_key() {
+    for label in ["CERTIFICATE", "PGP SIGNED MESSAGE"] {
+        let text = format!(
+            "-----BEGIN {label}-----\n{}\n-----END {label}-----",
+            "A".repeat(2_000)
+        );
+        let backend = FakeContentBackend::with(&text);
+        let reader = WordContentReader::with_backend(backend);
+        let slice = slice(&reader, None, None);
+        assert!(slice.text.starts_with("-----BEGIN "));
+        assert!(slice.next.is_some());
+    }
+}
+
+#[test]
 fn a_private_key_inside_one_node_is_still_masked() {
     let text = format!(
         "before\n-----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY-----\nafter",
