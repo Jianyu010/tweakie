@@ -12,9 +12,9 @@
 //! app that is not Word. The read runs on a bounded STA worker like the other live adapters: a
 //! wedged Word is abandoned after [`WORD_LIVE_TIMEOUT`] and cannot grow a worker per read. The
 //! COM binding reads the selection through the resolved document's own active window, and a
-//! selection longer than [`MAX_SELECTION_CHARS`] is fetched as a bounded subrange of the
-//! selection's own range (not the document body), so a whole-document selection is never
-//! marshaled across processes.
+//! selection longer than the UTF-16 read bound around [`MAX_SELECTION_CHARS`] is fetched as a
+//! bounded subrange of the selection's own range (not the document body), so a whole-document
+//! selection is never marshaled across processes.
 //!
 //! The COM binding is Windows-only. Other platforms report `Unsupported` for a recognized Word
 //! app, the same convention as the Office position adapter.
@@ -36,11 +36,17 @@ mod com;
 /// The longest a single live read may wait for Word, even without a caller deadline.
 pub const WORD_LIVE_TIMEOUT: Duration = Duration::from_millis(2_000);
 
-/// The most selection characters kept. A longer selection is fetched as a bounded subrange (at
-/// most one character past this), cut to this length and reported as truncated: a later edit
-/// targets a user-chosen span, not a whole-document `Ctrl+A`, so neither memory nor the
+/// The most selection characters kept. A longer selection is fetched as a bounded subrange of at
+/// most [`READ_BOUND_UNITS`] position units, cut to this length and reported as truncated: a later
+/// edit targets a user-chosen span, not a whole-document `Ctrl+A`, so neither memory nor the
 /// cross-process marshal grows with the selection.
 pub const MAX_SELECTION_CHARS: usize = 16 * 1024;
+
+/// The read bound in Word's position units (UTF-16 code units): room for [`MAX_SELECTION_CHARS`]
+/// whole characters even when every one is a surrogate pair, plus the units that show the
+/// selection continues. Bounding in units rather than characters means a cut never splits a
+/// surrogate pair.
+const READ_BOUND_UNITS: u32 = MAX_SELECTION_CHARS as u32 * 2 + 2;
 
 /// The open document a selection read belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,8 +76,10 @@ pub struct WordSelection {
     /// past the cap that shifts the range changes it, and the same offsets in another document
     /// do not collide.
     pub hash: String,
-    /// Whether `text` is not the whole selection: the position span exceeded the read bound, or
-    /// the fetched text was longer than [`MAX_SELECTION_CHARS`] and was cut to it.
+    /// Whether the fetched text was longer than [`MAX_SELECTION_CHARS`] and was cut to it. The
+    /// read bound always holds more than the cap once a selection passes it, so this flag is the
+    /// same whether the text was cut from a whole read or from a selection longer than the bound;
+    /// a cut never splits a surrogate pair.
     pub truncated: bool,
 }
 
@@ -225,15 +233,14 @@ fn into_read(snapshot: WordSnapshot) -> WordLiveRead {
         return WordLiveRead::EmptySelection(document);
     }
     let mut text = snapshot.text;
-    let span = u64::from(snapshot.end.saturating_sub(snapshot.start));
     let chars = text.chars().count();
-    // Word's positions count UTF-16 code units and the bounded read fetches at most
-    // `MAX_SELECTION_CHARS + 1` units, so a span of exactly that is read whole; a non-BMP
-    // character can keep such a selection within the character cap. `truncated` means the text
-    // is not the whole selection: the span exceeded the fetch bound, or the fetched text was
-    // longer than the cap and is cut below.
-    let truncated = span > MAX_SELECTION_CHARS as u64 + 1 || chars > MAX_SELECTION_CHARS;
-    if chars > MAX_SELECTION_CHARS {
+    // Word's positions count UTF-16 code units, and the read bound holds enough units for the
+    // whole character cap even if every character is a surrogate pair. A selection that runs
+    // past the bound therefore always fetches more than the cap in characters, so `truncated`
+    // is simply "the text is longer than the cap and is cut here"; the cut is at a whole
+    // character, so it never splits a surrogate pair.
+    let truncated = chars > MAX_SELECTION_CHARS;
+    if truncated {
         text = text.chars().take(MAX_SELECTION_CHARS).collect();
     }
     WordLiveRead::Selected(WordSelection {
@@ -460,7 +467,6 @@ mod tests {
 
     #[test]
     fn a_selection_read_whole_is_not_flagged_truncated() {
-        // The bounded read fetches one unit past the cap, so a span of exactly that is complete.
         // Word positions count UTF-16 units: the trailing emoji makes the text exactly the
         // character cap, and nothing was cut.
         let text = format!("{}😀", "x".repeat(MAX_SELECTION_CHARS - 1));
@@ -491,25 +497,46 @@ mod tests {
     }
 
     #[test]
-    fn a_span_past_the_read_bound_is_truncated_even_when_the_text_fits_the_char_cap() {
-        // The read fetched the whole bound, but the selection continues past it. UTF-16 units
-        // keep the fetched text at exactly the character cap, so no character was cut; the
-        // span still reports the missing tail.
-        let text = format!("{}😀", "x".repeat(MAX_SELECTION_CHARS - 1));
+    fn an_emoji_heavy_selection_under_the_cap_is_read_whole() {
+        // Every character is a surrogate pair, so the text spans twice the cap in units but
+        // exactly the cap in characters: the whole selection fits and nothing is cut.
+        let text = "😀".repeat(MAX_SELECTION_CHARS);
+        let end = 10 + 2 * MAX_SELECTION_CHARS as u32;
         let reader = WordSelectionReader::with_backend(FakeBackend::with(WordSnapshot {
             full_name: r"C:\Users\example\Report.docx".into(),
             path_hint: r"C:\Users\example".into(),
             name: "Report.docx".into(),
             saved: Some(true),
             start: 10,
-            end: 10 + MAX_SELECTION_CHARS as u32 + 2,
+            end,
             text: text.clone(),
         }));
         let WordLiveRead::Selected(selection) = read(&reader) else {
             panic!("a selection");
         };
-        assert!(selection.truncated);
+        assert!(!selection.truncated);
         assert_eq!(selection.text, text);
+    }
+
+    #[test]
+    fn a_selection_past_the_read_bound_is_cut_at_a_whole_character() {
+        // The bound fetched MAX+1 whole emoji; the selection continues past it. The cut keeps
+        // MAX whole characters, never half a surrogate pair.
+        let fetched = "😀".repeat(MAX_SELECTION_CHARS + 1);
+        let reader = WordSelectionReader::with_backend(FakeBackend::with(WordSnapshot {
+            full_name: r"C:\Users\example\Report.docx".into(),
+            path_hint: r"C:\Users\example".into(),
+            name: "Report.docx".into(),
+            saved: Some(true),
+            start: 10,
+            end: 10 + READ_BOUND_UNITS + 1,
+            text: fetched,
+        }));
+        let WordLiveRead::Selected(selection) = read(&reader) else {
+            panic!("a selection");
+        };
+        assert!(selection.truncated);
+        assert_eq!(selection.text, "😀".repeat(MAX_SELECTION_CHARS));
     }
 
     #[test]

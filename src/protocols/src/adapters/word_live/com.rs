@@ -21,7 +21,7 @@ mod binding {
 
     use crate::adapters::dispatch::{self, Session};
 
-    use super::super::{MAX_SELECTION_CHARS, WordSelectionBackend, WordSnapshot};
+    use super::super::{READ_BOUND_UNITS, WordSelectionBackend, WordSnapshot};
 
     /// The Word application's CLSID.
     const WORD_CLSID: GUID = GUID::from_u128(0x000209FF_0000_0000_C000_000000000046);
@@ -78,17 +78,16 @@ mod binding {
             let start = range.integer("Start")?;
             let end = range.integer("End")?;
             check(deadline, cancel)?;
-            // A selection longer than the cap is fetched as a bounded subrange (one character
-            // past the cap, so the truncation is visible) instead of marshaling the whole range
-            // across processes. `End` still reports the full length to the caller. The subrange
-            // is a detached copy of the selection's own range moved with `SetRange`: the
-            // offsets are relative to the selection's story, and `Document.Range` would address
-            // the main text story instead (a header or text box selection would read body text).
-            let text = if end.saturating_sub(start) > MAX_SELECTION_CHARS as i32 {
-                let bound_end = start
-                    .saturating_add(MAX_SELECTION_CHARS as i32)
-                    .saturating_add(1)
-                    .min(end);
+            // A selection longer than the read bound is fetched as a bounded subrange instead of
+            // marshaling the whole range across processes. The bound counts UTF-16 position
+            // units and holds more than the character cap even when every character is a
+            // surrogate pair, so a cut never lands inside one. `End` still reports the full
+            // length to the caller. The subrange is a detached copy of the selection's own range
+            // moved with `SetRange`: the offsets are relative to the selection's story, and
+            // `Document.Range` would address the main text story instead (a header or text box
+            // selection would read body text).
+            let text = if end.saturating_sub(start) > READ_BOUND_UNITS as i32 {
+                let bound_end = start.saturating_add(READ_BOUND_UNITS as i32).min(end);
                 let sub_range = range.object("Duplicate")?;
                 sub_range.call2("SetRange", start, bound_end)?;
                 sub_range.text_or_empty("Text")?
