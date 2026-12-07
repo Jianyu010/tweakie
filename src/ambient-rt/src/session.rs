@@ -142,7 +142,27 @@ pub struct ActionView {
     pub mode: String,
     /// Present while the action waits for the user's yes; the UI hands it back to `confirm`.
     pub ticket: Option<String>,
+    /// Present while no grant covers the action; the card offers a session or always
+    /// authorization instead of Confirm.
+    pub needs_authorization: bool,
+    /// Whether the policy always confirms this verb. Such a card is shown as one confirmation
+    /// (with no standing "always" choice), not as an authorization followed by a second card.
+    pub irreversible: bool,
+    /// The bounded budget an authorization would carry, for the card's note.
+    pub grant_budget: Option<GrantBudgetView>,
+    /// The last click on this card asked to make the authorization permanent, but the verb is
+    /// irreversible now, so the standing choice is refused. The card says so and disables it;
+    /// the session choice remains.
+    pub always_refused: bool,
     pub outcome: Option<ActionOutcomeView>,
+}
+
+/// The bounds an authorization carries, in the card's display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantBudgetView {
+    pub per_session: u32,
+    pub per_hour: u32,
 }
 
 /// What the last confirmed or dismissed action did, for display only.
@@ -155,6 +175,8 @@ pub enum ActionOutcomeView {
         verified: bool,
     },
     NeedsConfirmation,
+    /// Pending authorization; the card shows the grant buttons rather than Confirm.
+    NeedsAuthorization,
     NotDone {
         kind: String,
         message: String,

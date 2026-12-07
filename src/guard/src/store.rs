@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::SystemTime;
 
-use contracts::{ActionPolicy, Issue, IssueKind, TraceEvent};
+use contracts::{ActionGrant, ActionPolicy, Issue, IssueKind, TraceEvent};
 
-use crate::api::{ActionPolicyPort, AuditPort};
+use crate::api::{ActionPolicyPort, AuditPort, MAX_AUTHORIZATION_BUDGET};
+use crate::grants::granted_mode;
 
 fn failed(what: &str, error: impl std::fmt::Display) -> Issue {
     Issue::new(IssueKind::Failed, format!("{what}: {error}"))
@@ -194,6 +195,14 @@ impl ActionPolicyPort for PolicyStore {
         loaded.note.clone()
     }
 
+    /// A note exists only for a read or parse failure (a missing file is plain default-deny),
+    /// so the gate refuses rather than offering to authorize over the empty fallback.
+    fn fail_closed(&self) -> bool {
+        let mut loaded = lock(&self.loaded);
+        Self::refresh(&self.path, &mut loaded);
+        loaded.note.is_some()
+    }
+
     /// Only the e-stop flag is Guard's to write, so the file is re-read first: a policy the user
     /// hand-edited while Tweakie ran keeps its grants, budgets and irreversible list, and the
     /// write replaces the flag alone. A file deleted while Tweakie ran stays deleted-in-effect:
@@ -218,6 +227,77 @@ impl ActionPolicyPort for PolicyStore {
             }
         };
         stored.stopped = stopped;
+        Self::write(&self.path, &stored)?;
+        *loaded = Loaded {
+            policy: stored,
+            stamp: Self::stamp(&self.path).ok().flatten(),
+            note: None,
+            stale: false,
+        };
+        Ok(())
+    }
+
+    /// An "always" authorization: re-read the file like `set_stopped`, then replace the same
+    /// app + verb + mode grant with one carrying Guard's budget. A multi-verb grant loses
+    /// only the authorized verb, so authorizing `click` never widens or revokes `type`. An
+    /// absent or out-of-bounds budget is refused before the file is touched, because an
+    /// authorization without a bound would be an unlimited permission.
+    fn set_grant(&self, grant: &ActionGrant) -> Result<(), Issue> {
+        let bounded = grant.budget.is_some_and(|budget| {
+            budget.per_session > 0
+                && budget.per_hour > 0
+                && budget.per_session <= MAX_AUTHORIZATION_BUDGET.per_session
+                && budget.per_hour <= MAX_AUTHORIZATION_BUDGET.per_hour
+        });
+        if !bounded {
+            return Err(Issue::new(
+                IssueKind::PermissionDenied,
+                "an always authorization needs a bounded action budget",
+            ));
+        }
+        if grant.app.trim().is_empty()
+            || grant.verbs.is_empty()
+            || grant.verbs.iter().any(|verb| verb.trim().is_empty())
+        {
+            return Err(Issue::new(
+                IssueKind::PermissionDenied,
+                "an always authorization names an empty app or verb",
+            ));
+        }
+        let mut loaded = lock(&self.loaded);
+        let mut stored = match fs::read(&self.path) {
+            Ok(bytes) => serde_json::from_slice::<ActionPolicy>(&bytes).map_err(|error| {
+                failed(
+                    "the action policy file could not be read, so the authorization could not be stored",
+                    error,
+                )
+            })?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => ActionPolicy::default(),
+            Err(error) => {
+                return Err(failed(
+                    "the action policy file could not be read, so the authorization could not be stored",
+                    error,
+                ));
+            }
+        };
+        let mode = granted_mode(grant);
+        let mut emptied = Vec::new();
+        for (index, existing) in stored.grants.iter_mut().enumerate() {
+            if existing.app != grant.app || granted_mode(existing) != mode {
+                continue;
+            }
+            let before = existing.verbs.len();
+            existing
+                .verbs
+                .retain(|verb| !grant.verbs.iter().any(|authorized| authorized == verb));
+            if before > 0 && existing.verbs.is_empty() {
+                emptied.push(index);
+            }
+        }
+        for index in emptied.into_iter().rev() {
+            stored.grants.remove(index);
+        }
+        stored.grants.push(grant.clone());
         Self::write(&self.path, &stored)?;
         *loaded = Loaded {
             policy: stored,
@@ -282,7 +362,7 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use super::*;
-    use contracts::{ActMode, ActionGrant};
+    use contracts::{ActMode, ActionBudget, ActionGrant};
 
     struct TempDir(PathBuf);
 
@@ -311,8 +391,21 @@ mod tests {
                 app: "com.apple.TextEdit".into(),
                 verbs: vec!["invoke".into()],
                 mode: Some(ActMode::Inline),
+                budget: None,
             }],
             ..ActionPolicy::default()
+        }
+    }
+
+    fn authorized(verb: &str) -> ActionGrant {
+        ActionGrant {
+            app: "com.apple.TextEdit".into(),
+            verbs: vec![verb.into()],
+            mode: Some(ActMode::Inline),
+            budget: Some(ActionBudget {
+                per_session: 3,
+                per_hour: 15,
+            }),
         }
     }
 
@@ -331,6 +424,8 @@ mod tests {
         assert!(note.is_none());
         assert_eq!(store.policy(), ActionPolicy::default());
         assert!(!store.policy().stopped);
+        // Default-deny is the policy, not a failure: the gate may still offer an authorization.
+        assert!(!store.fail_closed());
     }
 
     #[test]
@@ -341,6 +436,8 @@ mod tests {
         let (store, note) = PolicyStore::open(path);
         assert!(note.is_some());
         assert_eq!(store.policy(), ActionPolicy::default());
+        // The empty fallback must refuse actions rather than offer to authorize over it.
+        assert!(store.fail_closed());
     }
 
     #[test]
@@ -352,11 +449,13 @@ mod tests {
         assert!(note.is_some());
         assert!(store.note().is_some());
         assert_eq!(store.policy(), ActionPolicy::default());
+        assert!(store.fail_closed());
 
         // Fixing the file clears the fail-closed state and its note without a restart.
         PolicyStore::write(&path, &granted()).unwrap();
         assert_eq!(store.policy().grants.len(), 1);
         assert!(store.note().is_none());
+        assert!(!store.fail_closed());
     }
 
     #[test]
@@ -503,5 +602,68 @@ mod tests {
         fs::create_dir_all(&path).unwrap();
         let log = AuditLog::open(path);
         assert!(log.append(trace("refused")).is_err());
+    }
+
+    #[test]
+    fn an_always_authorization_replaces_only_its_verb_and_survives_a_stop() {
+        let dir = TempDir::new("authorize");
+        let path = dir.join("policy.json");
+        let mut policy = granted();
+        policy.grants[0].verbs = vec!["click".into(), "type".into()];
+        policy.budget.per_session = 2;
+        PolicyStore::write(&path, &policy).unwrap();
+        let (store, note) = PolicyStore::open(path.clone());
+        assert!(note.is_none());
+
+        store.set_grant(&authorized("click")).unwrap();
+        // The live policy already includes the authorization, without waiting for a reload.
+        let live = store.policy();
+        assert_eq!(
+            live.grants
+                .iter()
+                .filter(|grant| grant.verbs == ["click"])
+                .count(),
+            1
+        );
+        assert!(
+            live.grants
+                .iter()
+                .any(|grant| grant.verbs == ["type"] && grant.budget.is_none())
+        );
+
+        // The e-stop write keeps the grant and its bounded budget.
+        store.set_stopped(true).unwrap();
+        let (reopened, note) = PolicyStore::open(path);
+        assert!(note.is_none());
+        assert!(reopened.policy().stopped);
+        assert_eq!(reopened.policy().budget.per_session, 2);
+        assert!(reopened.policy().grants.iter().any(|grant| {
+            grant.verbs == ["click"] && grant.budget == authorized("click").budget
+        }));
+    }
+
+    #[test]
+    fn an_unbounded_authorization_is_refused_and_leaves_the_file_alone() {
+        let dir = TempDir::new("unbounded");
+        let path = dir.join("policy.json");
+        PolicyStore::write(&path, &granted()).unwrap();
+        let (store, note) = PolicyStore::open(path.clone());
+        assert!(note.is_none());
+
+        let mut grant = authorized("click");
+        grant.budget = None;
+        assert!(store.set_grant(&grant).is_err());
+        grant.budget = Some(ActionBudget::default());
+        assert!(store.set_grant(&grant).is_err());
+        grant.budget = Some(ActionBudget {
+            per_session: 3,
+            per_hour: 15,
+        });
+        grant.verbs = vec![String::new()];
+        assert!(store.set_grant(&grant).is_err());
+
+        let (reopened, note) = PolicyStore::open(path);
+        assert!(note.is_none());
+        assert_eq!(reopened.policy(), granted());
     }
 }

@@ -959,6 +959,7 @@ mod tests {
                 verified: false,
                 effects: contracts::ActionEffects::default(),
                 needs_confirmation: false,
+                needs_authorization: false,
             }),
         }
     }

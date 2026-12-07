@@ -306,9 +306,15 @@ fn is_error(result: &ToolResult) -> bool {
 }
 
 /// The one-line, ticket-free description of an action result. It names the verb, whether it
-/// ran and was verified, and which cheap effects it had; it never names the target or args.
+/// ran and was verified, what the user is being asked for, and which cheap effects it had; it
+/// never names the target or args.
 fn action_text(action: &ActionSummary) -> String {
-    let mut line = if action.needs_confirmation {
+    let mut line = if action.needs_authorization {
+        format!(
+            "action {}: needs the user's authorization; nothing ran",
+            action.verb
+        )
+    } else if action.needs_confirmation {
         format!(
             "action {}: needs the user's confirmation; nothing ran",
             action.verb
@@ -1152,6 +1158,7 @@ mod tests {
                 verified: false,
                 effects: contracts::ActionEffects::default(),
                 needs_confirmation: true,
+                needs_authorization: false,
             }),
         };
         let provider = AnthropicProvider::new("k");
@@ -1173,6 +1180,23 @@ mod tests {
         assert!(!text.contains("a secret page body"), "{text}");
         assert!(!text.contains("uia-rt:9.9"), "{text}");
         assert_eq!(messages[1]["content"][0]["type"], "tool_use");
+    }
+
+    #[test]
+    fn an_authorization_summary_tells_the_model_the_user_is_asked() {
+        // The panel shows an authorization card, so the model must not read the result as a
+        // plain failure or suggest a workaround.
+        let text = action_text(&ActionSummary {
+            verb: "invoke".into(),
+            rung: None,
+            dispatched: false,
+            verified: false,
+            effects: contracts::ActionEffects::default(),
+            needs_confirmation: false,
+            needs_authorization: true,
+        });
+        assert!(text.contains("needs the user's authorization"), "{text}");
+        assert!(text.contains("nothing ran"), "{text}");
     }
 
     #[test]

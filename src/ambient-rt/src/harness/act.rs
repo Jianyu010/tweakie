@@ -28,9 +28,10 @@ pub fn act_spec() -> AgentToolSpec {
         description: "Act on the window this ask captured, through the quiet accessibility \
                       engine. One action per run. Name a verb (`invoke` presses the node; \
                       `set-value` writes a string value) and a node from the current \
-                      desktop.snapshot. An action outside the user's grants is refused, and an \
-                      irreversible one waits for the user's confirmation in the panel. You never \
-                      choose the engine and never confirm your own action."
+                      desktop.snapshot. An action outside the user's grants asks the user to \
+                      authorize it in the panel; an irreversible one asks for the user's \
+                      confirmation. You never choose the engine and never confirm your own \
+                      action."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
@@ -74,6 +75,9 @@ pub struct ActionOffer {
     pub app: String,
     pub mode: ActMode,
     pub report: ActionReport,
+    /// Whether the policy always confirms this verb. The panel shows one merged card instead of
+    /// asking for authorization and then a confirmation.
+    pub irreversible: bool,
 }
 
 /// `act` over one run's engine ladder and snapshot.
@@ -132,11 +136,12 @@ impl ActTools {
                 app,
                 mode,
                 report: report.clone(),
+                irreversible: self.engines.is_irreversible(&request.verb),
             });
         }
         let issues = match &report.outcome {
             ActionOutcome::Done { .. } => report.receipt.issues.clone(),
-            ActionOutcome::NeedsConfirmation(_) => Vec::new(),
+            ActionOutcome::NeedsConfirmation(_) | ActionOutcome::NeedsAuthorization => Vec::new(),
             ActionOutcome::NotDone(issue) => std::iter::once(issue.clone())
                 .chain(report.receipt.issues.iter().cloned())
                 .collect(),
@@ -315,6 +320,7 @@ mod tests {
                 app: "com.apple.TextEdit".into(),
                 verbs: verbs.iter().map(|verb| (*verb).into()).collect(),
                 mode: None,
+                budget: None,
             }],
             budget: ActionBudget {
                 per_session: 5,
@@ -585,13 +591,24 @@ mod tests {
     }
 
     #[test]
-    fn an_ungranted_verb_is_refused_without_dispatch() {
+    fn an_ungranted_verb_offers_authorization_without_dispatch() {
         let (tools, control) = tools(ActionPolicy::default(), found());
         let result = tools.call(&act_call(node_request("invoke")), &Cancel::default());
         assert_eq!(control.calls.load(Ordering::SeqCst), 0);
-        assert_eq!(result.issues[0].kind, IssueKind::PermissionDenied);
+        // Waiting for the user's authorization is an outcome, not an error the model must
+        // handle, and nothing reaches the engine.
+        assert!(result.issues.is_empty());
         let summary = result.action.expect("an act result carries a summary");
+        assert!(summary.needs_authorization);
+        assert!(!summary.needs_confirmation);
         assert!(!summary.dispatched);
+        let offer = tools.take_offer().expect("an authorization is offered");
+        assert_eq!(offer.app, "com.apple.TextEdit");
+        assert!(!offer.irreversible);
+        assert!(matches!(
+            offer.report.outcome,
+            ActionOutcome::NeedsAuthorization
+        ));
     }
 
     #[test]
@@ -610,6 +627,7 @@ mod tests {
         // The full report, with the ticket, is on the UI-only channel.
         let offer = tools.take_offer().expect("a confirmation is offered");
         assert_eq!(offer.app, "com.apple.TextEdit");
+        assert!(offer.irreversible);
         let ActionOutcome::NeedsConfirmation(ticket) = &offer.report.outcome else {
             panic!("the offer carries the ticket");
         };

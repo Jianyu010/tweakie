@@ -6,14 +6,49 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime};
 
 use contracts::{
-    ActMode, ActionPolicy, ActionRequest, ConfirmTicket, Issue, IssueKind, ToolManifest, TraceEvent,
+    ActMode, ActionBudget, ActionGrant, ActionPolicy, ActionRequest, ConfirmTicket, Issue,
+    IssueKind, ToolManifest, TraceEvent,
 };
 
 use crate::audit;
-use crate::budgets::Usage;
+use crate::budgets::{GrantKey, Usage};
 use crate::confirm::{TicketBook, ticket_fingerprint};
 use crate::grants;
 pub use crate::store::{AuditLog, PolicyStore};
+
+/// The bounded budget every panel authorization carries. It is Guard's own default, not a policy
+/// the user edits: the authorization card states it, and the grant enforces it. Three actions
+/// per conversation, fifteen per hour.
+pub const DEFAULT_AUTHORIZATION_BUDGET: ActionBudget = ActionBudget {
+    per_session: 3,
+    per_hour: 15,
+};
+
+/// The largest budget a stored authorization may carry. Guard only ever writes
+/// [`DEFAULT_AUTHORIZATION_BUDGET`]; the bound keeps a programming error from persisting an
+/// effectively unlimited grant.
+pub const MAX_AUTHORIZATION_BUDGET: ActionBudget = ActionBudget {
+    per_session: 20,
+    per_hour: 100,
+};
+
+/// How long the user's authorization lasts: the current conversation, or until revoked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthorizationScope {
+    /// Held in Guard's book and cleared by the e-stop or a new conversation.
+    Session,
+    /// Written to the policy file; a restart keeps it.
+    Always,
+}
+
+impl AuthorizationScope {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Session => "this conversation",
+            Self::Always => "always",
+        }
+    }
+}
 
 /// What Guard decides about one subject.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +58,9 @@ pub enum GuardVerdict {
     /// An irreversible action: the user must confirm this ticket in the panel. Nothing is spent
     /// until the confirmed retry.
     NeedsConfirmation(ConfirmTicket),
+    /// No grant covers this action: the panel offers the user a session or always authorization.
+    /// Nothing was spent.
+    NeedsAuthorization,
 }
 
 /// What a caller asks Guard about.
@@ -48,10 +86,29 @@ pub trait ActionPolicyPort: Send + Sync {
     /// cannot persist returns an issue; `stop` has still taken effect in this process.
     fn set_stopped(&self, stopped: bool) -> Result<(), Issue>;
 
+    /// Persists one "always" authorization, replacing the grant that covered the same app, verb
+    /// and mode. On success the next [`Self::policy`] call must already include it.
+    /// A policy source that cannot store grants returns an issue, and an "always" card is
+    /// refused rather than silently downgraded to a session grant.
+    fn set_grant(&self, _grant: &ActionGrant) -> Result<(), Issue> {
+        Err(Issue::new(
+            IssueKind::Unsupported,
+            "this action policy source cannot store grants",
+        ))
+    }
+
     /// Why the policy now in force is the fail-closed default, if it is. Display only: the gate
     /// never depends on it. A port that keeps no note simply has none.
     fn note(&self) -> Option<String> {
         None
+    }
+
+    /// Whether the live policy is the fail-closed default because its source could not be read
+    /// or parsed. The gate refuses every action in that state instead of treating the empty
+    /// default as a policy that merely grants nothing. A port that always has a policy reports
+    /// `false`.
+    fn fail_closed(&self) -> bool {
+        false
     }
 }
 
@@ -65,6 +122,9 @@ pub trait AuditPort: Send + Sync {
 struct Book {
     usage: Usage,
     tickets: TicketBook,
+    /// "This conversation" authorizations. They are never persisted and the e-stop clears them;
+    /// "always" grants go through the policy port instead.
+    session_grants: Vec<ActionGrant>,
 }
 
 /// What an e-stop switch achieved, reported step by step because the steps can fail apart: a
@@ -90,6 +150,10 @@ pub struct Guard {
     /// Counts stops. A resume that was requested before the latest stop is refused, so a resume
     /// thread that merely acquires the lock later cannot clear a newer stop.
     stop_rev: AtomicU64,
+    /// Counts session resets (a new or resumed conversation, and the e-stop that clears session
+    /// grants). An authorization names the generation its card was offered in, so a click that
+    /// arrives after the conversation moved on cannot grant into the new one.
+    session_generation: AtomicU64,
     /// Serializes stop and resume.
     estop: Mutex<()>,
     /// Budget counters and tickets share one lock: consuming a ticket and spending its budget
@@ -104,6 +168,7 @@ impl Guard {
             audit,
             stop: AtomicBool::new(false),
             stop_rev: AtomicU64::new(0),
+            session_generation: AtomicU64::new(0),
             estop: Mutex::new(()),
             book: Mutex::new(Book::default()),
         }
@@ -126,8 +191,112 @@ impl Guard {
         self.policy.note()
     }
 
+    /// The user's answer to a `NeedsAuthorization` card. Grants `app` + `verb` in exactly
+    /// `mode` with [`DEFAULT_AUTHORIZATION_BUDGET`], either for this conversation or always
+    /// (persisted through the policy port). Outstanding confirmation tickets die with any
+    /// re-authorization, and the grant's session count starts over; its hourly count does not.
+    ///
+    /// The card is refused, never half-applied: the stop is re-checked under the book lock, the
+    /// audit line is written before the grant is stored, and an "always" store that fails is
+    /// audited and returns an error, so a standing grant never appears without its audit line.
+    /// An idempotent retry leaves one grant, not two.
+    pub fn authorize(
+        &self,
+        app: &str,
+        verb: &str,
+        mode: ActMode,
+        scope: AuthorizationScope,
+    ) -> Result<ActionGrant, Issue> {
+        self.authorize_in(
+            app,
+            verb,
+            mode,
+            scope,
+            self.session_generation.load(Ordering::SeqCst),
+        )
+    }
+
+    /// [`Self::authorize`] for a card offered in conversation `generation`: the click is refused
+    /// if the conversation moved on while the card was visible, so its session grant never lands
+    /// in a conversation that did not grant it.
+    pub fn authorize_in(
+        &self,
+        app: &str,
+        verb: &str,
+        mode: ActMode,
+        scope: AuthorizationScope,
+        generation: u64,
+    ) -> Result<ActionGrant, Issue> {
+        if app.trim().is_empty() {
+            return Err(Issue::new(
+                IssueKind::PermissionDenied,
+                "the action names no app to authorize",
+            ));
+        }
+        if verb.trim().is_empty() {
+            return Err(Issue::new(
+                IssueKind::PermissionDenied,
+                "the action names no verb to authorize",
+            ));
+        }
+        self.refuse_unavailable()?;
+        let policy = self.policy.policy();
+        self.refuse_while_stopped(&policy)?;
+        let grant = ActionGrant {
+            app: app.to_owned(),
+            verbs: vec![verb.to_owned()],
+            mode: Some(mode),
+            budget: Some(DEFAULT_AUTHORIZATION_BUDGET),
+        };
+        {
+            let mut book = self.book();
+            // Re-read under the lock, like `check`: a stop that landed after the fast-path read
+            // above must not be granted through. The audit and the stored grant happen here so
+            // a stop cannot interleave between the check and the effect.
+            if self.stop.load(Ordering::SeqCst) || policy.stopped {
+                return Err(stopped_issue());
+            }
+            // Read under the book lock this reset moves the generation under: a reset that lands
+            // after this check finds the grant here and clears it, and one that lands before
+            // refuses this click.
+            if self.session_generation.load(Ordering::SeqCst) != generation {
+                return Err(Issue::new(
+                    IssueKind::PermissionDenied,
+                    "the conversation changed before the authorization was answered",
+                ));
+            }
+            self.audit_event(&format!(
+                "the user authorized `{verb}` for `{app}` in {} mode ({}, {} per conversation / {} per hour)",
+                grants::mode_name(mode),
+                scope.name(),
+                DEFAULT_AUTHORIZATION_BUDGET.per_session,
+                DEFAULT_AUTHORIZATION_BUDGET.per_hour,
+            ))?;
+            if scope == AuthorizationScope::Always
+                && let Err(issue) = self.policy.set_grant(&grant)
+            {
+                let _ = self
+                    .audit_event("the standing authorization was not stored; the card is refused");
+                return Err(issue);
+            }
+            book.tickets.clear_pending();
+            book.usage
+                .reset_grant_session(&GrantKey::of(app, verb, mode));
+            if scope == AuthorizationScope::Session {
+                book.session_grants.retain(|existing| {
+                    !(existing.app == app
+                        && existing.verbs.iter().any(|candidate| candidate == verb)
+                        && grants::granted_mode(existing) == mode)
+                });
+                book.session_grants.push(grant.clone());
+            }
+        }
+        Ok(grant)
+    }
+
     /// May `subject` run now? `Allow` spends one action; `NeedsConfirmation` issues a ticket and
-    /// spends nothing until the confirmed retry.
+    /// spends nothing until the confirmed retry; `NeedsAuthorization` spends nothing and asks the
+    /// user to grant the app and verb first.
     pub fn check(&self, subject: Subject<'_>) -> Result<GuardVerdict, Issue> {
         self.check_at(subject, SystemTime::now())
     }
@@ -145,6 +314,7 @@ impl Guard {
     /// Appends the will-act line. An audit that cannot write refuses the dispatch (fail closed),
     /// and an e-stop set since `check` also refuses here.
     pub fn preflight(&self, event: &TraceEvent) -> Result<(), Issue> {
+        self.refuse_unavailable()?;
         self.refuse_while_stopped(&self.policy.policy())?;
         self.audit.append(event.clone())
     }
@@ -155,9 +325,21 @@ impl Guard {
         self.audit.append(event.clone())
     }
 
-    /// Ends the session's share of the budget; the hour counter keeps following the hour epoch.
+    /// Ends the conversation: its share of the budget, its grants and its pending confirmations.
+    /// The hour counters keep following the hour epoch, so a new conversation cannot lift a rate
+    /// limit. A persisted "always" grant is untouched. The session generation moves, so a card
+    /// offered in the old conversation cannot be answered into the new one.
     pub fn reset_session(&self) {
-        self.book().usage.reset_session();
+        let mut book = self.book();
+        book.usage.reset_session();
+        book.tickets.clear_pending();
+        book.session_grants.clear();
+        self.session_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The conversation generation a card's authorization belongs to; see [`Self::reset_session`].
+    pub fn session_generation(&self) -> u64 {
+        self.session_generation.load(Ordering::SeqCst)
     }
 
     /// The e-stop: set the runtime flag, cancel outstanding confirmations, persist the stop and
@@ -175,9 +357,13 @@ impl Guard {
         {
             // Only `resume` clears the flag, and it holds the estop lock, so the flag stays true
             // here. The pending-ticket clear is under the book lock that `check` takes before it
-            // spends or issues anything.
+            // spends or issues anything. Session grants die with the stop: after a resume the
+            // user authorizes again, while a persisted "always" grant stays their standing
+            // choice.
             let mut book = self.book();
             book.tickets.clear_pending();
+            book.session_grants.clear();
+            self.session_generation.fetch_add(1, Ordering::SeqCst);
         }
         let persisted = self.policy.set_stopped(true);
         let audited = self.audit_event("the action e-stop is set");
@@ -245,10 +431,10 @@ impl Guard {
         now: SystemTime,
         ticket_now: Instant,
     ) -> Result<GuardVerdict, Issue> {
+        self.refuse_unavailable()?;
         let policy = self.policy.policy();
         self.refuse_while_stopped(&policy)?;
         let (request, app, mode) = action_parts(subject)?;
-        grants::authorize(&policy, app, &request.verb, mode)?;
         let mut book = self.book();
         // The runtime e-stop is re-read under the book lock: `stop` sets it and clears pending
         // tickets under this lock, so a stop that landed after the fast-path read above cannot
@@ -257,8 +443,18 @@ impl Guard {
         if self.stop.load(Ordering::SeqCst) || policy.stopped {
             return Err(stopped_issue());
         }
+        let (budget, grant) =
+            match covering(&policy, &book.session_grants, app, &request.verb, mode)? {
+                grants::Lookup::Granted(grant) => (
+                    grant.budget.unwrap_or(policy.budget),
+                    grant.budget.map(|_| GrantKey::of(app, &request.verb, mode)),
+                ),
+                // An empty app or verb is malformed (denied above); a real pair nobody granted is
+                // exactly what the authorization card is for. Nothing is spent until it is granted.
+                grants::Lookup::Missing => return Ok(GuardVerdict::NeedsAuthorization),
+            };
         book.usage.begin_hour(now);
-        book.usage.check(&policy.budget)?;
+        book.usage.check(&budget, grant.as_ref())?;
         if policy.irreversible.iter().any(|verb| verb == &request.verb) {
             book.tickets.prune(ticket_now);
             let ticket = book
@@ -266,7 +462,7 @@ impl Guard {
                 .issue(ticket_fingerprint(app, mode, request), ticket_now);
             return Ok(GuardVerdict::NeedsConfirmation(ticket));
         }
-        book.usage.spend();
+        book.usage.spend(grant.as_ref());
         Ok(GuardVerdict::Allow)
     }
 
@@ -286,26 +482,54 @@ impl Guard {
         now: SystemTime,
         ticket_now: Instant,
     ) -> Result<GuardVerdict, Issue> {
+        self.refuse_unavailable()?;
         let policy = self.policy.policy();
         self.refuse_while_stopped(&policy)?;
         let (request, app, mode) = action_parts(subject)?;
-        grants::authorize(&policy, app, &request.verb, mode)?;
         let mut book = self.book();
         if self.stop.load(Ordering::SeqCst) || policy.stopped {
             return Err(stopped_issue());
         }
+        let (budget, grant) =
+            match covering(&policy, &book.session_grants, app, &request.verb, mode)? {
+                grants::Lookup::Granted(grant) => (
+                    grant.budget.unwrap_or(policy.budget),
+                    grant.budget.map(|_| GrantKey::of(app, &request.verb, mode)),
+                ),
+                // The card the user confirmed was issued under a grant; if the grant vanished (an
+                // e-stop, a session reset or a hand edit), the ticket cannot run it.
+                grants::Lookup::Missing => {
+                    return Err(Issue::new(
+                        IssueKind::PermissionDenied,
+                        "the grant covering this action was withdrawn",
+                    ));
+                }
+            };
         book.usage.begin_hour(now);
-        book.usage.check(&policy.budget)?;
+        book.usage.check(&budget, grant.as_ref())?;
         book.tickets.prune(ticket_now);
         book.tickets
             .consume(ticket, &ticket_fingerprint(app, mode, request), ticket_now)?;
-        book.usage.spend();
+        book.usage.spend(grant.as_ref());
         Ok(GuardVerdict::Allow)
     }
 
     fn refuse_while_stopped(&self, policy: &ActionPolicy) -> Result<(), Issue> {
         if self.stop.load(Ordering::SeqCst) || policy.stopped {
             return Err(stopped_issue());
+        }
+        Ok(())
+    }
+
+    /// A policy file that could not be read or parsed is not "a policy that grants nothing":
+    /// the empty default would otherwise turn every action into an authorization card, hiding
+    /// the persisted e-stop and irreversible list it failed to load.
+    fn refuse_unavailable(&self) -> Result<(), Issue> {
+        if self.policy.fail_closed() {
+            return Err(Issue::new(
+                IssueKind::PermissionDenied,
+                "the action policy could not be read, so every action is refused",
+            ));
         }
         Ok(())
     }
@@ -331,6 +555,27 @@ fn stopped_issue() -> Issue {
     Issue::new(IssueKind::PermissionDenied, "the action e-stop is set")
 }
 
+/// The grant covering the action across the persisted policy and this conversation's grants.
+/// A missing pair is the authorization card; a grant naming another mode is still a refusal.
+fn covering<'a>(
+    policy: &'a ActionPolicy,
+    session: &'a [ActionGrant],
+    app: &str,
+    verb: &str,
+    mode: ActMode,
+) -> Result<grants::Lookup<'a>, Issue> {
+    match grants::lookup(&policy.grants, app, verb, mode) {
+        Ok(grants::Lookup::Granted(grant)) => Ok(grants::Lookup::Granted(grant)),
+        Ok(grants::Lookup::Missing) => grants::lookup(session, app, verb, mode),
+        // A persisted grant for the same pair in another mode is a refusal, but it must not
+        // hide an exact session grant the user gave for this mode.
+        Err(issue) => match grants::lookup(session, app, verb, mode) {
+            Ok(grants::Lookup::Granted(grant)) => Ok(grants::Lookup::Granted(grant)),
+            _ => Err(issue),
+        },
+    }
+}
+
 fn action_parts(subject: Subject<'_>) -> Result<(&ActionRequest, &str, ActMode), Issue> {
     match subject {
         Subject::Action { request, app, mode } => Ok((request, app, mode)),
@@ -351,6 +596,7 @@ mod tests {
     struct TestPolicy {
         policy: Mutex<ActionPolicy>,
         fail_persist: AtomicBool,
+        fail_closed: AtomicBool,
         persisted: Mutex<Vec<bool>>,
     }
 
@@ -359,8 +605,13 @@ mod tests {
             Self {
                 policy: Mutex::new(policy),
                 fail_persist: AtomicBool::new(false),
+                fail_closed: AtomicBool::new(false),
                 persisted: Mutex::new(Vec::new()),
             }
+        }
+
+        fn set_fail_closed(&self, value: bool) {
+            self.fail_closed.store(value, Ordering::SeqCst);
         }
 
         fn take_persisted(&self) -> Vec<bool> {
@@ -373,12 +624,25 @@ mod tests {
             self.policy.lock().unwrap().clone()
         }
 
+        fn fail_closed(&self) -> bool {
+            self.fail_closed.load(Ordering::SeqCst)
+        }
+
         fn set_stopped(&self, stopped: bool) -> Result<(), Issue> {
             if self.fail_persist.load(Ordering::SeqCst) {
                 return Err(Issue::new(IssueKind::Failed, "policy could not be written"));
             }
             self.policy.lock().unwrap().stopped = stopped;
             self.persisted.lock().unwrap().push(stopped);
+            Ok(())
+        }
+
+        fn set_grant(&self, grant: &contracts::ActionGrant) -> Result<(), Issue> {
+            if self.fail_persist.load(Ordering::SeqCst) {
+                return Err(Issue::new(IssueKind::Failed, "policy could not be written"));
+            }
+            let mut policy = self.policy.lock().unwrap();
+            policy.grants.push(grant.clone());
             Ok(())
         }
     }
@@ -424,6 +688,7 @@ mod tests {
             app: "com.apple.TextEdit".into(),
             verbs: verbs.iter().map(|verb| (*verb).into()).collect(),
             mode: None,
+            budget: None,
         }
     }
 
@@ -462,13 +727,82 @@ mod tests {
     }
 
     #[test]
-    fn the_default_policy_refuses_every_action() {
+    fn the_default_policy_offers_authorization_instead_of_refusing() {
         let (guard, _, _) = guard(ActionPolicy::default());
         let request = click_request();
-        let refused = guard.check_at(action(&request, ActMode::Inline), t0());
-        let issue = refused.unwrap_err();
+        assert_eq!(
+            guard
+                .check_at(action(&request, ActMode::Inline), t0())
+                .unwrap(),
+            GuardVerdict::NeedsAuthorization
+        );
+        // Nothing was spent: the authorization itself is what makes room.
+        assert_eq!(
+            guard
+                .authorize(
+                    "com.apple.TextEdit",
+                    "click",
+                    ActMode::Inline,
+                    AuthorizationScope::Session
+                )
+                .unwrap()
+                .budget,
+            Some(DEFAULT_AUTHORIZATION_BUDGET)
+        );
+        assert_eq!(
+            guard
+                .check_at(action(&request, ActMode::Inline), t0())
+                .unwrap(),
+            GuardVerdict::Allow
+        );
+    }
+
+    #[test]
+    fn an_unreadable_policy_refuses_instead_of_offering_authorization() {
+        let (guard, policy_port, _) = guard(ActionPolicy::default());
+        policy_port.set_fail_closed(true);
+        let request = click_request();
+        // The empty fallback is not a policy that merely grants nothing: the gate must not turn
+        // it into an authorization card over a lost e-stop and irreversible list.
+        let issue = guard
+            .check_at(action(&request, ActMode::Inline), t0())
+            .unwrap_err();
         assert_eq!(issue.kind, IssueKind::PermissionDenied);
-        assert!(issue.message.contains("no action grant"));
+        let issue = guard
+            .authorize(
+                "com.apple.TextEdit",
+                "click",
+                ActMode::Inline,
+                AuthorizationScope::Session,
+            )
+            .unwrap_err();
+        assert_eq!(issue.kind, IssueKind::PermissionDenied);
+    }
+
+    #[test]
+    fn a_card_answered_after_the_conversation_moved_on_grants_nothing() {
+        let (guard, _, audit) = guard(ActionPolicy::default());
+        let offered_in = guard.session_generation();
+        guard.reset_session();
+        let issue = guard
+            .authorize_in(
+                "com.apple.TextEdit",
+                "click",
+                ActMode::Inline,
+                AuthorizationScope::Session,
+                offered_in,
+            )
+            .unwrap_err();
+        assert_eq!(issue.kind, IssueKind::PermissionDenied);
+        // Nothing was granted and nothing was written to the audit log as an authorization.
+        let request = click_request();
+        assert_eq!(
+            guard
+                .check_at(action(&request, ActMode::Inline), t0())
+                .unwrap(),
+            GuardVerdict::NeedsAuthorization
+        );
+        assert!(audit.events.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -888,6 +1222,306 @@ mod tests {
             .check_at(action(&request, ActMode::Inline), t0())
             .unwrap_err();
         assert_eq!(over.kind, IssueKind::OverBudget);
+    }
+
+    #[test]
+    fn a_session_authorization_bounds_the_grant_by_its_own_budget() {
+        let (guard, _, _) = guard(ActionPolicy::default());
+        let request = click_request();
+        guard
+            .authorize(
+                "com.apple.TextEdit",
+                "click",
+                ActMode::Inline,
+                AuthorizationScope::Session,
+            )
+            .unwrap();
+        // The default budget is three per conversation, and the zero policy budget no longer
+        // applies to this grant: the first write after one authorization is not refused.
+        for _ in 0..DEFAULT_AUTHORIZATION_BUDGET.per_session {
+            assert_eq!(
+                guard
+                    .check_at(action(&request, ActMode::Inline), t0())
+                    .unwrap(),
+                GuardVerdict::Allow
+            );
+        }
+        assert_eq!(
+            guard
+                .check_at(action(&request, ActMode::Inline), t0())
+                .unwrap_err()
+                .kind,
+            IssueKind::OverBudget
+        );
+    }
+
+    #[test]
+    fn a_new_conversation_clears_a_session_authorization() {
+        let (guard, _, _) = guard(ActionPolicy::default());
+        let request = click_request();
+        guard
+            .authorize(
+                "com.apple.TextEdit",
+                "click",
+                ActMode::Inline,
+                AuthorizationScope::Session,
+            )
+            .unwrap();
+        guard.reset_session();
+        assert_eq!(
+            guard
+                .check_at(action(&request, ActMode::Inline), t0())
+                .unwrap(),
+            GuardVerdict::NeedsAuthorization
+        );
+    }
+
+    #[test]
+    fn the_e_stop_clears_a_session_authorization() {
+        let (guard, _, _) = guard(ActionPolicy::default());
+        let request = click_request();
+        guard.stop();
+        assert!(
+            guard
+                .authorize(
+                    "com.apple.TextEdit",
+                    "click",
+                    ActMode::Inline,
+                    AuthorizationScope::Session
+                )
+                .is_err()
+        );
+        guard.resume();
+        guard
+            .authorize(
+                "com.apple.TextEdit",
+                "click",
+                ActMode::Inline,
+                AuthorizationScope::Session,
+            )
+            .unwrap();
+        guard.stop();
+        guard.resume();
+        // The pre-stop authorization did not survive the resume; the user grants again.
+        assert_eq!(
+            guard
+                .check_at(action(&request, ActMode::Inline), t0())
+                .unwrap(),
+            GuardVerdict::NeedsAuthorization
+        );
+    }
+
+    #[test]
+    fn reauthorizing_refills_the_grants_session_count() {
+        let (guard, _, _) = guard(ActionPolicy::default());
+        let request = click_request();
+        guard
+            .authorize(
+                "com.apple.TextEdit",
+                "click",
+                ActMode::Inline,
+                AuthorizationScope::Session,
+            )
+            .unwrap();
+        for _ in 0..DEFAULT_AUTHORIZATION_BUDGET.per_session {
+            guard
+                .check_at(action(&request, ActMode::Inline), t0())
+                .unwrap();
+        }
+        assert_eq!(
+            guard
+                .check_at(action(&request, ActMode::Inline), t0())
+                .unwrap_err()
+                .kind,
+            IssueKind::OverBudget
+        );
+        guard
+            .authorize(
+                "com.apple.TextEdit",
+                "click",
+                ActMode::Inline,
+                AuthorizationScope::Session,
+            )
+            .unwrap();
+        assert_eq!(
+            guard
+                .check_at(action(&request, ActMode::Inline), t0())
+                .unwrap(),
+            GuardVerdict::Allow
+        );
+    }
+
+    #[test]
+    fn an_always_authorization_is_persisted_and_survives_a_new_conversation() {
+        let (guard, policy_port, _) = guard(ActionPolicy::default());
+        let request = click_request();
+        guard
+            .authorize(
+                "com.apple.TextEdit",
+                "click",
+                ActMode::Inline,
+                AuthorizationScope::Always,
+            )
+            .unwrap();
+        let stored = policy_port.policy();
+        assert!(stored.grants.iter().any(|grant| {
+            grant.app == "com.apple.TextEdit"
+                && grant.verbs.iter().any(|verb| verb == "click")
+                && grant.budget == Some(DEFAULT_AUTHORIZATION_BUDGET)
+        }));
+        guard.reset_session();
+        assert_eq!(
+            guard
+                .check_at(action(&request, ActMode::Inline), t0())
+                .unwrap(),
+            GuardVerdict::Allow
+        );
+    }
+
+    #[test]
+    fn an_always_authorization_that_cannot_be_stored_is_refused() {
+        let (guard, policy_port, _) = guard(ActionPolicy::default());
+        policy_port.fail_persist.store(true, Ordering::SeqCst);
+        assert!(
+            guard
+                .authorize(
+                    "com.apple.TextEdit",
+                    "click",
+                    ActMode::Inline,
+                    AuthorizationScope::Always
+                )
+                .is_err()
+        );
+        let request = click_request();
+        assert_eq!(
+            guard
+                .check_at(action(&request, ActMode::Inline), t0())
+                .unwrap(),
+            GuardVerdict::NeedsAuthorization
+        );
+    }
+
+    #[test]
+    fn a_wrong_mode_is_denied_not_offered_for_authorization() {
+        let (guard, _, _) = guard(ActionPolicy::default());
+        guard
+            .authorize(
+                "com.apple.TextEdit",
+                "click",
+                ActMode::Inline,
+                AuthorizationScope::Session,
+            )
+            .unwrap();
+        let issue = guard
+            .check_at(action(&click_request(), ActMode::Background), t0())
+            .unwrap_err();
+        assert_eq!(issue.kind, IssueKind::PermissionDenied);
+        assert!(issue.message.contains("background"));
+    }
+
+    #[test]
+    fn a_persisted_wrong_mode_grant_does_not_hide_an_exact_session_grant() {
+        let policy = ActionPolicy {
+            grants: vec![contracts::ActionGrant {
+                app: "com.apple.TextEdit".into(),
+                verbs: vec!["click".into()],
+                mode: Some(ActMode::Background),
+                budget: None,
+            }],
+            ..ActionPolicy::default()
+        };
+        let (guard, _, _) = guard(policy);
+        guard
+            .authorize(
+                "com.apple.TextEdit",
+                "click",
+                ActMode::Inline,
+                AuthorizationScope::Session,
+            )
+            .unwrap();
+        let request = click_request();
+        assert_eq!(
+            guard
+                .check_at(action(&request, ActMode::Inline), t0())
+                .unwrap(),
+            GuardVerdict::Allow
+        );
+        // The other mode is still the hand-written grant's business: it falls back to the
+        // zero policy budget, and the session card does not widen it.
+        assert_eq!(
+            guard
+                .check_at(action(&request, ActMode::Background), t0())
+                .unwrap_err()
+                .kind,
+            IssueKind::OverBudget
+        );
+    }
+
+    #[test]
+    fn an_authorization_is_audited() {
+        let (guard, _, audit) = guard(ActionPolicy::default());
+        guard
+            .authorize(
+                "com.apple.TextEdit",
+                "click",
+                ActMode::Inline,
+                AuthorizationScope::Session,
+            )
+            .unwrap();
+        let events = audit.events.lock().unwrap();
+        let last = events.last().expect("the authorization is audited");
+        assert_eq!(last.source, "guard");
+        assert!(last.message.contains("authorized"), "{}", last.message);
+        assert!(last.message.contains("click"), "{}", last.message);
+    }
+
+    #[test]
+    fn an_authorized_irreversible_verb_still_needs_its_ticket() {
+        let policy = ActionPolicy {
+            irreversible: vec!["delete".into()],
+            ..ActionPolicy::default()
+        };
+        let (guard, _, _) = guard(policy);
+        let request = delete_request("note");
+        guard
+            .authorize(
+                "com.apple.TextEdit",
+                "delete",
+                ActMode::Inline,
+                AuthorizationScope::Session,
+            )
+            .unwrap();
+        let GuardVerdict::NeedsConfirmation(ticket) = guard
+            .check_at(action(&request, ActMode::Inline), t0())
+            .unwrap()
+        else {
+            panic!("an irreversible verb must still need confirmation");
+        };
+        assert_eq!(
+            guard
+                .check_confirmed_at(action(&request, ActMode::Inline), &ticket, t0())
+                .unwrap(),
+            GuardVerdict::Allow
+        );
+    }
+
+    #[test]
+    fn a_confirmed_ticket_without_its_grant_is_refused() {
+        let (guard, policy_port, _) = guard(policy(&["delete"], budget(5, 5)));
+        let request = delete_request("note");
+        let GuardVerdict::NeedsConfirmation(ticket) = guard
+            .check_at(action(&request, ActMode::Inline), t0())
+            .unwrap()
+        else {
+            panic!("an irreversible verb must need confirmation");
+        };
+        // The user revokes the grant by hand while the card is up.
+        policy_port.policy.lock().unwrap().grants.clear();
+        let issue = guard
+            .check_confirmed_at(action(&request, ActMode::Inline), &ticket, t0())
+            .unwrap_err();
+        assert_eq!(issue.kind, IssueKind::PermissionDenied);
+        assert!(issue.message.contains("withdrawn"));
     }
 
     #[test]
