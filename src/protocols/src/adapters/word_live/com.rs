@@ -1,9 +1,10 @@
 //! The Windows COM binding for the Word live-selection read (W0.0).
 //!
 //! `GetActiveObject` attaches only to an already-running Word: there is no `CoCreateInstance`
-//! path, so a closed Word is never started. Every call is a property get; `DISPATCH_PROPERTYPUT`
-//! is never used and Open/Save/Close/Activate are never called, so the selection is not moved
-//! and the document is not changed.
+//! path, so a closed Word is never started. Every call reads a property or calls Word's
+//! read-only `Document.Range` accessor; `DISPATCH_PROPERTYPUT` is never used and
+//! Open/Save/Close/Activate are never called, so the selection is not moved and the document is
+//! not changed.
 
 #[cfg(not(windows))]
 #[path = "unsupported.rs"]
@@ -16,12 +17,12 @@ mod binding {
     use std::time::Instant;
 
     use common::Cancel;
-    use contracts::Issue;
+    use contracts::{Issue, IssueKind};
     use windows::core::GUID;
 
     use crate::adapters::dispatch::{self, Session};
 
-    use super::super::{WordSelectionBackend, WordSnapshot};
+    use super::super::{MAX_SELECTION_CHARS, WordSelectionBackend, WordSnapshot};
 
     /// The Word application's CLSID.
     const WORD_CLSID: GUID = GUID::from_u128(0x000209FF_0000_0000_C000_000000000046);
@@ -43,26 +44,55 @@ mod binding {
             if documents.integer("Count")? <= 0 {
                 return Ok(None);
             }
-            // A running Word with a document but no active one has no selection to read.
-            let Ok(document) = application.object("ActiveDocument") else {
-                return Ok(None);
-            };
+            // `Documents.Count` already said a document exists, so a failure here is a read
+            // failure (Word busy, RPC failure), not the normal "no document" answer. Only the
+            // count decides `Ok(None)`.
+            let document = application.object("ActiveDocument").map_err(|error| {
+                Issue::new(
+                    IssueKind::Failed,
+                    format!(
+                        "Word has a document open but its active document could not be read: {}",
+                        error.message
+                    ),
+                )
+            })?;
             check(deadline, cancel)?;
-            let full_name = document.text("FullName").unwrap_or_default();
-            let path_hint = document.text("Path").unwrap_or_default();
-            let name = document.text("Name").unwrap_or_default();
+            // Identity property reads are not defaulted: an empty identity after a successful
+            // read is reported, so a saved document is never misidentified as an unsaved one.
+            let full_name = document.text_or_empty("FullName")?;
+            let path_hint = document.text_or_empty("Path")?;
+            let name = document.text("Name")?;
             if full_name.trim().is_empty() && name.trim().is_empty() {
-                return Ok(None);
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "Word has a document open but reported no identity for it",
+                ));
             }
+            // `Saved` is a hint; an unreadable flag stays unknown rather than failing the read.
             let saved = document.boolean("Saved").ok();
-            // `Application.Selection` belongs to the active document's window, the document read
-            // above. Reading it never activates or moves anything.
-            let selection = application.object("Selection")?;
+            // Read through the resolved document's own active window, never
+            // `Application.Selection`: the pair stays one document even if another window
+            // becomes active mid-read. Reading it never activates or moves anything.
+            let window = document.object("ActiveWindow")?;
+            let selection = window.object("Selection")?;
             let range = selection.object("Range")?;
             let start = range.integer("Start")?;
             let end = range.integer("End")?;
             check(deadline, cancel)?;
-            let text = range.text_or_empty("Text")?;
+            // A selection longer than the cap is fetched as a bounded subrange (one character
+            // past the cap, so the truncation is visible) instead of marshaling the whole range
+            // across processes. `End` still reports the full length to the caller.
+            let text = if end.saturating_sub(start) > MAX_SELECTION_CHARS as i32 {
+                let bound_end = start
+                    .saturating_add(MAX_SELECTION_CHARS as i32)
+                    .saturating_add(1)
+                    .min(end);
+                document
+                    .call_object2("Range", start, bound_end)?
+                    .text_or_empty("Text")?
+            } else {
+                range.text_or_empty("Text")?
+            };
             Ok(Some(WordSnapshot {
                 full_name,
                 path_hint,

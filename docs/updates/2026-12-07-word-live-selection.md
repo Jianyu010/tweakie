@@ -7,9 +7,15 @@
   returns one of four explicit outcomes: a non-empty `Selected` selection carrying the document
   id, the range, at most 16K characters of text and a stable `sha1:` content hash; an
   `EmptySelection` for a collapsed range; `NoDocument` when Word is closed or has no open
-  document; and `NotWord` for another app, with no COM call made. The read runs on a bounded STA
-  worker with the caller's deadline and cancellation, so a wedged Word is abandoned and cannot
-  stack workers. This is observation only — no Guard and no write tool — and it is the channel
+  document; and `NotWord` for another app, with no COM call made. A longer selection is fetched
+  as a bounded subrange (one character past the cap), so a whole-document selection is never
+  marshaled across processes; `End` still reports the full length and `truncated` says the text
+  was cut. The selection is read through the resolved document's own active window, so the
+  identity and the text cannot come from two documents, and identity-read failures are issues
+  rather than a silent "no document". The hash covers the range bounds and the truncation flag
+  as well as the retained text, so an edit past the cap that shifts the range still changes it.
+  The read runs on a bounded STA worker with the caller's deadline and cancellation, so a wedged
+  Word is abandoned and cannot stack workers. This is observation only — no Guard and no write tool — and it is the channel
   W0.1's read → hash → proposal → accept → apply → undo gate builds on.
   - Closes [#486](https://github.com/Jianyu010/tweakie/issues/486), part of #205; design:
     `中间产品/127/W-Workspace与工作搭档-设计-2026-12-07.md` W0.0.

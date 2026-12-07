@@ -10,7 +10,10 @@
 //! Observation only: no Guard, no write tool. [`WordSelectionReader::read`] distinguishes a
 //! non-empty selection, an empty/collapsed selection, Word with no open document, and a focused
 //! app that is not Word. The read runs on a bounded STA worker like the other live adapters: a
-//! wedged Word is abandoned after [`WORD_LIVE_TIMEOUT`] and cannot grow a worker per read.
+//! wedged Word is abandoned after [`WORD_LIVE_TIMEOUT`] and cannot grow a worker per read. The
+//! COM binding reads the selection through the resolved document's own active window, and a
+//! selection longer than [`MAX_SELECTION_CHARS`] is fetched as a bounded subrange, so a
+//! whole-document selection is never marshaled across processes.
 //!
 //! The COM binding is Windows-only. Other platforms report `Unsupported` for a recognized Word
 //! app, the same convention as the Office position adapter.
@@ -32,9 +35,10 @@ mod com;
 /// The longest a single live read may wait for Word, even without a caller deadline.
 pub const WORD_LIVE_TIMEOUT: Duration = Duration::from_millis(2_000);
 
-/// The most selection characters kept and hashed. A longer selection is cut and reported as
-/// truncated: W0.1 edits a user-chosen span, not a whole-document `Ctrl+A`, and the read stays
-/// bounded.
+/// The most selection characters kept. A longer selection is fetched as a bounded subrange (at
+/// most one character past this), cut to this length and reported as truncated: W0.1 edits a
+/// user-chosen span, not a whole-document `Ctrl+A`, so neither memory nor the cross-process
+/// marshal grows with the selection.
 pub const MAX_SELECTION_CHARS: usize = 16 * 1024;
 
 /// The open document a selection read belongs to.
@@ -60,7 +64,9 @@ pub struct WordSelection {
     /// The selection's text, at most [`MAX_SELECTION_CHARS`] characters. Never the whole
     /// document; W2's bounded read is the content-wide channel.
     pub text: String,
-    /// `sha1:<lowercase hex>` of `text`: the same selection read twice hashes the same.
+    /// `sha1:<lowercase hex>` of the range bounds, the truncation flag and `text`; see
+    /// [`selection_hash`]. The same selection read twice hashes the same, and an edit past the
+    /// cap that shifts the range changes it.
     pub hash: String,
     /// Whether the selection was longer than [`MAX_SELECTION_CHARS`] and `text` was cut.
     pub truncated: bool,
@@ -87,10 +93,15 @@ pub enum WordLiveRead {
     NotWord,
 }
 
-/// The selection's content hash: lowercase hex SHA-1 of the exact text read. Deterministic, so
-/// repeated reads of the same selection compare equal without keeping a history of text.
-pub fn selection_hash(text: &str) -> String {
-    let digest = Sha1::digest(text.as_bytes());
+/// The selection's content hash: lowercase hex SHA-1 of the range bounds, the truncation flag
+/// and the exact text read. Deterministic, so repeated reads of the same selection compare equal
+/// without keeping a history of text. The bounds are part of the input because a retained text
+/// may be a prefix of a longer selection: an edit past the cap that moves the range still changes
+/// the hash, and `truncated` marks the case a hash alone cannot fully describe. W0.1 must compare
+/// the bounds and flag too before treating two hashes as the same selection.
+pub fn selection_hash(text: &str, start: u32, end: u32, truncated: bool) -> String {
+    let material = format!("{start}:{end}:{truncated}:{text}");
+    let digest = Sha1::digest(material.as_bytes());
     let mut hex = String::with_capacity(5 + digest.len() * 2);
     hex.push_str("sha1:");
     for byte in digest {
@@ -208,7 +219,7 @@ fn into_read(snapshot: WordSnapshot) -> WordLiveRead {
         document,
         start: snapshot.start,
         end: snapshot.end,
-        hash: selection_hash(&text),
+        hash: selection_hash(&text, snapshot.start, snapshot.end, truncated),
         text,
         truncated,
     })
@@ -336,7 +347,7 @@ mod tests {
         assert_eq!(selection.document.saved, Some(false));
         assert_eq!((selection.start, selection.end), (120, 125));
         assert_eq!(selection.text, "hello");
-        assert_eq!(selection.hash, selection_hash("hello"));
+        assert_eq!(selection.hash, selection_hash("hello", 120, 125, false));
         assert!(!selection.truncated);
         assert_eq!(selection.range_chars(), 5);
     }
@@ -412,7 +423,12 @@ mod tests {
         assert_eq!(selection.text.chars().count(), MAX_SELECTION_CHARS);
         assert_eq!(
             selection.hash,
-            selection_hash(&"x".repeat(MAX_SELECTION_CHARS))
+            selection_hash(
+                &"x".repeat(MAX_SELECTION_CHARS),
+                120,
+                120 + MAX_SELECTION_CHARS as u32 + 7,
+                true
+            )
         );
         assert_eq!(selection.range_chars(), MAX_SELECTION_CHARS as u32 + 7);
     }
@@ -472,10 +488,27 @@ mod tests {
     #[test]
     fn the_hash_is_stable_and_names_its_algorithm() {
         assert_eq!(
-            selection_hash("abc"),
-            "sha1:a9993e364706816aba3e25717850c26c9cd0d89d"
+            selection_hash("abc", 0, 3, false),
+            "sha1:9358ccc14bb409494ea1dc9fbeac44950426e12b"
         );
-        assert_eq!(selection_hash(""), selection_hash(""));
+        assert_eq!(
+            selection_hash("", 0, 0, false),
+            selection_hash("", 0, 0, false)
+        );
+    }
+
+    #[test]
+    fn the_hash_includes_the_range_so_a_tail_shift_is_detected() {
+        // The same retained prefix at a shifted range is not the same selection: an edit past
+        // the read cap moves `end`, and the hash must change with it.
+        assert_ne!(
+            selection_hash("prefix", 10, 16, false),
+            selection_hash("prefix", 10, 17, true)
+        );
+        assert_ne!(
+            selection_hash("prefix", 10, 16, false),
+            selection_hash("prefix", 11, 17, false)
+        );
     }
 
     #[cfg(not(windows))]
