@@ -163,7 +163,9 @@ pub struct WordEditEffects {
 /// One applied edit. `end` is the span end after the replacement, and `hash` is the hash of what
 /// is now at that span (`None` when Word could not be read back). `replacement_verified` says
 /// that read-back hashed to the replacement itself, so the intended text — not merely the
-/// pre-undo state — was proven to be there.
+/// pre-undo state — was proven to be there. `undo_record_closed` says Word accepted the end of
+/// the edit's one undo record; when it did not, the write may not be a single undo step and the
+/// round trip leaves it in place instead of calling `Document.Undo`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WordEditReceipt {
     pub document_id: String,
@@ -171,6 +173,7 @@ pub struct WordEditReceipt {
     pub end: u32,
     pub hash: Option<String>,
     pub replacement_verified: bool,
+    pub undo_record_closed: bool,
     pub effects: WordEditEffects,
 }
 
@@ -508,6 +511,8 @@ mod tests {
             let mut undo = None;
             if let WordEditOutcome::Applied(receipt) = &edit
                 && receipt.hash.is_some()
+                && receipt.replacement_verified
+                && receipt.undo_record_closed
             {
                 undo = Some(
                     self.undo
@@ -649,6 +654,7 @@ mod tests {
             end: 0,
             hash: None,
             replacement_verified: true,
+            undo_record_closed: true,
             effects: WordEditEffects {
                 focus_changed: false,
                 selection_known: true,
@@ -675,6 +681,7 @@ mod tests {
             end: 132,
             hash: Some("sha1:applied".into()),
             replacement_verified: true,
+            undo_record_closed: true,
             effects: WordEditEffects {
                 focus_changed: false,
                 selection_known: true,
@@ -756,6 +763,7 @@ mod tests {
                 end: 132,
                 hash: None,
                 replacement_verified: true,
+                undo_record_closed: true,
                 effects: WordEditEffects {
                     focus_changed: false,
                     selection_known: true,
@@ -797,6 +805,7 @@ mod tests {
                 end: 132,
                 hash: Some("sha1:applied".into()),
                 replacement_verified: true,
+                undo_record_closed: true,
                 effects: WordEditEffects {
                     focus_changed: false,
                     selection_known: true,
@@ -875,6 +884,7 @@ mod tests {
                 end: 132,
                 hash: Some("sha1:applied".into()),
                 replacement_verified: true,
+                undo_record_closed: true,
                 effects: WordEditEffects {
                     focus_changed: false,
                     selection_known: true,
@@ -903,6 +913,7 @@ mod tests {
                 end: 132,
                 hash: None,
                 replacement_verified: true,
+                undo_record_closed: true,
                 effects: WordEditEffects {
                     focus_changed: false,
                     selection_known: true,
@@ -930,6 +941,82 @@ mod tests {
         assert!(matches!(trip.edit, WordEditOutcome::Applied(_)));
         assert!(trip.undo.is_none());
         assert!(trip.undo_issue.is_none());
+    }
+
+    #[test]
+    fn a_read_back_that_is_not_the_replacement_is_not_undone() {
+        let backend = Arc::new(FakeBackend {
+            apply: Mutex::new(Some(WordEditOutcome::Applied(WordEditReceipt {
+                document_id: edit().document_id,
+                start: 120,
+                end: 132,
+                hash: Some("sha1:user-typed".into()),
+                replacement_verified: false,
+                undo_record_closed: true,
+                effects: WordEditEffects {
+                    focus_changed: false,
+                    selection_known: true,
+                    selection_start: 132,
+                    selection_end: 132,
+                },
+            }))),
+            undo: Mutex::new(Some(WordUndoOutcome::Undone(WordUndoReceipt {
+                restored: true,
+                pre_state_verified: true,
+                hash: Some(selection().hash),
+                effects: WordEditEffects {
+                    focus_changed: false,
+                    selection_known: true,
+                    selection_start: 120,
+                    selection_end: 125,
+                },
+            }))),
+            ..FakeBackend::default()
+        });
+        let editor = WordEditor::with_backend(backend);
+        let trip = editor
+            .apply_and_undo(&word_context(), &edit(), None, &Cancel::default())
+            .expect("the fake round trip");
+        assert!(matches!(trip.edit, WordEditOutcome::Applied(_)));
+        assert!(trip.undo.is_none());
+    }
+
+    #[test]
+    fn an_undo_record_that_did_not_close_is_not_undone() {
+        let backend = Arc::new(FakeBackend {
+            apply: Mutex::new(Some(WordEditOutcome::Applied(WordEditReceipt {
+                document_id: edit().document_id,
+                start: 120,
+                end: 132,
+                hash: Some("sha1:applied".into()),
+                replacement_verified: true,
+                undo_record_closed: false,
+                effects: WordEditEffects {
+                    focus_changed: false,
+                    selection_known: true,
+                    selection_start: 132,
+                    selection_end: 132,
+                },
+            }))),
+            undo: Mutex::new(Some(WordUndoOutcome::Undone(WordUndoReceipt {
+                restored: true,
+                pre_state_verified: true,
+                hash: Some(selection().hash),
+                effects: WordEditEffects {
+                    focus_changed: false,
+                    selection_known: true,
+                    selection_start: 120,
+                    selection_end: 125,
+                },
+            }))),
+            ..FakeBackend::default()
+        });
+        let editor = WordEditor::with_backend(backend);
+        let trip = editor
+            .apply_and_undo(&word_context(), &edit(), None, &Cancel::default())
+            .expect("the fake round trip");
+        assert!(matches!(trip.edit, WordEditOutcome::Applied(_)));
+        assert!(trip.undo.is_none());
     }
 
     #[test]

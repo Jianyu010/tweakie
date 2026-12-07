@@ -511,8 +511,9 @@ fn word_gate(args: Vec<String>) -> ExitCode {
             }
             (None, None) => {
                 println!(
-                    "word gate: run {run}: the edit applied but its span could not be read back; \
-                     no undo was attempted because its target could not be verified"
+                    "word gate: run {run}: the edit applied but the span was not read back as \
+                     the replacement; no undo was attempted because its target could not be \
+                     verified"
                 );
                 refused = true;
                 break;

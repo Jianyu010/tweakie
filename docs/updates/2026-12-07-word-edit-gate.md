@@ -15,15 +15,19 @@
   programmatic undo separated from the write by any user action could take back the user's edit.
   The editor therefore offers one apply-then-undo round trip, performed back to back in the same
   worker and COM session: it applies the edit, verifies the written span still holds the applied
-  hash, calls one `Document.Undo` and verifies the original hash came back. A changed span or an
-  unreadable post-write hash refuses the undo; a delayed programmatic undo is not offered, and
-  undoing later is the user's own Ctrl+Z. Both steps run on the bounded STA worker, and the
+  hash, calls one `Document.Undo` and verifies the original hash came back. The undo runs only
+  when the read-back hashed to the replacement itself and Word closed the edit's undo record:
+  a span that changed after the write (including the user typing into it), a read-back that is
+  not the replacement, or a record that did not close leaves the edit in place instead of
+  undoing what may be the user's own most recent action, and the result says which check failed.
+  A delayed programmatic undo is not offered, and undoing later is the user's own Ctrl+Z. Both
+  steps run on the bounded STA worker, and the
   edit's timeout and cancellation notes say what was abandoned; once the write is granted the
   round trip is waited for, so a reported failure cannot overlap text that may still land. The
   permit is requested before the undo record opens, so a wait cannot group the user's typing into
   the edit's record. The returned receipt carries the resulting span hash, whether that read-back
   hashed to the replacement itself (so the intended text is proven, not merely a reversible
-  write), and the measured effects — whether the foreground app changed and where Word left the
+  write), whether Word closed the undo record, and the measured effects — whether the foreground app changed and where Word left the
   selection; the undo receipt carries the restored hash and the same effects.
 
   `probe-cli word-gate [--replacement <text>] [--runs <1-15>] [--accept]` is the end-to-end run:

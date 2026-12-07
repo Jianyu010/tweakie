@@ -81,10 +81,11 @@ mod binding {
             let (undo, undo_issue, undo_time) = match &edit_outcome {
                 WordEditOutcome::Refused(_) => (None, None, Duration::ZERO),
                 WordEditOutcome::Applied(receipt) => match &receipt.hash {
-                    // Without the post-edit hash nothing can prove the undo's target; the write
-                    // stays, and the caller sees an applied edit that was not undone.
-                    None => (None, None, Duration::ZERO),
-                    Some(_) => {
+                    // Without a read-back of the replacement itself nothing proves the undo's
+                    // target; the write stays, and the caller sees an applied edit that was not
+                    // undone. A read-back that is not the replacement may be the user's own
+                    // typing, in which case `Document.Undo` would take back the user's action.
+                    Some(_) if receipt.replacement_verified && receipt.undo_record_closed => {
                         let undo = WordUndo::for_edit(&edit, receipt);
                         let started = Instant::now();
                         match undo_inner(&application, undo) {
@@ -92,6 +93,17 @@ mod binding {
                             Err(issue) => (None, Some(issue), started.elapsed()),
                         }
                     }
+                    // The record did not close, so the write is not one undo step; an undo now
+                    // could take back a user action that joined the open record.
+                    Some(_) if receipt.replacement_verified => (
+                        None,
+                        Some(Issue::new(
+                            IssueKind::Failed,
+                            "the Word edit's undo record did not close, so the edit was not undone",
+                        )),
+                        Duration::ZERO,
+                    ),
+                    _ => (None, None, Duration::ZERO),
                 },
             };
             Ok(WordRoundTrip {
@@ -163,7 +175,7 @@ mod binding {
         let focus_before = foreground();
         let target = document.call2_object("Range", edit.start as i32, edit.end as i32)?;
         target.put_text("Text", &edit.replacement)?;
-        record.finish();
+        let undo_record_closed = record.finish();
 
         // The write is done. Every observation below is best effort: an unreadable receipt
         // must not become an error the caller retries, because that would write twice.
@@ -187,6 +199,7 @@ mod binding {
             end: end_after,
             hash,
             replacement_verified,
+            undo_record_closed,
             effects: WordEditEffects {
                 focus_changed: focus_before != foreground(),
                 selection_known: selection_after.is_some(),
@@ -373,23 +386,24 @@ mod binding {
     }
 
     /// Ends the custom record on every path, including a refusal after it started and a failed
-    /// write. A failed `EndCustomRecord` leaves the record open, but the write is still one undo
-    /// step; there is nothing to roll back.
+    /// write. `finish` reports whether Word accepted the end: a record that stays open may not
+    /// be one undo step, so the round trip must not call `Document.Undo` against it.
     struct UndoRecordGuard {
         record: Option<Object>,
     }
 
     impl UndoRecordGuard {
-        fn finish(&mut self) {
-            if let Some(record) = self.record.take() {
-                let _ = record.call("EndCustomRecord");
+        fn finish(&mut self) -> bool {
+            match self.record.take() {
+                Some(record) => record.call("EndCustomRecord").is_ok(),
+                None => true,
             }
         }
     }
 
     impl Drop for UndoRecordGuard {
         fn drop(&mut self) {
-            self.finish();
+            let _ = self.finish();
         }
     }
 
