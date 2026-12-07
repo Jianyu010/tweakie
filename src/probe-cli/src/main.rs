@@ -891,15 +891,8 @@ fn content_gate(args: Vec<String>) -> ExitCode {
     } else {
         println!("content gate: the selection fits one node; no cursor was offered");
     }
-    let page_ref = word_ref(&first.document.id, WordTarget::Page, 0);
-    match reader.read(&context, None, Some(&page_ref), None, None, &cancel) {
-        Ok(WordContentRead::Slice(slice)) if !slice.text.is_empty() => println!(
-            "content gate: page target {}..{}, {} chars, continues={}",
-            slice.chunk_start,
-            slice.chunk_end,
-            slice.text.chars().count(),
-            slice.next.is_some()
-        ),
+    let page = match reader.read(&context, Some(WordTarget::Page), None, None, None, &cancel) {
+        Ok(WordContentRead::Slice(slice)) if !slice.text.is_empty() => slice,
         Ok(WordContentRead::Slice(_)) => {
             println!("content gate: the page target read an empty chunk");
             return ExitCode::FAILURE;
@@ -910,6 +903,28 @@ fn content_gate(args: Vec<String>) -> ExitCode {
         }
         Err(issue) => {
             println!("content gate: the page read failed: {}", issue.message);
+            return ExitCode::FAILURE;
+        }
+    };
+    let page_ref = word_ref(&page.document.id, WordTarget::Page, page.chunk_start);
+    match reader.read(&context, None, Some(&page_ref), None, None, &cancel) {
+        Ok(WordContentRead::Slice(slice))
+            if slice.chunk_start == page.chunk_start && !slice.text.is_empty() =>
+        {
+            println!(
+                "content gate: page target {}..{}, {} chars, continues={}",
+                slice.chunk_start,
+                slice.chunk_end,
+                slice.text.chars().count(),
+                slice.next.is_some()
+            );
+        }
+        Ok(_) => {
+            println!("content gate: the page ref did not re-read the page");
+            return ExitCode::FAILURE;
+        }
+        Err(issue) => {
+            println!("content gate: the page ref read failed: {}", issue.message);
             return ExitCode::FAILURE;
         }
     }

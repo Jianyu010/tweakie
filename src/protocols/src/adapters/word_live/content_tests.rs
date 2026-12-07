@@ -5,6 +5,7 @@ use super::*;
 use crate::readers::ReaderApp;
 
 struct FakeContentBackend {
+    document: Mutex<String>,
     text: String,
     start: u32,
     /// Extra UTF-16 units the reported end covers beyond the text, for an empty fetch.
@@ -20,6 +21,7 @@ struct FakeContentBackend {
 impl FakeContentBackend {
     fn with(text: &str) -> Arc<Self> {
         Arc::new(Self {
+            document: Mutex::new(r"C:\docs\Report.docx".into()),
             text: text.into(),
             start: 120,
             end_extra: 0,
@@ -56,7 +58,7 @@ impl WordContentBackend for FakeContentBackend {
             .take(CHUNK_UNITS as usize)
             .collect();
         Ok(Some(WordContentSnapshot {
-            full_name: r"C:\docs\Report.docx".into(),
+            full_name: self.document.lock().unwrap().clone(),
             path_hint: r"C:\docs".into(),
             name: "Report.docx".into(),
             saved: self.saved,
@@ -160,7 +162,12 @@ fn a_long_target_pages_by_cursor_without_returning_the_whole_text() {
 fn a_ref_names_its_document_target_and_chunk_and_another_documents_ref_is_refused() {
     let backend = FakeContentBackend::with("hello");
     let reader = WordContentReader::with_backend(backend.clone());
-    let reference = word_ref(r"C:\docs\Report.docx", WordTarget::Paragraph, 120);
+    let issued = slice_of(&reader, Some(WordTarget::Paragraph), None, None);
+    let reference = word_ref(
+        r"C:\docs\Report.docx",
+        WordTarget::Paragraph,
+        issued.chunk_start,
+    );
     let slice = slice(&reader, Some(&reference), None);
     assert_eq!(slice.target, WordTarget::Paragraph);
     assert_eq!(slice.chunk_start, 120);
@@ -266,6 +273,74 @@ fn a_malformed_ref_or_cursor_is_refused_before_any_read() {
         assert_eq!(error.kind, IssueKind::Failed, "{reference:?} {cursor:?}");
     }
     assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_cursor_or_ref_position_the_reader_did_not_issue_is_refused() {
+    let text = format!("-----BEGIN RSA PRIVATE KEY-----\n{}", "A".repeat(200));
+    let backend = FakeContentBackend::with(&text);
+    let reader = WordContentReader::with_backend(backend.clone());
+    // The read is refused because the target ends inside the key, so nothing is issued.
+    assert!(
+        reader
+            .read(
+                &word_context(),
+                None,
+                None,
+                None,
+                None,
+                &common::Cancel::default()
+            )
+            .is_err()
+    );
+    let calls = backend.calls.load(Ordering::SeqCst);
+    let inside = word_cursor(WordTarget::Selection, 150);
+    let error = reader
+        .read(
+            &word_context(),
+            None,
+            None,
+            Some(&inside),
+            None,
+            &common::Cancel::default(),
+        )
+        .unwrap_err();
+    assert!(error.message.contains("not one content.read returned"));
+    assert_eq!(backend.calls.load(Ordering::SeqCst), calls);
+    let reference = word_ref(r"C:\docs\Report.docx", WordTarget::Selection, 999);
+    let error = reader
+        .read(
+            &word_context(),
+            None,
+            Some(&reference),
+            None,
+            None,
+            &common::Cancel::default(),
+        )
+        .unwrap_err();
+    assert!(error.message.contains("not one content.read returned"));
+}
+
+#[test]
+fn a_cursor_issued_for_another_document_is_refused() {
+    let text = "x".repeat(4_000);
+    let backend = FakeContentBackend::with(&text);
+    let reader = WordContentReader::with_backend(backend.clone());
+    let first = slice(&reader, None, None);
+    let cursor = word_cursor(WordTarget::Selection, first.next.expect("more text"));
+    *backend.document.lock().unwrap() = r"C:\docs\Other.docx".into();
+    let error = reader
+        .read(
+            &word_context(),
+            None,
+            None,
+            Some(&cursor),
+            None,
+            &common::Cancel::default(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, IssueKind::Failed);
+    assert!(error.message.contains("not one content.read returned"));
 }
 
 #[test]

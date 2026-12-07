@@ -27,18 +27,29 @@ fn mask_private_keys(text: &str) -> Option<String> {
     let mut rest = text;
     let mut changed = false;
     while let Some(begin) = rest.find("-----BEGIN ") {
-        let Some(header_end) = rest[begin..].find("PRIVATE KEY-----") else {
+        // Only a label that names a private key opens a block to mask; a certificate or PGP
+        // header is kept and the search moves past it.
+        let label_at = begin + "-----BEGIN ".len();
+        let Some(label_len) = rest[label_at..].find("-----") else {
             break;
         };
-        let after_header = begin + header_end + "PRIVATE KEY-----".len();
+        let after_header = label_at + label_len + "-----".len();
+        if !rest[label_at..label_at + label_len].contains("PRIVATE KEY") {
+            out.push_str(&rest[..after_header]);
+            rest = &rest[after_header..];
+            continue;
+        }
         let Some(end_at) = rest[after_header..].find("-----END ") else {
             break;
         };
-        let end_start = after_header + end_at;
-        let Some(block_at) = rest[end_start..].find("PRIVATE KEY-----") else {
+        let end_label_at = after_header + end_at + "-----END ".len();
+        let Some(end_label_len) = rest[end_label_at..].find("-----") else {
             break;
         };
-        let block_end = end_start + block_at + "PRIVATE KEY-----".len();
+        if !rest[end_label_at..end_label_at + end_label_len].contains("PRIVATE KEY") {
+            break;
+        }
+        let block_end = end_label_at + end_label_len + "-----".len();
         let line_end = rest[block_end..]
             .find('\n')
             .map(|offset| block_end + offset)
@@ -323,6 +334,19 @@ mod tests {
         let (redacted, applied) = redact_secrets(text);
         assert!(applied);
         assert_eq!(redacted, "before\n[redacted private key]\nafter");
+    }
+
+    #[test]
+    fn a_certificate_before_a_private_key_is_kept() {
+        let text = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n\
+                    -----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----";
+        let (redacted, applied) = redact_secrets(text);
+        assert!(applied);
+        assert_eq!(
+            redacted,
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n\
+             [redacted private key]"
+        );
     }
 
     #[test]

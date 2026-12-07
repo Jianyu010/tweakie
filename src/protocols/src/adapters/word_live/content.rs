@@ -11,6 +11,7 @@
 //! so a ref from another document is refused rather than guessed at.
 
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
@@ -166,13 +167,22 @@ pub trait WordContentBackend: Send + Sync {
 pub struct WordContentReader {
     backend: Arc<dyn WordContentBackend>,
     busy: Arc<AtomicBool>,
+    /// The ref and cursor positions this reader handed out, so a caller-supplied ref or cursor
+    /// cannot point anywhere else — an arbitrary offset could start inside a private-key body
+    /// where the markers no longer identify it.
+    issued: Mutex<Vec<(String, WordTarget, u32)>>,
 }
+
+/// How many issued positions a reader remembers; enough for a long session, bounded so a model
+/// cannot grow it without limit.
+const MAX_ISSUED_POSITIONS: usize = 256;
 
 impl WordContentReader {
     pub fn new() -> Self {
         Self {
             backend: Arc::new(ComBackend),
             busy: fresh_guards::<1>().into_iter().next().expect("one guard"),
+            issued: Mutex::new(Vec::new()),
         }
     }
 
@@ -181,7 +191,44 @@ impl WordContentReader {
         Self {
             backend,
             busy: Arc::new(AtomicBool::new(false)),
+            issued: Mutex::new(Vec::new()),
         }
+    }
+
+    fn remember(&self, digest: &str, target: WordTarget, start: u32) {
+        let mut issued = self
+            .issued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if issued.iter().any(|(digest_of, target_of, start_of)| {
+            digest_of == digest && *target_of == target && *start_of == start
+        }) {
+            return;
+        }
+        if issued.len() == MAX_ISSUED_POSITIONS {
+            issued.remove(0);
+        }
+        issued.push((digest.to_owned(), target, start));
+    }
+
+    fn was_issued(&self, digest: &str, target: WordTarget, start: u32) -> bool {
+        let issued = self
+            .issued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        issued.iter().any(|(digest_of, target_of, start_of)| {
+            digest_of == digest && *target_of == target && *start_of == start
+        })
+    }
+
+    fn was_issued_for_any_document(&self, target: WordTarget, start: u32) -> bool {
+        let issued = self
+            .issued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        issued
+            .iter()
+            .any(|(_, target_of, start_of)| *target_of == target && *start_of == start)
     }
 
     /// Reads one bounded slice. `target` chooses the part when neither a ref nor a cursor names
@@ -203,6 +250,8 @@ impl WordContentReader {
         let mut selected = target.unwrap_or(WordTarget::Selection);
         let mut from = None;
         let mut reference_digest = None;
+        let mut reference_start = None;
+        let mut cursor_position = None;
         if let Some(reference) = reference {
             let (digest, parsed, start) = parse_word_ref(reference).ok_or_else(|| {
                 Issue::new(
@@ -217,6 +266,7 @@ impl WordContentReader {
                 ));
             }
             reference_digest = Some(digest);
+            reference_start = Some(start);
             selected = parsed;
             from = Some(start);
         }
@@ -239,6 +289,15 @@ impl WordContentReader {
                     "the cursor continues a different target than the ref names",
                 ));
             }
+            // A position no read handed out could start anywhere, including inside a
+            // private-key body where no marker identifies it, so it is refused.
+            if !self.was_issued_for_any_document(parsed, position) {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the cursor was not one content.read returned; read again without it",
+                ));
+            }
+            cursor_position = Some(position);
             selected = parsed;
             from = Some(position);
         }
@@ -262,12 +321,33 @@ impl WordContentReader {
             display_name: identity.display_name,
             saved: snapshot.saved,
         };
-        if let Some(digest) = reference_digest
-            && digest != document_digest(&document.id)
+        let current_digest = document_digest(&document.id);
+        if let Some(digest) = reference_digest.as_deref()
+            && digest != current_digest
         {
             return Err(Issue::new(
                 IssueKind::Failed,
                 "the ref was read from another document; read this document again",
+            ));
+        }
+        // A ref or cursor the reader did not hand out carries an unverified offset; only a
+        // position this reader issued may be read, so an arbitrary start inside a private-key
+        // body cannot bypass the marker-based guard.
+        if let Some((digest, start)) = reference_digest.as_deref().zip(reference_start)
+            && !self.was_issued(digest, target, start)
+        {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                "the ref was not one content.read returned; read again without a ref",
+            ));
+        }
+        if let Some(position) = cursor_position
+            && !self.was_issued(&current_digest, target, position)
+        {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                "the cursor was not one content.read returned for this document; read again \
+                 without it",
             ));
         }
         if target == WordTarget::Selection && snapshot.start >= snapshot.end {
@@ -313,6 +393,10 @@ impl WordContentReader {
             super::selection_hash(&document.id, &raw, snapshot.from, chunk_end, next.is_some());
         let editable =
             snapshot.story == edit::BODY_STORY && !snapshot.protected && !snapshot.read_only;
+        self.remember(&current_digest, target, snapshot.from);
+        if let Some(next) = next {
+            self.remember(&current_digest, target, next);
+        }
         Ok(WordContentRead::Slice(WordContentSlice {
             document,
             target,
