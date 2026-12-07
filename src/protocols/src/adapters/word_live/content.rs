@@ -163,6 +163,43 @@ pub enum WordContentRead {
     NotWord,
 }
 
+/// One bounded edit: the slice a read named, the op, the value, and the version that read
+/// returned. `Insert` places the value immediately before the slice's own text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WordContentEdit {
+    pub reference: String,
+    pub op: contracts::EditOp,
+    pub value: String,
+    pub expected: contracts::TargetVersion,
+}
+
+/// One applied content edit. `hash` and `next` come from a fresh read of the same ref after the
+/// write; `None` when that read failed, so no new version can be claimed. `verified` says the
+/// editor's read-back proved the raw replacement; `undo_record_closed` says Word accepted the
+/// end of the edit's one undo record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WordContentApplied {
+    pub document_id: String,
+    pub target: WordTarget,
+    pub chunk_start: u32,
+    pub chunk_end: u32,
+    pub hash: Option<String>,
+    pub next: Option<u32>,
+    pub verified: bool,
+    pub undo_record_closed: bool,
+    pub effects: edit::WordEditEffects,
+}
+
+/// What one bounded edit attempt found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WordContentApply {
+    Applied(WordContentApplied),
+    /// The gate refused before writing; the reason says which fact changed.
+    NotDone(edit::WordEditReason),
+    NotWord,
+    NoDocument,
+}
+
 /// The platform read behind [`WordContentReader`]. Implemented for COM on Windows.
 pub trait WordContentBackend: Send + Sync {
     fn read(
@@ -191,6 +228,14 @@ pub struct WordContentReader {
 /// How many issued positions a reader remembers; enough for a long session, bounded so a model
 /// cannot grow it without limit.
 const MAX_ISSUED_POSITIONS: usize = 256;
+
+/// Where a bounded read starts: a target, a ref or a cursor, exactly as the caller asked.
+#[derive(Clone, Copy)]
+struct ReadFrom<'a> {
+    target: Option<WordTarget>,
+    reference: Option<&'a str>,
+    cursor: Option<&'a str>,
+}
 
 impl WordContentReader {
     pub fn new() -> Self {
@@ -289,6 +334,35 @@ impl WordContentReader {
         deadline: Option<Instant>,
         cancel: &common::Cancel,
     ) -> Result<WordContentRead, Issue> {
+        self.read_inner(
+            context,
+            ReadFrom {
+                target,
+                reference,
+                cursor,
+            },
+            deadline,
+            cancel,
+            false,
+        )
+    }
+
+    /// [`Self::read`] with the post-write exception: the tool's own apply changes the target's
+    /// length, so its verification read meets bounds that no longer match those issued while
+    /// still reading from the position it wrote. Any other caller gets the moved-target refusal.
+    fn read_inner(
+        &self,
+        context: &ReaderContext,
+        from: ReadFrom<'_>,
+        deadline: Option<Instant>,
+        cancel: &common::Cancel,
+        after_write: bool,
+    ) -> Result<WordContentRead, Issue> {
+        let ReadFrom {
+            target,
+            reference,
+            cursor,
+        } = from;
         if office_app(context) != Some(OfficeApp::Word) {
             return Ok(WordContentRead::NotWord);
         }
@@ -394,7 +468,7 @@ impl WordContentReader {
                     "the ref was not one content.read returned; read again without a ref",
                 ));
             }
-            if !self.was_issued_in(digest, target, start, bounds) {
+            if !after_write && !self.was_issued_in(digest, target, start, bounds) {
                 return Err(Issue::new(
                     IssueKind::Failed,
                     "the ref's target moved since that read; read again without a ref",
@@ -480,6 +554,106 @@ impl WordContentReader {
             hash,
             editable,
             next,
+        }))
+    }
+
+    /// Applies an edit to the slice `edit.reference` names. The slice is re-read first and its
+    /// document, anchor and hash are compared with `edit.expected`; a mismatch is a refusal, not
+    /// a retry. The write goes through [`edit::WordEditor`], which uses a detached `Range` — not
+    /// the live selection — and wraps the span in one undo record. After the write the same ref
+    /// is read again, so the caller gets the new version; that read is best effort, because the
+    /// write already happened.
+    pub fn apply(
+        &self,
+        context: &ReaderContext,
+        editor: &edit::WordEditor,
+        edit: &WordContentEdit,
+        deadline: Option<Instant>,
+        cancel: &common::Cancel,
+    ) -> Result<WordContentApply, Issue> {
+        if office_app(context) != Some(OfficeApp::Word) {
+            return Ok(WordContentApply::NotWord);
+        }
+        let read = self.read(context, None, Some(&edit.reference), None, deadline, cancel)?;
+        let slice = match read {
+            WordContentRead::Slice(slice) => slice,
+            WordContentRead::Empty | WordContentRead::NoDocument => {
+                return Ok(WordContentApply::NoDocument);
+            }
+            WordContentRead::NotWord => return Ok(WordContentApply::NotWord),
+        };
+        if !slice.editable {
+            return Ok(WordContentApply::NotDone(edit::WordEditReason::NotBodyText));
+        }
+        let anchor = format!("{}:{}", slice.target.as_str(), slice.chunk_start);
+        let unchanged = edit.expected.is_well_formed()
+            && edit.expected.workspace_id.0 == super::WORD_WORKSPACE_ID
+            && edit.expected.document_id.0 == slice.document.id
+            && edit.expected.target_anchor.0 == anchor
+            && edit.expected.target_hash.0 == slice.hash;
+        if !unchanged {
+            return Ok(WordContentApply::NotDone(
+                edit::WordEditReason::TargetChanged,
+            ));
+        }
+        // A replace writes the slice's span; an insert writes an empty span at its start, so
+        // the same gate proves the surrounding document and the read-then-write window stays
+        // short. The expected hash of an empty span is the read's convention at that position.
+        let (start, end, expected_hash) = match edit.op {
+            contracts::EditOp::Replace => (slice.chunk_start, slice.chunk_end, slice.hash.clone()),
+            contracts::EditOp::Insert => (
+                slice.chunk_start,
+                slice.chunk_start,
+                edit::span_hash(
+                    &slice.document.id,
+                    slice.chunk_start,
+                    slice.chunk_start,
+                    String::new(),
+                    slice.next.is_some(),
+                ),
+            ),
+        };
+        let word_edit = edit::WordEdit::for_slice(
+            slice.document.id.clone(),
+            start,
+            end,
+            expected_hash,
+            slice.next.is_some(),
+            edit.value.clone(),
+        );
+        let outcome = editor.apply(context, &word_edit, deadline, cancel)?;
+        let receipt = match outcome {
+            edit::WordEditOutcome::Refused(refusal) => {
+                return Ok(WordContentApply::NotDone(refusal.reason));
+            }
+            edit::WordEditOutcome::Applied(receipt) => receipt,
+        };
+        // The ref names the document, target and start, and this reader issued it, so the read
+        // follows the write to the same position and returns the new text's version.
+        let (hash, next, chunk_end) = match self.read_inner(
+            context,
+            ReadFrom {
+                target: None,
+                reference: Some(&edit.reference),
+                cursor: None,
+            },
+            deadline,
+            cancel,
+            true,
+        ) {
+            Ok(WordContentRead::Slice(slice)) => (Some(slice.hash), slice.next, slice.chunk_end),
+            _ => (None, None, receipt.end),
+        };
+        Ok(WordContentApply::Applied(WordContentApplied {
+            document_id: receipt.document_id,
+            target: slice.target,
+            chunk_start: start,
+            chunk_end,
+            hash,
+            next,
+            verified: receipt.replacement_verified,
+            undo_record_closed: receipt.undo_record_closed,
+            effects: receipt.effects,
         }))
     }
 }

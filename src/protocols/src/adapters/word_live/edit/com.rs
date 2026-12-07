@@ -186,10 +186,16 @@ mod binding {
             .and_then(|value| u32::try_from(value).ok())
             .unwrap_or_else(|| edit.start.saturating_add(write_units(&edit.replacement)));
         let selection_after = selection_bounds(&document).ok();
-        let expected_written = span_hash(&id, edit.start, end_after, edit.replacement.clone());
+        let expected_written = span_hash(
+            &id,
+            edit.start,
+            end_after,
+            edit.replacement.clone(),
+            edit.continues,
+        );
         let hash = read_span(&document, edit.start, end_after)
             .ok()
-            .map(|text| span_hash(&id, edit.start, end_after, text));
+            .map(|text| span_hash(&id, edit.start, end_after, text, edit.continues));
         // The read-back must hash to the replacement itself, not merely to whatever landed:
         // otherwise a wrong range or a Word normalisation would still look reversible.
         let replacement_verified = hash.as_deref() == Some(expected_written.as_str());
@@ -232,7 +238,7 @@ mod binding {
             )));
         };
         let text = read_span(&document, undo.start, undo.applied_end)?;
-        if span_hash(&id, undo.start, undo.applied_end, text) != *applied_hash {
+        if span_hash(&id, undo.start, undo.applied_end, text, false) != *applied_hash {
             return Ok(WordUndoOutcome::Refused(WordEditRefusal::new(
                 WordEditReason::TargetChanged,
             )));
@@ -244,7 +250,7 @@ mod binding {
         // invites a second undo.
         let hash = read_span(&document, undo.start, undo.end)
             .ok()
-            .map(|text| span_hash(&id, undo.start, undo.end, text));
+            .map(|text| span_hash(&id, undo.start, undo.end, text, false));
         let restored = hash.as_deref() == Some(undo.expected_hash.as_str());
         let selection = selection_bounds(&document).ok();
         Ok(WordUndoOutcome::Undone(WordUndoReceipt {
@@ -317,7 +323,7 @@ mod binding {
         Ok(EditObservations {
             document_id: id.to_owned(),
             story,
-            span_hash: span_hash(id, edit.start, edit.end, text),
+            span_hash: span_hash(id, edit.start, edit.end, text, edit.continues),
             selection_start,
             selection_end,
             composing,

@@ -17,8 +17,9 @@ pub use crate::harness::agent_run::{
     RunStep,
 };
 pub use crate::harness::content::{
-    CONTENT_EDIT, CONTENT_READ, ContentRead, ContentReadPort, ContentReadRequest,
-    ContentReadResult, ContentTools, MAX_CONTENT_READ_TOKENS, WORKSPACE_CURRENT, WorkspaceRead,
+    CONTENT_EDIT, CONTENT_READ, ContentApplied, ContentApply, ContentApplyEffects,
+    ContentApplyRequest, ContentRead, ContentReadPort, ContentReadRequest, ContentReadResult,
+    ContentTools, ContentWritePort, MAX_CONTENT_READ_TOKENS, WORKSPACE_CURRENT, WorkspaceRead,
     WorkspaceReadPort, content_edit_spec, content_read_spec, workspace_current_spec,
 };
 pub use crate::harness::context_engine::{

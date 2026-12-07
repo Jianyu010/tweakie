@@ -14,7 +14,7 @@ use engines::api::{Engines, QuietNodeEngine, quiet_rung};
 use guard::api::Guard;
 
 use crate::harness::act::{ActTools, ActionOffer};
-use crate::harness::content::{ContentReadPort, ContentTools, WorkspaceReadPort};
+use crate::harness::content::{ContentReadPort, ContentTools, ContentWritePort, WorkspaceReadPort};
 use crate::harness::desktop::{ActionGate, DesktopBinding, DesktopTools};
 use crate::harness::tool_dispatch::ToolDispatchPort;
 
@@ -33,6 +33,7 @@ impl ToolHost {
         binding: Option<DesktopBinding>,
         workspace: Arc<dyn WorkspaceReadPort>,
         content: Arc<dyn ContentReadPort>,
+        content_write: Arc<dyn ContentWritePort>,
         guard: Arc<Guard>,
     ) -> Self {
         // One snapshot store per run: `desktop.snapshot` writes it, `desktop.read` resolves
@@ -56,7 +57,7 @@ impl ToolHost {
             Arc::new(Mutex::new(None)),
         );
         Self {
-            content: ContentTools::new(workspace, content),
+            content: ContentTools::new(workspace, content, content_write),
             desktop: DesktopTools::new(driver, policy, binding, snapshots),
             act,
             gate,
@@ -171,6 +172,19 @@ mod tests {
         }
     }
 
+    /// No write adapter: `content.edit(mode=apply)` answers that this ask has none.
+    struct NoWrite;
+
+    impl ContentWritePort for NoWrite {
+        fn apply(
+            &self,
+            _: &crate::harness::content::ContentApplyRequest,
+            _: &Cancel,
+        ) -> crate::harness::content::ContentApply {
+            crate::harness::content::ContentApply::NotWorkspace
+        }
+    }
+
     fn host() -> ToolHost {
         ToolHost::new(
             Arc::new(driver::UnsupportedDriver),
@@ -178,6 +192,7 @@ mod tests {
             None,
             Arc::new(NoWorkspace),
             Arc::new(NoContent),
+            Arc::new(NoWrite),
             guard(),
         )
     }
