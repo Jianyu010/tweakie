@@ -59,6 +59,10 @@ pub const MAX_CONTENT_NODE_CHARS: usize = 1_500;
 #[cfg(any(windows, test))]
 pub(super) const CHUNK_UNITS: u32 = MAX_CONTENT_NODE_CHARS as u32 * 2;
 
+/// How far before a slice's start the backend reads to tell whether the slice begins inside a
+/// private-key block. The body is never returned to the model; it exists only for the guard.
+pub(super) const LOOKBACK_UNITS: u32 = 8_192;
+
 /// What a read targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WordTarget {
@@ -115,6 +119,9 @@ pub struct WordContentSnapshot {
     /// Where the fetched chunk starts; the text begins here.
     pub from: u32,
     pub text: String,
+    /// The text just before `from` in the same story, at most [`LOOKBACK_UNITS`]. Only the
+    /// private-key guard reads it; it never reaches the model.
+    pub before: String,
     pub story: i32,
     pub protected: bool,
     pub read_only: bool,
@@ -265,6 +272,14 @@ impl WordContentReader {
                     "the ref names a different target than the one asked for",
                 ));
             }
+            // A start the reader never issued is refused before any live read, so a well-formed
+            // ref cannot steer Word to an arbitrary offset.
+            if !self.was_issued_for_any_document(parsed, start) {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the ref was not one content.read returned; read again without a ref",
+                ));
+            }
             reference_digest = Some(digest);
             reference_start = Some(start);
             selected = parsed;
@@ -366,8 +381,10 @@ impl WordContentReader {
         }
         // A target or node whose bounds end inside a private-key block cannot be masked, because
         // masking needs both markers in one string, so the read refuses rather than returning the
-        // body in clear text. This holds whether or not the node was cut.
-        if ends_inside_private_key(&raw) {
+        // body in clear text. This holds whether or not the node was cut. A node that begins
+        // inside a block leaks the same way; the backend's lookback tells whether the block is
+        // still open at the slice start.
+        if ends_inside_private_key(&raw) || begins_inside_private_key(&snapshot.before, &raw) {
             return Err(Issue::new(
                 IssueKind::Failed,
                 "the node bound falls inside a private key or its header; read a target that \
@@ -444,6 +461,59 @@ fn cut_at_node_bound(text: &str) -> String {
         head.truncate(begin);
     }
     head
+}
+
+/// Whether the slice begins inside a private-key block: the lookback shows the block still open
+/// at the slice start, or the slice carries an END with no BEGIN of its own.
+fn begins_inside_private_key(before: &str, text: &str) -> bool {
+    private_key_state(before) == Some(true)
+        || (has_private_marker(text, PEM_END) && !has_private_marker(text, PEM_BEGIN))
+}
+
+/// Whether the last private-key marker in the text is a BEGIN (`Some(true)`, block still open) or
+/// an END (`Some(false)`); `None` when the text holds no private-key marker.
+fn private_key_state(text: &str) -> Option<bool> {
+    let mut rest = text;
+    let mut state = None;
+    loop {
+        let begin = rest.find(PEM_BEGIN);
+        let end = rest.find(PEM_END);
+        let (at, marker, is_begin) = match (begin, end) {
+            (None, None) => break,
+            (Some(begin), None) => (begin, PEM_BEGIN, true),
+            (None, Some(end)) => (end, PEM_END, false),
+            (Some(begin), Some(end)) if begin < end => (begin, PEM_BEGIN, true),
+            (Some(_), Some(end)) => (end, PEM_END, false),
+        };
+        let label_at = at + marker.len();
+        let Some(label_len) = rest[label_at..].find("-----") else {
+            break;
+        };
+        if label_len <= PEM_LABEL_LEN
+            && rest[label_at..label_at + label_len].contains("PRIVATE KEY")
+        {
+            state = Some(is_begin);
+        }
+        rest = &rest[label_at + label_len + "-----".len()..];
+    }
+    state
+}
+
+fn has_private_marker(text: &str, marker: &str) -> bool {
+    let mut rest = text;
+    while let Some(at) = rest.find(marker) {
+        let label_at = at + marker.len();
+        let Some(label_len) = rest[label_at..].find("-----") else {
+            break;
+        };
+        if label_len <= PEM_LABEL_LEN
+            && rest[label_at..label_at + label_len].contains("PRIVATE KEY")
+        {
+            return true;
+        }
+        rest = &rest[label_at + label_len + "-----".len()..];
+    }
+    false
 }
 
 /// Whether the text opens a PEM block it does not close. Only private-key labels count, so a

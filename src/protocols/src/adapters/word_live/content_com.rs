@@ -13,7 +13,9 @@ use contracts::{Issue, IssueKind};
 
 use super::super::dispatch::{self, Object, Session};
 use super::com::WORD_CLSID;
-use super::content::{CHUNK_UNITS, WordContentBackend, WordContentSnapshot, WordTarget};
+use super::content::{
+    CHUNK_UNITS, LOOKBACK_UNITS, WordContentBackend, WordContentSnapshot, WordTarget,
+};
 
 pub(crate) struct ComBackend;
 
@@ -78,6 +80,7 @@ impl WordContentBackend for ComBackend {
         } else {
             String::new()
         };
+        let before = lookback(&document, story, from);
         check(deadline, cancel)?;
         Ok(Some(WordContentSnapshot {
             full_name,
@@ -88,11 +91,40 @@ impl WordContentBackend for ComBackend {
             end,
             from,
             text,
+            before,
             story,
             protected,
             read_only,
         }))
     }
+}
+
+/// The story text just before `from`, up to [`LOOKBACK_UNITS`], so the guard can tell whether a
+/// slice starts inside a private-key block. An unreadable story costs an empty lookback, never
+/// the read itself; the slice's own END-without-BEGIN check still applies.
+fn lookback(document: &Object, story: i32, from: u32) -> String {
+    let Ok(stories) = document.object("StoryRanges") else {
+        return String::new();
+    };
+    let Ok(story_range) = stories.call_object("Item", story) else {
+        return String::new();
+    };
+    let story_start = story_range
+        .integer("Start")
+        .ok()
+        .and_then(|start| u32::try_from(start).ok())
+        .unwrap_or(0);
+    let lo = from.saturating_sub(LOOKBACK_UNITS).max(story_start);
+    if lo >= from {
+        return String::new();
+    }
+    let Ok(range) = story_range.object("Duplicate") else {
+        return String::new();
+    };
+    if choose(&range, lo, from).is_err() {
+        return String::new();
+    }
+    range.text_or_empty("Text").unwrap_or_default()
 }
 
 /// `Range.Paragraphs.Item(1).Range`: the first paragraph the selection touches.

@@ -6,6 +6,8 @@ use crate::readers::ReaderApp;
 
 struct FakeContentBackend {
     document: Mutex<String>,
+    /// The story text that precedes the target, as the real backend's lookback would return it.
+    story_before: String,
     text: String,
     start: u32,
     /// Extra UTF-16 units the reported end covers beyond the text, for an empty fetch.
@@ -22,6 +24,7 @@ impl FakeContentBackend {
     fn with(text: &str) -> Arc<Self> {
         Arc::new(Self {
             document: Mutex::new(r"C:\docs\Report.docx".into()),
+            story_before: String::new(),
             text: text.into(),
             start: 120,
             end_extra: 0,
@@ -57,6 +60,15 @@ impl WordContentBackend for FakeContentBackend {
             .skip(offset)
             .take(CHUNK_UNITS as usize)
             .collect();
+        let mut before: String = self.story_before.clone();
+        before.extend(self.text.chars().take(offset));
+        let count = before.chars().count();
+        if count > LOOKBACK_UNITS as usize {
+            before = before
+                .chars()
+                .skip(count - LOOKBACK_UNITS as usize)
+                .collect();
+        }
         Ok(Some(WordContentSnapshot {
             full_name: self.document.lock().unwrap().clone(),
             path_hint: r"C:\docs".into(),
@@ -66,6 +78,7 @@ impl WordContentBackend for FakeContentBackend {
             end: self.end(),
             from,
             text,
+            before,
             story: self.story,
             protected: self.protected,
             read_only: self.read_only,
@@ -184,7 +197,7 @@ fn a_ref_names_its_document_target_and_chunk_and_another_documents_ref_is_refuse
         )
         .unwrap_err();
     assert_eq!(error.kind, IssueKind::Failed);
-    assert!(error.message.contains("another document"));
+    assert!(error.message.contains("content.read returned"));
 }
 
 #[test]
@@ -319,6 +332,59 @@ fn a_cursor_or_ref_position_the_reader_did_not_issue_is_refused() {
         )
         .unwrap_err();
     assert!(error.message.contains("not one content.read returned"));
+    assert_eq!(backend.calls.load(Ordering::SeqCst), calls);
+}
+
+#[test]
+fn a_slice_that_starts_inside_a_private_key_is_refused() {
+    let backend = FakeContentBackend::with("MIIEow\nAAAA\n-----END RSA PRIVATE KEY-----\ntail");
+    let mut backend = backend;
+    Arc::get_mut(&mut backend).unwrap().story_before = "-----BEGIN RSA PRIVATE KEY-----\n".into();
+    let reader = WordContentReader::with_backend(backend);
+    let error = reader
+        .read(
+            &word_context(),
+            None,
+            None,
+            None,
+            None,
+            &common::Cancel::default(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, IssueKind::Failed);
+    assert!(error.message.contains("private key"));
+}
+
+#[test]
+fn a_slice_that_began_inside_a_key_is_refused_by_its_end_marker() {
+    let backend = FakeContentBackend::with("AAAA\n-----END RSA PRIVATE KEY-----\ntail");
+    let reader = WordContentReader::with_backend(backend);
+    let error = reader
+        .read(
+            &word_context(),
+            None,
+            None,
+            None,
+            None,
+            &common::Cancel::default(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, IssueKind::Failed);
+    assert!(error.message.contains("private key"));
+}
+
+#[test]
+fn a_certificate_or_a_closed_key_before_the_slice_is_not_refused() {
+    for before in [
+        "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+        "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n",
+    ] {
+        let backend = FakeContentBackend::with("hello");
+        let mut backend = backend;
+        Arc::get_mut(&mut backend).unwrap().story_before = before.into();
+        let reader = WordContentReader::with_backend(backend);
+        assert_eq!(slice(&reader, None, None).text, "hello");
+    }
 }
 
 #[test]
