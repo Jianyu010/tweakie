@@ -28,9 +28,10 @@ pub fn act_spec() -> AgentToolSpec {
         description: "Act on the window this ask captured, through the quiet accessibility \
                       engine. One action per run. Name a verb (`invoke` presses the node; \
                       `set-value` writes a string value) and a node from the current \
-                      desktop.snapshot. An action outside the user's grants is refused, and an \
-                      irreversible one waits for the user's confirmation in the panel. You never \
-                      choose the engine and never confirm your own action."
+                      desktop.snapshot. An action outside the user's grants asks the user to \
+                      authorize it in the panel; an irreversible one asks for the user's \
+                      confirmation. You never choose the engine and never confirm your own \
+                      action."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",

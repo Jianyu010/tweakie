@@ -668,6 +668,7 @@ function updateAction() {
   actionAlways.disabled = !pendingAuth || mergedConfirm;
   actionDismiss.disabled = !pending;
   actionAuth.hidden = !pendingAuth;
+  if (!pendingAuth) actionAuth.textContent = "";
   if (mergedConfirm) {
     actionAuth.textContent = t(
       "panel.action.confirm-note",

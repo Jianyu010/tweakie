@@ -22,7 +22,9 @@
   bounded budget; an unbounded stored authorization is refused before the file is touched. An
   irreversible verb's ticket is issued and consumed inside the same authorization click, so one
   card authorizes, confirms and runs. The model's ticket-free `ActionSummary` gains
-  `needs_authorization`, and the new `authorize_action` command is the only path that writes a
-  grant from the UI.
+  `needs_authorization`, and its one-line render tells the model the user is being asked for
+  authorization rather than that the action failed; the new `authorize_action` command is the
+  only path that writes a grant from the UI, and the card's note is cleared when the card is no
+  longer an authorization.
   - Refs [#488](https://github.com/Jianyu010/tweakie/issues/488), part of #205 and the
     prerequisite for the Word end-to-end apply step.
