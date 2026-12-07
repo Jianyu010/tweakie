@@ -283,7 +283,17 @@ impl WordContentReader {
         }
         let cut = raw.chars().count() > MAX_CONTENT_NODE_CHARS;
         if cut {
-            raw = raw.chars().take(MAX_CONTENT_NODE_CHARS).collect();
+            let head: String = raw.chars().take(MAX_CONTENT_NODE_CHARS).collect();
+            // Redaction needs both markers in one string; a node that ends inside a key would
+            // return the header and most of the body in clear text, so the read refuses instead.
+            if cuts_into_private_key(&head) {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the node bound falls inside a private key; read a target that does not \
+                     contain it",
+                ));
+            }
+            raw = head;
         }
         let retained_units = raw.encode_utf16().count() as u32;
         // An empty fetch for a span that is not empty cannot advance a cursor; retrying it would
@@ -324,6 +334,23 @@ impl Default for WordContentReader {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Whether the text opens a private-key block it does not close. An incomplete header (the cut
+/// fell inside it) counts too: the body after it would otherwise be read without a marker.
+fn cuts_into_private_key(text: &str) -> bool {
+    let Some(begin) = text.rfind("-----BEGIN ") else {
+        return false;
+    };
+    let Some(header) = text[begin..].find("PRIVATE KEY-----") else {
+        return true;
+    };
+    let after = begin + header + "PRIVATE KEY-----".len();
+    let Some(end) = text[after..].find("-----END ") else {
+        return true;
+    };
+    let end = after + end;
+    !text[end..].contains("PRIVATE KEY-----")
 }
 
 /// The ref a read returns for one slice. Opaque to the model; parsed only here.

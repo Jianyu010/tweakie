@@ -1,9 +1,10 @@
 //! Mask recognized secrets in text a read may hand the model.
 //!
 //! Recognition is deliberately narrow, so ordinary prose survives: a private-key block, a token
-//! with a well-known prefix, and a `name=value` assignment whose name says it holds a secret.
-//! Over-masking a document would make a read useless; under-masking leaks a credential. This is
-//! the one rule set every content lane reuses, so a pattern fixed here is fixed everywhere.
+//! with a well-known prefix, and a `name=value` or `name: value` assignment whose name — as a
+//! whole or as an underscore-separated part — says it holds a secret. Over-masking a document
+//! would make a read useless; under-masking leaks a credential. This is the one rule set every
+//! content lane reuses, so a pattern fixed here is fixed everywhere.
 
 /// The rule name an evidence item reports when this module removed anything.
 pub const RULE: &str = "sensitive-pattern";
@@ -154,23 +155,39 @@ fn mask_assignments(text: &str) -> Option<String> {
             i += 1;
             continue;
         }
-        let Some(name) = SECRET_NAMES
-            .iter()
-            .find(|name| lower[i..].starts_with(**name))
-        else {
-            i += 1;
-            continue;
-        };
-        let mut cursor = i + name.len();
-        if cursor < bytes.len() && is_word_byte(bytes[cursor]) {
+        let mut name_end = i;
+        while name_end < bytes.len() && is_word_byte(bytes[name_end]) {
+            name_end += 1;
+        }
+        if name_end == i {
             i += 1;
             continue;
         }
+        // The whole name or any underscore-separated part may name the secret, so `DB_PASSWORD`
+        // and `AWS_SECRET_ACCESS_KEY` are recognized like `password` and `secret` are.
+        let name = &lower[i..name_end];
+        let parts: Vec<&str> = name.split('_').collect();
+        let mut named = SECRET_NAMES.contains(&name);
+        let mut strong = STRONG_SECRET_NAMES.contains(&name);
+        for window in parts.windows(2) {
+            let joined = format!("{}_{}", window[0], window[1]);
+            named |= SECRET_NAMES.contains(&joined.as_str());
+            strong |= STRONG_SECRET_NAMES.contains(&joined.as_str());
+        }
+        for part in &parts {
+            named |= SECRET_NAMES.contains(part);
+            strong |= STRONG_SECRET_NAMES.contains(part);
+        }
+        if !named {
+            i = name_end;
+            continue;
+        }
+        let mut cursor = name_end;
         while cursor < bytes.len() && (bytes[cursor] == b' ' || bytes[cursor] == b'\t') {
             cursor += 1;
         }
         if cursor >= bytes.len() || (bytes[cursor] != b'=' && bytes[cursor] != b':') {
-            i += 1;
+            i = name_end;
             continue;
         }
         let is_assignment = bytes[cursor] == b'=';
@@ -198,12 +215,12 @@ fn mask_assignments(text: &str) -> Option<String> {
         // follows a name that is a credential by itself.
         let looks_secret = quote.is_some()
             || is_assignment
-            || STRONG_SECRET_NAMES.contains(name)
+            || strong
             || value
                 .iter()
                 .any(|byte| byte.is_ascii_digit() || !byte.is_ascii_alphanumeric());
         if value.len() < MIN_SECRET_LEN || !looks_secret {
-            i += 1;
+            i = name_end;
             continue;
         }
         out.push_str(&text[last..value_start]);
@@ -254,6 +271,23 @@ mod tests {
         assert_eq!(text, "api_key: \"[redacted]\"");
         // A quoted value keeps its quotes, and a short value is prose, not a secret.
         assert_eq!(redact_secrets("token=abc"), ("token=abc".into(), false));
+    }
+
+    #[test]
+    fn an_underscore_prefixed_name_component_is_recognized() {
+        let (text, applied) = redact_secrets(
+            "DB_PASSWORD=hunter2 OPENAI_API_KEY=sk-live-123456 AWS_SECRET_ACCESS_KEY=abcd1234",
+        );
+        assert!(applied);
+        assert_eq!(
+            text,
+            "DB_PASSWORD=[redacted] OPENAI_API_KEY=[redacted] AWS_SECRET_ACCESS_KEY=[redacted]"
+        );
+        // A name that merely contains the word is not the word itself.
+        assert_eq!(
+            redact_secrets("passwordless=1 secretary=2"),
+            ("passwordless=1 secretary=2".into(), false)
+        );
     }
 
     #[test]

@@ -329,6 +329,41 @@ fn recognized_secrets_are_masked_but_the_version_hash_covers_the_raw_text() {
 }
 
 #[test]
+fn a_private_key_longer_than_the_node_bound_is_refused_instead_of_leaking() {
+    let text = format!(
+        "-----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY-----",
+        "A".repeat(2_000)
+    );
+    let backend = FakeContentBackend::with(&text);
+    let reader = WordContentReader::with_backend(backend);
+    let error = reader
+        .read(
+            &word_context(),
+            None,
+            None,
+            None,
+            None,
+            &common::Cancel::default(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, IssueKind::Failed);
+    assert!(error.message.contains("private key"));
+}
+
+#[test]
+fn a_private_key_inside_one_node_is_still_masked() {
+    let text = format!(
+        "before\n-----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY-----\nafter",
+        "A".repeat(60)
+    );
+    let backend = FakeContentBackend::with(&text);
+    let reader = WordContentReader::with_backend(backend);
+    let slice = slice(&reader, None, None);
+    assert!(slice.redacted);
+    assert_eq!(slice.text, "before\n[redacted private key]\nafter");
+}
+
+#[test]
 fn a_protected_or_non_body_document_offers_no_edit_capability() {
     let mut backend = FakeContentBackend::with("hello");
     Arc::get_mut(&mut backend).unwrap().protected = true;

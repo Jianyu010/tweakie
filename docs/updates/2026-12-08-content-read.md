@@ -1,15 +1,18 @@
 - 2026-12-08 — **`content.read` returns one bounded slice and never a whole document (#496)**.
   The shared `common::redact` module masks recognized secrets (private-key blocks, token prefixes,
-  `name=value`/`name: value` assignments; a colon form is masked even for an all-letter value when
-  the name is a credential by itself) before any text leaves the adapter, and the same module will
-  serve the context packet. The model chooses the part with `target` — the selection by default,
+  `name=value`/`name: value` assignments, including underscore-separated compound names such as
+  `DB_PASSWORD`; a colon form is masked even for an all-letter value when the name is a credential
+  by itself) before any text leaves the adapter, and the same module will serve the context
+  packet. The model chooses the part with `target` — the selection by default,
   or its paragraph or the current page — and a target that contradicts a ref or cursor is refused.
   The Word adapter reads the chosen target through the existing bounded STA worker, clamps a
   requested position into the target's bounds and fetches at most `MAX_CONTENT_NODE_CHARS` (1,500)
   characters; the reader then cuts at the character boundary so a fetch never splits a surrogate
   pair, trims a trailing replacement character, reports a fetch that made no progress instead of
   offering a cursor that would loop, and offers a cursor (`<target>:<position>`) when the target
-  continues. A ref
+  continues. A slice that would end inside a private-key block is refused rather than returned,
+  because masking needs both markers in one string and the body would otherwise travel in clear
+  text. A ref
   (`word:<sha1 of document id>:<target>:<start>`) names the document without carrying its path, so
   a ref from another document is refused rather than guessed at. The version hash covers the raw
   text and bounds, never the masked text, so a later edit compares against what Word holds.
