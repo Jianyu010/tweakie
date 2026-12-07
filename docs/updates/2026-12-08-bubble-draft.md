@@ -1,0 +1,38 @@
+- 2026-12-08 — **A look delivers once: one bubble, or one bounded draft in the tray (#504)**.
+  The judge's verdict gains a third channel: `draft`, a text the user may want to reuse later
+  when it is not worth interrupting them now. It is capped at 600 characters and normalized on
+  the same pass as the line — carriage returns dropped, at most two consecutive newlines, tabs
+  folded to spaces, control and bidi characters stripped (zero-width joiners kept), trimmed and
+  cut to the cap with an explicit `…`. A speaking verdict clears its draft and a silent one
+  clears its line, so one look asks for one channel: an explicit interruption wins, and the tray
+  never receives a copy of text the user is about to see.
+
+  Delivery stays one per look. A bubble is shown only when the capture did not change, the
+  proactive switch and consent allow delivery, the attention epoch is still the packet's, the
+  foreground window is allowed and the idle check passes. A line the judge wanted to speak but
+  could not surface — the epoch moved, the surface would not take it, or the gate refused the
+  bubble caps — is kept as a tray draft anchored to the epoch it was written for. A routed draft
+  is kept only while its epoch is current, so an answer never lands on a workspace the user has
+  left. A look that stays silent leaves nothing behind.
+
+  At most one draft waits. A newer look replaces the older draft, the draft expires after 60
+  seconds, and it is never shown automatically: the tray's "Open draft" item is enabled only
+  while a live draft exists, its label carries no text, and clicking it opens the panel with the
+  draft pre-filled. Turning the proactive switch off, revoking capture, or the draft expiring
+  drops it. A proactive bubble already on screen is dismissed and moved to the tray when the
+  attention epoch changes, so a remark about the previous workspace is not left on the new one.
+  The tray item is refreshed on offer, on consumption and on the one-second expiry sweep.
+
+  Cost and accounting are unchanged in shape: the judge call, reservation, release and charge
+  live on the same path. The call deadline is the configured one-shot limit clamped to the
+  packet's remaining lifetime, so a slow answer cannot outlive the data it read; a call with no
+  remaining time is skipped before it is made. The output-token estimate counts the draft's
+  characters as well as the line's. Diagnostics gain `judge_drafted` and `draft_tray` counts and
+  a delivery outcome per look (bubble, tray, gated, unplaced, expired), recorded once — a tray
+  copy of a spoken line is never counted as a second delivery. Acceptance is pinned by unit tests
+  for the channel choice, draft bounds and cleanup, replacement and expiry, one-time consumption,
+  settlement outcomes for tray and bubble, the gate that lets the tray through without the
+  bubble caps, the epoch migration of an on-screen bubble, and the deadline clamp, plus the local
+  format, lint, workspace test, layer, i18n and use-case gates.
+  - Refs [#504](https://github.com/Jianyu010/tweakie/issues/504), part of #205, Refs #496, #499,
+    #503.

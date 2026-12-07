@@ -9,6 +9,7 @@ mod behavior_engine;
 mod bubble_gate;
 mod budget;
 mod core;
+mod delivery;
 mod diff;
 mod digest;
 mod harness;

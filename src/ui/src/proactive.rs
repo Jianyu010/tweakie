@@ -10,9 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use ambient_rt::api::{
-    AnalysisResult, Cancel, DEFAULT_INPUT_TOKENS, GateDecision, Judge, JudgePrompt, Look, LookHost,
-    MAX_RECENT_ACTIONS, PacketObservation, PacketSlice, PacketSource, PollReason, SliceKind,
-    WorkPacket, WorkspaceIdentity, reservation_for_limits, spoken_line,
+    AnalysisResult, Cancel, DEFAULT_INPUT_TOKENS, Delivered, DraftSource, GateDecision, Judge,
+    JudgePrompt, Look, LookHost, MAX_RECENT_ACTIONS, MIN_IDLE, PacketObservation, PacketSlice,
+    PacketSource, PollReason, Route, SliceKind, WorkPacket, WorkspaceIdentity,
+    reservation_for_limits, route, spoken_line,
 };
 use contracts::{
     AttentionEvent, AttentionEventKind, Budget, DocumentId, Issue, OutputGrade, TargetAnchor,
@@ -280,6 +281,12 @@ fn current_target_version(input: &PacketInput) -> Option<TargetVersion> {
     packet_target_version(&selection, &window)
 }
 
+/// The judge call's time budget: the table's limit, but never past the packet's deadline. A look
+/// answers about what the user was looking at; a call that outlives that has nothing to deliver.
+fn call_time(configured_secs: u64, remaining: Duration) -> Duration {
+    Duration::from_secs(configured_secs.max(1)).min(remaining)
+}
+
 impl Drop for RunningFlag {
     fn drop(&mut self) {
         let _ =
@@ -376,11 +383,23 @@ pub fn spawn_look(
                 }
             };
             // The lane's budget is the decision table's (`[budgets]`), read per call so a rule
-            // save applies to the next look.
+            // save applies to the next look. The call may not outlive the packet it reads: an
+            // answer that arrives after the look's deadline describes a page the user has left.
             let budgets = lock(&state.rules).budgets.clone();
+            // The packet's deadline bounds the call: an answer that arrives after it describes
+            // a page the user has left, and no call is made for a packet already expired.
+            let remaining = look
+                .deadline
+                .duration_since(SystemTime::now())
+                .unwrap_or_default();
+            if remaining.is_zero() {
+                eprintln!("tweakie: proactive look skipped: the packet expired before the call");
+                lock(&host).abandon(look_at);
+                return;
+            }
             let output_limit = budgets.oneshot_model_max_tokens.max(1);
             let budget = Budget {
-                time: Some(Duration::from_secs(budgets.oneshot_model_time_secs.max(1))),
+                time: Some(call_time(budgets.oneshot_model_time_secs, remaining)),
                 tokens: Some(output_limit),
                 ..Budget::default()
             };
@@ -489,27 +508,31 @@ pub fn spawn_look(
             let result = judge.judge(&look.prompt);
             let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let model = judge.model();
-            // Place the bubble first, then settle with what the user actually saw. Privacy and
-            // the gate are re-checked here because the blocking call gave the user time to lock
-            // the screen, revoke an app or switch to a private one; the companion may still
-            // decline (a snoozed cat, a deferral), and `shown` is false then. The host's settle
-            // then records silence rather than capping the day or muting the topic for a remark
-            // nobody saw.
+            // Deliver exactly one of the three outcomes. A bubble needs the look's epoch, an
+            // allowed front, an idle user and an open bubble gate; a text the user cannot see
+            // now is kept in the tray anchored to the workspace it was about, never shown over
+            // the new app. A judge draft goes to the tray directly and never becomes a bubble.
+            // Privacy is re-checked here because the blocking call gave the user time to lock
+            // the screen, revoke an app or turn proactive off.
             //
-            // One instant and one epoch for both the decision and the settlement. A switch
-            // during placement cannot unsay a bubble that is already on screen, and a line
-            // placed just before the packet deadline is not recorded Expired by a later clock
-            // read. A packet already past its deadline is not placed at all.
-            let line = result.as_ref().ok().and_then(spoken_line);
-            // The target's version now, read before the placement decision: an answer about a
-            // selection the user has since changed must not be shown at all, and settle withholds
-            // it on the same comparison. Only a line that could be placed needs the read; with no
-            // expected version the epoch is the only gate.
-            // The re-read is a live Word read, so it only runs while the capture and the front
-            // still allow it: after a revocation, a lock or a switch away nothing may be read,
-            // and the answer is withheld as moved anyway.
-            let current_version = match (&line, look.target_version.is_some()) {
-                (Some(_), true)
+            // The target's version is read before the placement decision and before the
+            // settlement instant and epoch are taken: an answer about a selection the user has
+            // since changed must not be shown at all, and a focus switch while the read ran is
+            // caught by the epoch below rather than crossing the placement check with a stale
+            // one. The re-read is a live Word read, so it only runs for a verdict that will
+            // deliver text and only while the capture and the front still allow it: after a
+            // revocation, a lock or a switch away nothing may be read.
+            let channel = result.as_ref().ok().map_or(Route::Silent, route);
+            let delivers = match channel {
+                Route::Silent => false,
+                Route::Bubble => result.as_ref().ok().and_then(spoken_line).is_some(),
+                Route::Draft => result
+                    .as_ref()
+                    .ok()
+                    .is_some_and(|verdict| !verdict.draft.trim().is_empty()),
+            };
+            let current_version = match (delivers, look.target_version.is_some()) {
+                (true, true)
                     if !look.expired(SystemTime::now())
                         && capture_unchanged(&state, policy_revision)
                         && front_allowed(&state) =>
@@ -518,30 +541,38 @@ pub fn spawn_look(
                 }
                 _ => None,
             };
-            // Taken after the read, so a focus switch while it ran is caught by the epoch below
-            // rather than crossing the placement check with a stale one.
+            // One instant and one epoch serve the placement decision, the expiry check and the
+            // settlement: a switch during placement cannot unsay a bubble already on screen, and
+            // a line placed just before the deadline is not recorded Expired by a later clock.
             let at = SystemTime::now();
             let epoch = lock(&state.companion).attention_epoch();
-            let shown = match line {
-                Some(line) => {
-                    // A focus switch during the call makes the line about a window the user has
-                    // left: settle would withhold it anyway, so it is not placed either.
-                    // A question submitted during the call makes the ask the user's priority, so a
-                    // remark waits rather than interleaves. The session lock alone keeps the
-                    // host → session → gate order settle uses.
-                    let may_speak = capture_unchanged(&state, policy_revision)
-                        && front_allowed(&state)
-                        && !lock(&state.session).is_busy()
-                        && {
-                            let gate = lock(&state.gate);
-                            gate.allow(at, &look.topic) == GateDecision::Allow
-                        }
-                        && !look.expired(at)
+            let moved = ambient_rt::api::target_moved(
+                look.target_version.as_ref(),
+                current_version.as_ref(),
+            );
+            let may_text = capture_unchanged(&state, policy_revision)
+                && lock(&state.gate).delivery_allowed()
+                && !look.expired(at);
+            let idle = state.driver.idle_time().ok().flatten();
+            let idle_ok = idle.is_none_or(|idle| idle >= MIN_IDLE);
+            let mut delivery = Delivered::None;
+            match channel {
+                Route::Silent => {}
+                Route::Bubble => {
+                    let line = result
+                        .as_ref()
+                        .ok()
+                        .and_then(spoken_line)
+                        .unwrap_or_default();
+                    // A question submitted during the call keeps the ask as the user's priority,
+                    // so the remark waits; the session lock alone is taken before the gate.
+                    let may_speak = may_text
                         && epoch == look.epoch
-                        && !ambient_rt::api::target_moved(
-                            look.target_version.as_ref(),
-                            current_version.as_ref(),
-                        );
+                        && front_allowed(&state)
+                        && idle_ok
+                        && !lock(&state.session).is_busy()
+                        && lock(&state.gate).allow(at, &look.topic) == GateDecision::Allow
+                        && !moved;
                     if may_speak {
                         let scene = lock(&state.companion).active_scene();
                         let mut bubble = AnalysisResult::of(&scene, OutputGrade::Bubble);
@@ -552,20 +583,72 @@ pub fn spawn_look(
                             None,
                             BubbleOrigin::Proactive,
                         );
-                        if !placed {
+                        if placed {
+                            delivery = Delivered::Bubble;
+                        } else {
                             // The coordinator can still hold a bubble whose window failed to
                             // show. Drop it so a later tick cannot display a remark already
                             // settled as silent, and its TTL cannot expire as an ignore the
                             // user never caused. A different (newer) bubble is left alone.
                             lock(&state.companion).discard_bubble(BubbleOrigin::Proactive, &line);
                         }
-                        placed
-                    } else {
-                        false
+                    }
+                    if delivery == Delivered::None
+                        && may_text
+                        && !moved
+                        && lock(&state.drafts).offer(
+                            at,
+                            look.epoch,
+                            &look.topic,
+                            built.workspace.app.clone(),
+                            &line,
+                            DraftSource::Degraded,
+                        )
+                    {
+                        delivery = Delivered::Tray;
                     }
                 }
-                None => false,
-            };
+                Route::Draft => {
+                    // A draft is only about the workspace it was written for: a switch or a
+                    // changed target before delivery makes it stale, and it is dropped rather
+                    // than kept.
+                    let draft = result
+                        .as_ref()
+                        .ok()
+                        .map(|verdict| verdict.draft.clone())
+                        .unwrap_or_default();
+                    if may_text
+                        && epoch == look.epoch
+                        && !moved
+                        && lock(&state.drafts).offer(
+                            at,
+                            look.epoch,
+                            &look.topic,
+                            built.workspace.app.clone(),
+                            &draft,
+                            DraftSource::Routed,
+                        )
+                    {
+                        delivery = Delivered::Tray;
+                    }
+                }
+            }
+            // The tray item never carries the text: a system menu is not a Tweakie window.
+            match delivery {
+                Delivered::Tray => {
+                    eprintln!(
+                        "tweakie: proactive draft kept in the tray ({} chars)",
+                        result
+                            .as_ref()
+                            .ok()
+                            .map(|verdict| verdict.draft.trim().chars().count()
+                                .max(verdict.line.trim().chars().count()))
+                            .unwrap_or(0)
+                    );
+                    crate::sync_draft_item(&state);
+                }
+                Delivered::Bubble | Delivered::None => {}
+            }
             let outcome = {
                 // Lock order is host → session → gate, as the loop's poll holds them.
                 let mut host = lock(&host);
@@ -583,7 +666,7 @@ pub fn spawn_look(
                         epoch,
                         target_version: current_version,
                         reservation: look.reservation,
-                        shown,
+                        delivery,
                     },
                 )
             };
@@ -724,6 +807,25 @@ mod tests {
         let rendered = packet.render();
         assert!(!rendered.over_budget);
         assert!(rendered.text.contains("the interval summary"));
+    }
+
+    #[test]
+    fn a_call_never_outlives_the_packet_deadline() {
+        assert_eq!(
+            call_time(60, Duration::from_secs(30)),
+            Duration::from_secs(30),
+            "the 30-second packet deadline wins over a longer configured limit"
+        );
+        assert_eq!(
+            call_time(10, Duration::from_secs(30)),
+            Duration::from_secs(10),
+            "a shorter configured limit still applies"
+        );
+        assert_eq!(
+            call_time(0, Duration::from_secs(30)),
+            Duration::from_secs(1),
+            "a zero limit is one second, never an unbounded call"
+        );
     }
 
     #[test]

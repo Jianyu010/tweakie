@@ -21,10 +21,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
     ActionGate, ActionOffer, ActionView, AnalysisResult, BubbleOutcome, Cancel, Consent,
-    ContentOffer, ContentWritePort, DesktopBinding, GateDecision, InteractionKind, Ledger,
-    LookHost, LookInput, LookSignals, MAX_IN_FLIGHT, ModelCallOrigin, ModelMode, ModelRouter,
-    PanelState, Poll, PollReason, PostTail, Session, Tails, WindowFrame, current_body_hash,
-    focus_started_at, system_proxy,
+    ContentOffer, ContentWritePort, DesktopBinding, DraftLane, DraftSource, GateDecision,
+    InteractionKind, Ledger, LookHost, LookInput, LookSignals, MAX_IN_FLIGHT, ModelCallOrigin,
+    ModelMode, ModelRouter, PanelState, Poll, PollReason, PostTail, Session, Tails, WindowFrame,
+    current_body_hash, focus_started_at, system_proxy,
 };
 use contracts::{AttentionTail, ModelRouteKind, OutputGrade, ScreenRect};
 use driver::{DisplayId, DriverError, HotKey, HotKeyId, InputEvent, Key, Modifiers, OsDriver};
@@ -183,6 +183,9 @@ pub struct App {
     /// Whether the proactive judge has a one-shot agent, and why not when it does not. The agent
     /// is the one `provider` exposes, so both modes share one connection.
     pub judge: Mutex<proactive::JudgeStatus>,
+    /// The one proactive draft waiting in the tray, if any. Memory only and session-scoped; the
+    /// tray names it and opens it, never showing it on its own.
+    pub drafts: Mutex<DraftLane>,
     /// The OS proxy `provider` was built with.
     proxy: Mutex<ProxySettings>,
     pub store: Mutex<ConversationStore>,
@@ -252,6 +255,8 @@ pub struct App {
     /// The tray's proactive switch (#420). Enabled only while recording is on, and its check
     /// follows the gate.
     proactive_item: OnceLock<CheckMenuItem<Wry>>,
+    /// The tray's draft item; enabled only while a draft is waiting.
+    draft_item: OnceLock<MenuItem<Wry>>,
     pub companion: Mutex<CompanionCoordinator>,
     /// The side the open cat-anchored chatbox is on; `None` while it is closed.
     pub chatbox_side: Mutex<Option<ChatboxSide>>,
@@ -778,6 +783,11 @@ impl App {
                 )
             });
         }
+        // A draft belongs to the proactive switch: turning it off drops whatever is waiting.
+        if !lock(&self.gate).delivery_allowed() {
+            lock(&self.drafts).discard();
+        }
+        sync_draft_item(self);
         if let Some(tray) = app.tray_by_id(TRAY) {
             let tooltip = if on && cfg!(target_os = "macos") {
                 tr(
@@ -2595,6 +2605,8 @@ fn start_companion_loop(app: AppHandle) {
         let mut look_generation: u64 = 0;
         let mut look_started_at: Option<std::time::Instant> = None;
         let mut last_look_check_ms: u64 = 0;
+        let mut last_draft_check_ms: u64 = 0;
+        let mut last_attention_epoch = lock(&app.state::<App>().companion).attention_epoch();
         let mut last_look_rules = lock(&app.state::<App>().rules).proactive.clone();
         // The resource recipe (#405, spec §7): one log line a minute with the delta, counts only.
         let mut counters_at = common::counters::snapshot();
@@ -3046,6 +3058,39 @@ fn start_companion_loop(app: AppHandle) {
                             );
                         }
                     }
+                }
+            }
+
+            // A focus change ends the workspace a proactive bubble was about. The bubble must
+            // not stay over the new app; its text waits in the tray instead, anchored to the
+            // epoch it was written for.
+            let epoch = lock(&state.companion).attention_epoch();
+            if epoch != last_attention_epoch {
+                let previous = last_attention_epoch;
+                last_attention_epoch = epoch;
+                let stale = lock(&state.companion).take_proactive_bubble();
+                if let Some(text) = stale
+                    && lock(&state.gate).delivery_allowed()
+                    && lock(&state.drafts).offer(
+                        SystemTime::now(),
+                        previous,
+                        "proactive",
+                        None,
+                        &text,
+                        DraftSource::Degraded,
+                    )
+                {
+                    sync_draft_item(&state);
+                }
+            }
+
+            // A waiting draft is short-lived: drop it once its TTL passes, so the tray never
+            // offers text about a workspace the user has moved on from. The check is cheap and
+            // touches the menu only when something actually expired.
+            if now.wrapping_sub(last_draft_check_ms) >= 1_000 {
+                last_draft_check_ms = now;
+                if lock(&state.drafts).prune(SystemTime::now()) {
+                    sync_draft_item(&state);
                 }
             }
 
@@ -3508,6 +3553,31 @@ fn open_settings_page(app: &AppHandle, page: Option<&str>) -> bool {
     }
 }
 
+/// Shows or hides the tray's draft item. It is enabled only while a draft is waiting; the label
+/// never carries the text, because a system menu is not one of Tweakie's own excluded windows.
+pub(crate) fn sync_draft_item(state: &App) {
+    if let Some(item) = state.draft_item.get() {
+        let live = lock(&state.drafts).live(SystemTime::now()).is_some();
+        let _ = item.set_enabled(live);
+    }
+}
+
+/// The tray's draft item: opens the waiting draft in the composer. A draft is taken only while
+/// proactive still allows it; turning the switch off drops it before this can run.
+fn open_draft(app: &AppHandle) {
+    let state = app.state::<App>();
+    if !lock(&state.gate).delivery_allowed() {
+        lock(&state.drafts).discard();
+        sync_draft_item(&state);
+        return;
+    }
+    let draft = lock(&state.drafts).take(SystemTime::now());
+    sync_draft_item(&state);
+    if let Some(draft) = draft {
+        show_panel_with_prefill(app, Some(draft.text));
+    }
+}
+
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let state = app.state::<App>();
     let ask_item = MenuItem::with_id(
@@ -3542,6 +3612,15 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         lock(&state.gate).rules().enabled,
         None::<&str>,
     )?;
+    // A proactive draft waits here instead of interrupting; it is enabled only while one is
+    // live, and the menu never shows its text.
+    let draft_item = MenuItem::with_id(
+        app,
+        "draft",
+        tr("tray.draft", "Open draft"),
+        false,
+        None::<&str>,
+    )?;
     // The action e-stop and its explicit resume: one item whose title follows the gate.
     let actions_item = MenuItem::with_id(
         app,
@@ -3574,6 +3653,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     if state.can_record() {
         items.push(&record_item);
         items.push(&proactive_item);
+        items.push(&draft_item);
     }
     items.extend([
         &actions_item as &dyn tauri::menu::IsMenuItem<Wry>,
@@ -3586,6 +3666,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let _ = state.ask_item.set(ask_item);
     let _ = state.record_item.set(record_item);
     let _ = state.proactive_item.set(proactive_item);
+    let _ = state.draft_item.set(draft_item);
 
     TrayIconBuilder::with_id(TRAY)
         .icon(tauri::image::Image::from_bytes(include_bytes!(
@@ -3646,6 +3727,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                     eprintln!("tweakie: {note}");
                 }
             }
+            "draft" => open_draft(app),
             "settings" => {
                 open_settings(app);
             }
@@ -3846,6 +3928,7 @@ fn main() {
                 gate: Mutex::new(gate),
                 provider: Mutex::new(None),
                 judge: Mutex::new(proactive::JudgeStatus::from_provider(None)),
+                drafts: Mutex::new(DraftLane::new()),
                 proxy: Mutex::new(ProxySettings::default()),
                 store: Mutex::new(ConversationStore::open(history_path)),
                 session: Mutex::new(Session::with_ledger(ledger)),
@@ -3879,6 +3962,7 @@ fn main() {
                 ask_item: OnceLock::new(),
                 record_item: OnceLock::new(),
                 proactive_item: OnceLock::new(),
+                draft_item: OnceLock::new(),
                 companion: Mutex::new(companion),
                 chatbox_side: Mutex::new(None),
                 chatbox_size: Mutex::new((PANEL_WIDTH, PANEL_COMPACT_HEIGHT)),

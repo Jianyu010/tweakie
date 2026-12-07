@@ -964,6 +964,17 @@ impl CompanionCoordinator {
         self.expired_bubble.take()
     }
 
+    /// Takes a proactive bubble that is still on screen, returning its text. The attention epoch
+    /// changed, so the remark is about a window the user has left: it must not stay visible over
+    /// the new one, and the caller may keep the text in the tray instead. An answer bubble is
+    /// left alone; it belongs to the open conversation.
+    pub fn take_proactive_bubble(&mut self) -> Option<String> {
+        if self.bubble.as_ref()?.origin != BubbleOrigin::Proactive {
+            return None;
+        }
+        self.bubble.take().map(|bubble| bubble.text)
+    }
+
     /// Removes the current bubble when it is exactly this origin and text. A caller whose bubble
     /// surface could not be shown uses this: the coordinator would otherwise keep showing it on
     /// later ticks (after the look settled silent) and expire it as an ignore the user never
@@ -1955,6 +1966,30 @@ mod tests {
         };
         coord.tick(10_000_000, display, (10.0, 10.0), &[], None, None);
         assert_eq!(coord.take_expired_bubble(), None);
+    }
+
+    #[test]
+    fn a_proactive_bubble_is_taken_when_the_workspace_changes() {
+        let coord = &mut CompanionCoordinator::new();
+        let mut res = AnalysisResult::of("IDE", OutputGrade::Bubble);
+        res.text = Some("Worth a look".into());
+        coord.submit_analysis_as(1_000, res, None, BubbleOrigin::Proactive);
+        assert_eq!(
+            coord.take_proactive_bubble().as_deref(),
+            Some("Worth a look")
+        );
+        assert!(
+            !coord.bubble_view(2_000).visible,
+            "the remark about the old workspace is gone"
+        );
+        assert_eq!(coord.take_proactive_bubble(), None);
+
+        // An answer bubble belongs to the open conversation; a focus change leaves it alone.
+        let mut answer = AnalysisResult::of("IDE", OutputGrade::Bubble);
+        answer.text = Some("Done".into());
+        coord.submit_analysis_as(2_000, answer, None, BubbleOrigin::Answer);
+        assert_eq!(coord.take_proactive_bubble(), None);
+        assert!(coord.bubble_view(3_000).visible);
     }
 
     #[test]
