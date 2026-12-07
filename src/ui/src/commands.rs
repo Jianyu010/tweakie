@@ -322,6 +322,14 @@ pub(crate) fn action_view_of(offer: &ActionOffer) -> ActionView {
     }
 }
 
+/// Whether an authorization click may answer `offer`: only a card that asked for authorization,
+/// and `Always` only when the card offered that standing choice. An irreversible verb's card is
+/// the single merged confirmation and names no standing choice.
+fn may_authorize(offer: &ActionOffer, scope: AuthorizationScope) -> bool {
+    matches!(offer.report.outcome, ActionOutcome::NeedsAuthorization)
+        && !(scope == AuthorizationScope::Always && offer.irreversible)
+}
+
 fn issue_kind(issue: &Issue) -> String {
     serde_json::to_value(issue.kind)
         .ok()
@@ -443,6 +451,13 @@ pub fn authorize_action(app: AppHandle, state: State<'_, App>, scope: String) {
         let Some(pending) = action.pending.take() else {
             return;
         };
+        // Only a card that asked for authorization can be answered here. A confirmation card's
+        // Confirm consumes its single-use ticket through `confirm_action`; a direct call must
+        // not turn that ticket into a standing grant and run the irreversible action.
+        if !may_authorize(&pending.offer, scope) {
+            action.pending = Some(pending);
+            return;
+        }
         // Keep the row visible while the grant and action run, without the buttons: the card
         // must not accept a second click or keep offering an authorization it already took.
         action.last = Some(ActionView {
@@ -3578,6 +3593,49 @@ mod tests {
         assert!(mode_refusal(ModelMode::AgentLoop, false, false).is_some());
         assert!(mode_refusal(ModelMode::AgentLoop, true, true).is_some());
         assert!(mode_refusal(ModelMode::AgentLoop, false, true).is_some());
+    }
+
+    fn offer(outcome: ActionOutcome, irreversible: bool) -> ActionOffer {
+        ActionOffer {
+            request: contracts::ActionRequest {
+                verb: "delete".into(),
+                target: None,
+                args: serde_json::json!({}),
+            },
+            app: "com.apple.TextEdit".into(),
+            mode: ActMode::Inline,
+            report: ActionReport {
+                outcome,
+                receipt: contracts::ActionReceipt {
+                    rung: String::new(),
+                    mode: ActMode::Inline,
+                    target: None,
+                    dispatched: false,
+                    verified: false,
+                    effects: contracts::ActionEffects::default(),
+                    issues: Vec::new(),
+                },
+            },
+            irreversible,
+        }
+    }
+
+    #[test]
+    fn only_an_authorization_card_can_be_answered_by_an_authorization() {
+        let confirm = offer(
+            ActionOutcome::NeedsConfirmation(ConfirmTicket("t".into())),
+            true,
+        );
+        assert!(!may_authorize(&confirm, AuthorizationScope::Session));
+        assert!(!may_authorize(&confirm, AuthorizationScope::Always));
+        let auth = offer(ActionOutcome::NeedsAuthorization, false);
+        assert!(may_authorize(&auth, AuthorizationScope::Session));
+        assert!(may_authorize(&auth, AuthorizationScope::Always));
+        // An irreversible authorization card is the one merged confirmation: it names no
+        // standing choice, so a direct "always" call is refused.
+        let merged = offer(ActionOutcome::NeedsAuthorization, true);
+        assert!(may_authorize(&merged, AuthorizationScope::Session));
+        assert!(!may_authorize(&merged, AuthorizationScope::Always));
     }
 
     fn named(id: &str, label: &str) -> AllowedApp {
