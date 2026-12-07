@@ -1,7 +1,7 @@
-//! Word's live selection read (W0.0, part of #205's W track).
+//! Word's live selection read (part of #205).
 //!
-//! W0.0 proves Tweakie can see the current Word buffer before W0.1 builds the
-//! read → hash → proposal → accept → apply → undo gate on it. This adapter reads the one thing
+//! This adapter proves Tweakie can see the current Word buffer before the
+//! read → hash → proposal → accept → apply → undo gate is built on it. This adapter reads the one thing
 //! the metadata-only Office position adapter deliberately does not: the selection's text. It
 //! attaches to an already-running Word through the ROT and reads `ActiveDocument` identity and
 //! `Selection.Range`'s `Start`, `End` and `Text`. It never starts Word, activates it, moves the
@@ -37,9 +37,9 @@ mod com;
 pub const WORD_LIVE_TIMEOUT: Duration = Duration::from_millis(2_000);
 
 /// The most selection characters kept. A longer selection is fetched as a bounded subrange (at
-/// most one character past this), cut to this length and reported as truncated: W0.1 edits a
-/// user-chosen span, not a whole-document `Ctrl+A`, so neither memory nor the cross-process
-/// marshal grows with the selection.
+/// most one character past this), cut to this length and reported as truncated: a later edit
+/// targets a user-chosen span, not a whole-document `Ctrl+A`, so neither memory nor the
+/// cross-process marshal grows with the selection.
 pub const MAX_SELECTION_CHARS: usize = 16 * 1024;
 
 /// The open document a selection read belongs to.
@@ -101,8 +101,8 @@ pub enum WordLiveRead {
 /// input because the same text at the same offsets in another document is a different selection.
 /// The bounds are part of the input because a retained text may be a prefix of a longer
 /// selection: an edit past the cap that moves the range still changes the hash, and `truncated`
-/// marks the case a hash alone cannot fully describe. W0.1 must compare the bounds and flag too
-/// before treating two hashes as the same selection.
+/// marks the case a hash alone cannot fully describe. A caller must compare the bounds and flag
+/// too before treating two hashes as the same selection.
 pub fn selection_hash(document: &str, text: &str, start: u32, end: u32, truncated: bool) -> String {
     let material = format!("{document}:{start}:{end}:{truncated}:{text}");
     let digest = Sha1::digest(material.as_bytes());

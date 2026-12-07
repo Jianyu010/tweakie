@@ -1,4 +1,4 @@
-//! The Windows COM binding for the Word live-selection read (W0.0).
+//! The Windows COM binding for the Word live-selection read.
 //!
 //! `GetActiveObject` attaches only to an already-running Word: there is no `CoCreateInstance`
 //! path, so a closed Word is never started. Every call reads a property or calls a method on a
