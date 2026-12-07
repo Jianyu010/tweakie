@@ -61,6 +61,7 @@ pub(super) const CHUNK_UNITS: u32 = MAX_CONTENT_NODE_CHARS as u32 * 2;
 
 /// How far before a slice's start the backend reads to tell whether the slice begins inside a
 /// private-key block. The body is never returned to the model; it exists only for the guard.
+#[cfg(any(windows, test))]
 pub(super) const LOOKBACK_UNITS: u32 = 8_192;
 
 /// What a read targets.
