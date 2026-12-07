@@ -1,6 +1,7 @@
 //! `cargo run -p probe-cli [-- --screenshot out.jpg] [--ui-tree] [--ui-tree-evidence]
 //! [--attention <seconds>] [--allow <app-id>]... [--stop-recorder]`
 //! `cargo run -p probe-cli -- daemon [--port <port>] [--allow <stable-id>]... [--remember-text]`
+//! `cargo run -p probe-cli -- word-gate [--replacement <text>] [--runs <1-15>] [--accept]`
 //!
 //! Captures context through this platform's driver and prints what the model would see,
 //! plus the capture notes. `--ui-tree` also prints the focused window's UI tree;
@@ -26,13 +27,17 @@ use std::time::{Duration, Instant, SystemTime};
 
 use common::Cancel;
 use contracts::{
-    AttentionEvent, AttentionEventKind, Capabilities, CaptureKind, CapturePolicySnapshot,
-    ContextPayload, EvidenceContent, EvidenceHandle, Frame, FrameTier, FreezeRequest,
-    FreezeResponse, GetCapabilitiesRequest, ImageConsent, ImageReason, Issue, IssueKind, LeaseId,
-    MediaId, ObservationEvent, ObservationId, ObserveRequest, ObserveResponse, PROTOCOL_VERSION,
-    ScreenMeta,
+    ActMode, ActionPolicy, ActionRequest, AttentionEvent, AttentionEventKind, Capabilities,
+    CaptureKind, CapturePolicySnapshot, ContextPayload, EvidenceContent, EvidenceHandle, Frame,
+    FrameTier, FreezeRequest, FreezeResponse, GetCapabilitiesRequest, ImageConsent, ImageReason,
+    Issue, IssueKind, LeaseId, MediaId, ObservationEvent, ObservationId, ObserveRequest,
+    ObserveResponse, PROTOCOL_VERSION, ScreenMeta, TraceEvent,
 };
-use driver::{OsDriver, PauseReason, UiNode, UiTreeRequest};
+use driver::{OsDriver, PauseReason, RunningApp, UiNode, UiTreeRequest};
+use guard::api::{
+    ActionPolicyPort, AuditPort, AuthorizationScope, DEFAULT_AUTHORIZATION_BUDGET, Guard,
+    GuardVerdict, Subject,
+};
 use media_manager::api::MediaManager;
 use probe::api::{
     HighCost, MAX_MEDIA_CHUNK_BYTES, MAX_SCREENSHOT_AGE_MINS, MAX_VIDEO_DURATION_SECS, MediaPort,
@@ -41,8 +46,9 @@ use probe::api::{
 };
 use protocols::api::{
     AccessibleTextReader, AudioReader, DocumentReader, LivePositionProviders,
-    NotepadPositionProvider, OfficePositionProvider, PdfReader, ReaderRegistry, VideoReader,
-    WebPageReader, WpsPositionProvider,
+    NotepadPositionProvider, OfficePositionProvider, PdfReader, ReaderApp, ReaderContext,
+    ReaderRegistry, VideoReader, WebPageReader, WordEdit, WordEditOutcome, WordEditor,
+    WordLiveRead, WordSelectionReader, WordUndo, WordUndoOutcome, WpsPositionProvider,
 };
 use recorder::api::Recorder;
 use rules::DebounceRules;
@@ -61,6 +67,10 @@ fn main() -> ExitCode {
     if args.peek().is_some_and(|arg| arg == "daemon") {
         args.next();
         return daemon(args.collect());
+    }
+    if args.peek().is_some_and(|arg| arg == "word-gate") {
+        args.next();
+        return word_gate(args.collect());
     }
     let mut screenshot_path = None;
     let mut show_tree = false;
@@ -242,6 +252,371 @@ fn main() -> ExitCode {
         println!("screenshot written to {path}");
     }
     ExitCode::SUCCESS
+}
+
+/// The verb the Word gate authorizes and spends. It is the apply half of the content edit tool.
+const WORD_GATE_VERB: &str = "content.edit";
+
+/// The live Word gate (#490): read the selected span, build a replacement proposal, authorize it
+/// through Guard, apply it over COM, and undo it once. Prints sizes, hashes and timings only —
+/// never the selected text, the replacement or the document path.
+///
+/// `--accept` is the user's authorization. Without it the gate reads, prints the proposal and
+/// stops before anything is written. The probe's Guard has an in-memory deny-all policy and a
+/// discarding audit, so no grant is read or persisted; every run is authorized afresh, which
+/// keeps the hourly budget as the bound on how many edits one run can make.
+fn word_gate(args: Vec<String>) -> ExitCode {
+    let mut replacement = "Tweakie gate".to_string();
+    let mut runs = 5usize;
+    let mut accept = false;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--replacement" => match args.next() {
+                Some(value) => replacement = value,
+                None => return usage(),
+            },
+            "--runs" => match args.next().and_then(|value| value.parse().ok()) {
+                Some(value) => runs = value,
+                None => return usage(),
+            },
+            "--accept" => accept = true,
+            _ => return usage(),
+        }
+    }
+    if runs == 0 || runs > 15 {
+        eprintln!("word gate: --runs must be between 1 and 15 (the hourly authorization budget)");
+        return usage();
+    }
+    if replacement.is_empty() {
+        eprintln!("word gate: --replacement must not be empty");
+        return usage();
+    }
+
+    let apps = match current_driver().running_apps() {
+        Ok(apps) => apps,
+        Err(error) => {
+            println!("word gate: the driver could not list running apps: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let Some(word) = apps.iter().find(|app| is_word_app(app)) else {
+        println!("word gate: Word is not running");
+        return ExitCode::FAILURE;
+    };
+    let context = ReaderContext {
+        app: Some(ReaderApp {
+            id: Some(word.id.clone()),
+            name: Some(word.label.clone()),
+            ..ReaderApp::default()
+        }),
+        ..ReaderContext::default()
+    };
+
+    let guard = Guard::new(Arc::new(GatePolicy), Arc::new(GateAudit));
+    let reader = WordSelectionReader::new();
+    let editor = WordEditor::new();
+    let cancel = Cancel::default();
+    let mut reads = Vec::new();
+    let mut edits = Vec::new();
+    let mut undos = Vec::new();
+    let mut applied = 0usize;
+    let mut restored = 0usize;
+    let mut focus_changes = 0usize;
+    let mut selection_moves = 0usize;
+    let mut refused = false;
+    let mut authorized = false;
+
+    for run in 1..=runs {
+        let started = Instant::now();
+        let read = match reader.read(&context, None, &cancel) {
+            Ok(read) => read,
+            Err(issue) => {
+                println!("word gate: the selection read failed: {}", issue.message);
+                return ExitCode::FAILURE;
+            }
+        };
+        let read_time = started.elapsed();
+        reads.push(read_time);
+        let selection = match read {
+            WordLiveRead::Selected(selection) => selection,
+            WordLiveRead::EmptySelection(document) => {
+                println!(
+                    "word gate: Word has no non-empty selection (document digest {}); select a \
+                     short span and rerun",
+                    digest(&document.id)
+                );
+                return ExitCode::FAILURE;
+            }
+            WordLiveRead::NoDocument => {
+                println!("word gate: Word has no open document");
+                return ExitCode::FAILURE;
+            }
+            WordLiveRead::NotWord => {
+                println!("word gate: the focused document is not Word");
+                return ExitCode::FAILURE;
+            }
+        };
+        if run == 1 {
+            println!(
+                "word gate: selection {} chars at {}..{}, truncated={}; hash {}",
+                selection.range_chars(),
+                selection.start,
+                selection.end,
+                selection.truncated,
+                selection.hash
+            );
+            println!(
+                "word gate: document digest {}{}",
+                digest(&selection.document.id),
+                match selection.document.saved {
+                    Some(true) => " (saved)",
+                    Some(false) => " (unsaved)",
+                    None => "",
+                }
+            );
+            println!(
+                "word gate: proposal replaces {} chars with {} chars",
+                selection.range_chars(),
+                replacement.chars().count()
+            );
+        }
+
+        let edit = WordEdit::from_selection(&selection, replacement.clone());
+        let request = ActionRequest {
+            verb: WORD_GATE_VERB.into(),
+            target: None,
+            args: Default::default(),
+        };
+        if !accept {
+            return match guard.check(Subject::Action {
+                request: &request,
+                app: &word.id,
+                mode: ActMode::Inline,
+            }) {
+                Ok(GuardVerdict::NeedsAuthorization) => {
+                    println!(
+                        "word gate: no grant covers `{WORD_GATE_VERB}`; nothing was written. \
+                         Rerun with --accept to authorize this conversation and run the gate"
+                    );
+                    ExitCode::SUCCESS
+                }
+                Ok(verdict) => {
+                    println!(
+                        "word gate: the gate answered {verdict:?} without an authorization; \
+                         nothing was written"
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(issue) => {
+                    println!(
+                        "word gate: the gate refused the proposal: {}",
+                        issue.message
+                    );
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        if !authorized {
+            match guard.authorize(
+                &word.id,
+                WORD_GATE_VERB,
+                ActMode::Inline,
+                AuthorizationScope::Session,
+            ) {
+                Ok(_) => {
+                    println!(
+                        "word gate: authorized `{WORD_GATE_VERB}` for this conversation ({} per \
+                         conversation, {} per hour)",
+                        DEFAULT_AUTHORIZATION_BUDGET.per_session,
+                        DEFAULT_AUTHORIZATION_BUDGET.per_hour
+                    );
+                    authorized = true;
+                }
+                Err(issue) => {
+                    println!("word gate: authorization failed: {}", issue.message);
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        match guard.check(Subject::Action {
+            request: &request,
+            app: &word.id,
+            mode: ActMode::Inline,
+        }) {
+            Ok(GuardVerdict::Allow) => {}
+            Ok(verdict) => {
+                println!("word gate: the gate did not allow run {run}: {verdict:?}");
+                return ExitCode::FAILURE;
+            }
+            Err(issue) => {
+                println!("word gate: the gate refused run {run}: {}", issue.message);
+                return ExitCode::FAILURE;
+            }
+        }
+
+        let started = Instant::now();
+        let receipt = match editor.apply(&context, &edit, None, &cancel) {
+            Ok(WordEditOutcome::Applied(receipt)) => receipt,
+            Ok(WordEditOutcome::Refused(refusal)) => {
+                println!("word gate: run {run} was refused: {}", refusal.message());
+                refused = true;
+                break;
+            }
+            Err(issue) => {
+                println!("word gate: run {run} failed: {}", issue.message);
+                return ExitCode::FAILURE;
+            }
+        };
+        let edit_time = started.elapsed();
+        edits.push(edit_time);
+        applied += 1;
+        if receipt.hash.is_none() {
+            println!(
+                "word gate: run {run}: the edit applied but its span could not be read back; \
+                 the undo cannot verify the pre-state"
+            );
+        }
+        if receipt.effects.focus_changed {
+            focus_changes += 1;
+        }
+        let moved = (
+            receipt.effects.selection_start,
+            receipt.effects.selection_end,
+        ) != (selection.start, selection.end);
+        if moved {
+            selection_moves += 1;
+        }
+
+        let undo = WordUndo::for_edit(&edit, &receipt);
+        let started = Instant::now();
+        let undo_receipt = match editor.undo(&context, &undo, None, &cancel) {
+            Ok(WordUndoOutcome::Undone(receipt)) => receipt,
+            Ok(WordUndoOutcome::Refused(refusal)) => {
+                println!(
+                    "word gate: run {run} undo was refused: {}",
+                    refusal.message()
+                );
+                refused = true;
+                break;
+            }
+            Err(issue) => {
+                println!("word gate: run {run} undo failed: {}", issue.message);
+                return ExitCode::FAILURE;
+            }
+        };
+        let undo_time = started.elapsed();
+        undos.push(undo_time);
+        if undo_receipt.effects.focus_changed {
+            focus_changes += 1;
+        }
+        if undo_receipt.restored {
+            restored += 1;
+        }
+        println!(
+            "word gate: run {run}: read {:.1} ms, edit {:.1} ms, undo {:.1} ms; edit {} chars -> \
+             {} chars, focus changed={}, selection {}=({}..{}); undo restored={} pre-state \
+             verified={}",
+            millis(read_time),
+            millis(edit_time),
+            millis(undo_time),
+            edit.end.saturating_sub(edit.start),
+            receipt.end.saturating_sub(receipt.start),
+            receipt.effects.focus_changed,
+            if moved { "moved" } else { "kept" },
+            receipt.effects.selection_start,
+            receipt.effects.selection_end,
+            undo_receipt.restored,
+            undo_receipt.pre_state_verified
+        );
+        if !undo_receipt.restored {
+            println!(
+                "word gate: the undo did not restore the span (hash {})",
+                undo_receipt.hash
+            );
+            break;
+        }
+        wait(Duration::from_millis(50));
+    }
+
+    let (read50, read95) = percentiles(reads);
+    let (edit50, edit95) = percentiles(edits);
+    let (undo50, undo95) = percentiles(undos);
+    println!(
+        "word gate: applied={applied} restored={restored} refused={refused} focus changes={focus_changes} \
+         selection moved={selection_moves}"
+    );
+    println!(
+        "word gate: read p50={:.1} ms p95={:.1} ms; edit p50={:.1} ms p95={:.1} ms; undo p50={:.1} ms p95={:.1} ms",
+        millis(read50),
+        millis(read95),
+        millis(edit50),
+        millis(edit95),
+        millis(undo50),
+        millis(undo95)
+    );
+    if applied > 0 && restored == applied && !refused && restored == runs {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// A digest of the document id, not the id itself: the probe prints no document path or name.
+fn digest(id: &str) -> String {
+    protocols::api::selection_hash(id, "", 0, 0, false)
+}
+
+fn millis(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1_000.0
+}
+
+fn percentiles(mut samples: Vec<Duration>) -> (Duration, Duration) {
+    if samples.is_empty() {
+        return (Duration::ZERO, Duration::ZERO);
+    }
+    samples.sort();
+    let pick = |q: f64| {
+        let index = ((q * samples.len() as f64).ceil() as usize)
+            .saturating_sub(1)
+            .min(samples.len() - 1);
+        samples[index]
+    };
+    (pick(0.50), pick(0.95))
+}
+
+fn is_word_app(app: &RunningApp) -> bool {
+    let id = app.id.to_ascii_lowercase();
+    let leaf = id.rsplit(['\\', '/']).next().unwrap_or(&id);
+    leaf == "winword.exe"
+        || id.contains("microsoft.office.winword")
+        || id == "com.microsoft.word"
+        || app.label.eq_ignore_ascii_case("microsoft word")
+        || app.label.eq_ignore_ascii_case("word")
+}
+
+/// The probe's Gate policy: deny everything, so the first check is `NeedsAuthorization` and the
+/// only way through is the explicit card the gate simulates.
+struct GatePolicy;
+
+impl ActionPolicyPort for GatePolicy {
+    fn policy(&self) -> ActionPolicy {
+        ActionPolicy::default()
+    }
+
+    fn set_stopped(&self, _stopped: bool) -> Result<(), Issue> {
+        Ok(())
+    }
+}
+
+/// The probe's audit sink: the gate exercises the authorization path, but a diagnostic run
+/// leaves no audit file naming the app or the document behind.
+struct GateAudit;
+
+impl AuditPort for GateAudit {
+    fn append(&self, _event: TraceEvent) -> Result<(), Issue> {
+        Ok(())
+    }
 }
 
 /// The Probe sub-system's standalone process (#194): serves the `ProbeMessage` protocol over
@@ -721,7 +1096,8 @@ fn usage() -> ExitCode {
     eprintln!(
         "usage: probe-cli [--screenshot <out.jpg>] [--ui-tree] [--ui-tree-evidence] \
          [--attention <seconds>] [--allow <app-id>]... [--stop-recorder]\n\
-         \x20      probe-cli daemon [--port <port>] [--allow <stable-id>]... [--remember-text]"
+         \x20      probe-cli daemon [--port <port>] [--allow <stable-id>]... [--remember-text]\n\
+         \x20      probe-cli word-gate [--replacement <text>] [--runs <1-15>] [--accept]"
     );
     ExitCode::from(2)
 }

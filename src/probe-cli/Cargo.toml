@@ -10,6 +10,7 @@ publish.workspace = true
 common.workspace = true
 contracts.workspace = true
 driver.workspace = true
+guard.workspace = true
 probe.workspace = true
 recorder.workspace = true
 ambient-rt.workspace = true

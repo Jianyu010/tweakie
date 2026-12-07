@@ -251,10 +251,39 @@ where
     T: Send + 'static,
     F: FnOnce(Option<Instant>, Cancel) -> WorkerResult<T> + Send + 'static,
 {
+    run_bounded_op(
+        busy,
+        app,
+        "read",
+        timeout,
+        deadline,
+        cancel,
+        worker_name,
+        work,
+    )
+}
+
+/// [`run_bounded`] under a named operation, so a write's timeout and cancellation notes say
+/// what was abandoned instead of calling every call a read.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_bounded_op<T, F>(
+    busy: Arc<AtomicBool>,
+    app: &'static str,
+    operation: &'static str,
+    timeout: Duration,
+    deadline: Option<Instant>,
+    cancel: &Cancel,
+    worker_name: &str,
+    work: F,
+) -> WorkerResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(Option<Instant>, Cancel) -> WorkerResult<T> + Send + 'static,
+{
     if cancel.is_cancelled() {
         return Err(Issue::new(
             IssueKind::Cancelled,
-            format!("the {app} live read was cancelled"),
+            format!("the {app} live {operation} was cancelled"),
         ));
     }
     let now = Instant::now();
@@ -264,14 +293,16 @@ where
     if limit <= now {
         return Err(Issue::new(
             IssueKind::OverBudget,
-            format!("no time remains for a {app} live read"),
+            format!("no time remains for a {app} live {operation}"),
         ));
     }
     let wait = limit.duration_since(now);
     if busy.swap(true, Ordering::AcqRel) {
         return Err(Issue::new(
             IssueKind::Downgraded,
-            format!("a previous {app} live read is still waiting for the app; it was not retried"),
+            format!(
+                "a previous {app} live {operation} is still waiting for the app; it was not retried"
+            ),
         ));
     }
     let worker_busy = Arc::clone(&busy);
@@ -292,14 +323,14 @@ where
         busy.store(false, Ordering::Release);
         return Err(Issue::new(
             IssueKind::Failed,
-            format!("the {app} live read could not start a worker: {error}"),
+            format!("the {app} live {operation} could not start a worker: {error}"),
         ));
     }
     loop {
         if cancel.is_cancelled() {
             return Err(Issue::new(
                 IssueKind::Cancelled,
-                format!("the {app} live read was cancelled"),
+                format!("the {app} live {operation} was cancelled"),
             ));
         }
         let now = Instant::now();
@@ -307,7 +338,7 @@ where
             return Err(Issue::new(
                 IssueKind::OverBudget,
                 format!(
-                    "the {app} app did not answer within {} ms; the read was abandoned",
+                    "the {app} app did not answer within {} ms; the {operation} was abandoned",
                     wait.as_millis()
                 ),
             ));
@@ -318,7 +349,7 @@ where
             Err(RecvTimeoutError::Disconnected) => {
                 return Err(Issue::new(
                     IssueKind::Failed,
-                    format!("the {app} live read stopped without a result"),
+                    format!("the {app} live {operation} stopped without a result"),
                 ));
             }
         }
