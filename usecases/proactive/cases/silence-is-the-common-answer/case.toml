@@ -1,0 +1,20 @@
+id = "silence-is-the-common-answer"
+title = "A quiet page ends in silence, with nothing shown and nothing deduplicated"
+tier = "weekly"
+status = "documented"
+differs_by = "state"
+platforms = ["macos", "windows"]
+backends = ["any"]
+repeats = 1
+budget_minutes = 2
+notes = """
+Whether a page earns a remark is the model's judgement, so a case that demands `silent` or
+`spoken` would be a coin toss against today's prompt. The live cases assert a structured verdict
+and record the decision instead. A deterministic silence case needs a fixed judge (a recorded
+verdict) and an assertion that the gate released no line, which the runner does not have yet;
+`look = { expect = "silent" }` already exists for when one does (#480).
+"""
+
+[setup]
+recent_activity = true
+allow = ["com.apple.TextEdit"]

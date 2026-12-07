@@ -4875,6 +4875,7 @@ dependencies = [
  "driver-windows",
  "engines",
  "guard",
+ "inference",
  "media-manager",
  "model-call",
  "objc2-core-foundation",

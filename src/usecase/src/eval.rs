@@ -1109,7 +1109,7 @@ fn quoted_ranges(text: &str) -> Vec<Range<usize>> {
 
 /// Whether a URL's authority carries userinfo (`user:token@host`). Such a URL is rejected
 /// because `run.json` records the base URL and must never hold a key.
-fn carries_credentials(url: &str) -> bool {
+pub(crate) fn carries_credentials(url: &str) -> bool {
     let url = url.trim();
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     rest.split(['/', '?', '#'])
@@ -1129,7 +1129,7 @@ fn is_plain_http(url: &str) -> bool {
 /// The part of a base URL that is safe to record: scheme and authority. A gateway can carry a
 /// token in the path or query too, so neither reaches `run.json`; the provider still gets the
 /// full URL.
-fn redact_base_url(url: &str) -> String {
+pub(crate) fn redact_base_url(url: &str) -> String {
     let url = url.trim();
     match url.split_once("://") {
         Some((scheme, rest)) => {

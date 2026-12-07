@@ -28,7 +28,8 @@ use crate::report::{CaseResult, JudgeInfo, NotRun, Run};
 use crate::run::Agents;
 
 const USAGE: &str = "usage: usecase run --tier nightly|weekly|biweekly [--case SCENARIO/CASE ...]
-                       [--agent claude-code|anthropic-api|openai-compatible] [--no-agent]
+                       [--agent claude-code|anthropic-api|openai-compatible] [--model M]
+                       [--base-url URL] [--no-agent]
                        [--judge claude-code|anthropic-api|openai-compatible] [--judge-model M]
                        [--repeats N] [--out DIR] [--tree DIR]
        usecase eval [--tree DIR] [--agent BACKEND --model M ...] [--judge BACKEND]
@@ -42,6 +43,9 @@ struct Options {
     tier: String,
     cases: Vec<String>,
     agent: Option<AgentChoice>,
+    model: Option<String>,
+    /// The answering agent's endpoint, when it is not the backend's default (a local gateway).
+    base_url: Option<String>,
     judge: Option<AgentChoice>,
     judge_model: Option<String>,
     repeats: Option<u32>,
@@ -99,6 +103,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
         tier: "nightly".into(),
         cases: Vec::new(),
         agent: Some(AgentChoice::ClaudeCode),
+        model: None,
+        base_url: None,
         judge: None,
         judge_model: None,
         repeats: None,
@@ -113,6 +119,18 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--tier" => o.tier = value()?,
             "--case" => o.cases.push(value()?),
             "--agent" => o.agent = Some(choice(&value()?)?),
+            "--model" => o.model = Some(value()?),
+            "--base-url" => {
+                let url = value()?;
+                if eval::carries_credentials(&url) {
+                    return Err(
+                        "--base-url must not carry credentials; put the key in the store or the \
+                         backend's environment variable"
+                            .into(),
+                    );
+                }
+                o.base_url = Some(url);
+            }
             "--no-agent" => o.agent = None,
             "--judge" => {
                 o.judge = Some(choice(&value()?)?);
@@ -213,11 +231,17 @@ fn run_all(o: &Options, cases: &[tree::Case]) -> ExitCode {
     let agents = Agents {
         answer: o
             .agent
-            .and_then(|c| provider(driver.as_ref(), c, None, None)),
-        judge: o
-            .agent
-            .and(o.judge)
-            .and_then(|c| provider(driver.as_ref(), c, o.judge_model.clone(), None)),
+            .and_then(|c| provider(driver.as_ref(), c, o.model.clone(), o.base_url.clone())),
+        judge: o.agent.and(o.judge).and_then(|c| {
+            provider(
+                driver.as_ref(),
+                c,
+                // The judge speaks the same language as the answer unless a judge model is
+                // pinned; an OpenAI-compatible backend has no default model at all.
+                o.judge_model.clone().or_else(|| o.model.clone()),
+                o.base_url.clone(),
+            )
+        }),
     };
     if o.agent.is_some() && agents.answer.is_none() {
         eprintln!("usecase: the agent is not configured; run with --no-agent or set it up");
@@ -294,7 +318,7 @@ fn run_all(o: &Options, cases: &[tree::Case]) -> ExitCode {
         sha: git_sha(),
         platform: platform().into(),
         agent: o.agent.map(label),
-        base_url: None,
+        base_url: o.base_url.as_deref().map(eval::redact_base_url),
         judge: o.agent.and(o.judge).map(|j| JudgeInfo {
             agent: label(j),
             model: o.judge_model.clone(),

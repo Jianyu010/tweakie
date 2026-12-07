@@ -1,0 +1,14 @@
+id = "proactive"
+title = "The cat looks on its own and speaks only when it is worth it"
+goal = """
+Between asks, Tweakie looks at what the user has been doing, sends one short digest to the
+configured model, and keeps quiet unless a remark would be worth the interruption. The look runs
+through the same schedule, bubble gate and usage ledger as the app; a judge that cannot answer
+(or a backend without a structured endpoint) is blocked, never a failure (#210, #480).
+"""
+family = "proactive"
+feature_issue = 210
+owner = "@tong493"
+status = "active"
+floor = "weekly"
+floor_reason = "A look needs a real structured judge and an interactive desktop; the cases run weekly on macOS and Windows, never in the Linux CI."
