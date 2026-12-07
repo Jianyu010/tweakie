@@ -70,7 +70,8 @@ pub struct WordSelection {
     /// past the cap that shifts the range changes it, and the same offsets in another document
     /// do not collide.
     pub hash: String,
-    /// Whether the selection was longer than [`MAX_SELECTION_CHARS`] and `text` was cut.
+    /// Whether `text` is not the whole selection: the position span exceeded the read bound, or
+    /// the fetched text was longer than [`MAX_SELECTION_CHARS`] and was cut to it.
     pub truncated: bool,
 }
 
@@ -224,12 +225,15 @@ fn into_read(snapshot: WordSnapshot) -> WordLiveRead {
         return WordLiveRead::EmptySelection(document);
     }
     let mut text = snapshot.text;
-    // Word's positions count UTF-16 code units, so a non-BMP character inside the last unit the
-    // read fetched makes the Rust char count smaller than the position span. The span decides
-    // truncation; the retained text is still cut to the character cap.
-    let truncated =
-        u64::from(snapshot.end.saturating_sub(snapshot.start)) > MAX_SELECTION_CHARS as u64;
-    if truncated {
+    let span = u64::from(snapshot.end.saturating_sub(snapshot.start));
+    let chars = text.chars().count();
+    // Word's positions count UTF-16 code units and the bounded read fetches at most
+    // `MAX_SELECTION_CHARS + 1` units, so a span of exactly that is read whole; a non-BMP
+    // character can keep such a selection within the character cap. `truncated` means the text
+    // is not the whole selection: the span exceeded the fetch bound, or the fetched text was
+    // longer than the cap and is cut below.
+    let truncated = span > MAX_SELECTION_CHARS as u64 + 1 || chars > MAX_SELECTION_CHARS;
+    if chars > MAX_SELECTION_CHARS {
         text = text.chars().take(MAX_SELECTION_CHARS).collect();
     }
     WordLiveRead::Selected(WordSelection {
@@ -455,10 +459,10 @@ mod tests {
     }
 
     #[test]
-    fn a_large_position_span_is_truncated_even_when_the_text_fits_the_char_cap() {
-        // Word positions count UTF-16 units: this snapshot spans one unit more than the cap
-        // while its text is exactly the character cap, because the last character takes two
-        // units. Truncation follows the span, not the Rust char count.
+    fn a_selection_read_whole_is_not_flagged_truncated() {
+        // The bounded read fetches one unit past the cap, so a span of exactly that is complete.
+        // Word positions count UTF-16 units: the trailing emoji makes the text exactly the
+        // character cap, and nothing was cut.
         let text = format!("{}😀", "x".repeat(MAX_SELECTION_CHARS - 1));
         let reader = WordSelectionReader::with_backend(FakeBackend::with(WordSnapshot {
             full_name: r"C:\Users\example\Report.docx".into(),
@@ -467,13 +471,45 @@ mod tests {
             saved: Some(true),
             start: 10,
             end: 10 + MAX_SELECTION_CHARS as u32 + 1,
-            text,
+            text: text.clone(),
+        }));
+        let WordLiveRead::Selected(selection) = read(&reader) else {
+            panic!("a selection");
+        };
+        assert!(!selection.truncated);
+        assert_eq!(selection.text, text);
+        assert_eq!(
+            selection.hash,
+            selection_hash(
+                r"C:\Users\example\Report.docx",
+                &text,
+                10,
+                10 + MAX_SELECTION_CHARS as u32 + 1,
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn a_span_past_the_read_bound_is_truncated_even_when_the_text_fits_the_char_cap() {
+        // The read fetched the whole bound, but the selection continues past it. UTF-16 units
+        // keep the fetched text at exactly the character cap, so no character was cut; the
+        // span still reports the missing tail.
+        let text = format!("{}😀", "x".repeat(MAX_SELECTION_CHARS - 1));
+        let reader = WordSelectionReader::with_backend(FakeBackend::with(WordSnapshot {
+            full_name: r"C:\Users\example\Report.docx".into(),
+            path_hint: r"C:\Users\example".into(),
+            name: "Report.docx".into(),
+            saved: Some(true),
+            start: 10,
+            end: 10 + MAX_SELECTION_CHARS as u32 + 2,
+            text: text.clone(),
         }));
         let WordLiveRead::Selected(selection) = read(&reader) else {
             panic!("a selection");
         };
         assert!(selection.truncated);
-        assert_eq!(selection.text.chars().count(), MAX_SELECTION_CHARS);
+        assert_eq!(selection.text, text);
     }
 
     #[test]

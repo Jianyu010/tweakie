@@ -11,14 +11,16 @@
   as a bounded subrange of the selection's own range (one character past the cap), so a
   whole-document selection is never marshaled across processes and a header, footnote or text
   box selection is not read from the body; `End` still reports the full length and `truncated`
-  says the text was cut. The selection is read through the resolved document's own active
-  window, so the identity and the text cannot come from two documents, and identity-read
-  failures are issues rather than a silent "no document". The hash covers the document id, the
-  range bounds and the truncation flag as well as the retained text, with every variable-length
-  field length-prefixed so an id or a text that contains separators cannot absorb the next
-  field; an edit past the cap that shifts the range still changes it and the same offsets in
-  another document do not collide. `truncated` follows Word's position span (UTF-16 units), not
-  the Rust character count, so a non-BMP character at the cut cannot hide that the text was cut.
+  says the text is not the whole selection. The selection is read through the resolved
+  document's own active window, so the identity and the text cannot come from two documents, and
+  identity-read failures are issues rather than a silent "no document". The hash covers the
+  document id, the range bounds and the truncation flag as well as the retained text, with every
+  variable-length field length-prefixed so an id or a text that contains separators cannot
+  absorb the next field; an edit past the cap that shifts the range still changes it and the
+  same offsets in another document do not collide. `truncated` combines Word's UTF-16 position
+  span with the fetched text: a span past the read bound means the tail was not fetched, and a
+  fetched text longer than the cap is cut to it; a selection of exactly the read bound that a
+  non-BMP character keeps within the character cap is read whole and is not flagged.
   The read runs on a bounded STA worker with the caller's deadline and cancellation, so a wedged
   Word is abandoned and cannot stack workers. This is observation only — no Guard and no write tool — and it is the channel
   the later read → hash → proposal → accept → apply → undo gate builds on.
