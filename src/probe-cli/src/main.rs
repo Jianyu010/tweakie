@@ -639,6 +639,7 @@ fn workspace_gate(args: Vec<String>) -> ExitCode {
     let reader = WordWorkspaceReader::new();
     let cancel = Cancel::default();
     let mut samples = Vec::new();
+    let mut no_document = false;
     match apps.iter().find(|app| is_word_app(app)) {
         Some(word) => {
             let context = ReaderContext {
@@ -661,9 +662,11 @@ fn workspace_gate(args: Vec<String>) -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 };
-                samples.push(started.elapsed());
                 match read {
                     WordWorkspaceRead::Document(workspace) => {
+                        // Only a document read is metadata evidence; a "no document" answer
+                        // times a failed lookup, not the read the gate measures.
+                        samples.push(started.elapsed());
                         if run == 1 {
                             let info: contracts::WorkspaceInfo = workspace.into();
                             let actions = info
@@ -701,6 +704,7 @@ fn workspace_gate(args: Vec<String>) -> ExitCode {
                         println!(
                             "workspace gate: Word is running with no open document (run {run})"
                         );
+                        no_document = true;
                         break;
                     }
                     WordWorkspaceRead::NotWord => {
@@ -747,6 +751,10 @@ fn workspace_gate(args: Vec<String>) -> ExitCode {
         }
     } else {
         println!("workspace gate: no non-Word app is running; the non-Word case was not checked");
+    }
+    if no_document {
+        println!("workspace gate: no document was read; open one in Word and rerun");
+        return ExitCode::FAILURE;
     }
     if samples.is_empty() {
         println!("workspace gate: no metadata read was made; start Word with a document");

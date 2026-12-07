@@ -195,7 +195,8 @@ pub struct WorkspaceSelection {
     pub start: u32,
     /// The selection end, one past the last selected unit.
     pub end: u32,
-    /// The caret's position; the adapter reports where it actually is.
+    /// The caret's position where the channel reports the active end; a channel that only sees
+    /// a normalized range reports the selection end, so a backward selection reads as its end.
     pub caret: u32,
 }
 

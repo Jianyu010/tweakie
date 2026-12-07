@@ -168,7 +168,12 @@ impl From<WordWorkspace> for WorkspaceInfo {
             workspace_id: WorkspaceId(WORD_WORKSPACE_ID.into()),
             document_id: DocumentId(workspace.document.id.clone()),
             kind: ContentKind::Document,
-            label: workspace.document.display_name.clone(),
+            // Only a label that adds information: an unsaved document's id is its display name.
+            label: workspace
+                .document
+                .display_name
+                .clone()
+                .filter(|name| name != &workspace.document.id),
             dirty: workspace.document.saved.map(|saved| !saved),
             secure,
             selection: Some(WorkspaceSelection {
@@ -403,6 +408,8 @@ fn into_workspace(snapshot: WordWorkspaceSnapshot) -> WordWorkspace {
         selection: WordCaret {
             start: snapshot.start,
             end: snapshot.end,
+            // Word's range is normalized, so the active end of a backward selection is not
+            // exposed; the caret is reported at the selection end.
             caret: snapshot.end,
         },
         body_story: snapshot.story == edit::BODY_STORY,
@@ -887,6 +894,7 @@ mod tests {
         let info = WorkspaceInfo::from(workspace);
         assert_eq!(info.workspace_id.0, WORD_WORKSPACE_ID);
         assert_eq!(info.document_id.0, r"C:\Users\example\Report.docx");
+        assert_eq!(info.label.as_deref(), Some("Report.docx"));
         assert_eq!(info.dirty, Some(true));
         assert!(!info.secure);
         assert_eq!(
@@ -897,6 +905,20 @@ mod tests {
                 ContentAction::Insert
             ]
         );
+    }
+
+    #[test]
+    fn an_unsaved_document_sends_no_label_that_repeats_its_id() {
+        let reader =
+            WordWorkspaceReader::with_backend(FakeWorkspaceBackend::with(WordWorkspaceSnapshot {
+                full_name: "Document1".into(),
+                path_hint: String::new(),
+                name: "Document1".into(),
+                ..workspace_snapshot()
+            }));
+        let info = WorkspaceInfo::from(workspace_read(&reader));
+        assert_eq!(info.document_id.0, "Document1");
+        assert_eq!(info.label, None);
     }
 
     #[test]

@@ -1,9 +1,10 @@
 - 2026-12-07 — **`workspace.current` answers with document metadata only (#494)**.
   `contracts` gains `WorkspaceInfo` and `WorkspaceSelection` and the `document` content kind: the
-  bound workspace's id, the document id and display label, whether it has unsaved changes
-  (`dirty`, absent when the app cannot report it), a conservative `secure` flag, the selection's
-  start and end and the caret's position, the actions the workspace declares and the channel the
-  read used. A workspace declares `read` always, and `replace`/`insert` only when the document is
+  bound workspace's id, the document id and a display label only when it differs from the id,
+  whether it has unsaved changes (`dirty`, absent when the app cannot report it), a conservative
+  `secure` flag, the selection's start and end, the caret's position (reported at the selection
+  end where the channel sees only a normalized range), the actions the workspace declares and
+  the channel the read used. A workspace declares `read` always, and `replace`/`insert` only when the document is
   writable and the selection sits in the body text; an unknown protection state is reported as
   secure, so an unreadable write capability is never offered.
 

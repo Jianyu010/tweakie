@@ -82,7 +82,7 @@ Family `ask-modes` · floor `nightly` · status `active` · guards #425
 | [`drill-down-with-desktop-tools`](ask-modes/cases/drill-down-with-desktop-tools/case.toml) |  | A long text answers past the bundle without the retired context tools | weekly | documented | macos, windows | no |
 | [`legacy-replay`](ask-modes/cases/legacy-replay/case.toml) |  | A conversation stored before modes existed replays single-turn | weekly | documented | macos, windows | no |
 | [`single-turn-unchanged`](ask-modes/cases/single-turn-unchanged/case.toml) |  | A normal ask with the default mode answers exactly as it did before modes | nightly | probation | macos | yes |
-| [`workspace-current-metadata`](ask-modes/cases/workspace-current-metadata/case.toml) |  | An ask identifies the document it is working in without reading its text | weekly | documented | macos, windows | no |
+| [`workspace-current-metadata`](ask-modes/cases/workspace-current-metadata/case.toml) |  | An ask identifies the document it is working in without reading its text | weekly | documented | windows | no |
 
 ### `compiled-context` · The compiled context answers what the screen alone cannot
 
