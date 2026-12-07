@@ -496,18 +496,33 @@ fn begins_inside_private_key(before: &str, text: &str, reached_story_start: bool
     }
 }
 
-/// Whether the window begins in the middle of a private-key header: its first line is the
-/// remainder of one, with no BEGIN of its own and no END before the label.
+const PRIVATE_LABEL: &str = "PRIVATE KEY-----";
+
+/// Whether the window begins in the middle of a private-key header: its first line starts with
+/// the label or a suffix of it, and what follows is key body. Requiring body evidence keeps a
+/// prose line that merely mentions the literal from refusing the read.
 fn starts_inside_key_header(window: &str) -> bool {
-    let first_line = window
-        .split(['\r', '\n', '\u{b}'])
-        .next()
-        .unwrap_or_default();
-    let Some(key_at) = first_line.find("PRIVATE KEY-----") else {
+    let first_end = window.find(['\r', '\n', '\u{b}']).unwrap_or(window.len());
+    let first = &window[..first_end];
+    let Some(after_label) = private_header_fragment_end(first) else {
         return false;
     };
-    let head = &first_line[..key_at];
-    !head.contains(PEM_BEGIN) && !head.contains(PEM_END)
+    let mut body = String::from(&first[after_label..]);
+    body.push_str(&window[first_end..]);
+    body.trim().is_empty() || looks_like_key_body(&body)
+}
+
+/// How many characters of the first line the visible part of the header label takes: a complete
+/// label with no marker before it, or a suffix of the label cut by the window start.
+fn private_header_fragment_end(first: &str) -> Option<usize> {
+    if let Some(at) = first.find(PRIVATE_LABEL) {
+        let head = &first[..at];
+        return (!head.contains(PEM_BEGIN) && !head.contains(PEM_END))
+            .then_some(at + PRIVATE_LABEL.len());
+    }
+    (0..=PRIVATE_LABEL.len() - 5)
+        .find(|&start| first.starts_with(&PRIVATE_LABEL[start..]))
+        .map(|start| PRIVATE_LABEL.len() - start)
 }
 
 /// Where a PEM header that runs to the end of the window starts: the window ends inside the
