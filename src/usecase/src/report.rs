@@ -74,6 +74,11 @@ pub struct Metrics {
     /// What the answer cost; `null` when the backend does not report usage.
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    /// Whether a proactive look's judge chose to speak. `null` for an ask case. The spoken line
+    /// is `answer` and the judge call's wall time is `answer_seconds`, so one attempt records
+    /// the decision, its line and its latency (#480).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub look_spoke: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -154,6 +159,8 @@ pub fn medians(attempts: &[Attempt]) -> Metrics {
         clip_frames: u(|m| m.clip_frames),
         input_tokens: tokens(|m| m.input_tokens),
         output_tokens: tokens(|m| m.output_tokens),
+        // A decision, not a measurement: the attempts carry it, the case medians do not.
+        look_spoke: None,
     }
 }
 

@@ -1,0 +1,28 @@
+id = "look-verdict-macos"
+title = "A due look makes one structured judge call over the interval the recorder kept"
+tier = "weekly"
+status = "probation"
+differs_by = "state"
+platforms = ["macos"]
+backends = ["any"]
+repeats = 1
+budget_minutes = 2
+notes = """
+The case asserts a verdict, not a decision: whether the judge speaks is the model's judgement and
+is not deterministic, so the attempt passes when a structured verdict comes back and records
+whether it spoke, the line and the latency. A Claude Code subscription login has no structured
+endpoint, so that machine reports the attempt BLOCKED rather than failing it (#480).
+"""
+
+[setup]
+recent_activity = true
+allow = ["com.apple.TextEdit"]
+
+[[steps]]
+open = { app = "TextEdit", file = "../../fixtures/reading.txt" }
+
+[[steps]]
+wait = 6.0
+
+[[steps]]
+look = { expect = "verdict" }

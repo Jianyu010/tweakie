@@ -101,6 +101,38 @@ def test_ask_must_be_the_single_last_step(tmp_path):
     assert any("exactly one `ask`, as its last step" in p for p in problems(tree(tmp_path, ("one", text))))
 
 
+def test_a_look_step_is_shaped_and_typed(tmp_path):
+    look = '[[steps]]\nlook = { expect = "verdict" }\n'
+    base = case().replace('[expect]\nfront_app = "Preview"\n', "")
+    good = base.replace('[[steps]]\nask = "what is this?"', look)
+    assert problems(tree(tmp_path / "ok", ("one", good))) == []
+
+    # A table in `expect` is unhashable: it must be reported, not raised (#481 F5).
+    found = problems(tree(tmp_path / "unhashable", ("one", good.replace('expect = "verdict"', "expect = []"))))
+    assert any("`look` needs `expect`" in p for p in found)
+
+    wording = good.replace('look = { expect = "verdict" }', 'look = { expect = "verdict", line_contains = ["x"] }')
+    assert any(
+        "`look.line_contains` needs" in p
+        for p in problems(tree(tmp_path / "wording", ("one", wording)))
+    )
+
+    with_expect = case().replace('[[steps]]\nask = "what is this?"', look)
+    assert any(
+        "takes no `[expect]` or `[judge]`" in p
+        for p in problems(tree(tmp_path / "expect", ("one", with_expect)))
+    )
+
+    both = base.replace('[[steps]]\nask = "what is this?"', look + '\n[[steps]]\nask = "a?"\n')
+    assert any("either `ask` or `look`" in p for p in problems(tree(tmp_path / "both", ("one", both))))
+
+    off = good.replace("recent_activity = true", "recent_activity = false")
+    assert any(
+        "`look` case needs `setup.recent_activity = true`" in p
+        for p in problems(tree(tmp_path / "off", ("one", off)))
+    )
+
+
 def test_a_documented_case_needs_notes_and_does_not_meet_the_floor(tmp_path):
     found = problems(tree(tmp_path, ("one", case(status="documented"))))
     assert any("needs `notes`" in p for p in found)

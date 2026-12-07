@@ -143,6 +143,18 @@ Family `cua-act` · floor `weekly` · status `active` · guards #466
 | [`m2-quiet`](cua-act/cases/m2-quiet/case.toml) |  | A quiet action succeeds with the foreground app and the pointer unchanged | weekly | documented | windows, macos | no |
 | [`ref-stale`](cua-act/cases/ref-stale/case.toml) |  | A reference the run's snapshot store cannot resolve is refused and nothing runs | weekly | probation | macos | no |
 
+### `proactive` · The cat looks on its own and speaks only when it is worth it
+
+Between asks, Tweakie looks at what the user has been doing, sends one short digest to the configured model, and keeps quiet unless a remark would be worth the interruption. The look runs through the same schedule, bubble gate and usage ledger as the app; a judge that cannot answer (or a backend without a structured endpoint) is blocked, never a failure (#210, #480).
+
+Family `proactive` · floor `weekly` · status `active` · guards #210
+
+| Case | UC | Title | Tier | Status | Platforms | Judge |
+|---|---|---|---|---|---|---|
+| [`look-verdict-macos`](proactive/cases/look-verdict-macos/case.toml) |  | A due look makes one structured judge call over the interval the recorder kept | weekly | probation | macos | no |
+| [`look-verdict-windows`](proactive/cases/look-verdict-windows/case.toml) |  | A due look makes one structured judge call over the interval the recorder kept | weekly | probation | windows | no |
+| [`silence-is-the-common-answer`](proactive/cases/silence-is-the-common-answer/case.toml) |  | A quiet page ends in silence, with nothing shown and nothing deduplicated | weekly | documented | macos, windows | no |
+
 ### `read-screen` · Ask anywhere: the agent sees what is on screen and answers
 
 Over any app, the hotkey captures the frontmost window, its screenshot and its metadata, and the agent's answer is grounded in what is visible.

@@ -1,0 +1,27 @@
+id = "look-verdict-windows"
+title = "A due look makes one structured judge call over the interval the recorder kept"
+tier = "weekly"
+status = "probation"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["any"]
+repeats = 1
+budget_minutes = 2
+notes = """
+The Windows counterpart of the macOS case: Edge opens the copy on a throwaway profile, the
+recorder reads its body, and the look asserts a structured verdict rather than the model's
+decision. It pins the Edge executable's path so capture is allowed for exactly that app (#480).
+"""
+
+[setup]
+recent_activity = true
+allow = ["C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"]
+
+[[steps]]
+open = { app = "msedge.exe", file = "../../fixtures/reading.html" }
+
+[[steps]]
+wait = 6.0
+
+[[steps]]
+look = { expect = "verdict" }

@@ -14,6 +14,7 @@ rules.workspace = true
 driver.workspace = true
 engines.workspace = true
 guard.workspace = true
+inference.workspace = true
 probe.workspace = true
 recorder.workspace = true
 ambient-rt.workspace = true

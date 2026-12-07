@@ -28,7 +28,8 @@ use crate::report::{CaseResult, JudgeInfo, NotRun, Run};
 use crate::run::Agents;
 
 const USAGE: &str = "usage: usecase run --tier nightly|weekly|biweekly [--case SCENARIO/CASE ...]
-                       [--agent claude-code|anthropic-api|openai-compatible] [--no-agent]
+                       [--agent claude-code|anthropic-api|openai-compatible] [--model M]
+                       [--base-url URL] [--no-agent]
                        [--judge claude-code|anthropic-api|openai-compatible] [--judge-model M]
                        [--repeats N] [--out DIR] [--tree DIR]
        usecase eval [--tree DIR] [--agent BACKEND --model M ...] [--judge BACKEND]
@@ -42,6 +43,9 @@ struct Options {
     tier: String,
     cases: Vec<String>,
     agent: Option<AgentChoice>,
+    model: Option<String>,
+    /// The answering agent's endpoint, when it is not the backend's default (a local gateway).
+    base_url: Option<String>,
     judge: Option<AgentChoice>,
     judge_model: Option<String>,
     repeats: Option<u32>,
@@ -86,7 +90,18 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        "run" => run_all(&options, &cases),
+        "run" => {
+            // The same warning `eval` prints: a remote plain-HTTP gateway sends the key in
+            // cleartext, and a loopback one cannot leave the host.
+            if let Some(warning) = options
+                .base_url
+                .as_deref()
+                .and_then(|url| eval::plain_http_warning("usecase run", url))
+            {
+                eprintln!("{warning}");
+            }
+            run_all(&options, &cases)
+        }
         other => {
             eprintln!("unknown command `{other}`\n{USAGE}");
             ExitCode::from(2)
@@ -99,6 +114,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
         tier: "nightly".into(),
         cases: Vec::new(),
         agent: Some(AgentChoice::ClaudeCode),
+        model: None,
+        base_url: None,
         judge: None,
         judge_model: None,
         repeats: None,
@@ -113,6 +130,18 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--tier" => o.tier = value()?,
             "--case" => o.cases.push(value()?),
             "--agent" => o.agent = Some(choice(&value()?)?),
+            "--model" => o.model = Some(value()?),
+            "--base-url" => {
+                let url = value()?;
+                if eval::carries_credentials(&url) {
+                    return Err(
+                        "--base-url must not carry credentials; put the key in the store or the \
+                         backend's environment variable"
+                            .into(),
+                    );
+                }
+                o.base_url = Some(url);
+            }
             "--no-agent" => o.agent = None,
             "--judge" => {
                 o.judge = Some(choice(&value()?)?);
@@ -210,14 +239,31 @@ fn run_all(o: &Options, cases: &[tree::Case]) -> ExitCode {
     let started_at = common_time(SystemTime::now());
     let run_id = format!("{}-{}", o.tier, started_at.replace([':', '-'], ""));
     let driver = current_driver();
+    // The judge speaks the same language as the answer unless a judge model is pinned, and only
+    // when both are the same backend: a model id and an endpoint belong to their backend, so
+    // handing the answer's to a different judge backend would fail where that backend's own
+    // defaults work.
+    let same_backend = o.judge == o.agent;
+    let judge_model = o
+        .judge_model
+        .clone()
+        .or_else(|| same_backend.then(|| o.model.clone()).flatten());
+    let judge_base_url = same_backend.then(|| o.base_url.clone()).flatten();
+    if o.base_url.is_some() && !same_backend {
+        eprintln!(
+            "usecase: --base-url applies to the answering agent; the {} judge keeps its own \
+             endpoint",
+            o.judge.map(label).unwrap_or_default()
+        );
+    }
     let agents = Agents {
         answer: o
             .agent
-            .and_then(|c| provider(driver.as_ref(), c, None, None)),
+            .and_then(|c| provider(driver.as_ref(), c, o.model.clone(), o.base_url.clone())),
         judge: o
             .agent
             .and(o.judge)
-            .and_then(|c| provider(driver.as_ref(), c, o.judge_model.clone(), None)),
+            .and_then(|c| provider(driver.as_ref(), c, judge_model.clone(), judge_base_url)),
     };
     if o.agent.is_some() && agents.answer.is_none() {
         eprintln!("usecase: the agent is not configured; run with --no-agent or set it up");
@@ -294,10 +340,11 @@ fn run_all(o: &Options, cases: &[tree::Case]) -> ExitCode {
         sha: git_sha(),
         platform: platform().into(),
         agent: o.agent.map(label),
-        base_url: None,
+        base_url: o.base_url.as_deref().map(eval::redact_base_url),
         judge: o.agent.and(o.judge).map(|j| JudgeInfo {
             agent: label(j),
-            model: o.judge_model.clone(),
+            // The effective model, not just the flag: run.json names what the judge really used.
+            model: judge_model,
             rubric_version: judge::RUBRIC_VERSION,
         }),
         started_at,

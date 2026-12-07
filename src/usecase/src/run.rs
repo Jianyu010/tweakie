@@ -5,21 +5,27 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use ambient_rt::api::{ActTools, ActionGate, HuntInput, Lane, ToolDispatchPort, hunt};
+use ambient_rt::api::{
+    ActTools, ActionGate, BubbleGate, HuntInput, Judge, JudgePrompt, Lane, Ledger, LookHost,
+    LookInput, LookSignals, Poll, Settlement, ToolDispatchPort, current_body_hash,
+    focus_started_at, hunt,
+};
 use common::Cancel;
 use contracts::{
-    ActionRequest, ActionTarget, AttentionClip, ContextBundle, ContextPacket, Issue, IssueKind,
-    NodeId, NodeRef, SnapshotId, ToolCall, ToolCallId, TweakieTool,
+    ActionRequest, ActionTarget, AttentionClip, Budget, ContextBundle, ContextPacket, Issue,
+    IssueKind, NodeId, NodeRef, SnapshotId, ToolCall, ToolCallId, TweakieTool, Verdict,
 };
-use driver::{OsDriver, PauseReason, SnapshotResolver, SnapshotStore};
+use driver::{Exclusion, OsDriver, PauseReason, SnapshotResolver, SnapshotStore};
 use engines::api::{Engines, QuietNodeEngine, quiet_rung};
 use guard::api::{AuditLog, Guard, PolicyStore};
+use inference::api::{JudgeInput, StructuredAgent, judge as judge_call};
 use media_manager::api::EvidenceCache;
 use model_call::api::{AgentOutput, AgentProvider, AskRequest};
 use probe::api::{EvidenceCachePort, capture_scene};
 use recorder::api::{FramePolicy, Recorder, RecorderConfig};
+use rules::ProactiveRules;
 
 use crate::expect;
 use crate::judge;
@@ -34,6 +40,86 @@ const FRONT_TIMEOUT: Duration = Duration::from_secs(8);
 /// the Recorder with the default rules, so the default proactive rules are the same source (#388).
 fn attention_window() -> Duration {
     Duration::from_secs(rules::ProactiveRules::default().event_window_secs())
+}
+
+/// The interval a proactive case runs with. The rule table's floor is 60 s because it is a
+/// user-facing cost trade-off; a case needs a due look inside its wall limit, so it constructs
+/// the rules directly with an interval its own open/wait steps already cover.
+const LOOK_EVERY_SECS: u64 = 1;
+
+/// How long a `look` step waits for its interval, or for an event inside it, to become due.
+const LOOK_WAIT: Duration = Duration::from_secs(5);
+
+/// The look's production pieces for one proactive case. The schedule starts before the first
+/// step, as the app's does at launch, so the interval the look carries is the one the case's
+/// open/front/wait steps recorded; consent is granted because the case stands in for a user who
+/// turned the feature on.
+struct LookRun {
+    rules: ProactiveRules,
+    host: LookHost,
+    gate: BubbleGate,
+    ledger: Ledger,
+}
+
+impl LookRun {
+    fn new() -> Self {
+        let rules = ProactiveRules {
+            enabled: true,
+            look_every_secs: LOOK_EVERY_SECS,
+            ..ProactiveRules::default()
+        };
+        let mut gate = BubbleGate::new(rules.clone());
+        gate.grant_consent();
+        let mut host = LookHost::new(&rules);
+        let ledger = Ledger::memory();
+        let now = SystemTime::now();
+        // A fresh schedule's first check only starts its clock, so this call makes the interval
+        // begin now rather than at the look step, after the case's activity is already past it.
+        let _ = host.poll(
+            &ledger,
+            &gate,
+            LookInput {
+                now,
+                signals: LookSignals::default(),
+                spans: &[],
+                ring_since: now,
+                rules: &rules,
+                paused: false,
+                allowed: true,
+            },
+        );
+        Self {
+            rules,
+            host,
+            gate,
+            ledger,
+        }
+    }
+}
+
+/// The judge port over the answering agent's structured endpoint: the same connection, model
+/// and budget the app's proactive look uses (`ui::proactive::InferenceJudge`).
+struct LookJudge {
+    agent: Arc<dyn StructuredAgent>,
+    budget: Budget,
+}
+
+impl Judge for LookJudge {
+    fn judge(&self, prompt: &JudgePrompt) -> Result<Verdict, Issue> {
+        judge_call(
+            self.agent.as_ref(),
+            &JudgeInput {
+                digest: &prompt.digest,
+                said_recently: &prompt.said_recently,
+            },
+            self.budget,
+            Cancel::default(),
+        )
+    }
+
+    fn model(&self) -> Option<String> {
+        self.agent.model()
+    }
 }
 
 /// The apps and the event loop: macOS's `open` and AppleScript in the binary, a fake in tests.
@@ -93,6 +179,9 @@ pub fn attempt(
     let n = ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let workdir = std::env::temp_dir().join(format!("files-{}-{n}", std::process::id()));
     let attention_window = attention_window();
+    // Start the look's schedule before the recorder and the steps: the case's own activity is
+    // then inside the interval, as it would be in the app between two looks.
+    let mut look = case.look().is_some().then(LookRun::new);
     let recorder = case.file.setup.recent_activity.then(|| {
         // These cases pin the opt-in visual-memory track: the app's default (`NoFrames`) keeps
         // no earlier screens, while the cases check that `Keyframes` still delivers them (#412).
@@ -119,6 +208,23 @@ pub fn attempt(
         recorder.as_ref(),
         deadline,
     );
+    // The look judges the ring, so it runs while the recorder is still running; the ask path's
+    // capture already happened inside `steps`.
+    let looked = match (&result, look.as_mut(), recorder.as_ref()) {
+        (Ok(Done::Look), Some(state), Some(recorder)) => Some(look_and_check(
+            LookSite {
+                case,
+                repeat,
+                driver,
+                host,
+                recorder,
+                agents,
+                deadline,
+            },
+            state,
+        )),
+        _ => None,
+    };
     if let Some(r) = &recorder {
         r.stop();
     }
@@ -150,7 +256,25 @@ pub fn attempt(
         blocked.notes = notes;
         return blocked;
     }
-    let done = judge_and_check(case, repeat, result, agents, runtime, deadline);
+    let done = match result {
+        Ok(Done::Ask(packet, metrics)) => judge_and_check(
+            case,
+            repeat,
+            Ok((*packet, metrics)),
+            agents,
+            runtime,
+            deadline,
+        ),
+        Ok(Done::Look) => looked.unwrap_or_else(|| {
+            failed(
+                repeat,
+                "FAIL",
+                Some("the look did not run; the case needs `setup.recent_activity`".into()),
+                Metrics::default(),
+            )
+        }),
+        Err(reason) => judge_and_check(case, repeat, Err(reason), agents, runtime, deadline),
+    };
     with_cleanup_notes(done, notes)
 }
 
@@ -328,7 +452,15 @@ fn failed(
     }
 }
 
-/// Runs the steps up to and including `ask`'s capture; returns the context the ask built.
+/// Where the steps ended: an `ask`'s captured context, or the look the case ends with.
+enum Done {
+    Ask(Box<ContextPacket>, Metrics),
+    /// The case's own `look` step ends the steps; the caller reads its expectation from the case.
+    Look,
+}
+
+/// Runs the steps up to and including the case's decision step: `ask`'s capture, or the `look`
+/// the caller executes against the still-running recorder.
 fn steps(
     case: &Case,
     driver: &Arc<dyn OsDriver>,
@@ -337,7 +469,7 @@ fn steps(
     opened: &mut Vec<(String, PathBuf)>,
     recorder: Option<&Recorder>,
     deadline: Instant,
-) -> Result<(ContextPacket, Metrics), String> {
+) -> Result<Done, String> {
     // The same derived window `attempt` gives the Recorder's retention; the snapshot cannot
     // recover events the ring never kept, so both come from one source.
     let attention_window = attention_window();
@@ -399,11 +531,275 @@ fn steps(
                     clip_frames: clip.as_ref().map(|c| c.frames.len()),
                     ..Default::default()
                 };
-                return Ok((packet, metrics));
+                return Ok(Done::Ask(Box::new(packet), metrics));
             }
+            Step::Look { .. } => return Ok(Done::Look),
         }
     }
-    Err("the case has no `ask` step".into())
+    Err("the case has no `ask` or `look` step".into())
+}
+
+/// Everything the look runs against: the case and the attempt's live environment.
+struct LookSite<'a> {
+    case: &'a Case,
+    repeat: u32,
+    driver: &'a Arc<dyn OsDriver>,
+    host: &'a dyn Host,
+    recorder: &'a Recorder,
+    agents: &'a Agents,
+    deadline: Instant,
+}
+
+/// Runs the proactive case's one look: poll the production host until it is due, make one real
+/// structured judge call, settle it as shown, and hold the outcome to the case's expectation.
+/// Nothing here re-implements the look: `LookHost` schedules and gates it, `inference::judge`
+/// asks it, and the ledger charges it exactly as the app does (#480).
+fn look_and_check(site: LookSite<'_>, state: &mut LookRun) -> Attempt {
+    let LookSite {
+        case,
+        repeat,
+        driver,
+        host,
+        recorder,
+        agents,
+        deadline,
+    } = site;
+    // The caller runs this only after the steps ended with the case's `look`; load-time shape
+    // validation guarantees one exists, so a miss is a harness error, not a result.
+    let Some((expect, line_contains)) = case.look() else {
+        return failed(
+            repeat,
+            "FAIL",
+            Some("the case has no `look` step".into()),
+            Metrics::default(),
+        );
+    };
+    let waited = Instant::now();
+    let mut ring = match recorder.look_ring(attention_window()) {
+        Some(ring) => ring,
+        None => {
+            return failed(
+                repeat,
+                "FAIL",
+                Some("the recorder kept no ring; the case needs `setup.recent_activity`".into()),
+                Metrics::default(),
+            );
+        }
+    };
+    let look = loop {
+        if deadline.saturating_duration_since(Instant::now()).is_zero() {
+            return failed(
+                repeat,
+                "FAIL",
+                Some(format!(
+                    "the {} min budget ran out while waiting for the look",
+                    case.file.budget_minutes
+                )),
+                Metrics::default(),
+            );
+        }
+        let now = SystemTime::now();
+        let allowed = driver
+            .focused_app()
+            .map(|app| matches!(driver.capture_policy().exclusion(&app), Exclusion::Allowed))
+            .unwrap_or(false);
+        let polled = state.host.poll(
+            &state.ledger,
+            &state.gate,
+            LookInput {
+                now,
+                signals: LookSignals {
+                    events: &ring.events,
+                    body_hash: current_body_hash(&ring.spans, focus_started_at(&ring.events)),
+                },
+                spans: &ring.spans,
+                ring_since: ring.since,
+                rules: &state.rules,
+                paused: ring.paused,
+                allowed,
+            },
+        );
+        match polled {
+            Poll::Due(look) => break look,
+            Poll::NotDue => {
+                if waited.elapsed() >= LOOK_WAIT {
+                    return failed(
+                        repeat,
+                        "FAIL",
+                        Some(format!(
+                            "the look was not due within {} s; the steps recorded no interval",
+                            LOOK_WAIT.as_secs()
+                        )),
+                        Metrics::default(),
+                    );
+                }
+                host.pump(Duration::from_millis(100));
+                ring = match recorder.look_ring(attention_window()) {
+                    Some(ring) => ring,
+                    None => {
+                        return failed(
+                            repeat,
+                            "FAIL",
+                            Some("the recorder lost its ring while waiting".into()),
+                            Metrics::default(),
+                        );
+                    }
+                };
+            }
+            Poll::Paused => {
+                return failed(
+                    repeat,
+                    "BLOCKED (capture paused)",
+                    None::<String>,
+                    Metrics::default(),
+                );
+            }
+            Poll::Excluded => {
+                return failed(
+                    repeat,
+                    "FAIL",
+                    Some("the frontmost app is excluded from capture".into()),
+                    Metrics::default(),
+                );
+            }
+            Poll::Gated(decision) => {
+                return failed(
+                    repeat,
+                    "FAIL",
+                    Some(format!("the bubble gate refused the look: {decision:?}")),
+                    Metrics::default(),
+                );
+            }
+            Poll::OverBudget => {
+                return failed(
+                    repeat,
+                    "FAIL",
+                    Some("the proactive call or token cap is spent".into()),
+                    Metrics::default(),
+                );
+            }
+        }
+    };
+    // The attempt's remaining wall limit bounds the call too: steps, wait and judge share one
+    // `budget_minutes` (spec §5).
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return failed(
+            repeat,
+            "FAIL",
+            Some(format!(
+                "the {} min budget ran out before the judge call",
+                case.file.budget_minutes
+            )),
+            Metrics::default(),
+        );
+    }
+    // The look is due: the ring, schedule and gate have done their part, so a machine that cannot
+    // judge reports BLOCKED here rather than before the poll. `--no-agent` relies on this to prove
+    // the step's plumbing without spending a model call (#480).
+    let blocked = |why: String| {
+        let mut attempt = failed(
+            repeat,
+            &format!("BLOCKED ({why})"),
+            None::<String>,
+            Metrics::default(),
+        );
+        attempt.notes = vec!["the look came due; no judge call was made".into()];
+        attempt
+    };
+    // The judge is the answering provider's own structured endpoint, the same connection the
+    // app's proactive look uses. A subscription login has none, so the attempt is blocked rather
+    // than failed: the machine cannot answer this case.
+    let agent = match agents.answer.as_ref() {
+        Some(provider) => match provider.structured() {
+            Ok(agent) => agent,
+            Err(issue) => return blocked(format!("no structured judge: {}", issue.message)),
+        },
+        None => return blocked("no agent".into()),
+    };
+    let budgets = rules::RuleSet::default().budgets;
+    let judge = LookJudge {
+        agent,
+        budget: Budget {
+            // A slow endpoint cannot run past the attempt's deadline either.
+            time: Some(Duration::from_secs(budgets.oneshot_model_time_secs.max(1)).min(left)),
+            tokens: Some(budgets.oneshot_model_max_tokens.max(1)),
+            ..Budget::default()
+        },
+    };
+    let started = Instant::now();
+    let result = judge.judge(&look.prompt);
+    let latency = started.elapsed();
+    let outcome = state.host.settle(
+        &look,
+        Settlement {
+            result,
+            model: judge.model(),
+            latency_ms: u64::try_from(latency.as_millis()).unwrap_or(u64::MAX),
+            ledger: &mut state.ledger,
+            gate: &mut state.gate,
+            at: SystemTime::now(),
+            // The case stands in for the bubble's placement so the decision's line can be
+            // checked; the production settle then charges and deduplicates as it would.
+            shown: true,
+        },
+    );
+    let metrics = Metrics {
+        answer_seconds: Some(latency.as_secs_f64()),
+        look_spoke: Some(outcome.spoke()),
+        ..Default::default()
+    };
+    if let Some(issue) = &outcome.issue {
+        return Attempt {
+            answer: None,
+            ..failed(repeat, "FAIL", format!("judge: {}", issue.message), metrics)
+        };
+    }
+    let reason = look_failure(
+        expect,
+        line_contains,
+        outcome.spoke(),
+        outcome.line.as_deref(),
+    );
+    Attempt {
+        repeat,
+        verdict: if reason.is_none() { "PASS" } else { "FAIL" }.into(),
+        reason,
+        expect: Vec::new(),
+        judge: None,
+        answer: outcome.line,
+        metrics,
+        notes: Vec::new(),
+    }
+}
+
+/// Why the settled look does not meet the case's expectation, or `None` when it does. The
+/// expectation is about the decision, not its wording, unless the case also names substrings.
+fn look_failure(
+    expect: &str,
+    line_contains: &[String],
+    spoke: bool,
+    line: Option<&str>,
+) -> Option<String> {
+    let decided = match expect {
+        "verdict" => None,
+        "spoken" => {
+            (!spoke).then(|| "the judge stayed silent; the case expected a bubble".to_owned())
+        }
+        "silent" => spoke.then(|| "the judge spoke; the case expected silence".to_owned()),
+        // Load-time shape validation rejects anything else; treat it as a case error, not a pass.
+        other => Some(format!("unknown look expectation `{other}`")),
+    };
+    if decided.is_some() || line_contains.is_empty() {
+        return decided;
+    }
+    let line = line.unwrap_or_default().to_lowercase();
+    let missing: Vec<&str> = line_contains
+        .iter()
+        .filter(|wanted| !line.contains(&wanted.to_lowercase()))
+        .map(String::as_str)
+        .collect();
+    (!missing.is_empty()).then(|| format!("the spoken line does not contain {missing:?}"))
 }
 
 /// The `act` path a case runs: a default-deny policy and an append-only audit log in the run's
@@ -788,6 +1184,42 @@ mod tests {
         assert!(wrong.contains("expired"), "{wrong}");
         assert!(run_act(&tools, "s", "n", "set-value", None, "gone").is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_look_expectation_judges_the_decision_and_optional_wording() {
+        assert_eq!(look_failure("verdict", &[], false, None), None);
+        assert_eq!(
+            look_failure("verdict", &[], true, Some("Due tomorrow")),
+            None
+        );
+        assert!(look_failure("spoken", &[], false, None).is_some());
+        assert_eq!(look_failure("silent", &[], false, None), None);
+        assert!(look_failure("silent", &[], true, Some("Due tomorrow")).is_some());
+        assert_eq!(
+            look_failure(
+                "spoken",
+                &["due".into(), "TOMORROW".into()],
+                true,
+                Some("Due tomorrow")
+            ),
+            None,
+            "substrings are case-insensitive"
+        );
+        let missing = look_failure(
+            "verdict",
+            &["tomorrow".into(), "12 December".into()],
+            true,
+            Some("Due tomorrow at noon"),
+        )
+        .unwrap();
+        assert!(missing.contains("12 December"), "{missing}");
+        assert!(
+            look_failure("mystery", &[], false, None)
+                .unwrap()
+                .contains("unknown"),
+            "an unknown expectation is a case error, not a pass"
+        );
     }
 
     #[test]

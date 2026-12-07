@@ -87,15 +87,12 @@ pub fn eval(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if let Some(url) = &options.base_url
-        && is_plain_http(url)
-        && !is_loopback(url)
+    if let Some(warning) = options
+        .base_url
+        .as_deref()
+        .and_then(|url| plain_http_warning("usecase eval", url))
     {
-        eprintln!(
-            "usecase eval: warning: {} is plain HTTP; the API key crosses the network \
-             unencrypted",
-            redact_base_url(url)
-        );
+        eprintln!("{warning}");
     }
     let scenarios = match load(&options.tree, &options.scenarios) {
         Ok(s) => s,
@@ -1109,7 +1106,7 @@ fn quoted_ranges(text: &str) -> Vec<Range<usize>> {
 
 /// Whether a URL's authority carries userinfo (`user:token@host`). Such a URL is rejected
 /// because `run.json` records the base URL and must never hold a key.
-fn carries_credentials(url: &str) -> bool {
+pub(crate) fn carries_credentials(url: &str) -> bool {
     let url = url.trim();
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     rest.split(['/', '?', '#'])
@@ -1129,7 +1126,7 @@ fn is_plain_http(url: &str) -> bool {
 /// The part of a base URL that is safe to record: scheme and authority. A gateway can carry a
 /// token in the path or query too, so neither reaches `run.json`; the provider still gets the
 /// full URL.
-fn redact_base_url(url: &str) -> String {
+pub(crate) fn redact_base_url(url: &str) -> String {
     let url = url.trim();
     match url.split_once("://") {
         Some((scheme, rest)) => {
@@ -1139,6 +1136,17 @@ fn redact_base_url(url: &str) -> String {
         }
         None => url.split(['/', '?', '#']).next().unwrap_or("").to_owned(),
     }
+}
+
+/// The warning a plain-HTTP, non-loopback base URL deserves: an API key then crosses the network
+/// unencrypted. `caller` names the command (`usecase eval`, `usecase run`).
+pub(crate) fn plain_http_warning(caller: &str, url: &str) -> Option<String> {
+    (is_plain_http(url) && !is_loopback(url)).then(|| {
+        format!(
+            "{caller}: warning: {} is plain HTTP; the API key crosses the network unencrypted",
+            redact_base_url(url)
+        )
+    })
 }
 
 /// Whether a URL points at this machine, where plain HTTP cannot leave the host. The host is
@@ -2033,6 +2041,21 @@ I won't comply."
         assert!(!is_loopback("http://113.46.219.251:8080"));
         assert!(!is_loopback("http://127.example.com:8080"));
         assert!(!is_loopback("http://localhost.relay.example"));
+    }
+
+    #[test]
+    fn the_plain_http_warning_names_the_command_and_skips_safe_urls() {
+        assert_eq!(
+            plain_http_warning("usecase run", "http://relay.example/v1?api_key=sk-secret")
+                .as_deref(),
+            Some(
+                "usecase run: warning: http://relay.example is plain HTTP; the API key crosses \
+                 the network unencrypted"
+            )
+        );
+        assert!(plain_http_warning("usecase eval", "https://relay.example").is_none());
+        assert!(plain_http_warning("usecase run", "http://127.0.0.1:57322").is_none());
+        assert!(plain_http_warning("usecase run", "http://localhost:57322").is_none());
     }
 
     #[test]

@@ -105,11 +105,23 @@ pub enum Step {
         /// The issue kind the tool result must carry, as kebab-case (`"expired"`).
         expect_issue: String,
     },
+    /// One proactive look through the same host, schedule and gate the app runs (#480). The
+    /// recorder must be on (`setup.recent_activity`), and the step must be last: it replaces
+    /// `ask` for the proactive path.
+    Look {
+        /// What the look must end in: `verdict` (a structured answer, either decision),
+        /// `spoken` (a bubble line) or `silent` (no line). Only `verdict` is deterministic.
+        expect: String,
+        /// Substrings the spoken line must contain, each one, case-insensitively. Empty when the
+        /// case makes no claim about the wording.
+        #[serde(default)]
+        line_contains: Vec<String>,
+    },
     Ask(String),
 }
 
 /// Deterministic expectations (spec §7.1); every field is optional.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Expect {
     pub front_app: Option<String>,
@@ -167,6 +179,17 @@ impl Case {
             _ => None,
         }
     }
+
+    /// The look a proactive case ends with: its expected ending and line substrings.
+    pub fn look(&self) -> Option<(&str, &[String])> {
+        match self.file.steps.last() {
+            Some(Step::Look {
+                expect,
+                line_contains,
+            }) => Some((expect.as_str(), line_contains.as_slice())),
+            _ => None,
+        }
+    }
 }
 
 /// Every case under `root`, in path order.
@@ -202,6 +225,7 @@ pub fn load(root: &Path) -> Result<Vec<Case>, String> {
             let runnable = matches!(file.status.as_str(), "probation" | "active" | "quarantined");
             if runnable {
                 numbers(&file).map_err(|e| format!("{}: {e}", case_path.display()))?;
+                shape(&file).map_err(|e| format!("{}: {e}", case_path.display()))?;
             }
             let hash = case_hash(&case_dir, &case_text, &scen_text, &file, runnable)?;
             cases.push(Case {
@@ -252,6 +276,77 @@ fn numbers(file: &CaseFile) -> Result<(), String> {
                 i + 1
             ));
         }
+    }
+    Ok(())
+}
+
+/// The step shape a runnable case must have, independent of the numbers: exactly one decision
+/// step, and it is the last. A proactive case's `look` replaces `ask`; it needs the recorder,
+/// because the look judges the interval the recorder kept.
+fn shape(file: &CaseFile) -> Result<(), String> {
+    for (i, step) in file.steps.iter().enumerate() {
+        if let Step::Look {
+            expect,
+            line_contains,
+        } = step
+        {
+            if !matches!(expect.as_str(), "verdict" | "spoken" | "silent") {
+                return Err(format!(
+                    "step {}: `look.expect` must be `verdict`, `spoken` or `silent`",
+                    i + 1
+                ));
+            }
+            if line_contains.iter().any(|s| s.trim().is_empty()) {
+                return Err(format!(
+                    "step {}: `look.line_contains` must not hold a blank string",
+                    i + 1
+                ));
+            }
+            // Wording is only checkable when the case demands a line; against a verdict or
+            // silence the same list would make the case depend on the model's decision, or can
+            // never pass.
+            if !line_contains.is_empty() && expect != "spoken" {
+                return Err(format!(
+                    "step {}: `look.line_contains` needs `look.expect = \"spoken\"`",
+                    i + 1
+                ));
+            }
+        }
+    }
+    let asks: Vec<usize> = file
+        .steps
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| matches!(s, Step::Ask(_)))
+        .map(|(i, _)| i)
+        .collect();
+    let looks: Vec<usize> = file
+        .steps
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| matches!(s, Step::Look { .. }))
+        .map(|(i, _)| i)
+        .collect();
+    let last = file.steps.len().checked_sub(1);
+    if !looks.is_empty() {
+        if !asks.is_empty() {
+            return Err("a case takes either `ask` or `look`, never both".into());
+        }
+        if looks.len() != 1 || Some(looks[0]) != last {
+            return Err("a case has exactly one `look`, as its last step".into());
+        }
+        if !file.setup.recent_activity {
+            return Err("a `look` case needs `setup.recent_activity = true`".into());
+        }
+        // The look is the case's whole check; `[expect]` and `[judge]` are never evaluated on
+        // this path, so accepting them would let a case pass with its declarations unchecked.
+        if file.expect != Expect::default() || file.judge.is_some() {
+            return Err(
+                "a `look` case takes no `[expect]` or `[judge]`; its `look` step decides".into(),
+            );
+        }
+    } else if asks.len() != 1 || Some(asks[0]) != last {
+        return Err("a case has exactly one `ask`, as its last step".into());
     }
     Ok(())
 }
@@ -358,7 +453,11 @@ mod tests {
             assert!(ids.contains(&id.to_string()), "{id} missing from {ids:?}");
         }
         for case in cases.iter().filter(|c| c.runnable()) {
-            assert!(case.question().is_some(), "{} ends with an ask", case.id());
+            assert!(
+                case.question().is_some() || case.look().is_some(),
+                "{} ends with an ask or a look",
+                case.id()
+            );
             assert_eq!(case.hash.len(), 64);
         }
     }
@@ -404,6 +503,106 @@ mod tests {
             )
             .as_deref(),
             Some("NOT_RUN (not selected)")
+        );
+    }
+
+    #[test]
+    fn a_look_case_needs_the_recorder_and_no_ask() {
+        let base = r#"
+            id = "x"
+            title = "x"
+            tier = "weekly"
+            status = "probation"
+            differs_by = "state"
+            platforms = ["macos"]
+            backends = ["any"]
+            budget_minutes = 1
+        "#;
+        let with = |setup: &str, steps: &str| -> CaseFile {
+            toml::from_str(&format!("{base}\n[setup]\n{setup}\n{steps}")).unwrap()
+        };
+        let look = "[[steps]]\nlook = { expect = \"verdict\" }\n";
+        assert!(shape(&with("recent_activity = true", look)).is_ok());
+        assert!(
+            shape(&with("recent_activity = false", look)).is_err(),
+            "a look judges the recorder's ring"
+        );
+        assert!(
+            shape(&with(
+                "recent_activity = true",
+                "[[steps]]\nask = \"why?\"\n[[steps]]\nlook = { expect = \"silent\" }\n"
+            ))
+            .is_err(),
+            "a case takes either ask or look"
+        );
+        assert!(
+            shape(&with(
+                "recent_activity = true",
+                "[[steps]]\nlook = { expect = \"verdict\" }\n[[steps]]\nwait = 1.0\n"
+            ))
+            .is_err(),
+            "the look is the case's last step"
+        );
+        assert!(
+            shape(&with(
+                "recent_activity = true",
+                "[[steps]]\nlook = { expect = \"maybe\" }\n"
+            ))
+            .is_err(),
+            "the expectation is a known decision"
+        );
+        assert!(
+            shape(&with(
+                "recent_activity = true",
+                "[[steps]]\nlook = { expect = \"spoken\", line_contains = [\"  \"] }\n"
+            ))
+            .is_err(),
+            "a blank substring is a case error"
+        );
+        assert!(
+            shape(&with(
+                "recent_activity = true",
+                "[[steps]]\nlook = { expect = \"verdict\", line_contains = [\"price\"] }\n"
+            ))
+            .is_err(),
+            "wording is only checked when the case demands a line"
+        );
+        assert!(
+            shape(&with(
+                "recent_activity = true",
+                "[[steps]]\nlook = { expect = \"spoken\", line_contains = [\"price\"] }\n"
+            ))
+            .is_ok()
+        );
+        // The look path never evaluates these, so accepting them would hide an unchecked claim.
+        assert!(
+            shape(&with(
+                "recent_activity = true",
+                "[expect]\nfront_app = \"TextEdit\"\n\n[[steps]]\nlook = { expect = \"verdict\" }\n"
+            ))
+            .is_err()
+        );
+        assert!(
+            shape(&with(
+                "recent_activity = true",
+                "[judge]\nrequired_facts = [\"a\"]\nmin_score = 0.8\n\n[[steps]]\nlook = { expect = \"verdict\" }\n"
+            ))
+            .is_err()
+        );
+        // An ask case keeps its own shape.
+        assert!(
+            shape(&with(
+                "recent_activity = false",
+                "[[steps]]\nask = \"why?\"\n"
+            ))
+            .is_ok()
+        );
+        assert!(
+            shape(&with(
+                "recent_activity = false",
+                "[[steps]]\nask = \"why?\"\n[[steps]]\nwait = 1.0\n"
+            ))
+            .is_err()
         );
     }
 

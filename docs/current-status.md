@@ -146,7 +146,9 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   withdrawn, so it cannot reappear after the silent settle or expire as an ignore. #405 adds
   process-lifetime wake-up and OS-query counters
   (`common::counters`) and a one-minute count-only log, the measurement recipe for #332. Not yet
-  accepted as an ADR; the host is wired but no real-model end-to-end run has been recorded.
+  accepted as an ADR; the host is wired, and `usecases/proactive/` (#480) now drives it through
+  the production schedule, gate and ledger with a real structured judge, but no real-model end-to-end
+  run has been recorded yet.
 - **Static model modes and call origins** (#391, [ADR-0011](adr/0011-static-model-modes-and-call-origins.md), `Proposed`):
   `contracts` carries `ModelCallOrigin` (`Explicit` / `Proactive`) and `ModelMode` (`SingleTurn` /
   `AgentLoop`) as two separate axes. `ModelRouter::resolve_mode` is the one pure decision table:
