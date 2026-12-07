@@ -55,6 +55,7 @@ pub const MAX_CONTENT_NODE_CHARS: usize = 1_500;
 
 /// How many Word position units one fetch may cover. Word counts UTF-16 units, so this holds
 /// room for [`MAX_CONTENT_NODE_CHARS`] BMP characters before the character cut applies.
+#[cfg(any(windows, test))]
 pub(super) const CHUNK_UNITS: u32 = MAX_CONTENT_NODE_CHARS as u32 * 2;
 
 /// What a read targets.
