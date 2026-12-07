@@ -123,6 +123,8 @@ pub struct WordContentSnapshot {
     /// The text just before `from` in the same story, at most [`LOOKBACK_UNITS`]. Only the
     /// private-key guard reads it; it never reaches the model.
     pub before: String,
+    /// Whether `before` starts at the story's beginning, so nothing precedes it.
+    pub before_story_start: bool,
     pub story: i32,
     pub protected: bool,
     pub read_only: bool,
@@ -385,7 +387,9 @@ impl WordContentReader {
         // body in clear text. This holds whether or not the node was cut. A node that begins
         // inside a block leaks the same way; the backend's lookback tells whether the block is
         // still open at the slice start.
-        if ends_inside_private_key(&raw) || begins_inside_private_key(&snapshot.before, &raw) {
+        if ends_inside_private_key(&raw)
+            || begins_inside_private_key(&snapshot.before, &raw, snapshot.before_story_start)
+        {
             return Err(Issue::new(
                 IssueKind::Failed,
                 "the node bound falls inside a private key or its header; read a target that \
@@ -465,10 +469,31 @@ fn cut_at_node_bound(text: &str) -> String {
 }
 
 /// Whether the slice begins inside a private-key block: the lookback shows the block still open
-/// at the slice start, or the slice carries an END with no BEGIN of its own.
-fn begins_inside_private_key(before: &str, text: &str) -> bool {
-    private_key_state(before) == Some(true)
-        || (has_private_marker(text, PEM_END) && !has_private_marker(text, PEM_BEGIN))
+/// at the slice start, the slice carries an END with no BEGIN of its own, or the lookback window
+/// is nothing but key body and did not reach the story start — a key longer than the window would
+/// otherwise hide its BEGIN beyond it.
+fn begins_inside_private_key(before: &str, text: &str, reached_story_start: bool) -> bool {
+    if has_private_marker(text, PEM_END) && !has_private_marker(text, PEM_BEGIN) {
+        return true;
+    }
+    match private_key_state(before) {
+        Some(open) => open,
+        None => !reached_story_start && looks_like_key_body(before),
+    }
+}
+
+/// Whether every line in the window is what a private-key body holds: base64, an empty line, or
+/// an encryption header. Prose, punctuation or any other PEM header proves a base64 run ended.
+fn looks_like_key_body(window: &str) -> bool {
+    window.split(['\r', '\n', '\u{b}']).all(|line| {
+        let line = line.trim();
+        line.is_empty()
+            || line.starts_with("Proc-Type:")
+            || line.starts_with("DEK-Info:")
+            || line
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+    })
 }
 
 /// Whether the last private-key marker in the text is a BEGIN (`Some(true)`, block still open) or

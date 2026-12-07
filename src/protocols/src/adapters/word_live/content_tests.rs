@@ -63,6 +63,7 @@ impl WordContentBackend for FakeContentBackend {
         let mut before: String = self.story_before.clone();
         before.extend(self.text.chars().take(offset));
         let count = before.chars().count();
+        let before_story_start = count <= LOOKBACK_UNITS as usize;
         if count > LOOKBACK_UNITS as usize {
             before = before
                 .chars()
@@ -79,6 +80,7 @@ impl WordContentBackend for FakeContentBackend {
             from,
             text,
             before,
+            before_story_start,
             story: self.story,
             protected: self.protected,
             read_only: self.read_only,
@@ -371,6 +373,36 @@ fn a_slice_that_began_inside_a_key_is_refused_by_its_end_marker() {
         .unwrap_err();
     assert_eq!(error.kind, IssueKind::Failed);
     assert!(error.message.contains("private key"));
+}
+
+#[test]
+fn a_slice_deep_inside_a_key_body_with_no_marker_in_the_window_is_refused() {
+    let backend = FakeContentBackend::with(&"A".repeat(500));
+    let mut backend = backend;
+    Arc::get_mut(&mut backend).unwrap().story_before = "A".repeat(LOOKBACK_UNITS as usize + 500);
+    let reader = WordContentReader::with_backend(backend);
+    let error = reader
+        .read(
+            &word_context(),
+            None,
+            None,
+            None,
+            None,
+            &common::Cancel::default(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, IssueKind::Failed);
+    assert!(error.message.contains("private key"));
+}
+
+#[test]
+fn a_long_prose_lookback_is_not_mistaken_for_a_key_body() {
+    let backend = FakeContentBackend::with("hello");
+    let mut backend = backend;
+    Arc::get_mut(&mut backend).unwrap().story_before =
+        "the quick brown fox jumps over the lazy dog ".repeat(300);
+    let reader = WordContentReader::with_backend(backend);
+    assert_eq!(slice(&reader, None, None).text, "hello");
 }
 
 #[test]

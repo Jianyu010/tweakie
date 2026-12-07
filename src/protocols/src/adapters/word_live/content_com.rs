@@ -62,13 +62,17 @@ impl WordContentBackend for ComBackend {
         let read_only = document.boolean("ReadOnly").unwrap_or(true);
         let window = document.object("ActiveWindow")?;
         let selection = window.object("Selection")?;
-        let story = selection.integer("StoryType").unwrap_or(0);
         let base = selection.object("Range")?;
         let range = match target {
             WordTarget::Selection => base,
             WordTarget::Paragraph => paragraph_range(&base)?,
             WordTarget::Page => page_range(&document)?,
         };
+        // The story comes from the range actually read: a page target lives in the body even
+        // when the caret sits in a header or footnote.
+        let story = range
+            .integer("StoryType")
+            .unwrap_or_else(|_| selection.integer("StoryType").unwrap_or(0));
         let start = u32::try_from(range.integer("Start")?).unwrap_or(0);
         let end = u32::try_from(range.integer("End")?).unwrap_or(0);
         let from = from.unwrap_or(start).clamp(start, end);
@@ -80,7 +84,7 @@ impl WordContentBackend for ComBackend {
         } else {
             String::new()
         };
-        let before = lookback(&document, story, from);
+        let lookback = lookback(&document, story, from)?;
         check(deadline, cancel)?;
         Ok(Some(WordContentSnapshot {
             full_name,
@@ -91,7 +95,8 @@ impl WordContentBackend for ComBackend {
             end,
             from,
             text,
-            before,
+            before: lookback.text,
+            before_story_start: lookback.reached_story_start,
             story,
             protected,
             read_only,
@@ -99,16 +104,26 @@ impl WordContentBackend for ComBackend {
     }
 }
 
+struct Lookback {
+    text: String,
+    reached_story_start: bool,
+}
+
 /// The story text just before `from`, up to [`LOOKBACK_UNITS`], so the guard can tell whether a
-/// slice starts inside a private-key block. An unreadable story costs an empty lookback, never
-/// the read itself; the slice's own END-without-BEGIN check still applies.
-fn lookback(document: &Object, story: i32, from: u32) -> String {
-    let Ok(stories) = document.object("StoryRanges") else {
-        return String::new();
-    };
-    let Ok(story_range) = stories.call_object("Item", story) else {
-        return String::new();
-    };
+/// slice starts inside a private-key block. The guard cannot run without it, so an unreadable
+/// story refuses the read instead of returning unguarded text.
+fn lookback(document: &Object, story: i32, from: u32) -> Result<Lookback, Issue> {
+    let stories = document.object("StoryRanges")?;
+    let story_range = stories.call_object("Item", story).map_err(|error| {
+        Issue::new(
+            IssueKind::Unsupported,
+            format!(
+                "Word could not expose the story before the target ({}); the private-key guard \
+                 cannot run",
+                error.message
+            ),
+        )
+    })?;
     let story_start = story_range
         .integer("Start")
         .ok()
@@ -116,15 +131,17 @@ fn lookback(document: &Object, story: i32, from: u32) -> String {
         .unwrap_or(0);
     let lo = from.saturating_sub(LOOKBACK_UNITS).max(story_start);
     if lo >= from {
-        return String::new();
+        return Ok(Lookback {
+            text: String::new(),
+            reached_story_start: true,
+        });
     }
-    let Ok(range) = story_range.object("Duplicate") else {
-        return String::new();
-    };
-    if choose(&range, lo, from).is_err() {
-        return String::new();
-    }
-    range.text_or_empty("Text").unwrap_or_default()
+    let range = story_range.object("Duplicate")?;
+    choose(&range, lo, from)?;
+    Ok(Lookback {
+        text: range.text_or_empty("Text")?,
+        reached_story_start: lo == story_start,
+    })
 }
 
 /// `Range.Paragraphs.Item(1).Range`: the first paragraph the selection touches.
