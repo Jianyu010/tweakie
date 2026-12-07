@@ -63,7 +63,7 @@ pub struct WordSelection {
     /// Word's 0-based character position one past the selection end.
     pub end: u32,
     /// The selection's text, at most [`MAX_SELECTION_CHARS`] characters. Never the whole
-    /// document; W2's bounded read is the content-wide channel.
+    /// document; a content-wide read is a separate channel.
     pub text: String,
     /// `sha1:<lowercase hex>` of the document id, the range bounds, the truncation flag and
     /// `text`; see [`selection_hash`]. The same selection read twice hashes the same, an edit
@@ -102,10 +102,19 @@ pub enum WordLiveRead {
 /// The bounds are part of the input because a retained text may be a prefix of a longer
 /// selection: an edit past the cap that moves the range still changes the hash, and `truncated`
 /// marks the case a hash alone cannot fully describe. A caller must compare the bounds and flag
-/// too before treating two hashes as the same selection.
+/// too before treating two hashes as the same selection. Each variable-length field is
+/// length-prefixed so an id or a text that contains separators can never absorb the next field:
+/// the encoding is injective.
 pub fn selection_hash(document: &str, text: &str, start: u32, end: u32, truncated: bool) -> String {
-    let material = format!("{document}:{start}:{end}:{truncated}:{text}");
-    let digest = Sha1::digest(material.as_bytes());
+    let mut hasher = Sha1::new();
+    hasher.update((document.len() as u64).to_le_bytes());
+    hasher.update(document.as_bytes());
+    hasher.update(start.to_le_bytes());
+    hasher.update(end.to_le_bytes());
+    hasher.update([u8::from(truncated)]);
+    hasher.update((text.len() as u64).to_le_bytes());
+    hasher.update(text.as_bytes());
+    let digest = hasher.finalize();
     let mut hex = String::with_capacity(5 + digest.len() * 2);
     hex.push_str("sha1:");
     for byte in digest {
@@ -215,7 +224,11 @@ fn into_read(snapshot: WordSnapshot) -> WordLiveRead {
         return WordLiveRead::EmptySelection(document);
     }
     let mut text = snapshot.text;
-    let truncated = text.chars().count() > MAX_SELECTION_CHARS;
+    // Word's positions count UTF-16 code units, so a non-BMP character inside the last unit the
+    // read fetched makes the Rust char count smaller than the position span. The span decides
+    // truncation; the retained text is still cut to the character cap.
+    let truncated =
+        u64::from(snapshot.end.saturating_sub(snapshot.start)) > MAX_SELECTION_CHARS as u64;
     if truncated {
         text = text.chars().take(MAX_SELECTION_CHARS).collect();
     }
@@ -442,6 +455,28 @@ mod tests {
     }
 
     #[test]
+    fn a_large_position_span_is_truncated_even_when_the_text_fits_the_char_cap() {
+        // Word positions count UTF-16 units: this snapshot spans one unit more than the cap
+        // while its text is exactly the character cap, because the last character takes two
+        // units. Truncation follows the span, not the Rust char count.
+        let text = format!("{}😀", "x".repeat(MAX_SELECTION_CHARS - 1));
+        let reader = WordSelectionReader::with_backend(FakeBackend::with(WordSnapshot {
+            full_name: r"C:\Users\example\Report.docx".into(),
+            path_hint: r"C:\Users\example".into(),
+            name: "Report.docx".into(),
+            saved: Some(true),
+            start: 10,
+            end: 10 + MAX_SELECTION_CHARS as u32 + 1,
+            text,
+        }));
+        let WordLiveRead::Selected(selection) = read(&reader) else {
+            panic!("a selection");
+        };
+        assert!(selection.truncated);
+        assert_eq!(selection.text.chars().count(), MAX_SELECTION_CHARS);
+    }
+
+    #[test]
     fn backend_failures_are_issues_not_panics() {
         struct Failing;
         impl WordSelectionBackend for Failing {
@@ -497,7 +532,7 @@ mod tests {
     fn the_hash_is_stable_and_names_its_algorithm() {
         assert_eq!(
             selection_hash("Report.docx", "abc", 0, 3, false),
-            "sha1:d4f841dbc89bdabb3f5b959a1ac42678a2fd3866"
+            "sha1:8e09daafeebcd6a0032411b16be6941d2a03b3fe"
         );
         assert_eq!(
             selection_hash("Report.docx", "", 0, 0, false),
@@ -525,6 +560,16 @@ mod tests {
         assert_ne!(
             selection_hash("First.docx", "same", 40, 44, false),
             selection_hash("Second.docx", "same", 40, 44, false)
+        );
+    }
+
+    #[test]
+    fn the_hash_encoding_keeps_separator_characters_inside_their_field() {
+        // Without length prefixes these two would produce the same material: document "A" with
+        // text "3:4:false:x" at 1..2, and document "A:1:2:false" with text "x" at 3..4.
+        assert_ne!(
+            selection_hash("A", "3:4:false:x", 1, 2, false),
+            selection_hash("A:1:2:false", "x", 3, 4, false)
         );
     }
 
