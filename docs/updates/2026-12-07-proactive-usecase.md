@@ -14,6 +14,8 @@
   assertion would be a coin toss against the present prompt. The runner gains `--model` and
   `--base-url` so an API-key provider or a local OpenAI-compatible gateway can drive a live
   look, with the base URL redacted in `run.json` and the same plain-HTTP warning `eval` prints.
+  `--model` and `--base-url` belong to the answering backend; a different `--judge` backend
+  keeps its own endpoint and default, and `run.json` records the judge's effective model.
   A `--no-agent` run still polls to `Due` and only then reports BLOCKED, so the ring, schedule
   and gate plumbing is checkable without a model call; the judge's budget is clamped to the
   attempt's remaining wall limit. The use-case spec (§5.1, §6.2, §6.3, §8) and

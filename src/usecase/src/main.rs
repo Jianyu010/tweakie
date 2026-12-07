@@ -240,12 +240,22 @@ fn run_all(o: &Options, cases: &[tree::Case]) -> ExitCode {
     let run_id = format!("{}-{}", o.tier, started_at.replace([':', '-'], ""));
     let driver = current_driver();
     // The judge speaks the same language as the answer unless a judge model is pinned, and only
-    // when both are the same backend: a model id belongs to its backend, so handing the answer's
-    // id to a different judge backend would fail where the backend's own default works.
+    // when both are the same backend: a model id and an endpoint belong to their backend, so
+    // handing the answer's to a different judge backend would fail where that backend's own
+    // defaults work.
+    let same_backend = o.judge == o.agent;
     let judge_model = o
         .judge_model
         .clone()
-        .or_else(|| (o.judge == o.agent).then(|| o.model.clone()).flatten());
+        .or_else(|| same_backend.then(|| o.model.clone()).flatten());
+    let judge_base_url = same_backend.then(|| o.base_url.clone()).flatten();
+    if o.base_url.is_some() && !same_backend {
+        eprintln!(
+            "usecase: --base-url applies to the answering agent; the {} judge keeps its own \
+             endpoint",
+            o.judge.map(label).unwrap_or_default()
+        );
+    }
     let agents = Agents {
         answer: o
             .agent
@@ -253,7 +263,7 @@ fn run_all(o: &Options, cases: &[tree::Case]) -> ExitCode {
         judge: o
             .agent
             .and(o.judge)
-            .and_then(|c| provider(driver.as_ref(), c, judge_model.clone(), o.base_url.clone())),
+            .and_then(|c| provider(driver.as_ref(), c, judge_model.clone(), judge_base_url)),
     };
     if o.agent.is_some() && agents.answer.is_none() {
         eprintln!("usecase: the agent is not configured; run with --no-agent or set it up");
