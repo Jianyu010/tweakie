@@ -2,9 +2,10 @@
 //!
 //! `GetActiveObject` attaches only to an already-running Word: there is no `CoCreateInstance`
 //! path, so a closed Word is never started. The only write is `Range.Text` on a detached range
-//! obtained from `Document.Range(start, end)`, wrapped in one `UndoRecord` so a single
-//! `Document.Undo` takes it back. Open, Save, Close and Activate are never called, and the
-//! live selection is read to prove the user has not moved it, never to move it.
+//! obtained from `Document.Range(start, end)`, wrapped in one `UndoRecord`; the round trip then
+//! takes that record back with one immediate `Document.Undo`, because Word cannot target a
+//! record once any other action is newer. Open, Save, Close and Activate are never called, and
+//! the live selection is read to prove the user has not moved it, never to move it.
 
 #[cfg(not(windows))]
 #[path = "unsupported.rs"]
@@ -14,7 +15,7 @@ pub(crate) use unsupported::ComBackend;
 
 #[cfg(windows)]
 mod binding {
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use common::Cancel;
     use contracts::{Issue, IssueKind};
@@ -33,7 +34,7 @@ mod binding {
     use super::super::super::{READ_BOUND_UNITS, document_id_of};
     use super::super::{
         EditObservations, WordEdit, WordEditBackend, WordEditEffects, WordEditOutcome,
-        WordEditReason, WordEditReceipt, WordEditRefusal, WordUndo, WordUndoOutcome,
+        WordEditReason, WordEditReceipt, WordEditRefusal, WordRoundTrip, WordUndo, WordUndoOutcome,
         WordUndoReceipt, gate, span_hash,
     };
 
@@ -51,145 +52,191 @@ mod binding {
             permit: WritePermit,
         ) -> Result<WordEditOutcome, Issue> {
             let _session = Session::enter("Word")?;
-            let Some(application) = dispatch::attach_clsid(&WORD_CLSID, "Word")? else {
+            let Some(application) = attached(deadline, cancel, "edit")? else {
                 return Ok(refused(WordEditReason::NoDocument));
             };
-            check(deadline, cancel, "edit")?;
-            let documents = application.object("Documents")?;
-            if documents.integer("Count")? <= 0 {
-                return Ok(refused(WordEditReason::NoDocument));
-            }
-            let document = active_document(&application)?;
-            check(deadline, cancel, "edit")?;
-            let id = document_identity(&document)?;
-            let observed = observe(&document, &id, &edit)?;
-            if let Some(reason) = gate(&edit, &observed) {
-                return Ok(refused(reason));
-            }
-            // One custom record groups the write. The active document and the full gate are
-            // re-read after the record starts, so a document switch, a moved selection, a new
-            // composition or a changed span between the first check and the record is refused
-            // instead of overwritten.
-            let undo_record = application.object("UndoRecord")?;
-            undo_record.call_text("StartCustomRecord", "Tweakie edit")?;
-            let mut record = UndoRecordGuard {
-                record: Some(undo_record),
-            };
-            let document = active_document(&application)?;
-            let id = document_identity(&document)?;
-            let observed = observe(&document, &id, &edit)?;
-            if let Some(reason) = gate(&edit, &observed) {
-                return Ok(refused(reason));
-            }
-            // Ask to write as late as possible: only the foreground read and the range creation
-            // remain between the granted permit and `Range.Text`.
-            if !permit.begin() {
-                return Err(Issue::new(
-                    IssueKind::Cancelled,
-                    "the Word edit was not started because its caller stopped waiting",
-                ));
-            }
-            let focus_before = foreground();
-            let target = document.call2_object("Range", edit.start as i32, edit.end as i32)?;
-            target.put_text("Text", &edit.replacement)?;
-            record.finish();
-
-            // The write is done. Every observation below is best effort: an unreadable receipt
-            // must not become an error the caller retries, because that would write twice.
-            // The written range moves with its text: its `End` is the end of the replacement.
-            let end_after = target
-                .integer("End")
-                .ok()
-                .and_then(|value| u32::try_from(value).ok())
-                .unwrap_or_else(|| edit.start.saturating_add(write_units(&edit.replacement)));
-            let selection_after = selection_bounds(&document).ok();
-            let hash = read_span(&document, edit.start, end_after)
-                .ok()
-                .map(|text| span_hash(&id, edit.start, end_after, text));
-            Ok(WordEditOutcome::Applied(WordEditReceipt {
-                document_id: id,
-                start: edit.start,
-                end: end_after,
-                hash,
-                effects: WordEditEffects {
-                    focus_changed: focus_before != foreground(),
-                    selection_known: selection_after.is_some(),
-                    selection_start: selection_after.map_or(edit.start, |(start, _)| start),
-                    selection_end: selection_after.map_or(edit.end, |(_, end)| end),
-                },
-            }))
+            apply_inner(&application, edit, deadline, cancel, permit)
         }
 
-        fn undo(
+        fn apply_and_undo(
             &self,
-            undo: WordUndo,
+            edit: WordEdit,
             deadline: Option<Instant>,
             cancel: &Cancel,
             permit: WritePermit,
-        ) -> Result<WordUndoOutcome, Issue> {
+        ) -> Result<WordRoundTrip, Issue> {
             let _session = Session::enter("Word")?;
-            let Some(application) = dispatch::attach_clsid(&WORD_CLSID, "Word")? else {
-                return Ok(WordUndoOutcome::Refused(WordEditRefusal::new(
-                    WordEditReason::NoDocument,
-                )));
+            let Some(application) = attached(deadline, cancel, "edit")? else {
+                return Ok(WordRoundTrip {
+                    edit: refused(WordEditReason::NoDocument),
+                    undo: None,
+                    undo_issue: None,
+                    edit_time: Duration::ZERO,
+                    undo_time: Duration::ZERO,
+                });
             };
-            check(deadline, cancel, "undo")?;
-            let documents = application.object("Documents")?;
-            if documents.integer("Count")? <= 0 {
-                return Ok(WordUndoOutcome::Refused(WordEditRefusal::new(
-                    WordEditReason::NoDocument,
-                )));
-            }
-            let document = active_document(&application)?;
-            check(deadline, cancel, "undo")?;
-            let id = document_identity(&document)?;
-            if id != undo.document_id {
-                return Ok(WordUndoOutcome::Refused(WordEditRefusal::new(
-                    WordEditReason::DocumentChanged,
-                )));
-            }
-            // Only undo when the span still holds what the edit wrote; otherwise the next undo
-            // step may belong to the user. Without that proof, never run the undo at all.
-            let Some(applied_hash) = &undo.applied_hash else {
-                return Ok(WordUndoOutcome::Refused(WordEditRefusal::new(
-                    WordEditReason::UnverifiedUndo,
-                )));
-            };
-            let text = read_span(&document, undo.start, undo.applied_end)?;
-            if span_hash(&id, undo.start, undo.applied_end, text) != *applied_hash {
-                return Ok(WordUndoOutcome::Refused(WordEditRefusal::new(
-                    WordEditReason::TargetChanged,
-                )));
-            }
-            check(deadline, cancel, "undo")?;
-            if !permit.begin() {
-                return Err(Issue::new(
-                    IssueKind::Cancelled,
-                    "the Word undo was not started because its caller stopped waiting",
-                ));
-            }
-            let focus_before = foreground();
-            document.call("Undo")?;
-            // The undo has run. Reads below only report; a failure leaves `hash` empty and
-            // `restored` false, which is an honest unverified outcome rather than an error that
-            // invites a second undo.
-            let hash = read_span(&document, undo.start, undo.end)
-                .ok()
-                .map(|text| span_hash(&id, undo.start, undo.end, text));
-            let restored = hash.as_deref() == Some(undo.expected_hash.as_str());
-            let selection = selection_bounds(&document).ok();
-            Ok(WordUndoOutcome::Undone(WordUndoReceipt {
-                restored,
-                pre_state_verified: true,
-                hash,
-                effects: WordEditEffects {
-                    focus_changed: focus_before != foreground(),
-                    selection_known: selection.is_some(),
-                    selection_start: selection.map_or(undo.start, |(start, _)| start),
-                    selection_end: selection.map_or(undo.end, |(_, end)| end),
+            let started = Instant::now();
+            let edit_outcome = apply_inner(&application, edit.clone(), deadline, cancel, permit)?;
+            let edit_time = started.elapsed();
+            let (undo, undo_issue, undo_time) = match &edit_outcome {
+                WordEditOutcome::Refused(_) => (None, None, Duration::ZERO),
+                WordEditOutcome::Applied(receipt) => match &receipt.hash {
+                    // Without the post-edit hash nothing can prove the undo's target; the write
+                    // stays, and the caller sees an applied edit that was not undone.
+                    None => (None, None, Duration::ZERO),
+                    Some(_) => {
+                        let undo = WordUndo::for_edit(&edit, receipt);
+                        let started = Instant::now();
+                        match undo_inner(&application, undo) {
+                            Ok(outcome) => (Some(outcome), None, started.elapsed()),
+                            Err(issue) => (None, Some(issue), started.elapsed()),
+                        }
+                    }
                 },
-            }))
+            };
+            Ok(WordRoundTrip {
+                edit: edit_outcome,
+                undo,
+                undo_issue,
+                edit_time,
+                undo_time,
+            })
         }
+    }
+
+    /// Attach to a running Word with an open document, or `None` when there is nothing to act
+    /// on. Never starts Word.
+    fn attached(
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+        operation: &str,
+    ) -> Result<Option<Object>, Issue> {
+        let Some(application) = dispatch::attach_clsid(&WORD_CLSID, "Word")? else {
+            return Ok(None);
+        };
+        check(deadline, cancel, operation)?;
+        let documents = application.object("Documents")?;
+        if documents.integer("Count")? <= 0 {
+            return Ok(None);
+        }
+        Ok(Some(application))
+    }
+
+    /// The write half, from the active document onward. Ends the custom record on every path.
+    fn apply_inner(
+        application: &Object,
+        edit: WordEdit,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+        permit: WritePermit,
+    ) -> Result<WordEditOutcome, Issue> {
+        let document = active_document(application)?;
+        check(deadline, cancel, "edit")?;
+        let id = document_identity(&document)?;
+        let observed = observe(&document, &id, &edit)?;
+        if let Some(reason) = gate(&edit, &observed) {
+            return Ok(refused(reason));
+        }
+        // One custom record groups the write. The active document and the full gate are
+        // re-read after the record starts, so a document switch, a moved selection, a new
+        // composition or a changed span between the first check and the record is refused
+        // instead of overwritten.
+        let undo_record = application.object("UndoRecord")?;
+        undo_record.call_text("StartCustomRecord", "Tweakie edit")?;
+        let mut record = UndoRecordGuard {
+            record: Some(undo_record),
+        };
+        let document = active_document(application)?;
+        let id = document_identity(&document)?;
+        let observed = observe(&document, &id, &edit)?;
+        if let Some(reason) = gate(&edit, &observed) {
+            return Ok(refused(reason));
+        }
+        // Ask to write as late as possible: only the foreground read and the range creation
+        // remain between the granted permit and `Range.Text`.
+        if !permit.begin() {
+            return Err(Issue::new(
+                IssueKind::Cancelled,
+                "the Word edit was not started because its caller stopped waiting",
+            ));
+        }
+        let focus_before = foreground();
+        let target = document.call2_object("Range", edit.start as i32, edit.end as i32)?;
+        target.put_text("Text", &edit.replacement)?;
+        record.finish();
+
+        // The write is done. Every observation below is best effort: an unreadable receipt
+        // must not become an error the caller retries, because that would write twice.
+        // The written range moves with its text: its `End` is the end of the replacement.
+        let end_after = target
+            .integer("End")
+            .ok()
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or_else(|| edit.start.saturating_add(write_units(&edit.replacement)));
+        let selection_after = selection_bounds(&document).ok();
+        let hash = read_span(&document, edit.start, end_after)
+            .ok()
+            .map(|text| span_hash(&id, edit.start, end_after, text));
+        Ok(WordEditOutcome::Applied(WordEditReceipt {
+            document_id: id,
+            start: edit.start,
+            end: end_after,
+            hash,
+            effects: WordEditEffects {
+                focus_changed: focus_before != foreground(),
+                selection_known: selection_after.is_some(),
+                selection_start: selection_after.map_or(edit.start, |(start, _)| start),
+                selection_end: selection_after.map_or(edit.end, |(_, end)| end),
+            },
+        }))
+    }
+
+    /// The undo half, run immediately after an applied edit in the same worker. No deadline or
+    /// cancellation check: the write has been granted and the caller is waiting for this result,
+    /// and Word cannot take back a specific record, so stopping halfway would leave the edit in
+    /// place with no proof.
+    fn undo_inner(application: &Object, undo: WordUndo) -> Result<WordUndoOutcome, Issue> {
+        let document = active_document(application)?;
+        let id = document_identity(&document)?;
+        if id != undo.document_id {
+            return Ok(WordUndoOutcome::Refused(WordEditRefusal::new(
+                WordEditReason::DocumentChanged,
+            )));
+        }
+        // Only undo when the span still holds what the edit wrote; otherwise the undo step
+        // may belong to someone else. Without that proof, never run the undo at all.
+        let Some(applied_hash) = &undo.applied_hash else {
+            return Ok(WordUndoOutcome::Refused(WordEditRefusal::new(
+                WordEditReason::UnverifiedUndo,
+            )));
+        };
+        let text = read_span(&document, undo.start, undo.applied_end)?;
+        if span_hash(&id, undo.start, undo.applied_end, text) != *applied_hash {
+            return Ok(WordUndoOutcome::Refused(WordEditRefusal::new(
+                WordEditReason::TargetChanged,
+            )));
+        }
+        let focus_before = foreground();
+        document.call("Undo")?;
+        // The undo has run. Reads below only report; a failure leaves `hash` empty and
+        // `restored` false, which is an honest unverified outcome rather than an error that
+        // invites a second undo.
+        let hash = read_span(&document, undo.start, undo.end)
+            .ok()
+            .map(|text| span_hash(&id, undo.start, undo.end, text));
+        let restored = hash.as_deref() == Some(undo.expected_hash.as_str());
+        let selection = selection_bounds(&document).ok();
+        Ok(WordUndoOutcome::Undone(WordUndoReceipt {
+            restored,
+            pre_state_verified: true,
+            hash,
+            effects: WordEditEffects {
+                focus_changed: focus_before != foreground(),
+                selection_known: selection.is_some(),
+                selection_start: selection.map_or(undo.start, |(start, _)| start),
+                selection_end: selection.map_or(undo.end, |(_, end)| end),
+            },
+        }))
     }
 
     fn refused(reason: WordEditReason) -> WordEditOutcome {

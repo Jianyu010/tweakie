@@ -48,7 +48,7 @@ use protocols::api::{
     AccessibleTextReader, AudioReader, DocumentReader, LivePositionProviders,
     NotepadPositionProvider, OfficePositionProvider, PdfReader, ReaderApp, ReaderContext,
     ReaderRegistry, VideoReader, WebPageReader, WordEdit, WordEditOutcome, WordEditor,
-    WordLiveRead, WordSelectionReader, WordUndo, WordUndoOutcome, WpsPositionProvider,
+    WordLiveRead, WordRoundTrip, WordSelectionReader, WordUndoOutcome, WpsPositionProvider,
 };
 use recorder::api::Recorder;
 use rules::DebounceRules;
@@ -258,7 +258,7 @@ fn main() -> ExitCode {
 const WORD_GATE_VERB: &str = "content.edit";
 
 /// The live Word gate (#490): read the selected span, build a replacement proposal, authorize it
-/// through Guard, apply it over COM, and undo it once. Prints sizes, hashes and timings only —
+/// through Guard, apply it over COM and immediately undo it once. Prints sizes, hashes and timings only —
 /// never the selected text, the replacement or the document path.
 ///
 /// `--accept` is the user's authorization. Without it the gate reads, prints the proposal and
@@ -457,28 +457,32 @@ fn word_gate(args: Vec<String>) -> ExitCode {
             }
         }
 
-        let started = Instant::now();
-        let receipt = match editor.apply(&context, &edit, None, &cancel) {
-            Ok(WordEditOutcome::Applied(receipt)) => receipt,
-            Ok(WordEditOutcome::Refused(refusal)) => {
-                println!("word gate: run {run} was refused: {}", refusal.message());
-                refused = true;
-                break;
-            }
+        // One call applies and immediately undoes the edit: Word cannot target a specific undo
+        // record, so a delayed programmatic undo could take back a user's later action.
+        let trip = match editor.apply_and_undo(&context, &edit, None, &cancel) {
+            Ok(trip) => trip,
             Err(issue) => {
                 println!("word gate: run {run} failed: {}", issue.message);
                 return ExitCode::FAILURE;
             }
         };
-        let edit_time = started.elapsed();
+        let WordRoundTrip {
+            edit: edit_outcome,
+            undo,
+            undo_issue,
+            edit_time,
+            undo_time,
+        } = trip;
         edits.push(edit_time);
+        let receipt = match edit_outcome {
+            WordEditOutcome::Applied(receipt) => receipt,
+            WordEditOutcome::Refused(refusal) => {
+                println!("word gate: run {run} was refused: {}", refusal.message());
+                refused = true;
+                break;
+            }
+        };
         applied += 1;
-        if receipt.hash.is_none() {
-            println!(
-                "word gate: run {run}: the edit applied but its span could not be read back; \
-                 the undo will refuse because the pre-state cannot be verified"
-            );
-        }
         if receipt.effects.focus_changed {
             focus_changes += 1;
         }
@@ -491,11 +495,9 @@ fn word_gate(args: Vec<String>) -> ExitCode {
             selection_moves += 1;
         }
 
-        let undo = WordUndo::for_edit(&edit, &receipt);
-        let started = Instant::now();
-        let undo_receipt = match editor.undo(&context, &undo, None, &cancel) {
-            Ok(WordUndoOutcome::Undone(receipt)) => receipt,
-            Ok(WordUndoOutcome::Refused(refusal)) => {
+        let undo_receipt = match (undo, undo_issue) {
+            (Some(WordUndoOutcome::Undone(receipt)), _) => receipt,
+            (Some(WordUndoOutcome::Refused(refusal)), _) => {
                 println!(
                     "word gate: run {run} undo was refused: {}",
                     refusal.message()
@@ -503,12 +505,19 @@ fn word_gate(args: Vec<String>) -> ExitCode {
                 refused = true;
                 break;
             }
-            Err(issue) => {
+            (None, Some(issue)) => {
                 println!("word gate: run {run} undo failed: {}", issue.message);
                 return ExitCode::FAILURE;
             }
+            (None, None) => {
+                println!(
+                    "word gate: run {run}: the edit applied but its span could not be read back; \
+                     no undo was attempted because its target could not be verified"
+                );
+                refused = true;
+                break;
+            }
         };
-        let undo_time = started.elapsed();
         undos.push(undo_time);
         if undo_receipt.effects.focus_changed {
             focus_changes += 1;

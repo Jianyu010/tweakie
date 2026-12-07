@@ -8,7 +8,8 @@ pub use crate::adapters::office::{
 };
 pub use crate::adapters::word_live::edit::{
     WORD_WRITE_TIMEOUT, WordEdit, WordEditEffects, WordEditOutcome, WordEditReason,
-    WordEditReceipt, WordEditRefusal, WordEditor, WordUndo, WordUndoOutcome, WordUndoReceipt,
+    WordEditReceipt, WordEditRefusal, WordEditor, WordRoundTrip, WordUndo, WordUndoOutcome,
+    WordUndoReceipt,
 };
 pub use crate::adapters::word_live::{
     MAX_SELECTION_CHARS, WORD_LIVE_TIMEOUT, WordDocument, WordLiveRead, WordSelection,

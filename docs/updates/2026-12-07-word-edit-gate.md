@@ -11,21 +11,29 @@
   refuses a span selected outside the document body, where Word's selection-relative offsets do
   not address the same text through `Document.Range`.
 
-  The undo channel takes the applied edit's receipt, verifies the span still holds what was
-  written (so a later user edit is never the one the undo takes back), calls one `Document.Undo`
-  and verifies the original hash came back; a stale span refuses the undo instead. Both calls
-  run on the bounded STA worker, and the edit's timeout and cancellation notes say what was
-  abandoned. The returned receipt and undo receipt carry the resulting span hash and the measured
-  effects — whether the foreground app changed and where Word left the selection.
+  Word cannot target an undo record: `Document.Undo` takes back the most recent action, so a
+  programmatic undo separated from the write by any user action could take back the user's edit.
+  The editor therefore offers one apply-then-undo round trip, performed back to back in the same
+  worker and COM session: it applies the edit, verifies the written span still holds the applied
+  hash, calls one `Document.Undo` and verifies the original hash came back. A changed span or an
+  unreadable post-write hash refuses the undo; a delayed programmatic undo is not offered, and
+  undoing later is the user's own Ctrl+Z. Both steps run on the bounded STA worker, and the
+  edit's timeout and cancellation notes say what was abandoned; once the write is granted the
+  round trip is waited for, so a reported failure cannot overlap text that may still land. The
+  returned receipt and undo receipt carry the resulting span hash and the measured effects —
+  whether the foreground app changed and where Word left the selection.
 
   `probe-cli word-gate [--replacement <text>] [--runs <1-15>] [--accept]` is the end-to-end run:
   it reads the live selection, prints lengths, hashes and the proposal, and asks Guard for
   `content.edit`; without `--accept` it stops before writing. With it, each run is authorized
-  afresh from a deny-all in-memory policy and a discarding audit, applies the replacement, undoes
-  it and verifies the original hash. It prints no document path, selected text or replacement. On
-  this machine, five round trips over a selected span restored the hash 5/5 with the pre-state
-  verified every time; the foreground app never changed, and Word moved the selection to the
-  start of the edited span — a measured effect, not a refusal. Read p50/p95 was 25.7/26.7 ms,
-  edit 38.7/42.7 ms and undo 33.9/39.6 ms. The product tool that proposes and applies this edit is
-  wired in the following content-tool work; this change is the measured channel and its gate.
+  afresh from a deny-all in-memory policy and a discarding audit, applies the replacement,
+  immediately undoes it and verifies the original hash. It prints no document path, selected text
+  or replacement, and a run counts only when both the post-edit hash and the restored hash were
+  read back. On this machine, five round trips over a selected span restored the hash 5/5 with
+  the pre-state verified every time; the foreground app never changed, and Word moved the
+  selection to the start of the edited span — a measured effect, not a refusal. Read p50/p95 was
+  25.7/26.7 ms, edit 38.7/42.7 ms and undo 33.9/39.6 ms (the same three steps, measured before
+  the two write steps were combined into one worker call). The product tool that proposes and
+  applies this edit is wired in the following content-tool work; this change is the measured
+  channel and its gate.
   - Refs [#490](https://github.com/Jianyu010/tweakie/issues/490), part of #205.

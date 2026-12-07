@@ -1,8 +1,8 @@
 //! Word's live edit channel (part of #205).
 //!
 //! This is the one write path beside [`super::WordSelectionReader`]: an accepted replacement is
-//! applied to the exact span a read hashed, then undone by one `Document.Undo`. The gate is
-//! checked twice — once before the undo record starts and again after it starts — and the write
+//! applied to the exact span a read hashed. The gate is checked twice — once before the undo
+//! record starts and again after it starts — and the write
 //! is refused, never half-applied, when the document changed, the span text changed, the Word
 //! selection moved, the selection left the body story, or the user is composing with an input
 //! method. A refusal is an outcome, not an error: the caller falls back to a read and a
@@ -18,6 +18,11 @@
 //! before `Range.Text`, and the caller grants it only while it is still waiting. Once granted,
 //! the caller waits for the result up to the settle cap; only a wedged app past that cap gets an
 //! error, and it states that the write may still run rather than pretending it did not.
+//!
+//! Word cannot target an undo record: `Document.Undo` takes back the most recent action. A
+//! programmatic undo separated from the write by any user action could therefore take back the
+//! user's edit. The editor only offers one apply-then-undo round trip, performed back to back in
+//! one worker session; undo later is the user's own Ctrl+Z.
 //!
 //! The COM binding is Windows-only. Other platforms report `Unsupported` for a recognized Word
 //! app, the same convention as the read.
@@ -173,9 +178,9 @@ pub enum WordEditOutcome {
     Refused(WordEditRefusal),
 }
 
-/// The request to undo an applied edit and prove the span came back. `applied_hash` is the
-/// post-edit hash: when it is known, the undo refuses to run if the span changed again, so a
-/// later user edit is never the one the undo takes back.
+/// The immediate undo of an applied edit. `applied_hash` is the post-edit hash: the undo refuses
+/// to run if the span changed after the write. Word has no per-record undo, so this request is
+/// only used inside one round trip, before control returns to the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WordUndo {
     pub document_id: String,
@@ -216,6 +221,20 @@ pub struct WordUndoReceipt {
 pub enum WordUndoOutcome {
     Undone(WordUndoReceipt),
     Refused(WordEditRefusal),
+}
+
+/// One apply followed immediately by one undo, in the same worker and COM session.
+///
+/// The two steps are timed where they run. `undo` is `None` when the edit was refused or when
+/// its post-edit hash could not be read (nothing could then prove the undo's target).
+/// `undo_issue` reports a failure after the edit was applied; the edit receipt still stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WordRoundTrip {
+    pub edit: WordEditOutcome,
+    pub undo: Option<WordUndoOutcome>,
+    pub undo_issue: Option<Issue>,
+    pub edit_time: Duration,
+    pub undo_time: Duration,
 }
 
 /// What the COM layer observed immediately before an edit.
@@ -275,16 +294,16 @@ pub(crate) trait WordEditBackend: Send + Sync {
         permit: WritePermit,
     ) -> Result<WordEditOutcome, Issue>;
 
-    fn undo(
+    fn apply_and_undo(
         &self,
-        undo: WordUndo,
+        edit: WordEdit,
         deadline: Option<Instant>,
         cancel: &Cancel,
         permit: WritePermit,
-    ) -> Result<WordUndoOutcome, Issue>;
+    ) -> Result<WordRoundTrip, Issue>;
 }
 
-/// The only live Word write channel. Both calls run on a bounded STA worker; a worker that has
+/// The only live Word write channel. Each call runs on a bounded STA worker; a worker that has
 /// not asked to write is abandoned after [`WORD_WRITE_TIMEOUT`] and gates the next call until it
 /// returns. A worker that has asked is answered and waited for, so a reported failure never
 /// overlaps a write that may still land.
@@ -351,38 +370,58 @@ impl WordEditor {
         )
     }
 
-    /// Undoes the applied edit and verifies the span's original hash came back. The caller is
-    /// responsible for having applied `undo`'s edit; a stale request is refused.
-    pub fn undo(
+    /// Applies an accepted edit and immediately undoes it, proving the span came back, in one
+    /// worker and COM session. Word cannot target an undo record, so this back-to-back pair is
+    /// the only safe programmatic undo: a later `Document.Undo` could take back a user action.
+    pub fn apply_and_undo(
         &self,
         context: &ReaderContext,
-        undo: &WordUndo,
+        edit: &WordEdit,
         deadline: Option<Instant>,
         cancel: &Cancel,
-    ) -> Result<WordUndoOutcome, Issue> {
+    ) -> Result<WordRoundTrip, Issue> {
         if office_app(context) != Some(OfficeApp::Word) {
-            return Ok(WordUndoOutcome::Refused(WordEditRefusal::new(
-                WordEditReason::NotWord,
-            )));
+            return Ok(WordRoundTrip {
+                edit: WordEditOutcome::Refused(WordEditRefusal::new(WordEditReason::NotWord)),
+                undo: None,
+                undo_issue: None,
+                edit_time: Duration::ZERO,
+                undo_time: Duration::ZERO,
+            });
         }
-        if undo.applied_hash.is_none() {
-            // Without the post-edit hash the span cannot be proven still ours, so one undo could
-            // take back a user's later edit instead.
-            return Ok(WordUndoOutcome::Refused(WordEditRefusal::new(
-                WordEditReason::UnverifiedUndo,
-            )));
+        if edit.truncated {
+            return Ok(WordRoundTrip {
+                edit: WordEditOutcome::Refused(WordEditRefusal::new(
+                    WordEditReason::TruncatedSelection,
+                )),
+                undo: None,
+                undo_issue: None,
+                edit_time: Duration::ZERO,
+                undo_time: Duration::ZERO,
+            });
+        }
+        if edit.replacement.chars().count() > MAX_SELECTION_CHARS {
+            return Err(Issue::new(
+                IssueKind::OverBudget,
+                format!(
+                    "the replacement is longer than {MAX_SELECTION_CHARS} characters; it was \
+                     not applied"
+                ),
+            ));
         }
         let backend = Arc::clone(&self.backend);
-        let undo = undo.clone();
+        let edit = edit.clone();
         run_bounded_write(
             Arc::clone(&self.busy),
             "Word",
-            "undo",
+            "edit",
             WORD_WRITE_TIMEOUT,
             deadline,
             cancel,
-            "tweakie-word-undo",
-            move |limit, worker_cancel, permit| backend.undo(undo, limit, &worker_cancel, permit),
+            "tweakie-word-edit",
+            move |limit, worker_cancel, permit| {
+                backend.apply_and_undo(edit, limit, &worker_cancel, permit)
+            },
         )
     }
 }
@@ -455,27 +494,35 @@ mod tests {
                 ))))
         }
 
-        fn undo(
+        fn apply_and_undo(
             &self,
-            _: WordUndo,
-            _: Option<Instant>,
-            _: &Cancel,
+            edit: WordEdit,
+            deadline: Option<Instant>,
+            cancel: &Cancel,
             permit: WritePermit,
-        ) -> Result<WordUndoOutcome, Issue> {
-            if !permit.begin() {
-                return Err(Issue::new(
-                    IssueKind::Cancelled,
-                    "the caller stopped waiting",
-                ));
+        ) -> Result<WordRoundTrip, Issue> {
+            let edit = self.apply(edit.clone(), deadline, cancel, permit)?;
+            let mut undo = None;
+            if let WordEditOutcome::Applied(receipt) = &edit
+                && receipt.hash.is_some()
+            {
+                undo = Some(
+                    self.undo
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap_or(WordUndoOutcome::Refused(WordEditRefusal::new(
+                            WordEditReason::TargetChanged,
+                        ))),
+                );
             }
-            Ok(self
-                .undo
-                .lock()
-                .unwrap()
-                .take()
-                .unwrap_or(WordUndoOutcome::Refused(WordEditRefusal::new(
-                    WordEditReason::TargetChanged,
-                ))))
+            Ok(WordRoundTrip {
+                edit,
+                undo,
+                undo_issue: None,
+                edit_time: Duration::ZERO,
+                undo_time: Duration::ZERO,
+            })
         }
     }
 
@@ -802,28 +849,78 @@ mod tests {
     }
 
     #[test]
-    fn an_undo_without_an_applied_hash_is_refused_before_the_worker() {
-        let editor = WordEditor::with_backend(Arc::new(FakeBackend::default()));
-        let receipt = WordEditReceipt {
-            document_id: edit().document_id,
-            start: 120,
-            end: 132,
-            hash: None,
+    fn a_round_trip_returns_both_receipts() {
+        let undo = WordUndoOutcome::Undone(WordUndoReceipt {
+            restored: true,
+            pre_state_verified: true,
+            hash: Some(selection().hash),
             effects: WordEditEffects {
                 focus_changed: false,
                 selection_known: true,
-                selection_start: 132,
-                selection_end: 132,
+                selection_start: 120,
+                selection_end: 125,
             },
-        };
-        let undo = WordUndo::for_edit(&edit(), &receipt);
-        let outcome = editor
-            .undo(&word_context(), &undo, None, &Cancel::default())
-            .expect("an unverified undo is an outcome");
-        assert_eq!(
-            outcome,
-            WordUndoOutcome::Refused(WordEditRefusal::new(WordEditReason::UnverifiedUndo))
-        );
+        });
+        let backend = Arc::new(FakeBackend {
+            apply: Mutex::new(Some(WordEditOutcome::Applied(WordEditReceipt {
+                document_id: edit().document_id,
+                start: 120,
+                end: 132,
+                hash: Some("sha1:applied".into()),
+                effects: WordEditEffects {
+                    focus_changed: false,
+                    selection_known: true,
+                    selection_start: 132,
+                    selection_end: 132,
+                },
+            }))),
+            undo: Mutex::new(Some(undo.clone())),
+            ..FakeBackend::default()
+        });
+        let editor = WordEditor::with_backend(backend);
+        let trip = editor
+            .apply_and_undo(&word_context(), &edit(), None, &Cancel::default())
+            .expect("the fake round trip");
+        assert!(matches!(trip.edit, WordEditOutcome::Applied(_)));
+        assert_eq!(trip.undo, Some(undo));
+        assert!(trip.undo_issue.is_none());
+    }
+
+    #[test]
+    fn an_applied_edit_without_a_hash_is_not_undone() {
+        let backend = Arc::new(FakeBackend {
+            apply: Mutex::new(Some(WordEditOutcome::Applied(WordEditReceipt {
+                document_id: edit().document_id,
+                start: 120,
+                end: 132,
+                hash: None,
+                effects: WordEditEffects {
+                    focus_changed: false,
+                    selection_known: true,
+                    selection_start: 132,
+                    selection_end: 132,
+                },
+            }))),
+            undo: Mutex::new(Some(WordUndoOutcome::Undone(WordUndoReceipt {
+                restored: true,
+                pre_state_verified: true,
+                hash: Some(selection().hash),
+                effects: WordEditEffects {
+                    focus_changed: false,
+                    selection_known: true,
+                    selection_start: 120,
+                    selection_end: 125,
+                },
+            }))),
+            ..FakeBackend::default()
+        });
+        let editor = WordEditor::with_backend(backend);
+        let trip = editor
+            .apply_and_undo(&word_context(), &edit(), None, &Cancel::default())
+            .expect("the fake round trip");
+        assert!(matches!(trip.edit, WordEditOutcome::Applied(_)));
+        assert!(trip.undo.is_none());
+        assert!(trip.undo_issue.is_none());
     }
 
     #[test]
@@ -863,23 +960,8 @@ mod tests {
             .unwrap_err();
         assert_eq!(issue.kind, IssueKind::Unsupported);
         assert!(issue.message.contains("COM on Windows"));
-        let undo = WordUndo::for_edit(
-            &edit(),
-            &WordEditReceipt {
-                document_id: edit().document_id,
-                start: 120,
-                end: 132,
-                hash: Some("sha1:applied".into()),
-                effects: WordEditEffects {
-                    focus_changed: false,
-                    selection_known: true,
-                    selection_start: 132,
-                    selection_end: 132,
-                },
-            },
-        );
         let issue = editor
-            .undo(&word_context(), &undo, None, &Cancel::default())
+            .apply_and_undo(&word_context(), &edit(), None, &Cancel::default())
             .unwrap_err();
         assert_eq!(issue.kind, IssueKind::Unsupported);
     }

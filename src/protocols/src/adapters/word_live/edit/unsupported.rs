@@ -7,7 +7,7 @@ use std::time::Instant;
 use common::Cancel;
 use contracts::{Issue, IssueKind};
 
-use super::super::{WordEdit, WordEditBackend, WordEditOutcome, WordUndo, WordUndoOutcome};
+use super::super::{WordEdit, WordEditBackend, WordEditOutcome, WordRoundTrip};
 use crate::adapters::live::WritePermit;
 
 pub(crate) struct ComBackend;
@@ -27,13 +27,13 @@ impl WordEditBackend for ComBackend {
         ))
     }
 
-    fn undo(
+    fn apply_and_undo(
         &self,
-        _: WordUndo,
+        _: WordEdit,
         _: Option<Instant>,
         _: &Cancel,
         _: WritePermit,
-    ) -> Result<WordUndoOutcome, Issue> {
+    ) -> Result<WordRoundTrip, Issue> {
         Err(Issue::new(
             IssueKind::Unsupported,
             "Word edits use COM on Windows; macOS needs a separate \
