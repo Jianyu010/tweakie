@@ -149,7 +149,10 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   accepted as an ADR; the host is wired, and `usecases/proactive/` (#480) drives it through the
   production schedule, gate and ledger with a real structured judge. A live look was recorded on
   2026-12-07 (Windows, a local OpenAI-compatible gateway): the case passed, the judge chose
-  silence, and the call took 1.5 s (#482). The app's own live run is still unrecorded.
+  silence, and the call took 1.5 s (#482). The app's own live run is still unrecorded. R1
+  diagnostics (#484) add a metadata-only 24 h timeline under the host: each check records the
+  caller's outer gate, the schedule's `NotDue` reason, the judge's answer and the bubble's
+  delivery, without changing any trigger, gate or budget decision.
 - **Static model modes and call origins** (#391, [ADR-0011](adr/0011-static-model-modes-and-call-origins.md), `Proposed`):
   `contracts` carries `ModelCallOrigin` (`Explicit` / `Proactive`) and `ModelMode` (`SingleTurn` /
   `AgentLoop`) as two separate axes. `ModelRouter::resolve_mode` is the one pure decision table:

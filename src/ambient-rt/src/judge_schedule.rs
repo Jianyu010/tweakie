@@ -24,6 +24,23 @@ use rules::ProactiveRules;
 /// real ceiling is `max-calls-per-hour`, checked over a rolling hour below.
 pub const MIN_LOOK_GAP: Duration = Duration::from_secs(600);
 
+/// Why the schedule did not produce a due interval (R1). The distinction is diagnostic only:
+/// every variant leaves the interval open exactly as before, but "the look was not due" is not
+/// an answer to "why was the cat silent" until the specific gate is named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotDueReason {
+    /// The first check only starts the clock; there is no interval yet.
+    FirstCheck,
+    /// The previous look is still inside [`MIN_LOOK_GAP`] (or the tighter spacing).
+    MinGap,
+    /// The schedule's own rolling-hour call cap is spent.
+    HourlyCallCap,
+    /// The interval has not reached `look-every-secs` yet.
+    IntervalNotElapsed,
+    /// The interval carried no event and no body change: nothing to send.
+    EmptyUpdate,
+}
+
 /// What the caller observed at this check.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LookSignals<'a> {
@@ -97,10 +114,20 @@ impl JudgeSchedule {
     /// interval; a suppressed one leaves it open, so the next digest still covers the whole
     /// stretch (spec §4.1.1's continuous collection).
     pub fn due(&mut self, now: SystemTime, signals: LookSignals<'_>) -> Option<Digest> {
+        self.check(now, signals).ok()
+    }
+
+    /// [`Self::due`], naming why no interval was produced. The state changes are the same on
+    /// every path; the reason exists only so a caller can record which gate answered (R1).
+    pub fn check(
+        &mut self,
+        now: SystemTime,
+        signals: LookSignals<'_>,
+    ) -> Result<Digest, NotDueReason> {
         let Some(since) = self.since else {
             self.since = Some(now);
             self.last_body_hash = signals.body_hash;
-            return None;
+            return Err(NotDueReason::FirstCheck);
         };
         self.prune_calls(now);
 
@@ -116,15 +143,15 @@ impl JudgeSchedule {
             .last_look
             .is_some_and(|last| now.duration_since(last).unwrap_or_default() < self.min_gap)
         {
-            return None;
+            return Err(NotDueReason::MinGap);
         }
         if self.calls.len() >= self.max_calls_per_hour {
-            return None;
+            return Err(NotDueReason::HourlyCallCap);
         }
 
         let interval_due = now.duration_since(since).unwrap_or_default() >= self.look_every;
         if !interval_due {
-            return None;
+            return Err(NotDueReason::IntervalNotElapsed);
         }
         let events: Vec<AttentionEvent> = signals
             .events
@@ -157,7 +184,7 @@ impl JudgeSchedule {
         // The empty update: nothing happened and the body is the one last seen. The interval
         // stays open, so the next change carries the whole stretch.
         if events.is_empty() && !body_changed {
-            return None;
+            return Err(NotDueReason::EmptyUpdate);
         }
 
         self.since = Some(now);
@@ -167,7 +194,7 @@ impl JudgeSchedule {
             self.last_body_hash = signals.body_hash;
         }
         self.calls.push_back(now);
-        Some(Digest {
+        Ok(Digest {
             at: now,
             since,
             events: digest_events,
@@ -646,6 +673,135 @@ mod tests {
                 )
                 .is_some(),
             "the interval is due and the gap allows it"
+        );
+    }
+
+    #[test]
+    fn check_names_the_first_clock_start_and_the_unelapsed_interval() {
+        let mut schedule = JudgeSchedule::new(&rules(900, 6));
+        assert_eq!(
+            schedule.check(
+                at(0),
+                LookSignals {
+                    body_hash: Some(7),
+                    ..Default::default()
+                }
+            ),
+            Err(NotDueReason::FirstCheck)
+        );
+        assert_eq!(
+            schedule.check(
+                at(60),
+                LookSignals {
+                    body_hash: Some(7),
+                    ..Default::default()
+                }
+            ),
+            Err(NotDueReason::IntervalNotElapsed)
+        );
+    }
+
+    #[test]
+    fn check_names_an_empty_update() {
+        let mut schedule = JudgeSchedule::new(&rules(900, 6));
+        assert!(
+            schedule
+                .check(
+                    at(0),
+                    LookSignals {
+                        body_hash: Some(7),
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(
+            schedule.check(
+                at(900),
+                LookSignals {
+                    body_hash: Some(7),
+                    ..Default::default()
+                }
+            ),
+            Err(NotDueReason::EmptyUpdate),
+            "the interval elapsed with no event and the same body"
+        );
+    }
+
+    #[test]
+    fn check_names_the_minimum_gap() {
+        // Three calls an hour space looks twelve minutes apart; the interval is shorter, so the
+        // gap is what refuses the early check.
+        let mut schedule = JudgeSchedule::new(&rules(60, 3));
+        assert!(
+            schedule
+                .check(
+                    at(0),
+                    LookSignals {
+                        body_hash: Some(7),
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+        );
+        assert!(
+            schedule
+                .check(
+                    at(60),
+                    LookSignals {
+                        body_hash: Some(8),
+                        ..Default::default()
+                    }
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            schedule.check(
+                at(1_100),
+                LookSignals {
+                    body_hash: Some(9),
+                    ..Default::default()
+                }
+            ),
+            Err(NotDueReason::MinGap)
+        );
+        assert!(
+            schedule
+                .check(
+                    at(1_260),
+                    LookSignals {
+                        body_hash: Some(10),
+                        ..Default::default()
+                    }
+                )
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn check_names_the_rolling_hour_cap() {
+        // A zero cap is the one configuration the spacing cannot hide: the schedule is built,
+        // the first check starts its clock, and every later check is refused by the cap.
+        let mut schedule = JudgeSchedule::new(&rules(900, 0));
+        assert_eq!(
+            schedule.check(
+                at(0),
+                LookSignals {
+                    body_hash: Some(7),
+                    ..Default::default()
+                }
+            ),
+            Err(NotDueReason::FirstCheck)
+        );
+        assert_eq!(
+            schedule.check(
+                at(900),
+                LookSignals {
+                    body_hash: Some(8),
+                    ..Default::default()
+                }
+            ),
+            Err(NotDueReason::HourlyCallCap)
         );
     }
 
