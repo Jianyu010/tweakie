@@ -137,6 +137,14 @@ mod binding {
         if let Some(reason) = gate(&edit, &observed) {
             return Ok(refused(reason));
         }
+        // Ask for the permit while no undo record is open: the handshake can wait for the
+        // caller, and anything typed during an open record would join the edit's undo group.
+        if !permit.begin() {
+            return Err(Issue::new(
+                IssueKind::Cancelled,
+                "the Word edit was not started because its caller stopped waiting",
+            ));
+        }
         // One custom record groups the write. The active document and the full gate are
         // re-read after the record starts, so a document switch, a moved selection, a new
         // composition or a changed span between the first check and the record is refused
@@ -152,14 +160,6 @@ mod binding {
         if let Some(reason) = gate(&edit, &observed) {
             return Ok(refused(reason));
         }
-        // Ask to write as late as possible: only the foreground read and the range creation
-        // remain between the granted permit and `Range.Text`.
-        if !permit.begin() {
-            return Err(Issue::new(
-                IssueKind::Cancelled,
-                "the Word edit was not started because its caller stopped waiting",
-            ));
-        }
         let focus_before = foreground();
         let target = document.call2_object("Range", edit.start as i32, edit.end as i32)?;
         target.put_text("Text", &edit.replacement)?;
@@ -174,14 +174,19 @@ mod binding {
             .and_then(|value| u32::try_from(value).ok())
             .unwrap_or_else(|| edit.start.saturating_add(write_units(&edit.replacement)));
         let selection_after = selection_bounds(&document).ok();
+        let expected_written = span_hash(&id, edit.start, end_after, edit.replacement.clone());
         let hash = read_span(&document, edit.start, end_after)
             .ok()
             .map(|text| span_hash(&id, edit.start, end_after, text));
+        // The read-back must hash to the replacement itself, not merely to whatever landed:
+        // otherwise a wrong range or a Word normalisation would still look reversible.
+        let replacement_verified = hash.as_deref() == Some(expected_written.as_str());
         Ok(WordEditOutcome::Applied(WordEditReceipt {
             document_id: id,
             start: edit.start,
             end: end_after,
             hash,
+            replacement_verified,
             effects: WordEditEffects {
                 focus_changed: focus_before != foreground(),
                 selection_known: selection_after.is_some(),

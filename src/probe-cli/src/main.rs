@@ -537,7 +537,8 @@ fn word_gate(args: Vec<String>) -> ExitCode {
         if undo_receipt.restored {
             restored += 1;
         }
-        if receipt.hash.is_some()
+        if receipt.replacement_verified
+            && receipt.hash.is_some()
             && undo_receipt.pre_state_verified
             && undo_receipt.hash.is_some()
             && undo_receipt.restored
@@ -546,13 +547,14 @@ fn word_gate(args: Vec<String>) -> ExitCode {
         }
         println!(
             "word gate: run {run}: read {:.1} ms, edit {:.1} ms, undo {:.1} ms; edit {} chars -> \
-             {} chars, focus changed={}, selection {}=({}..{}) known={}; undo restored={} \
-             pre-state verified={} selection {}=({}..{}) known={}",
+             {} chars, replacement verified={}, focus changed={}, selection {}=({}..{}) known={}; \
+             undo restored={} pre-state verified={} selection {}=({}..{}) known={}",
             millis(read_time),
             millis(edit_time),
             millis(undo_time),
             edit.end.saturating_sub(edit.start),
             receipt.end.saturating_sub(receipt.start),
+            receipt.replacement_verified,
             receipt.effects.focus_changed,
             if moved { "moved" } else { "kept" },
             receipt.effects.selection_start,

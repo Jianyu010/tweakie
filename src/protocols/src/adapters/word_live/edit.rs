@@ -161,13 +161,16 @@ pub struct WordEditEffects {
 }
 
 /// One applied edit. `end` is the span end after the replacement, and `hash` is the hash of what
-/// is now at that span (`None` when Word could not be read back).
+/// is now at that span (`None` when Word could not be read back). `replacement_verified` says
+/// that read-back hashed to the replacement itself, so the intended text — not merely the
+/// pre-undo state — was proven to be there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WordEditReceipt {
     pub document_id: String,
     pub start: u32,
     pub end: u32,
     pub hash: Option<String>,
+    pub replacement_verified: bool,
     pub effects: WordEditEffects,
 }
 
@@ -645,6 +648,7 @@ mod tests {
             start: 0,
             end: 0,
             hash: None,
+            replacement_verified: true,
             effects: WordEditEffects {
                 focus_changed: false,
                 selection_known: true,
@@ -670,6 +674,7 @@ mod tests {
             start: 120,
             end: 132,
             hash: Some("sha1:applied".into()),
+            replacement_verified: true,
             effects: WordEditEffects {
                 focus_changed: false,
                 selection_known: true,
@@ -750,6 +755,7 @@ mod tests {
                 start: 120,
                 end: 132,
                 hash: None,
+                replacement_verified: true,
                 effects: WordEditEffects {
                     focus_changed: false,
                     selection_known: true,
@@ -790,6 +796,7 @@ mod tests {
                 start: 120,
                 end: 132,
                 hash: Some("sha1:applied".into()),
+                replacement_verified: true,
                 effects: WordEditEffects {
                     focus_changed: false,
                     selection_known: true,
@@ -867,6 +874,7 @@ mod tests {
                 start: 120,
                 end: 132,
                 hash: Some("sha1:applied".into()),
+                replacement_verified: true,
                 effects: WordEditEffects {
                     focus_changed: false,
                     selection_known: true,
@@ -894,6 +902,7 @@ mod tests {
                 start: 120,
                 end: 132,
                 hash: None,
+                replacement_verified: true,
                 effects: WordEditEffects {
                     focus_changed: false,
                     selection_known: true,
