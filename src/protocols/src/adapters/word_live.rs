@@ -46,6 +46,7 @@ pub const MAX_SELECTION_CHARS: usize = 16 * 1024;
 /// whole characters even when every one is a surrogate pair, plus the units that show the
 /// selection continues. Bounding in units rather than characters means a cut never splits a
 /// surrogate pair.
+#[cfg_attr(not(windows), allow(dead_code))]
 const READ_BOUND_UNITS: u32 = MAX_SELECTION_CHARS as u32 * 2 + 2;
 
 /// The open document a selection read belongs to.
