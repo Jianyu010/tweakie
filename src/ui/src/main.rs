@@ -21,9 +21,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
     ActionGate, ActionOffer, ActionView, AnalysisResult, BubbleOutcome, Cancel, Consent,
-    DesktopBinding, GateDecision, InteractionKind, Ledger, LookHost, LookInput, LookSignals,
-    MAX_IN_FLIGHT, ModelCallOrigin, ModelMode, ModelRouter, PanelState, Poll, PollReason, PostTail,
-    Session, Tails, WindowFrame, current_body_hash, focus_started_at, system_proxy,
+    ContentOffer, ContentWritePort, DesktopBinding, GateDecision, InteractionKind, Ledger,
+    LookHost, LookInput, LookSignals, MAX_IN_FLIGHT, ModelCallOrigin, ModelMode, ModelRouter,
+    PanelState, Poll, PollReason, PostTail, Session, Tails, WindowFrame, current_body_hash,
+    focus_started_at, system_proxy,
 };
 use contracts::{AttentionTail, ModelRouteKind, OutputGrade, ScreenRect};
 use driver::{DisplayId, DriverError, HotKey, HotKeyId, InputEvent, Key, Modifiers, OsDriver};
@@ -123,12 +124,29 @@ pub struct PendingAction {
     pub always_refused: bool,
 }
 
+/// The content write waiting for the user's authorization, with the port that will run it. The
+/// card belongs to the conversation that offered it, so a click after a new or resumed
+/// conversation is refused instead of granting into it. UI-only: the request's value never leaves
+/// the process.
+pub struct PendingContent {
+    pub offer: ContentOffer,
+    pub write: Arc<dyn ContentWritePort>,
+    pub generation: u64,
+}
+
+/// The panel's one card: an action awaiting confirmation or authorization, or a content write
+/// awaiting authorization.
+pub enum PendingCard {
+    Action(Box<PendingAction>),
+    Content(Box<PendingContent>),
+}
+
 /// The panel's action card and the generation it belongs to, under one lock. A clear (a new ask,
 /// a cancel, a new conversation or a resume) and an outcome write therefore cannot interleave: a
 /// worker that captured `epoch` before the clear sees the new value and drops its write.
 #[derive(Default)]
 pub struct ActionState {
-    pub pending: Option<PendingAction>,
+    pub pending: Option<PendingCard>,
     pub last: Option<ActionView>,
     /// Bumped whenever the card is dropped.
     pub epoch: u64,

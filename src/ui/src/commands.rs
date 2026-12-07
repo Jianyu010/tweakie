@@ -5,20 +5,21 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
     ActionOffer, ActionOutcomeView, ActionView, AgentRun, AgentSessionPort, BubbleOutcome, Cancel,
-    CancelReason, Consent, ContentApply, ContentApplyRequest, ContentRead, ContentReadPort,
-    ContentReadRequest, ContentReadResult, ContentWritePort, ContextEngine, GrantBudgetView,
-    HuntInput, Lane, ModelMode, ModelRouter, PanelState, RunLimits, RunState, RunStep, Session,
-    ToolDispatchPort, ToolHost, ToolPolicyPort, UsageTotals, WorkspaceRead, WorkspaceReadPort,
-    fallback, hour_start, hunt, tool_specs,
+    CancelReason, Consent, ContentApplied, ContentApply, ContentApplyEffects, ContentApplyRequest,
+    ContentOffer, ContentRead, ContentReadPort, ContentReadRequest, ContentReadResult,
+    ContentWritePort, ContextEngine, GrantBudgetView, HuntInput, Lane, ModelMode, ModelRouter,
+    PanelState, RunLimits, RunState, RunStep, Session, ToolDispatchPort, ToolHost, ToolPolicyPort,
+    UsageTotals, WorkspaceRead, WorkspaceReadPort, fallback, hour_start, hunt, tool_specs,
 };
 use contracts::{
-    ActMode, ActionOutcome, ActionReport, ActionTarget, Budget, ConfirmTicket, ContentAction,
-    ContentNode, ContentRef, ContentSource, ContextBundle, DocumentId, EvidenceContent,
-    ImageConsent, Issue, IssueKind, TargetAnchor, TargetHash, TargetModel, TargetVersion, ToolCall,
-    ToolName, ToolResult, UsageMode, UsageOutcome, UsageTrigger, WorkspaceId,
+    ActMode, ActionOutcome, ActionReport, ActionRequest, ActionTarget, Budget, ConfirmTicket,
+    ContentAction, ContentNode, ContentRef, ContentSource, ContextBundle, DocumentId,
+    EvidenceContent, ImageConsent, Issue, IssueKind, TargetAnchor, TargetHash, TargetModel,
+    TargetVersion, ToolCall, ToolName, ToolResult, UsageMode, UsageOutcome, UsageTrigger,
+    WorkspaceId,
 };
 use driver::{Permission, PermissionState};
-use guard::api::{AuthorizationScope, DEFAULT_AUTHORIZATION_BUDGET};
+use guard::api::{AuthorizationScope, DEFAULT_AUTHORIZATION_BUDGET, Guard, GuardVerdict, Subject};
 use media_manager::api::EvidenceCachePort;
 use model_call::api::{
     AgentChoice, AgentError, AgentOutput, AgentProvider, AgentRound, AnswerStream,
@@ -35,7 +36,7 @@ use crate::settings::{
     AllowedApp, HotKeyPreset, MAX_ALLOWED_APP_CHARS, MAX_ALLOWED_APPS, Settings, looks_like_path,
     normalize_path_id,
 };
-use crate::{App, PANEL, PANEL_WIDTH, PendingAction, lock};
+use crate::{App, PANEL, PANEL_WIDTH, PendingAction, PendingCard, PendingContent, lock};
 
 // ---- panel ---------------------------------------------------------------------------------
 
@@ -71,22 +72,71 @@ impl AgentSessionPort for ProviderAgentPort {
 /// it inside the engine registry, so a granted verb is still required for it to run.
 struct ToolCatalog;
 
-/// The ask's live workspace metadata and bounded content reads: the Word document in the app
-/// this conversation captured. Both use the same bounded STA workers as the other live Word
-/// reads; a non-Word capture answers `NotWorkspace` without a COM call. The write port stays
-/// closed in this build (see [`ClosedWrite`]).
+/// How recently the user must have touched the keyboard or mouse for a write to be refused
+/// (#502). Best effort: a driver that cannot report idle time is treated as no signal.
+const WRITE_IDLE_GUARD: Duration = Duration::from_millis(500);
+
+/// Whether a content write may start (#502): the captured app must be the foreground app, and
+/// the user must have paused. A different foreground app would make this a background write; a
+/// recent keystroke or click means the target may change under the write. An unreadable focus is
+/// refused rather than assumed; unreadable idle time is no signal.
+fn write_ready(
+    focused: driver::Result<driver::FocusedApp>,
+    idle: driver::Result<Option<Duration>>,
+    captured_app: Option<&str>,
+) -> Result<(), Issue> {
+    match focused {
+        Ok(focused) if focused.id.as_deref() == captured_app => {}
+        Ok(_) => {
+            return Err(Issue::new(
+                IssueKind::PermissionDenied,
+                "the captured app is not in the foreground; nothing was written",
+            ));
+        }
+        Err(_) => {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                "could not confirm the foreground app; nothing was written",
+            ));
+        }
+    }
+    if let Ok(Some(idle)) = idle
+        && idle < WRITE_IDLE_GUARD
+    {
+        return Err(Issue::new(
+            IssueKind::Failed,
+            "the user is typing or using the mouse; nothing was written",
+        ));
+    }
+    Ok(())
+}
+
+/// The ask's live workspace metadata, bounded content reads and the one write path: the Word
+/// document in the app this conversation captured. All three use the same bounded STA workers as
+/// the other live Word reads; a non-Word capture answers `NotWorkspace` without a COM call. The
+/// write port asks Guard, the foreground and the idle time before it reads or writes.
 struct LiveWorkspace {
     reader: protocols::api::WordWorkspaceReader,
     content: protocols::api::WordContentReader,
+    editor: protocols::api::WordEditor,
     context: protocols::api::ReaderContext,
+    driver: Arc<dyn driver::OsDriver>,
+    guard: Arc<Guard>,
 }
 
 impl LiveWorkspace {
-    fn for_packet(packet: &contracts::ContextPacket) -> Self {
+    fn for_packet(
+        packet: &contracts::ContextPacket,
+        driver: Arc<dyn driver::OsDriver>,
+        guard: Arc<Guard>,
+    ) -> Self {
         Self {
             reader: protocols::api::WordWorkspaceReader::new(),
             content: protocols::api::WordContentReader::new(),
+            editor: protocols::api::WordEditor::new(),
             context: protocols::api::context_from_capture(packet, None),
+            driver,
+            guard,
         }
     }
 }
@@ -138,18 +188,103 @@ impl ContentReadPort for LiveWorkspace {
     }
 }
 
-/// The write port the shipping tool host gets in this build. The Word write mechanism is
-/// implemented and tested, but opening it live needs the write-safety gate: the authorization
-/// card, the foreground/idle check and the one-write-per-run budget. Until that slice lands, the
-/// shipped host cannot write a document at all.
-struct ClosedWrite;
-
-impl ContentWritePort for ClosedWrite {
-    fn apply(&self, _: &ContentApplyRequest, _: &Cancel) -> ContentApply {
-        ContentApply::NotDone(Issue::new(
-            IssueKind::Unsupported,
-            "content writes open with the write-safety gate; nothing was written",
-        ))
+impl ContentWritePort for LiveWorkspace {
+    fn apply(&self, request: &ContentApplyRequest, cancel: &Cancel) -> ContentApply {
+        // Guard comes first: an unauthorized apply makes no write. NeedsAuthorization is the
+        // panel's card, and a granted card reruns the held request.
+        let Some(app) = self.context.app.as_ref().and_then(|app| app.id.as_deref()) else {
+            return ContentApply::NotWorkspace;
+        };
+        let action = ActionRequest {
+            verb: "content.edit".into(),
+            target: None,
+            args: serde_json::Value::Null,
+        };
+        match self.guard.check(Subject::Action {
+            request: &action,
+            app,
+            mode: ActMode::Inline,
+        }) {
+            Ok(GuardVerdict::Allow) => {}
+            Ok(GuardVerdict::NeedsAuthorization) => {
+                // The panel offers the card; the click grants and reruns the held request.
+                return ContentApply::NeedsAuthorization {
+                    app: app.to_owned(),
+                };
+            }
+            Ok(GuardVerdict::NeedsConfirmation(_)) => {
+                return ContentApply::NotDone(Issue::new(
+                    IssueKind::PermissionDenied,
+                    "the edit needs the user's confirmation; nothing was written",
+                ));
+            }
+            Err(issue) => return ContentApply::NotDone(issue),
+        }
+        // The user's hands (#502): write only into the app they are actually in, and only after
+        // they have paused. Both checks run before the document is read, and the editor
+        // re-checks IME and the span inside the undo record.
+        if let Err(issue) = write_ready(
+            self.driver.focused_app(),
+            self.driver.idle_time(),
+            self.context.app.as_ref().and_then(|app| app.id.as_deref()),
+        ) {
+            return ContentApply::NotDone(issue);
+        }
+        let edit = protocols::api::WordContentEdit {
+            reference: request.reference.0.clone(),
+            op: request.op,
+            value: request.value.clone(),
+            expected: request.expected_version.clone(),
+        };
+        match self
+            .content
+            .apply(&self.context, &self.editor, &edit, None, cancel)
+        {
+            Ok(protocols::api::WordContentApply::Applied(applied)) => {
+                let version = applied.hash.map(|hash| TargetVersion {
+                    workspace_id: WorkspaceId(protocols::api::WORD_WORKSPACE_ID.into()),
+                    document_id: DocumentId(applied.document_id.clone()),
+                    target_anchor: TargetAnchor(format!(
+                        "{}:{}",
+                        applied.target.as_str(),
+                        applied.chunk_start
+                    )),
+                    target_hash: TargetHash(hash),
+                });
+                ContentApply::Applied(ContentApplied {
+                    reference: ContentRef(protocols::api::word_ref(
+                        &applied.document_id,
+                        applied.target,
+                        applied.chunk_start,
+                    )),
+                    version,
+                    source: ContentSource::Com,
+                    verified: applied.verified,
+                    undo_record_closed: applied.undo_record_closed,
+                    effects: ContentApplyEffects {
+                        focus_changed: applied.effects.focus_changed,
+                        selection_known: applied.effects.selection_known,
+                        selection_start: applied.effects.selection_start,
+                        selection_end: applied.effects.selection_end,
+                    },
+                })
+            }
+            Ok(protocols::api::WordContentApply::NotDone(reason)) => {
+                ContentApply::NotDone(Issue::new(
+                    IssueKind::Failed,
+                    format!("{}; the edit was not applied", reason.message()),
+                ))
+            }
+            Ok(protocols::api::WordContentApply::NotWord) => ContentApply::NotDone(Issue::new(
+                IssueKind::Unsupported,
+                "the focused app is not Word; nothing was written",
+            )),
+            Ok(protocols::api::WordContentApply::NoDocument) => ContentApply::NotDone(Issue::new(
+                IssueKind::Unsupported,
+                "Word has no open document; nothing was written",
+            )),
+            Err(issue) => ContentApply::NotDone(issue),
+        }
     }
 }
 
@@ -438,10 +573,36 @@ pub(crate) fn action_view_of(offer: &ActionOffer) -> ActionView {
 
 /// The card for the action waiting for the user: the offer's card plus the refusal the last
 /// click on it produced, if any.
-pub(crate) fn pending_view(pending: &PendingAction) -> ActionView {
+pub(crate) fn pending_view(pending: &PendingCard) -> ActionView {
+    match pending {
+        PendingCard::Action(action) => ActionView {
+            always_refused: action.always_refused,
+            ..action_view_of(&action.offer)
+        },
+        PendingCard::Content(content) => content_view(&content.offer),
+    }
+}
+
+/// The card for a content write waiting for authorization. The target is structural — the ref
+/// and its anchor — never document text or the proposed value.
+fn content_view(offer: &ContentOffer) -> ActionView {
     ActionView {
-        always_refused: pending.always_refused,
-        ..action_view_of(&pending.offer)
+        app: offer.app.clone(),
+        verb: "content.edit".into(),
+        target: format!(
+            "{} · {}",
+            offer.request.reference.0, offer.request.expected_version.target_anchor.0
+        ),
+        mode: "inline".into(),
+        ticket: None,
+        needs_authorization: true,
+        irreversible: false,
+        grant_budget: Some(GrantBudgetView {
+            per_session: DEFAULT_AUTHORIZATION_BUDGET.per_session,
+            per_hour: DEFAULT_AUTHORIZATION_BUDGET.per_hour,
+        }),
+        always_refused: false,
+        outcome: None,
     }
 }
 
@@ -456,7 +617,11 @@ fn may_authorize(offer: &ActionOffer, irreversible_now: bool, scope: Authorizati
 }
 
 fn issue_kind(issue: &Issue) -> String {
-    serde_json::to_value(issue.kind)
+    kind_name(issue.kind)
+}
+
+fn kind_name(kind: IssueKind) -> String {
+    serde_json::to_value(kind)
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
         .unwrap_or_default()
@@ -508,8 +673,15 @@ pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
         // this leaves nothing to take, and a clear after it bumps the epoch the outcome is
         // compared against.
         let mut action = lock(&state.action);
-        let Some(pending) = action.pending.take() else {
-            return;
+        // Only an action card has a confirmation ticket; a content card is authorized, not
+        // confirmed, and is left where it is.
+        let pending = match action.pending.take() {
+            Some(PendingCard::Action(pending)) => *pending,
+            Some(other) => {
+                action.pending = Some(other);
+                return;
+            }
+            None => return,
         };
         // The buttons are spent the moment the user clicks; keep the row visible while the
         // action runs so the card does not jump, but without the ticket — the card must not
@@ -571,38 +743,66 @@ pub fn authorize_action(app: AppHandle, state: State<'_, App>, scope: String) {
         // The page only sends these two; an unknown value leaves the card in place.
         _ => return,
     };
-    let (pending, epoch) = {
+    let (card, epoch) = {
         let mut action = lock(&state.action);
-        let Some(mut pending) = action.pending.take() else {
+        let Some(card) = action.pending.take() else {
             return;
         };
-        // Only a card that asked for authorization can be answered here. A confirmation card's
-        // Confirm consumes its single-use ticket through `confirm_action`; a direct call must
-        // not turn that ticket into a standing grant and run the irreversible action.
-        let irreversible_now = pending.engines.is_irreversible(&pending.offer.request.verb);
-        if !may_authorize(&pending.offer, irreversible_now, scope) {
-            // A click-time irreversible verb cannot be granted for always. The restored card
-            // says so and disables that choice instead of redrawing it silently; answering or
-            // dismissing the card drops the flag with the card.
-            pending.always_refused = scope == AuthorizationScope::Always
-                && (pending.offer.irreversible || irreversible_now);
-            action.pending = Some(pending);
-            drop(action);
-            // The page hides the card's buttons before calling; re-render the restored card so
-            // it does not stay un-actionable.
-            emit_panel(&app);
-            return;
+        match card {
+            PendingCard::Action(mut pending) => {
+                // Only a card that asked for authorization can be answered here. A confirmation
+                // card's Confirm consumes its single-use ticket through `confirm_action`; a
+                // direct call must not turn that ticket into a standing grant and run the
+                // irreversible action.
+                let irreversible_now = pending.engines.is_irreversible(&pending.offer.request.verb);
+                if !may_authorize(&pending.offer, irreversible_now, scope) {
+                    // A click-time irreversible verb cannot be granted for always. The restored
+                    // card says so and disables that choice instead of redrawing it silently;
+                    // answering or dismissing the card drops the flag with the card.
+                    pending.always_refused = scope == AuthorizationScope::Always
+                        && (pending.offer.irreversible || irreversible_now);
+                    action.pending = Some(PendingCard::Action(pending));
+                    drop(action);
+                    // The page hides the card's buttons before calling; re-render the restored
+                    // card so it does not stay un-actionable.
+                    emit_panel(&app);
+                    return;
+                }
+                // Keep the row visible while the grant and action run, without the buttons: the
+                // card must not accept a second click or keep offering an authorization it
+                // already took.
+                action.last = Some(ActionView {
+                    ticket: None,
+                    needs_authorization: false,
+                    ..action_view_of(&pending.offer)
+                });
+                (PendingCard::Action(pending), action.epoch)
+            }
+            PendingCard::Content(pending) => {
+                // A content edit has no ticket and no irreversible verb: both grant scopes run
+                // the held request. The row stays visible while the grant and write run.
+                action.last = Some(ActionView {
+                    needs_authorization: false,
+                    ..content_view(&pending.offer)
+                });
+                (PendingCard::Content(pending), action.epoch)
+            }
         }
-        // Keep the row visible while the grant and action run, without the buttons: the card
-        // must not accept a second click or keep offering an authorization it already took.
-        action.last = Some(ActionView {
-            ticket: None,
-            needs_authorization: false,
-            ..action_view_of(&pending.offer)
-        });
-        (pending, action.epoch)
     };
     emit_panel(&app);
+    match card {
+        PendingCard::Action(pending) => run_authorized_action(app, *pending, scope, epoch),
+        PendingCard::Content(pending) => run_authorized_content(app, *pending, scope, epoch),
+    }
+}
+
+/// Grants and runs an action card's request on a blocking worker.
+fn run_authorized_action(
+    app: AppHandle,
+    pending: PendingAction,
+    scope: AuthorizationScope,
+    epoch: u64,
+) {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<App>();
         let report = match pending.gate.check() {
@@ -645,6 +845,70 @@ pub fn authorize_action(app: AppHandle, state: State<'_, App>, scope: String) {
             ticket: None,
             needs_authorization: false,
             ..action_view_of(&pending.offer)
+        });
+        drop(action);
+        emit_panel(&app);
+    });
+}
+
+/// Grants `content.edit` for this conversation or always, then reruns the held write through the
+/// same port. The grant is generation-checked, so a click that arrives after a new or resumed
+/// conversation is refused instead of granting into it; the port re-checks Guard, the foreground
+/// app and the user's idle time before it reads or writes.
+fn run_authorized_content(
+    app: AppHandle,
+    pending: PendingContent,
+    scope: AuthorizationScope,
+    epoch: u64,
+) {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<App>();
+        let outcome = match state.guard.authorize_in(
+            &pending.offer.app,
+            "content.edit",
+            ActMode::Inline,
+            scope,
+            pending.generation,
+        ) {
+            Err(issue) => ActionOutcomeView::NotDone {
+                kind: issue_kind(&issue),
+                message: issue.message,
+            },
+            Ok(_) => match pending
+                .write
+                .apply(&pending.offer.request, &Cancel::default())
+            {
+                ContentApply::Applied(applied) => ActionOutcomeView::Done {
+                    // Word applies the edit through one COM range write; the adapter verified
+                    // the replacement when it could read it back.
+                    rung: "word-range".into(),
+                    dispatched: true,
+                    verified: applied.verified,
+                },
+                ContentApply::NotDone(issue) => ActionOutcomeView::NotDone {
+                    kind: issue_kind(&issue),
+                    message: issue.message,
+                },
+                ContentApply::NeedsAuthorization { .. } => ActionOutcomeView::NotDone {
+                    kind: kind_name(IssueKind::PermissionDenied),
+                    message: "the authorization did not take effect; nothing was written".into(),
+                },
+                ContentApply::NotWorkspace => ActionOutcomeView::NotDone {
+                    kind: kind_name(IssueKind::Unsupported),
+                    message: "this ask was not captured over a document workspace".into(),
+                },
+            },
+        };
+        let mut action = lock(&state.action);
+        if action.epoch != epoch {
+            return;
+        }
+        action.pending = None;
+        action.last = Some(ActionView {
+            outcome: Some(outcome),
+            ticket: None,
+            needs_authorization: false,
+            ..content_view(&pending.offer)
         });
         drop(action);
         emit_panel(&app);
@@ -736,10 +1000,15 @@ pub fn dismiss_action(app: AppHandle, state: State<'_, App>) {
     let Some(pending) = action.pending.take() else {
         return;
     };
+    let card = match &pending {
+        PendingCard::Action(action) => action_view_of(&action.offer),
+        PendingCard::Content(content) => content_view(&content.offer),
+    };
     action.last = Some(ActionView {
         outcome: Some(ActionOutcomeView::Dismissed),
         ticket: None,
-        ..action_view_of(&pending.offer)
+        needs_authorization: false,
+        ..card
     });
     drop(action);
     emit_panel(&app);
@@ -1095,14 +1364,18 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         // The content tools read the bound workspace; the desktop tools read the accessibility
         // tree of the window this conversation captured. None of them captures again, clicks,
         // focuses or moves the pointer.
-        let workspace = Arc::new(LiveWorkspace::for_packet(&packet));
+        let workspace = Arc::new(LiveWorkspace::for_packet(
+            &packet,
+            state.driver.clone(),
+            Arc::clone(&state.guard),
+        ));
         let tools = ToolHost::new(
             state.driver.clone(),
             state.driver.capture_policy(),
             lock(&state.session).desktop_binding().cloned(),
             workspace.clone(),
+            workspace.clone(),
             workspace,
-            Arc::new(ClosedWrite),
             Arc::clone(&state.guard),
         );
         let policy = ToolCatalog;
@@ -1171,13 +1444,15 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                                         | ActionOutcome::NeedsAuthorization => {
                                             let engines = tools.engines();
                                             let gate = tools.action_gate();
-                                            action.pending = Some(PendingAction {
-                                                offer,
-                                                engines,
-                                                gate,
-                                                generation: state.guard.session_generation(),
-                                                always_refused: false,
-                                            });
+                                            action.pending = Some(PendingCard::Action(Box::new(
+                                                PendingAction {
+                                                    offer,
+                                                    engines,
+                                                    gate,
+                                                    generation: state.guard.session_generation(),
+                                                    always_refused: false,
+                                                },
+                                            )));
                                             action.last = None;
                                         }
                                         _ => {
@@ -1185,6 +1460,24 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                                             action.last = Some(settled_view(&offer));
                                         }
                                     }
+                                }
+                            }
+                        }
+                        // A content write waiting for authorization becomes the same card. The
+                        // port and the conversation generation travel with it, so the click
+                        // reruns exactly this request and cannot grant into a newer conversation.
+                        if let Some(offer) = tools.take_content_offer() {
+                            let owns = lock(&state.session).owns_run(run);
+                            if owns {
+                                let mut action = lock(&state.action);
+                                if action.epoch == action_epoch {
+                                    action.pending =
+                                        Some(PendingCard::Content(Box::new(PendingContent {
+                                            offer,
+                                            write: tools.content_write(),
+                                            generation: state.guard.session_generation(),
+                                        })));
+                                    action.last = None;
                                 }
                             }
                         }
@@ -3753,6 +4046,80 @@ mod tests {
     }
 
     #[test]
+    fn a_write_waits_for_the_users_app_and_a_pause() {
+        let word = driver::FocusedApp {
+            id: Some("Word".into()),
+            ..driver::FocusedApp::default()
+        };
+        let other = driver::FocusedApp {
+            id: Some("Other".into()),
+            ..driver::FocusedApp::default()
+        };
+        assert!(
+            write_ready(
+                Ok(word.clone()),
+                Ok(Some(Duration::from_secs(5))),
+                Some("Word")
+            )
+            .is_ok()
+        );
+        // An unreadable idle time is no signal, not a refusal.
+        assert!(write_ready(Ok(word.clone()), Ok(None), Some("Word")).is_ok());
+
+        let issue = write_ready(
+            Ok(word.clone()),
+            Ok(Some(Duration::from_millis(100))),
+            Some("Word"),
+        )
+        .unwrap_err();
+        assert!(issue.message.contains("typing"));
+
+        let issue =
+            write_ready(Ok(other), Ok(Some(Duration::from_secs(5))), Some("Word")).unwrap_err();
+        assert!(issue.message.contains("foreground"));
+
+        let issue = write_ready(
+            Err(driver::DriverError::unsupported(
+                "focused_app",
+                driver::Platform::Windows,
+            )),
+            Ok(None),
+            Some("Word"),
+        )
+        .unwrap_err();
+        assert!(issue.message.contains("could not confirm"));
+    }
+
+    #[test]
+    fn a_content_card_names_the_ref_and_anchor_but_never_the_value() {
+        let offer = ContentOffer {
+            request: ContentApplyRequest {
+                reference: ContentRef("word:ref:selection:120".into()),
+                op: contracts::EditOp::Replace,
+                value: "secret replacement".into(),
+                expected_version: TargetVersion {
+                    workspace_id: WorkspaceId("word".into()),
+                    document_id: DocumentId("C:/docs/report.docx".into()),
+                    target_anchor: TargetAnchor("selection:120".into()),
+                    target_hash: TargetHash("sha1:raw".into()),
+                },
+            },
+            app: "Word".into(),
+        };
+        let view = content_view(&offer);
+        assert_eq!(view.app, "Word");
+        assert_eq!(view.verb, "content.edit");
+        assert_eq!(view.target, "word:ref:selection:120 · selection:120");
+        assert!(view.needs_authorization);
+        assert!(!view.irreversible);
+        assert!(view.ticket.is_none());
+        let budget = view.grant_budget.expect("the card names its budget");
+        assert_eq!(budget.per_session, DEFAULT_AUTHORIZATION_BUDGET.per_session);
+        assert_eq!(budget.per_hour, DEFAULT_AUTHORIZATION_BUDGET.per_hour);
+        assert!(!format!("{view:?}").contains("secret replacement"));
+    }
+
+    #[test]
     fn only_an_authorization_card_can_be_answered_by_an_authorization() {
         let confirm = offer(
             ActionOutcome::NeedsConfirmation(ConfirmTicket("t".into())),
@@ -4387,30 +4754,5 @@ mod tests {
             text.len() as f64 / 1024.0,
             read.bundle.evidence.len()
         );
-    }
-
-    #[test]
-    fn the_shipped_write_port_refuses_every_apply() {
-        let outcome = ClosedWrite.apply(
-            &ContentApplyRequest {
-                reference: ContentRef("word:ref:selection:0".into()),
-                op: contracts::EditOp::Replace,
-                value: "text".into(),
-                expected_version: TargetVersion {
-                    workspace_id: WorkspaceId(protocols::api::WORD_WORKSPACE_ID.into()),
-                    document_id: DocumentId("C:/docs/report.docx".into()),
-                    target_anchor: TargetAnchor("selection:0".into()),
-                    target_hash: TargetHash("sha1:x".into()),
-                },
-            },
-            &Cancel::default(),
-        );
-        match outcome {
-            ContentApply::NotDone(issue) => {
-                assert_eq!(issue.kind, IssueKind::Unsupported);
-                assert!(issue.message.contains("write-safety gate"));
-            }
-            other => panic!("the closed port wrote nothing: {other:?}"),
-        }
     }
 }

@@ -631,6 +631,7 @@ function appLabel(/** @type {string} */ id) {
 function verbLabel(/** @type {string} */ verb) {
   if (verb === "invoke") return t("panel.action.verb-invoke", "Press");
   if (verb === "set-value") return t("panel.action.verb-set-value", "Set value");
+  if (verb === "content.edit") return t("panel.action.verb-content-edit", "Edit document");
   return verb;
 }
 

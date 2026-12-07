@@ -133,7 +133,21 @@ pub enum ContentApply {
     /// The edit was refused or failed; nothing is claimed as written. A target change is
     /// reported here, never retried onto new text.
     NotDone(Issue),
+    /// The edit needs the user's authorization; nothing was read or written. The harness keeps
+    /// the resolved request for the panel, and the model is told the write is waiting.
+    NeedsAuthorization {
+        app: String,
+    },
     NotWorkspace,
+}
+
+/// The one content write waiting for the user's authorization, for the panel only. It carries
+/// the resolved request, so the click runs exactly the write the model asked for, and it never
+/// enters a `ToolResult`, an `AgentMessage`, history or provider serialization.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContentOffer {
+    pub request: ContentApplyRequest,
+    pub app: String,
 }
 
 /// Writes one edit a read named. The adapter maps the opaque ref to its own offsets, re-reads
@@ -339,6 +353,9 @@ pub struct ContentTools {
     content: Arc<dyn ContentReadPort>,
     write: Arc<dyn ContentWritePort>,
     proposals: std::sync::Mutex<ProposalStore>,
+    /// The UI-only side channel: the apply waiting for the user's authorization. One run may
+    /// write once, so at most one offer is recorded.
+    offer: Arc<std::sync::Mutex<Option<ContentOffer>>>,
 }
 
 impl ContentTools {
@@ -352,7 +369,16 @@ impl ContentTools {
             content,
             write,
             proposals: std::sync::Mutex::new(ProposalStore::new()),
+            offer: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// Takes the write waiting for the panel, if any. Only the UI calls this.
+    pub fn take_offer(&self) -> Option<ContentOffer> {
+        self.offer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
     }
 
     fn current(&self, call: &ToolCall, cancel: &Cancel) -> ToolResult {
@@ -596,15 +622,13 @@ impl ContentTools {
             )
         };
         let (reference, op, value, expected_version, proposal_id) = resolved;
-        match self.write.apply(
-            &ContentApplyRequest {
-                reference: reference.clone(),
-                op,
-                value,
-                expected_version,
-            },
-            cancel,
-        ) {
+        let apply_request = ContentApplyRequest {
+            reference: reference.clone(),
+            op,
+            value,
+            expected_version,
+        };
+        match self.write.apply(&apply_request, cancel) {
             ContentApply::Applied(applied) => {
                 // The write landed, so the proposal is spent and the target changed under every
                 // other proposal for it.
@@ -665,6 +689,27 @@ impl ContentTools {
                     // The write happened; the action summary belongs to the tool's own result.
                     action: None,
                 }
+            }
+            ContentApply::NeedsAuthorization { app } => {
+                // The panel answers this one; the model is told the write is waiting rather
+                // than retrying it. The resolved request is what the click runs.
+                *self
+                    .offer
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ContentOffer {
+                    request: apply_request,
+                    app: app.clone(),
+                });
+                ToolResult::failed(
+                    call.id.clone(),
+                    Issue::new(
+                        IssueKind::PermissionDenied,
+                        format!(
+                            "the edit needs the user's authorization for `{app}`; the panel is \
+                             asking, and nothing has been written yet"
+                        ),
+                    ),
+                )
             }
             ContentApply::NotDone(issue) => ToolResult::failed(call.id.clone(), issue),
             ContentApply::NotWorkspace => ToolResult::failed(
@@ -2114,6 +2159,39 @@ mod tests {
         let result = tools.call(&edit(request), &Cancel::default());
         assert!(result.bundle.evidence.is_empty());
         assert!(result.issues[0].message.contains("was not written"));
+    }
+
+    #[test]
+    fn an_apply_awaiting_authorization_offers_the_resolved_request_to_the_panel() {
+        let write = FakeWrite::with(ContentApply::NeedsAuthorization { app: "Word".into() });
+        let tools = write_tools(ContentRead::NotWorkspace, write.clone());
+        let mut request = apply_without_version();
+        request.expected_version = Some(node_version());
+        let result = tools.call(&edit(request), &Cancel::default());
+        assert_eq!(result.issues[0].kind, IssueKind::PermissionDenied);
+        assert!(
+            result.issues[0]
+                .message
+                .contains("nothing has been written yet")
+        );
+        assert!(result.bundle.evidence.is_empty(), "no write is claimed");
+        let offer = tools.take_offer().expect("the panel is offered the write");
+        assert_eq!(offer.app, "Word");
+        assert_eq!(
+            offer.request,
+            ContentApplyRequest {
+                reference: ContentRef("r-1".into()),
+                op: EditOp::Replace,
+                value: "shorter".into(),
+                expected_version: node_version(),
+            },
+            "the click reruns exactly the resolved request"
+        );
+        assert!(
+            tools.take_offer().is_none(),
+            "one offer is spent by the panel"
+        );
+        assert_eq!(*write.calls.lock().unwrap(), 1);
     }
 
     #[test]

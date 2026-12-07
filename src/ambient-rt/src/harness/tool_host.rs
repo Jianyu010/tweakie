@@ -14,7 +14,9 @@ use engines::api::{Engines, QuietNodeEngine, quiet_rung};
 use guard::api::Guard;
 
 use crate::harness::act::{ActTools, ActionOffer};
-use crate::harness::content::{ContentReadPort, ContentTools, ContentWritePort, WorkspaceReadPort};
+use crate::harness::content::{
+    ContentOffer, ContentReadPort, ContentTools, ContentWritePort, WorkspaceReadPort,
+};
 use crate::harness::desktop::{ActionGate, DesktopBinding, DesktopTools};
 use crate::harness::tool_dispatch::ToolDispatchPort;
 
@@ -24,6 +26,8 @@ pub struct ToolHost {
     desktop: DesktopTools,
     act: ActTools,
     gate: ActionGate,
+    /// The same write port the content tools use, so a click reruns the held request.
+    content_write: Arc<dyn ContentWritePort>,
 }
 
 impl ToolHost {
@@ -57,10 +61,11 @@ impl ToolHost {
             Arc::new(Mutex::new(None)),
         );
         Self {
-            content: ContentTools::new(workspace, content, content_write),
+            content: ContentTools::new(workspace, content, Arc::clone(&content_write)),
             desktop: DesktopTools::new(driver, policy, binding, snapshots),
             act,
             gate,
+            content_write,
         }
     }
 
@@ -78,6 +83,17 @@ impl ToolHost {
     /// The action report waiting for the user's confirmation, for the panel only.
     pub fn take_action_offer(&self) -> Option<ActionOffer> {
         self.act.take_offer()
+    }
+
+    /// The content write waiting for the user's authorization, for the panel only.
+    pub fn take_content_offer(&self) -> Option<ContentOffer> {
+        self.content.take_offer()
+    }
+
+    /// The write port the content tools delegate to, so the panel's authorization click runs the
+    /// held request through the same adapter.
+    pub fn content_write(&self) -> Arc<dyn ContentWritePort> {
+        Arc::clone(&self.content_write)
     }
 }
 
