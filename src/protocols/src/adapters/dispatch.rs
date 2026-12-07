@@ -295,7 +295,18 @@ mod binding {
             flags: DISPATCH_FLAGS,
             args: &mut [VARIANT],
         ) -> Result<Value, Issue> {
-            let dispid = self.dispid(name)?;
+            // Clear the arguments on the lookup-failure path too: a text argument owns a BSTR.
+            let dispid = match self.dispid(name) {
+                Ok(dispid) => dispid,
+                Err(issue) => {
+                    for arg in args {
+                        unsafe {
+                            let _ = VariantClear(arg);
+                        }
+                    }
+                    return Err(issue);
+                }
+            };
             let params = DISPPARAMS {
                 rgvarg: args.as_mut_ptr(),
                 rgdispidNamedArgs: std::ptr::null_mut(),
