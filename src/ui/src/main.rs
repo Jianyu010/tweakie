@@ -2937,6 +2937,21 @@ fn start_companion_loop(app: AppHandle) {
                     (None, Some(ring)) => {
                         let focus_at = focus_started_at(&ring.events);
                         let body_hash = current_body_hash(&ring.spans, focus_at);
+                        // The trigger gates read the caller's clocks rather than sensing them
+                        // again: the session's idle time and the companion's attention epoch
+                        // say whether this is a moment worth a look. An unreadable idle time is
+                        // no signal, and a new focus episode starts the settle window.
+                        let idle = state.driver.idle_time().ok().flatten();
+                        let (epoch, focus_since_ms) = {
+                            let companion = lock(&state.companion);
+                            (
+                                companion.attention_epoch(),
+                                companion.attention_focus_since_ms(),
+                            )
+                        };
+                        let focus_since = focus_since_ms.and_then(|since| {
+                            now_at.checked_sub(Duration::from_millis(now.saturating_sub(since)))
+                        });
                         let polled = {
                             // Lock order host -> session -> gate, as the judge worker's settle
                             // holds them; the reverse would deadlock against it.
@@ -2957,6 +2972,11 @@ fn start_companion_loop(app: AppHandle) {
                                     rules: &proactive,
                                     paused: ring.paused,
                                     allowed,
+                                    idle,
+                                    focus_since,
+                                    explicit_busy: session.is_busy(),
+                                    epoch,
+                                    target_version: None,
                                 },
                             )
                         };

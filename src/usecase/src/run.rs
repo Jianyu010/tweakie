@@ -86,6 +86,13 @@ impl LookRun {
                 rules: &rules,
                 paused: false,
                 allowed: true,
+                // The case harness has no idle sensor or attention clock; those gates are the
+                // production caller's, and `None` here is "no signal" rather than "active".
+                idle: None,
+                focus_since: None,
+                explicit_busy: false,
+                epoch: 0,
+                target_version: None,
             },
         );
         Self {
@@ -617,11 +624,16 @@ fn look_and_check(site: LookSite<'_>, state: &mut LookRun) -> Attempt {
                 rules: &state.rules,
                 paused: ring.paused,
                 allowed,
+                idle: None,
+                focus_since: None,
+                explicit_busy: false,
+                epoch: 0,
+                target_version: None,
             },
         );
         match polled {
             Poll::Due(look) => break look,
-            Poll::NotDue => {
+            Poll::NotDue | Poll::InFlight | Poll::Idle | Poll::Settling => {
                 if waited.elapsed() >= LOOK_WAIT {
                     return failed(
                         repeat,
@@ -675,6 +687,14 @@ fn look_and_check(site: LookSite<'_>, state: &mut LookRun) -> Attempt {
                     repeat,
                     "FAIL",
                     Some("the proactive call or token cap is spent".into()),
+                    Metrics::default(),
+                );
+            }
+            Poll::ExplicitBusy => {
+                return failed(
+                    repeat,
+                    "FAIL",
+                    Some("an ask was in progress while the look waited".into()),
                     Metrics::default(),
                 );
             }
@@ -739,6 +759,8 @@ fn look_and_check(site: LookSite<'_>, state: &mut LookRun) -> Attempt {
             ledger: &mut state.ledger,
             gate: &mut state.gate,
             at: SystemTime::now(),
+            epoch: look.epoch,
+            target_version: look.target_version.clone(),
             // The case stands in for the bubble's placement so the decision's line can be
             // checked; the production settle then charges and deduplicates as it would.
             shown: true,

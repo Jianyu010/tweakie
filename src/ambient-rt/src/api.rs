@@ -69,7 +69,8 @@ pub use crate::worker_router::{
     WorkerRouter,
 };
 pub use crate::working_set::{
-    AttentionWorkingSet, InteractionKind, WorkingSetConfig, WorkingWindow, unoccluded_area,
+    AttentionInputs, AttentionView, AttentionWorkingSet, InteractionKind, MAX_SWITCH_CHAIN,
+    WorkingSetConfig, WorkingWindow, unoccluded_area,
 };
 pub use common::Cancel;
 pub use contracts::{ModelCallOrigin, ModelMode};

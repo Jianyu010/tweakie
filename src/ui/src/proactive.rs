@@ -127,6 +127,8 @@ pub fn spawn_look(
 ) {
     let handle = app.clone();
     let flag = Arc::clone(&running);
+    // Kept outside the worker so a failed spawn can still release the host's in-flight mark.
+    let unstarted_host = Arc::clone(&host);
     let spawned = std::thread::Builder::new()
         .name("proactive-judge".into())
         .spawn(move || {
@@ -138,6 +140,7 @@ pub fn spawn_look(
                 JudgeStatus::Ready(agent) => agent,
                 JudgeStatus::Unavailable(reason) => {
                     eprintln!("tweakie: proactive look skipped: {reason}");
+                    lock(&host).abandon();
                     return;
                 }
             };
@@ -159,6 +162,7 @@ pub fn spawn_look(
                 eprintln!(
                     "tweakie: proactive look skipped: capture or front changed before the call"
                 );
+                lock(&host).abandon();
                 return;
             }
             let started = Instant::now();
@@ -173,11 +177,15 @@ pub fn spawn_look(
             // nobody saw.
             let shown = match result.as_ref().ok().and_then(spoken_line) {
                 Some(line) => {
-                    let may_speak =
-                        capture_unchanged(&state, policy_revision) && front_allowed(&state) && {
+                    // A focus switch during the call makes the line about a window the user has
+                    // left: settle would withhold it anyway, so it is not placed either.
+                    let may_speak = capture_unchanged(&state, policy_revision)
+                        && front_allowed(&state)
+                        && {
                             let gate = lock(&state.gate);
                             gate.allow(SystemTime::now(), &look.topic) == GateDecision::Allow
-                        };
+                        }
+                        && lock(&state.companion).attention_epoch() == look.epoch;
                     if may_speak {
                         let scene = lock(&state.companion).active_scene();
                         let mut bubble = AnalysisResult::of(&scene, OutputGrade::Bubble);
@@ -202,6 +210,7 @@ pub fn spawn_look(
                 }
                 None => false,
             };
+            let epoch = lock(&state.companion).attention_epoch();
             let outcome = {
                 // Lock order is host → session → gate, as the loop's poll holds them.
                 let mut host = lock(&host);
@@ -216,6 +225,10 @@ pub fn spawn_look(
                         ledger: session.ledger_mut(),
                         gate: &mut gate,
                         at: SystemTime::now(),
+                        epoch,
+                        // The proactive packet carries no content ref in this build; the version
+                        // gate is the attention epoch.
+                        target_version: None,
                         shown,
                     },
                 )
@@ -227,6 +240,7 @@ pub fn spawn_look(
         });
     if let Err(error) = spawned {
         running.store(false, Ordering::Release);
+        lock(&unstarted_host).abandon();
         eprintln!("tweakie: could not start the proactive judge: {error}");
     }
 }

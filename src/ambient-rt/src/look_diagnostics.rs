@@ -49,6 +49,12 @@ pub enum PollReason {
     Paused,
     /// The frontmost app is excluded from capture or could not be identified.
     Excluded,
+    /// A proactive look is already in flight, or an explicit ask is being answered.
+    Busy,
+    /// The user has not been idle long enough for a look (typing, clicking, scrolling).
+    Idle,
+    /// The current workspace took focus too recently; the trailing-edge debounce is open.
+    Settling,
     /// The bubble gate refused the topic (switch, consent, daily cap, same topic).
     Gated(GateDecision),
     /// The `[proactive]` call or token cap for this UTC hour is spent.
@@ -81,6 +87,8 @@ pub enum BubbleDelivery {
     Unplaced,
     /// The gate stopped allowing the topic while the call was in flight.
     Gated,
+    /// The answer arrived after its packet expired, or for a superseded attention epoch/target.
+    Expired,
 }
 
 /// The judge's answer, with what the call cost.
@@ -131,6 +139,12 @@ pub struct LookCounts {
     pub not_due: u64,
     pub paused: u64,
     pub excluded: u64,
+    /// Polls refused because a look was in flight or an ask was being answered.
+    pub busy: u64,
+    /// Polls refused because the user had not been idle long enough.
+    pub idle: u64,
+    /// Polls refused because the current workspace had just taken focus.
+    pub settling: u64,
     /// Gate refusals on the poll line, before the judge call. A bubble the gate re-refuses
     /// while the call is in flight is counted in [`Self::bubble_suppressed`] instead.
     pub gated: u64,
@@ -217,6 +231,9 @@ impl LookDiagnostics {
                         PollReason::NotDue(_) => counts.not_due = counts.not_due.saturating_add(1),
                         PollReason::Paused => counts.paused = counts.paused.saturating_add(1),
                         PollReason::Excluded => counts.excluded = counts.excluded.saturating_add(1),
+                        PollReason::Busy => counts.busy = counts.busy.saturating_add(1),
+                        PollReason::Idle => counts.idle = counts.idle.saturating_add(1),
+                        PollReason::Settling => counts.settling = counts.settling.saturating_add(1),
                         PollReason::Gated(_) => counts.gated = counts.gated.saturating_add(1),
                         PollReason::OverBudget => {
                             counts.over_budget = counts.over_budget.saturating_add(1)
@@ -238,9 +255,9 @@ impl LookDiagnostics {
                 LookStage::Bubble(BubbleDelivery::Shown) => {
                     counts.bubble_shown = counts.bubble_shown.saturating_add(1)
                 }
-                LookStage::Bubble(BubbleDelivery::Unplaced | BubbleDelivery::Gated) => {
-                    counts.bubble_suppressed = counts.bubble_suppressed.saturating_add(1)
-                }
+                LookStage::Bubble(
+                    BubbleDelivery::Unplaced | BubbleDelivery::Gated | BubbleDelivery::Expired,
+                ) => counts.bubble_suppressed = counts.bubble_suppressed.saturating_add(1),
             }
         }
         counts
@@ -310,19 +327,26 @@ mod tests {
         diagnostics.record_poll(at(15), PollReason::OverBudget, budget());
         diagnostics.record_poll(at(20), PollReason::Paused, budget());
         diagnostics.record_poll(at(25), PollReason::Excluded, budget());
+        diagnostics.record_poll(at(27), PollReason::Busy, budget());
+        diagnostics.record_poll(at(28), PollReason::Idle, budget());
+        diagnostics.record_poll(at(29), PollReason::Settling, budget());
         diagnostics.record_poll(at(30), PollReason::JudgeUnavailable, budget());
         diagnostics.record_judge(at(35), JudgeAnswer::Silent, 800, 1_600);
         diagnostics.record_judge(at(40), JudgeAnswer::Error, 12, 0);
         diagnostics.record_poll(at(45), PollReason::Due, budget());
         diagnostics.record_judge(at(45), JudgeAnswer::Spoke, 700, 1_500);
         diagnostics.record_bubble(at(45), BubbleDelivery::Unplaced);
+        diagnostics.record_bubble(at(50), BubbleDelivery::Expired);
 
         let counts = diagnostics.counts();
-        assert_eq!(counts.polls, 8);
+        assert_eq!(counts.polls, 11);
         assert_eq!(counts.due, 2);
         assert_eq!(counts.not_due, 1);
         assert_eq!(counts.paused, 1);
         assert_eq!(counts.excluded, 1);
+        assert_eq!(counts.busy, 1);
+        assert_eq!(counts.idle, 1);
+        assert_eq!(counts.settling, 1);
         assert_eq!(counts.gated, 1);
         assert_eq!(counts.over_budget, 1);
         assert_eq!(counts.skipped, 1);
@@ -330,8 +354,8 @@ mod tests {
         assert_eq!(counts.judge_silent, 1);
         assert_eq!(counts.judge_error, 1);
         assert_eq!(counts.bubble_shown, 1);
-        assert_eq!(counts.bubble_suppressed, 1);
-        assert_eq!(diagnostics.observations().len(), 14);
+        assert_eq!(counts.bubble_suppressed, 2);
+        assert_eq!(diagnostics.observations().len(), 18);
     }
 
     #[test]

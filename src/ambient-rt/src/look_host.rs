@@ -13,11 +13,11 @@
 //! judge is a trait, so every path is testable with a fake.
 
 use std::collections::VecDeque;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use contracts::{
-    AttentionEvent, AttentionEventKind, Issue, TextSpan, UsageMode, UsageOutcome, UsageRecord,
-    UsageTrigger, Verdict,
+    AttentionEvent, AttentionEventKind, Issue, IssueKind, TargetVersion, TextSpan, UsageMode,
+    UsageOutcome, UsageRecord, UsageTrigger, Verdict,
 };
 use rules::ProactiveRules;
 
@@ -36,6 +36,22 @@ pub const SAID_RECENTLY: usize = 3;
 /// The short judge system prompt's estimated size (§4.2), counted into the hourly token bucket
 /// because the ledger sees no provider usage for this call.
 pub const SYSTEM_TOKENS: u64 = 150;
+
+/// How long the user must have been idle before a look runs. Typing, clicking and scrolling are
+/// exactly the moments a remark about the current page is unwelcome; a look waits them out.
+pub const MIN_IDLE: Duration = Duration::from_secs(5);
+
+/// How long a newly focused workspace must settle before it can be looked at, so a look reads the
+/// target the user arrived at rather than the one they left.
+pub const WORKSPACE_SETTLE: Duration = Duration::from_secs(5);
+
+/// How old a due look's packet may be at settle. A blocked model or a stalled worker leaves an
+/// answer that describes a page the user has long left; it is withheld, though still charged.
+pub const LOOK_PACKET_TTL: Duration = Duration::from_secs(30);
+
+/// The longest a look may hold the in-flight mark. Past this the worker is presumed lost and the
+/// next check may run; without it one stuck call would silence every later look.
+pub const MAX_IN_FLIGHT: Duration = Duration::from_secs(120);
 
 /// One structured one-shot call, as the host needs it. The UI implements this over
 /// `inference::judge`; tests implement it with canned verdicts. The prompt is plain data, so the
@@ -74,6 +90,18 @@ pub struct LookInput<'a> {
     /// Whether the frontmost app may be captured. An excluded app is never read, so its prior
     /// context is not a reason to look either.
     pub allowed: bool,
+    /// The session's idle time; `None` when the platform cannot report it, which is no signal
+    /// rather than "active". Below [`MIN_IDLE`] the user is mid-action and the look waits.
+    pub idle: Option<Duration>,
+    /// When the current focus episode began. Too recent means the workspace is still settling.
+    pub focus_since: Option<SystemTime>,
+    /// An ask is running: the user is waiting on an answer and a remark would interleave.
+    pub explicit_busy: bool,
+    /// The attention epoch the caller observed; the look carries it so a settle after a focus
+    /// switch can recognize the packet as superseded.
+    pub epoch: u64,
+    /// The target slice's version at poll time, when a bounded read issued one.
+    pub target_version: Option<&'a TargetVersion>,
 }
 
 /// Why no look happened, or the one that may.
@@ -84,6 +112,14 @@ pub enum Poll {
     Paused,
     /// The frontmost app is excluded or unidentified.
     Excluded,
+    /// A look was issued and has not settled yet; one at a time.
+    InFlight,
+    /// An explicit ask is being answered.
+    ExplicitBusy,
+    /// The user is still acting; the look waits for [`MIN_IDLE`].
+    Idle,
+    /// The current workspace took focus less than [`WORKSPACE_SETTLE`] ago.
+    Settling,
     /// The bubble gate would not let a remark through (off, consent, daily cap, same topic).
     /// Checked before the model call so a look that cannot speak spends nothing.
     Gated(GateDecision),
@@ -101,6 +137,19 @@ pub struct Look {
     pub prompt: JudgePrompt,
     /// Characters of digest text the call carries, for the usage record's `body_chars`.
     pub input_chars: u64,
+    /// The attention epoch the look was made under.
+    pub epoch: u64,
+    /// The target slice's version at poll time, when a bounded read issued one.
+    pub target_version: Option<TargetVersion>,
+    /// Past this instant the answer describes a page the user has left.
+    pub deadline: SystemTime,
+}
+
+impl Look {
+    /// Whether the answer arrived too late to be about what the user is looking at now.
+    pub fn expired(&self, at: SystemTime) -> bool {
+        at > self.deadline
+    }
 }
 
 /// The answer and the accounts one look settles against.
@@ -113,6 +162,11 @@ pub struct Settlement<'a> {
     pub gate: &'a mut BubbleGate,
     /// When the answer arrived.
     pub at: SystemTime,
+    /// The attention epoch at settle time. A different epoch means the user switched focus
+    /// during the call, so the line is withheld.
+    pub epoch: u64,
+    /// The target slice's version at settle time, when the caller could read one.
+    pub target_version: Option<TargetVersion>,
     /// Whether the caller actually placed the bubble on screen. The coordinator or the arbiter
     /// may still decline it (a snoozed cat, a deferral), and a remark the user never saw must not
     /// spend the daily cap, mute its topic or enter the next prompt as something already said.
@@ -145,6 +199,8 @@ pub struct LookHost {
     schedule: JudgeSchedule,
     said_recently: VecDeque<String>,
     diagnostics: LookDiagnostics,
+    /// When the look now in flight was issued; `None` when none is.
+    in_flight_since: Option<SystemTime>,
 }
 
 impl LookHost {
@@ -153,6 +209,7 @@ impl LookHost {
             schedule: JudgeSchedule::new(rules),
             said_recently: VecDeque::new(),
             diagnostics: LookDiagnostics::new(),
+            in_flight_since: None,
         }
     }
 
@@ -192,6 +249,12 @@ impl LookHost {
             .record_poll(now, reason, budget_state(ledger, now, rules));
     }
 
+    /// The look will never settle (the worker skipped before making its call, or could not
+    /// start): drop the in-flight mark so the next check is not refused as busy.
+    pub fn abandon(&mut self) {
+        self.in_flight_since = None;
+    }
+
     /// Cheap check: pause/exclusion, then the bubble gate, the hourly bucket and the schedule.
     /// The gate is consulted before the schedule so a look that cannot speak does not consume a
     /// call, and the topic is the one the bubble would be deduplicated against. Every path
@@ -207,6 +270,42 @@ impl LookHost {
             self.diagnostics
                 .record_poll(input.now, PollReason::Excluded, budget);
             return Poll::Excluded;
+        }
+        if let Some(since) = self.in_flight_since {
+            // A worker that dies or skips without settling would otherwise hold this mark
+            // forever; past MAX_IN_FLIGHT the mark is presumed lost and the check may run.
+            if input
+                .now
+                .duration_since(since)
+                .is_ok_and(|age| age < MAX_IN_FLIGHT)
+            {
+                self.diagnostics
+                    .record_poll(input.now, PollReason::Busy, budget);
+                return Poll::InFlight;
+            }
+            self.in_flight_since = None;
+        }
+        if input.explicit_busy {
+            self.diagnostics
+                .record_poll(input.now, PollReason::Busy, budget);
+            return Poll::ExplicitBusy;
+        }
+        // The user must have stopped acting, and the workspace must have settled: a look is
+        // about what they were looking at, not what they were leaving.
+        if input.idle.is_some_and(|idle| idle < MIN_IDLE) {
+            self.diagnostics
+                .record_poll(input.now, PollReason::Idle, budget);
+            return Poll::Idle;
+        }
+        if input.focus_since.is_some_and(|focus| {
+            input
+                .now
+                .duration_since(focus)
+                .is_ok_and(|age| age < WORKSPACE_SETTLE)
+        }) {
+            self.diagnostics
+                .record_poll(input.now, PollReason::Settling, budget);
+            return Poll::Settling;
         }
         let topic = look_topic(input.signals.events);
         match gate.allow(input.now, &topic) {
@@ -232,7 +331,16 @@ impl LookHost {
                 let interval = digest.digest(input.ring_since, input.spans);
                 self.diagnostics
                     .record_poll(input.now, PollReason::Due, budget);
-                Poll::Due(look_from(input.now, interval, topic, &self.said_recently))
+                let look = look_from(
+                    input.now,
+                    interval,
+                    topic,
+                    &self.said_recently,
+                    input.epoch,
+                    input.target_version.cloned(),
+                );
+                self.in_flight_since = Some(input.now);
+                Poll::Due(look)
             }
         }
     }
@@ -250,27 +358,40 @@ impl LookHost {
             ledger,
             gate,
             at,
+            epoch,
+            target_version,
             shown,
         } = settlement;
-        let (verdict, candidate, issue) = match result {
+        self.in_flight_since = None;
+        // The answer describes what the user was looking at when the look was issued. If the
+        // packet is past its TTL, a focus switch moved the epoch, or the target slice changed,
+        // the line is no longer about anything on screen and is withheld — but the tokens were
+        // spent, so the call still charges.
+        let superseded = epoch != look.epoch
+            || look.expired(at)
+            || target_moved(look.target_version.as_ref(), target_version.as_ref());
+        let (verdict, candidate, judge_issue) = match result {
             Ok(verdict) => {
                 let candidate = spoken_line(&verdict);
                 (Some(verdict), candidate, None)
             }
             Err(issue) => (None, None, Some(issue)),
         };
+        let wanted = candidate.is_some();
         // The diagnostic answer is taken before the release below mutates the gate: a line the
         // judge wanted but the user did not see is still "wanted", and why it was withheld is
         // what the timeline must keep.
-        let answer = if issue.is_some() {
+        let answer = if judge_issue.is_some() {
             JudgeAnswer::Error
-        } else if candidate.is_some() {
+        } else if wanted {
             JudgeAnswer::Spoke
         } else {
             JudgeAnswer::Silent
         };
         let bubble = candidate.as_ref().map(|_| {
-            if !shown {
+            if superseded {
+                BubbleDelivery::Expired
+            } else if !shown {
                 BubbleDelivery::Unplaced
             } else if gate.allow(at, &look.topic) == GateDecision::Allow {
                 BubbleDelivery::Shown
@@ -278,10 +399,13 @@ impl LookHost {
                 BubbleDelivery::Gated
             }
         });
-        // A line is released only if the UI placed it and the gate still allows this topic now; a
-        // switch turned off during the call wins over the answer it bought.
+        // A line is released only if it still describes the current target, the UI placed it,
+        // and the gate still allows this topic now; a switch turned off during the call wins
+        // over the answer it bought.
         let line = match candidate {
-            Some(line) if shown && gate.allow(at, &look.topic) == GateDecision::Allow => {
+            Some(line)
+                if !superseded && shown && gate.allow(at, &look.topic) == GateDecision::Allow =>
+            {
                 gate.show(at, &look.topic);
                 self.said_recently.push_back(line.clone());
                 while self.said_recently.len() > SAID_RECENTLY {
@@ -292,8 +416,9 @@ impl LookHost {
             _ => None,
         };
         // From the user's point of view a look the gate dropped ended in silence, even though
-        // the model answered; an error stays an error.
-        let outcome = match (&issue, line.is_some()) {
+        // the model answered; an error stays an error. A superseded answer is silence too: the
+        // call succeeded and its tokens count.
+        let outcome = match (&judge_issue, line.is_some()) {
             (Some(_), _) => UsageOutcome::Error,
             (None, true) => UsageOutcome::Spoke,
             (None, false) => UsageOutcome::Silent,
@@ -338,12 +463,31 @@ impl LookHost {
         if let Some(outcome) = bubble {
             self.diagnostics.record_bubble(at, outcome);
         }
+        let issue = judge_issue.or_else(|| {
+            (superseded && wanted).then(|| {
+                Issue::new(
+                    IssueKind::Downgraded,
+                    "the look's answer arrived after its packet expired or the target changed; \
+                     it was not shown",
+                )
+            })
+        });
         LookOutcome {
             topic: look.topic.clone(),
             verdict,
             line,
             issue,
         }
+    }
+}
+
+/// Whether the target slice moved between the look and its settle. An expected version with no
+/// current one names a workspace that is gone, which is a move too.
+fn target_moved(expected: Option<&TargetVersion>, current: Option<&TargetVersion>) -> bool {
+    match (expected, current) {
+        (None, _) => false,
+        (Some(expected), Some(current)) => !expected.matches(current),
+        (Some(_), None) => true,
     }
 }
 
@@ -414,6 +558,8 @@ fn look_from(
     interval: IntervalDigest,
     topic: String,
     said_recently: &VecDeque<String>,
+    epoch: u64,
+    target_version: Option<TargetVersion>,
 ) -> Look {
     let rendered = interval.render();
     Look {
@@ -424,6 +570,9 @@ fn look_from(
             said_recently: said_recently.iter().cloned().collect(),
         },
         input_chars: rendered.chars().count() as u64,
+        epoch,
+        target_version,
+        deadline: at + LOOK_PACKET_TTL,
     }
 }
 
@@ -444,7 +593,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, UNIX_EPOCH};
 
-    use contracts::{AttentionEventKind, BodyAnchor, IssueKind, TargetKey};
+    use contracts::{
+        AttentionEventKind, BodyAnchor, DocumentId, IssueKind, TargetAnchor, TargetHash, TargetKey,
+        WorkspaceId,
+    };
     use rules::ProactiveRules;
 
     use crate::judge_schedule::NotDueReason;
@@ -595,6 +747,11 @@ mod tests {
                 rules,
                 paused: false,
                 allowed: true,
+                idle: Some(Duration::from_secs(30)),
+                focus_since: None,
+                explicit_busy: false,
+                epoch: 1,
+                target_version: None,
             },
         )
     }
@@ -644,6 +801,8 @@ mod tests {
                 latency_ms: 12,
                 ledger: &mut ledger,
                 gate: &mut gate,
+                epoch: look.epoch,
+                target_version: look.target_version.clone(),
                 at: at(901),
                 shown: true,
             },
@@ -686,6 +845,8 @@ mod tests {
                 latency_ms: 1,
                 ledger: &mut ledger,
                 gate: &mut gate,
+                epoch: first.epoch,
+                target_version: first.target_version.clone(),
                 at: at(901),
                 shown: true,
             },
@@ -717,6 +878,8 @@ mod tests {
                 latency_ms: 4,
                 ledger: &mut ledger,
                 gate: &mut gate,
+                epoch: look.epoch,
+                target_version: look.target_version.clone(),
                 at: at(901),
                 shown: false,
             },
@@ -763,6 +926,8 @@ mod tests {
                 latency_ms: 3,
                 ledger: &mut ledger,
                 gate: &mut gate,
+                epoch: look.epoch,
+                target_version: look.target_version.clone(),
                 at: at(901),
                 shown: true,
             },
@@ -795,6 +960,8 @@ mod tests {
                 latency_ms: 5,
                 ledger: &mut ledger,
                 gate: &mut gate,
+                epoch: look.epoch,
+                target_version: look.target_version.clone(),
                 at: at(901),
                 shown: true,
             },
@@ -850,6 +1017,11 @@ mod tests {
             rules: &rules,
             paused: true,
             allowed: true,
+            idle: Some(Duration::from_secs(30)),
+            focus_since: None,
+            explicit_busy: false,
+            epoch: 1,
+            target_version: None,
         };
         assert_eq!(host.poll(&ledger, &gate, paused), Poll::Paused);
         paused.paused = false;
@@ -932,6 +1104,8 @@ mod tests {
                 latency_ms: 1,
                 ledger: &mut ledger,
                 gate: &mut gate,
+                epoch: first.epoch,
+                target_version: first.target_version.clone(),
                 at: at(901),
                 shown: true,
             },
@@ -1032,6 +1206,11 @@ mod tests {
             rules: &rules,
             paused,
             allowed,
+            idle: Some(Duration::from_secs(30)),
+            focus_since: None,
+            explicit_busy: false,
+            epoch: 1,
+            target_version: None,
         };
         assert_eq!(host.poll(&ledger, &gate, input(true, true)), Poll::Paused);
         assert!(matches!(
@@ -1117,6 +1296,8 @@ mod tests {
                 latency_ms: 9,
                 ledger: &mut ledger,
                 gate: &mut gate,
+                epoch: look.epoch,
+                target_version: look.target_version.clone(),
                 at: at(901),
                 shown: true,
             },
@@ -1164,6 +1345,8 @@ mod tests {
                 latency_ms: 1,
                 ledger: &mut ledger,
                 gate: &mut gate,
+                epoch: look.epoch,
+                target_version: look.target_version.clone(),
                 at: at(901),
                 shown: false,
             },
@@ -1195,6 +1378,8 @@ mod tests {
                 latency_ms: 1,
                 ledger: &mut ledger,
                 gate: &mut gate,
+                epoch: look.epoch,
+                target_version: look.target_version.clone(),
                 at: at(901),
                 shown: true,
             },
@@ -1223,6 +1408,8 @@ mod tests {
                 latency_ms: 3,
                 ledger: &mut ledger,
                 gate: &mut gate,
+                epoch: look.epoch,
+                target_version: look.target_version.clone(),
                 at: at(901),
                 shown: true,
             },
@@ -1250,6 +1437,8 @@ mod tests {
                 latency_ms: 5,
                 ledger: &mut ledger,
                 gate: &mut gate,
+                epoch: look.epoch,
+                target_version: look.target_version.clone(),
                 at: at(1_801),
                 shown: true,
             },
@@ -1292,6 +1481,244 @@ mod tests {
             current_body_hash(&[], None),
             None,
             "an empty ring has no body"
+        );
+    }
+
+    #[test]
+    fn a_look_waits_for_idle_and_a_settled_workspace() {
+        let rules = rules();
+        let gate = open_gate(&rules);
+        let ledger = Ledger::memory();
+        let mut host = LookHost::new(&rules);
+        let interval = [focus(at(0), "com.apple.Safari", "Docs"), click(at(800))];
+        let base = LookInput {
+            now: at(900),
+            signals: LookSignals {
+                events: &interval,
+                body_hash: None,
+            },
+            spans: &[],
+            ring_since: at(0),
+            rules: &rules,
+            paused: false,
+            allowed: true,
+            idle: Some(Duration::from_secs(2)),
+            focus_since: None,
+            explicit_busy: false,
+            epoch: 1,
+            target_version: None,
+        };
+        assert_eq!(host.poll(&ledger, &gate, base), Poll::Idle);
+        assert_eq!(last_stage(&host), &LookStage::Poll(PollReason::Idle));
+
+        let settling = LookInput {
+            idle: Some(Duration::from_secs(30)),
+            focus_since: Some(at(898)),
+            ..base
+        };
+        assert_eq!(host.poll(&ledger, &gate, settling), Poll::Settling);
+        assert_eq!(last_stage(&host), &LookStage::Poll(PollReason::Settling));
+
+        // An unreadable idle time is no signal, and an old focus has settled: the schedule runs.
+        let settled = LookInput {
+            idle: None,
+            focus_since: Some(at(100)),
+            ..base
+        };
+        assert_eq!(host.poll(&ledger, &gate, settled), Poll::NotDue);
+
+        let busy = LookInput {
+            explicit_busy: true,
+            ..base
+        };
+        assert_eq!(host.poll(&ledger, &gate, busy), Poll::ExplicitBusy);
+        assert_eq!(last_stage(&host), &LookStage::Poll(PollReason::Busy));
+    }
+
+    #[test]
+    fn a_second_look_is_refused_while_one_is_in_flight_and_a_lost_worker_is_recovered() {
+        let rules = rules();
+        let mut gate = open_gate(&rules);
+        let mut ledger = Ledger::memory();
+        let mut host = LookHost::new(&rules);
+        let interval = [focus(at(0), "com.apple.Safari", "Docs"), click(at(800))];
+        let look = due_look(&mut host, &ledger, &gate, &rules);
+
+        assert_eq!(
+            check(&mut host, &ledger, &gate, &rules, at(905), &interval, &[]),
+            Poll::InFlight
+        );
+        assert_eq!(last_stage(&host), &LookStage::Poll(PollReason::Busy));
+
+        host.settle(
+            &look,
+            Settlement {
+                result: Ok(Verdict {
+                    speak: false,
+                    line: String::new(),
+                    why: "quiet".into(),
+                }),
+                model: None,
+                latency_ms: 1,
+                ledger: &mut ledger,
+                gate: &mut gate,
+                epoch: look.epoch,
+                target_version: look.target_version.clone(),
+                at: at(906),
+                shown: true,
+            },
+        );
+        assert!(
+            !matches!(
+                check(&mut host, &ledger, &gate, &rules, at(907), &interval, &[]),
+                Poll::InFlight
+            ),
+            "a settled look releases the mark"
+        );
+
+        // A worker that never settles would silence every later check; past MAX_IN_FLIGHT the
+        // mark is presumed lost and the check runs again.
+        let mut stuck_host = LookHost::new(&rules);
+        let _stuck = due_look(&mut stuck_host, &ledger, &gate, &rules);
+        assert_eq!(
+            check(
+                &mut stuck_host,
+                &ledger,
+                &gate,
+                &rules,
+                at(905),
+                &interval,
+                &[]
+            ),
+            Poll::InFlight
+        );
+        let late_secs = 900 + MAX_IN_FLIGHT.as_secs() + 1;
+        assert!(!matches!(
+            check(
+                &mut stuck_host,
+                &ledger,
+                &gate,
+                &rules,
+                at(late_secs),
+                &interval,
+                &[]
+            ),
+            Poll::InFlight
+        ));
+
+        // A worker that skipped before its call reports it, so no timeout is spent.
+        let mut host = LookHost::new(&rules);
+        let _look = due_look(&mut host, &ledger, &gate, &rules);
+        host.abandon();
+        assert!(!matches!(
+            check(&mut host, &ledger, &gate, &rules, at(905), &interval, &[]),
+            Poll::InFlight
+        ));
+    }
+
+    #[test]
+    fn an_answer_after_the_packet_expires_is_withheld_but_charged() {
+        let rules = rules();
+        let mut gate = open_gate(&rules);
+        let mut ledger = Ledger::memory();
+        let mut host = LookHost::new(&rules);
+        let look = due_look(&mut host, &ledger, &gate, &rules);
+
+        let outcome = host.settle(
+            &look,
+            Settlement {
+                result: Ok(Verdict {
+                    speak: true,
+                    line: "a late remark".into(),
+                    why: "test".into(),
+                }),
+                model: Some("mock-model".into()),
+                latency_ms: 31_000,
+                ledger: &mut ledger,
+                gate: &mut gate,
+                epoch: look.epoch,
+                target_version: look.target_version.clone(),
+                at: look.deadline + Duration::from_secs(1),
+                shown: true,
+            },
+        );
+        assert!(!outcome.spoke());
+        assert_eq!(
+            outcome.issue.as_ref().map(|issue| issue.kind),
+            Some(IssueKind::Downgraded)
+        );
+        assert_eq!(
+            last_stage(&host),
+            &LookStage::Bubble(BubbleDelivery::Expired)
+        );
+        assert!(
+            ledger.hour_totals_for(at(901), UsageMode::Proactive).tokens > 0,
+            "the call was spent even though the line was withheld"
+        );
+        assert!(host.said_recently().is_empty());
+        assert_eq!(
+            gate.allow(at(901), &look.topic),
+            GateDecision::Allow,
+            "a withheld remark does not mute its topic"
+        );
+    }
+
+    #[test]
+    fn a_focus_switch_during_the_call_withholds_the_line() {
+        let rules = rules();
+        let mut gate = open_gate(&rules);
+        let mut ledger = Ledger::memory();
+        let mut host = LookHost::new(&rules);
+        let look = due_look(&mut host, &ledger, &gate, &rules);
+
+        let outcome = host.settle(
+            &look,
+            Settlement {
+                result: Ok(Verdict {
+                    speak: true,
+                    line: "about the last window".into(),
+                    why: "test".into(),
+                }),
+                model: Some("mock-model".into()),
+                latency_ms: 2_000,
+                ledger: &mut ledger,
+                gate: &mut gate,
+                epoch: look.epoch + 1,
+                target_version: look.target_version.clone(),
+                at: at(910),
+                shown: true,
+            },
+        );
+        assert!(!outcome.spoke(), "the answer names a window the user left");
+        assert_eq!(
+            outcome.issue.as_ref().map(|issue| issue.kind),
+            Some(IssueKind::Downgraded)
+        );
+        assert_eq!(
+            last_stage(&host),
+            &LookStage::Bubble(BubbleDelivery::Expired)
+        );
+        assert!(ledger.hour_totals_for(at(901), UsageMode::Proactive).tokens > 0);
+        assert!(host.said_recently().is_empty());
+    }
+
+    #[test]
+    fn a_changed_or_missing_target_is_a_move() {
+        let version = |hash: &str| TargetVersion {
+            workspace_id: WorkspaceId("word".into()),
+            document_id: DocumentId("C:/docs/report.docx".into()),
+            target_anchor: TargetAnchor("paragraph:3".into()),
+            target_hash: TargetHash(hash.into()),
+        };
+        let current = version("h-1");
+        assert!(!target_moved(None, None));
+        assert!(!target_moved(None, Some(&current)));
+        assert!(!target_moved(Some(&current), Some(&current)));
+        assert!(target_moved(Some(&current), Some(&version("h-2"))));
+        assert!(target_moved(Some(&current), None));
+        assert!(
+            target_moved(Some(&current), Some(&version(" "))),
+            "a malformed current version is not a match"
         );
     }
 }
