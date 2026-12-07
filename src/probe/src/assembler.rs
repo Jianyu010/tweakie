@@ -7,10 +7,11 @@
 //! model-backed compressor are later slices.
 //!
 //! Evidence that does not fit is never silently lost: a truncation or budget drop becomes an
-//! `Issue` carrying the item's handle, so the brain can ask for more through `context.expand`.
-//! Every item that survives the empty and duplicate checks is stored in the evidence cache in
-//! full before the fit, and the handle the cache mints is the one the bundle carries (#4, slice
-//! E): a truncated or dropped item is still reachable whole.
+//! `Issue` carrying the item's handle, so a caller can still resolve the item whole. Every item
+//! that survives the empty and duplicate checks is stored in the evidence cache in full before
+//! the fit, and the handle the cache mints is the one the bundle carries (#4, slice E). The
+//! model no longer sees a drill-down tool for these handles (#492); the cache keeps them for
+//! internal reads.
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;

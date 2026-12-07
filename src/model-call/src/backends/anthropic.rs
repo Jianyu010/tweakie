@@ -976,13 +976,13 @@ mod tests {
 
     #[test]
     fn a_tool_use_block_streams_its_id_name_and_argument_fragments() {
-        let start = r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"context.expand","input":{}}}"#;
+        let start = r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"content.read","input":{}}}"#;
         assert_eq!(
             parse(start),
             Some(Event::ToolStart {
                 index: 1,
                 id: "toolu_1".into(),
-                name: "context.expand".into(),
+                name: "content.read".into(),
                 input: "{}".into(),
             })
         );
@@ -1001,14 +1001,14 @@ mod tests {
         assert_eq!(parse(text_start), Some(Event::Other));
     }
 
-    fn expand_spec() -> AgentToolSpec {
+    fn read_spec() -> AgentToolSpec {
         AgentToolSpec {
-            name: "context.expand".into(),
+            name: "content.read".into(),
             description: "Return the full cached item behind a handle.".into(),
             input_schema: json!({
                 "type": "object",
-                "properties": { "handle": { "type": "string" } },
-                "required": ["handle"],
+                "properties": { "ref": { "type": "string" } },
+                "required": ["ref"],
             }),
             side_effect: contracts::SideEffect::ReadsUserState,
         }
@@ -1021,7 +1021,7 @@ mod tests {
             bundle: Some(Arc::new(packet())),
             history: Some(Arc::new(vec![])),
             messages: Arc::new(messages),
-            tools: Arc::new(vec![expand_spec()]),
+            tools: Arc::new(vec![read_spec()]),
             notice: None,
             target: contracts::TargetModel::default(),
         }
@@ -1033,8 +1033,8 @@ mod tests {
         let request = provider.make_round_request(&round(vec![]));
         let tools = request.body["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0]["name"], "context.expand");
-        assert_eq!(tools[0]["input_schema"]["required"][0], "handle");
+        assert_eq!(tools[0]["name"], "content.read");
+        assert_eq!(tools[0]["input_schema"]["required"][0], "ref");
         let messages = request.body["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 1, "the question turn");
         let text = messages[0]["content"].as_array().unwrap().last().unwrap()["text"]
@@ -1046,11 +1046,13 @@ mod tests {
 
     #[test]
     fn the_second_round_carries_the_call_and_the_fenced_result() {
-        use contracts::{EvidenceHandle, TweakieTool};
+        use contracts::TweakieTool;
         let call = ToolCall {
             id: ToolCallId("toolu_1".into()),
-            tool: TweakieTool::Expand {
-                handle: EvidenceHandle("h-1".into()),
+            tool: TweakieTool::ContentRead {
+                workspace: None,
+                reference: Some(contracts::ContentRef("r-1".into())),
+                cursor: None,
             },
         };
         let result = ToolResult {
@@ -1073,8 +1075,8 @@ mod tests {
         assert_eq!(assistant[0]["text"], "Let me look.");
         assert_eq!(assistant[1]["type"], "tool_use");
         assert_eq!(assistant[1]["id"], "toolu_1");
-        assert_eq!(assistant[1]["name"], "context.expand");
-        assert_eq!(assistant[1]["input"]["handle"], "h-1");
+        assert_eq!(assistant[1]["name"], "content.read");
+        assert_eq!(assistant[1]["input"]["ref"], "r-1");
         let tool_result = &messages[2]["content"][0];
         assert_eq!(messages[2]["role"], "user");
         assert_eq!(tool_result["type"], "tool_result");
@@ -1090,11 +1092,13 @@ mod tests {
 
     #[test]
     fn a_failed_result_is_marked_as_an_error_but_a_downgrade_is_not() {
-        use contracts::{EvidenceHandle, TweakieTool};
+        use contracts::TweakieTool;
         let call = ToolCall {
             id: ToolCallId("toolu_2".into()),
-            tool: TweakieTool::Expand {
-                handle: EvidenceHandle("h-gone".into()),
+            tool: TweakieTool::ContentRead {
+                workspace: None,
+                reference: Some(contracts::ContentRef("r-gone".into())),
+                cursor: None,
             },
         };
         let failed = ToolResult::failed(
@@ -1135,7 +1139,7 @@ mod tests {
         use contracts::{ActionRequest, ActionTarget, TweakieTool};
         let call = ToolCall {
             id: ToolCallId("toolu_act".into()),
-            tool: TweakieTool::Act {
+            tool: TweakieTool::DesktopAct {
                 request: ActionRequest {
                     verb: "delete".into(),
                     target: Some(ActionTarget::Node(contracts::NodeRef {
@@ -1223,10 +1227,10 @@ mod tests {
 
     #[test]
     fn arguments_sent_on_the_start_block_are_used_when_no_deltas_arrive() {
-        use contracts::{EvidenceHandle, TweakieTool};
+        use contracts::TweakieTool;
         // A relay may put the whole input on content_block_start and send no deltas (#431
         // review F7).
-        let start = r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_x","name":"context.expand","input":{"handle":"h-2"}}}"#;
+        let start = r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_x","name":"content.read","input":{"ref":"r-2"}}}"#;
         let Some(Event::ToolStart {
             index,
             id,
@@ -1236,21 +1240,23 @@ mod tests {
         else {
             panic!("a tool start event");
         };
-        assert_eq!(input, r#"{"handle":"h-2"}"#);
+        assert_eq!(input, r#"{"ref":"r-2"}"#);
         let mut tools = ToolStream::default();
         assert!(tools.on_start(index, id, name, input).is_none());
         let call = tools.on_stop(index).expect("the call from the start block");
         assert_eq!(
             call.tool,
-            TweakieTool::Expand {
-                handle: EvidenceHandle("h-2".into())
+            TweakieTool::ContentRead {
+                workspace: None,
+                reference: Some(contracts::ContentRef("r-2".into())),
+                cursor: None
             }
         );
     }
 
     #[test]
     fn unparseable_deltas_fall_back_to_the_start_block_arguments() {
-        use contracts::{EvidenceHandle, TweakieTool};
+        use contracts::TweakieTool;
         // A relay may send both a complete input on the start block and non-empty deltas that do
         // not concatenate to valid JSON; the start block still holds the real arguments (#431
         // review F8).
@@ -1260,8 +1266,8 @@ mod tests {
                 .on_start(
                     1,
                     "toolu_x".into(),
-                    "context.expand".into(),
-                    r#"{"handle":"h-3"}"#.into(),
+                    "content.read".into(),
+                    r#"{"ref":"r-3"}"#.into(),
                 )
                 .is_none()
         );
@@ -1269,35 +1275,39 @@ mod tests {
         let call = tools.on_stop(1).expect("the call from the start block");
         assert_eq!(
             call.tool,
-            TweakieTool::Expand {
-                handle: EvidenceHandle("h-3".into())
+            TweakieTool::ContentRead {
+                workspace: None,
+                reference: Some(contracts::ContentRef("r-3".into())),
+                cursor: None
             }
         );
     }
 
     #[test]
     fn a_scripted_stream_assembles_two_rounds_and_a_malformed_call() {
-        use contracts::{EvidenceHandle, TweakieTool};
+        use contracts::TweakieTool;
         let mut tools = ToolStream::default();
         // Round 1: the text block stops first (no call), then a well-formed expand arrives in
         // two argument fragments.
         assert!(tools.on_stop(0).is_none(), "a text block is not a call");
         assert!(
             tools
-                .on_start(1, "toolu_1".into(), "context.expand".into(), String::new(),)
+                .on_start(1, "toolu_1".into(), "content.read".into(), String::new(),)
                 .is_none()
         );
-        tools.on_json(1, r#"{"handle":"#);
+        tools.on_json(1, r#"{"ref":"#);
         // A stop for another block (a text block behind the relay) must not drop the pending
         // tool call (#431 review F3).
         assert!(tools.on_stop(0).is_none());
-        tools.on_json(1, r#""h-1"}"#);
+        tools.on_json(1, r#""r-1"}"#);
         let call = tools.on_stop(1).expect("the assembled call");
         assert_eq!(call.id, ToolCallId("toolu_1".into()));
         assert_eq!(
             call.tool,
-            TweakieTool::Expand {
-                handle: EvidenceHandle("h-1".into())
+            TweakieTool::ContentRead {
+                workspace: None,
+                reference: Some(contracts::ContentRef("r-1".into())),
+                cursor: None
             }
         );
         assert!(tools.on_stop(1).is_none(), "a block is assembled once");
@@ -1320,14 +1330,14 @@ mod tests {
 
         assert!(
             tools
-                .on_start(2, "toolu_3".into(), "context.expand".into(), String::new(),)
+                .on_start(2, "toolu_3".into(), "content.read".into(), String::new(),)
                 .is_none()
         );
         tools.on_json(2, "{not json");
         let broken = tools.on_stop(2).expect("the malformed call");
         assert!(matches!(
             broken.tool,
-            TweakieTool::Unknown { ref name, .. } if name == "context.expand"
+            TweakieTool::Unknown { ref name, .. } if name == "content.read"
         ));
     }
 
@@ -1338,10 +1348,10 @@ mod tests {
         let mut tools = ToolStream::default();
         assert!(
             tools
-                .on_start(1, "toolu_a".into(), "context.expand".into(), String::new(),)
+                .on_start(1, "toolu_a".into(), "content.read".into(), String::new(),)
                 .is_none()
         );
-        tools.on_json(1, r#"{"handle":"h-1"}"#);
+        tools.on_json(1, r#"{"ref":"r-1"}"#);
         let stalled = tools
             .on_start(2, "toolu_b".into(), "web.search".into(), String::new())
             .expect("the block that never stopped is still answered");
@@ -1354,25 +1364,27 @@ mod tests {
 
     #[test]
     fn a_duplicated_start_keeps_the_fragments_already_read() {
-        use contracts::{EvidenceHandle, TweakieTool};
+        use contracts::TweakieTool;
         let mut tools = ToolStream::default();
         assert!(
             tools
-                .on_start(1, "toolu_a".into(), "context.expand".into(), String::new(),)
+                .on_start(1, "toolu_a".into(), "content.read".into(), String::new(),)
                 .is_none()
         );
-        tools.on_json(1, r#"{"handle":"h-1"}"#);
+        tools.on_json(1, r#"{"ref":"r-1"}"#);
         // A duplicated content_block_start for the same block is ignored, not restarted.
         assert!(
             tools
-                .on_start(1, "toolu_a".into(), "context.expand".into(), String::new(),)
+                .on_start(1, "toolu_a".into(), "content.read".into(), String::new(),)
                 .is_none()
         );
         let call = tools.on_stop(1).expect("the assembled call");
         assert_eq!(
             call.tool,
-            TweakieTool::Expand {
-                handle: EvidenceHandle("h-1".into())
+            TweakieTool::ContentRead {
+                workspace: None,
+                reference: Some(contracts::ContentRef("r-1".into())),
+                cursor: None
             }
         );
     }
@@ -1384,16 +1396,16 @@ mod tests {
         let mut tools = ToolStream::default();
         assert!(
             tools
-                .on_start(1, "toolu_a".into(), "context.expand".into(), String::new(),)
+                .on_start(1, "toolu_a".into(), "content.read".into(), String::new(),)
                 .is_none()
         );
-        tools.on_json(1, r#"{"handle":"h-1"}"#);
+        tools.on_json(1, r#"{"ref":"r-1"}"#);
         let first = tools.on_stop(1).expect("the real call");
         assert_eq!(first.id, ToolCallId("toolu_a".into()));
 
         assert!(
             tools
-                .on_start(1, "toolu_a".into(), "context.expand".into(), String::new(),)
+                .on_start(1, "toolu_a".into(), "content.read".into(), String::new(),)
                 .is_none(),
             "a replayed start is ignored"
         );
@@ -1417,15 +1429,18 @@ mod tests {
         let mut tools = ToolStream::default();
         assert!(
             tools
-                .on_start(1, "toolu_a".into(), "context.expand".into(), String::new(),)
+                .on_start(1, "toolu_a".into(), "content.read".into(), String::new(),)
                 .is_none()
         );
-        tools.on_json(1, r#"{"handle":"h-1"}"#);
+        tools.on_json(1, r#"{"ref":"r-1"}"#);
         let call = tools
             .finish()
             .expect("the unfinished block is still a call");
         assert_eq!(call.id, ToolCallId("toolu_a".into()));
-        assert!(matches!(call.tool, contracts::TweakieTool::Expand { .. }));
+        assert!(matches!(
+            call.tool,
+            contracts::TweakieTool::ContentRead { .. }
+        ));
         assert!(tools.finish().is_none(), "the stream is flushed once");
         assert!(tools.on_stop(1).is_none(), "a late stop adds nothing");
     }
@@ -1458,13 +1473,13 @@ mod tests {
 
         let ask = AgentRound {
             round: 0,
-            question: "Call context.expand once with handle \"h-live\" and then, in one short \
+            question: "Call content.read once with ref \"r-live\" and then, in one short \
                        sentence, say what the tool returned."
                 .into(),
             bundle: Some(Arc::new(packet())),
             history: Some(Arc::new(vec![])),
             messages: Arc::new(vec![]),
-            tools: Arc::new(vec![expand_spec()]),
+            tools: Arc::new(vec![read_spec()]),
             notice: None,
             target: contracts::TargetModel::default(),
         };
@@ -1478,12 +1493,12 @@ mod tests {
                 _ => {}
             }
         }
-        let call = call.expect("round 0 asks for context.expand");
+        let call = call.expect("round 0 asks for content.read");
         println!("round 0 text: {text:?}\nround 0 call: {call:?}");
 
         let result = ToolResult::failed(
             call.id.clone(),
-            Issue::new(IssueKind::Expired, "h-live is not in this session's cache"),
+            Issue::new(IssueKind::Expired, "r-live is not in this workspace"),
         );
         let ask = AgentRound {
             round: 1,

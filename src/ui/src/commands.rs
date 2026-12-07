@@ -5,9 +5,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
     ActionOffer, ActionOutcomeView, ActionView, AgentRun, AgentSessionPort, BubbleOutcome, Cancel,
-    CancelReason, Consent, ContextEngine, ContextExpand, GrantBudgetView, HuntInput, Lane,
-    ModelMode, ModelRouter, PanelState, RunLimits, RunState, RunStep, Session, ToolDispatchPort,
-    ToolHost, ToolPolicyPort, UsageTotals, fallback, hour_start, hunt, tool_specs,
+    CancelReason, Consent, ContextEngine, GrantBudgetView, HuntInput, Lane, ModelMode, ModelRouter,
+    PanelState, RunLimits, RunState, RunStep, Session, ToolDispatchPort, ToolHost, ToolPolicyPort,
+    UsageTotals, fallback, hour_start, hunt, tool_specs,
 };
 use contracts::{
     ActMode, ActionOutcome, ActionReport, ActionTarget, Budget, ConfirmTicket, ContextBundle,
@@ -72,11 +72,12 @@ impl ToolPolicyPort for ToolCatalog {
     fn allow(&self, call: &ToolCall, _budget: Budget) -> Result<(), Issue> {
         match ToolName::parse(call.tool.name()) {
             Some(
-                ToolName::ContextExpand
-                | ToolName::ContextHunt
+                ToolName::WorkspaceCurrent
+                | ToolName::ContentRead
+                | ToolName::ContentEdit
                 | ToolName::DesktopSnapshot
                 | ToolName::DesktopRead
-                | ToolName::Act,
+                | ToolName::DesktopAct,
             ) => Ok(()),
             None => Err(Issue::new(
                 IssueKind::Unsupported,
@@ -979,18 +980,10 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             RunLimits::from_budget(plan.budget),
             tool_specs(),
         );
-        // `context.expand` reads the ask's cache; the desktop tools read the accessibility tree
-        // of the window this conversation captured. None of them captures again, clicks, focuses
-        // or moves the pointer.
-        let cache: Arc<dyn EvidenceCachePort> = state.evidence_cache.clone();
-        let expand = ContextExpand {
-            cache,
-            budget: plan.budget,
-            target,
-            supports_images,
-        };
+        // The content tools read the bound workspace; the desktop tools read the accessibility
+        // tree of the window this conversation captured. None of them captures again, clicks,
+        // focuses or moves the pointer.
         let tools = ToolHost::new(
-            expand,
             state.driver.clone(),
             state.driver.capture_policy(),
             lock(&state.session).desktop_binding().cloned(),
@@ -1035,9 +1028,9 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                     return;
                 }
                 // Permission before execution: a refused call becomes a result the model can
-                // read, and the dispatcher is not called (P2 §7.1). `context.expand` only reads
-                // this ask's cache and is bounded, so the default token suffices; P6's Guard
-                // brings the cancellation channel with the side-effecting tools (#432 review F2).
+                // read, and the dispatcher is not called (P2 §7.1). The read tools are bounded,
+                // so the default token suffices; P6's Guard brings the cancellation channel with
+                // the side-effecting tools (#432 review F2).
                 let action_epoch = lock(&state.action).epoch;
                 // The run's own token: cancelled by a stop, a close, a reset or a newer ask, so a
                 // tool that had not started refuses instead of acting after the ask ended.
@@ -3600,7 +3593,7 @@ pub fn request_permission(state: State<'_, App>, id: String) -> Result<(), Strin
 
 #[cfg(test)]
 mod tests {
-    use ambient_rt::api::CONTEXT_EXPAND;
+    use ambient_rt::api::CONTENT_READ;
     use contracts::{AttentionTail, Frame, FrameTier, TailKind, TweakieTool};
 
     use super::*;
@@ -3674,19 +3667,21 @@ mod tests {
 
     #[test]
     fn the_pump_lets_the_read_tool_through_and_refuses_an_unoffered_one() {
-        let expand = ToolCall {
+        let read = ToolCall {
             id: contracts::ToolCallId("call-1".into()),
-            tool: TweakieTool::Expand {
-                handle: contracts::EvidenceHandle("h-1".into()),
+            tool: TweakieTool::ContentRead {
+                workspace: None,
+                reference: None,
+                cursor: None,
             },
         };
-        assert!(ToolCatalog.allow(&expand, Budget::default()).is_ok());
+        assert!(ToolCatalog.allow(&read, Budget::default()).is_ok());
 
-        // `act` is dispatched; its permission is Guard's decision inside the registry, not
-        // this catalog check.
+        // `desktop.act` is dispatched; its permission is Guard's decision inside the registry,
+        // not this catalog check.
         let act = ToolCall {
             id: contracts::ToolCallId("call-act".into()),
-            tool: TweakieTool::Act {
+            tool: TweakieTool::DesktopAct {
                 request: contracts::ActionRequest {
                     verb: "invoke".into(),
                     target: None,
@@ -3701,7 +3696,7 @@ mod tests {
         let bad_arguments = ToolCall {
             id: contracts::ToolCallId("call-2".into()),
             tool: TweakieTool::Unknown {
-                name: CONTEXT_EXPAND.into(),
+                name: CONTENT_READ.into(),
                 input: r#"{"h":1}"#.into(),
             },
         };
@@ -4169,13 +4164,7 @@ mod tests {
             .flatten()
             .and_then(|identity| identity.started_at);
         driver.set_allowed_apps(vec![app_id.clone()]);
-        let expand = ContextExpand {
-            cache: Arc::new(media_manager::api::EvidenceCache::new()),
-            budget: Budget::default(),
-            target: TargetModel::default(),
-            supports_images: false,
-        };
-        // Default-deny: this probe only reads, and `act` is never called.
+        // Default-deny: this probe only reads, and `desktop.act` is never called.
         struct Deny;
         impl guard::api::ActionPolicyPort for Deny {
             fn policy(&self) -> contracts::ActionPolicy {
@@ -4192,7 +4181,6 @@ mod tests {
             }
         }
         let tools = ToolHost::new(
-            expand,
             driver.clone(),
             driver.capture_policy(),
             Some(DesktopBinding {

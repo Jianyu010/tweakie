@@ -7,6 +7,7 @@
 
 pub mod act;
 pub mod agent_run;
+pub mod content;
 pub mod context_engine;
 pub mod desktop;
 pub mod tool_dispatch;

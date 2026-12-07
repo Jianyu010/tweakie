@@ -1,0 +1,20 @@
+id = "drill-down-with-desktop-tools"
+title = "A long text answers past the bundle without the retired context tools"
+tier = "weekly"
+status = "documented"
+differs_by = "state"
+platforms = ["macos", "windows"]
+backends = ["anthropic-api"]
+budget_minutes = 5
+notes = """
+A step-by-step ask over a long Notepad text used to reach the tail the bundle truncated by calling
+`context.expand`; the model-visible catalog is now six tools with no `context.*` entry, so the
+tail must come from the automatic bundle or from `desktop.read` over the captured window. The
+runner cannot set a case's mode or drive a tool round yet (the same blocker as
+`agent-loop-tool`), so the regression is recorded but not yet replayable. Unblocks with the
+runner's tool-round support; then assert the answer, and that neither retired name appears in the
+catalog or the call history.
+"""
+
+[setup]
+recent_activity = false

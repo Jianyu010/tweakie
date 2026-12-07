@@ -12,8 +12,8 @@ pub struct Issue {
     pub kind: IssueKind,
     pub message: String,
     /// The item this issue is about, when it is about one: a truncated or dropped item keeps
-    /// the handle it was cached under, so `context.expand` can still return it whole (#4, slice
-    /// E). None for an issue that is not about a cached item.
+    /// the handle it was cached under, so a caller can still resolve it whole (#4, slice E).
+    /// None for an issue that is not about a cached item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<EvidenceHandle>,
 }

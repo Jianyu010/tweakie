@@ -2,7 +2,7 @@
 //!
 //! The assembler stores every item it emits — and every item it had to truncate or drop — here
 //! in full, before the bundle is trimmed, and gives the bundle a handle `h-<session>-<n>`. A
-//! later `context.expand` asks this cache for the whole item, so a truncation or a tight budget
+//! later internal read asks this cache for the whole item, so a truncation or a tight budget
 //! never loses content the user could still want. The cache belongs to one conversation: it is
 //! cleared on a session end or switch, lives in memory only (invariant 4), and is capped with
 //! LRU so a long session cannot grow without bound.

@@ -79,6 +79,7 @@ Family `ask-modes` · floor `nightly` · status `active` · guards #425
 |---|---|---|---|---|---|---|
 | [`agent-loop-tool`](ask-modes/cases/agent-loop-tool/case.toml) |  | Step by step runs several rounds and uses a Tweakie tool | weekly | documented | macos, windows | no |
 | [`capability-disabled`](ask-modes/cases/capability-disabled/case.toml) |  | A backend that cannot run Tweakie's tools disables step by step with a reason | weekly | documented | macos, windows | no |
+| [`drill-down-with-desktop-tools`](ask-modes/cases/drill-down-with-desktop-tools/case.toml) |  | A long text answers past the bundle without the retired context tools | weekly | documented | macos, windows | no |
 | [`legacy-replay`](ask-modes/cases/legacy-replay/case.toml) |  | A conversation stored before modes existed replays single-turn | weekly | documented | macos, windows | no |
 | [`single-turn-unchanged`](ask-modes/cases/single-turn-unchanged/case.toml) |  | A normal ask with the default mode answers exactly as it did before modes | nightly | probation | macos | yes |
 

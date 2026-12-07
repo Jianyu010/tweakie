@@ -859,7 +859,7 @@ fn run_act(
     };
     let call = ToolCall {
         id: ToolCallId("usecase".into()),
-        tool: TweakieTool::Act { request },
+        tool: TweakieTool::DesktopAct { request },
     };
     let result = tools.call(&call, &Cancel::default());
     if result

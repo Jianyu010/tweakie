@@ -861,8 +861,8 @@ impl ReaderReport {
         issues
     }
 
-    /// Build the one evidence item for this read. `handle` is minted by the caller and is the
-    /// `context.expand` drill-down handle; `elapsed` is what the read spent.
+    /// Build the one evidence item for this read. `handle` is the one the caller minted for it;
+    /// `elapsed` is what the read spent.
     pub fn into_evidence(self, handle: EvidenceHandle, elapsed: Duration) -> Evidence {
         let text = self.render();
         // The same sanitized, bounded locator the block shows: provenance is read by consumers

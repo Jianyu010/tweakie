@@ -2,15 +2,65 @@
 //! contracts surface, and the arguments a provider sends to declare or echo one. Names come
 //! from the `ToolName` catalog in `contracts`.
 
+use serde_json::{Map, Value};
+
 use contracts::{
-    ACT, ActionRequest, ActionTarget, EvidenceHandle, NodeRef, SnapshotScope, ToolName, TweakieTool,
+    ContentEditRequest, ContentRef, DESKTOP_ACT, EditMode, EditOp, NodeRef, SnapshotScope,
+    TargetVersion, ToolName, TweakieTool, WorkspaceId,
 };
 
 /// The arguments a provider sees for a call.
-pub(crate) fn tool_input(tool: &TweakieTool) -> serde_json::Value {
+pub(crate) fn tool_input(tool: &TweakieTool) -> Value {
     match tool {
-        TweakieTool::Expand { handle } => serde_json::json!({ "handle": handle.0 }),
-        TweakieTool::Hunt { goal } => serde_json::json!({ "goal": goal }),
+        TweakieTool::WorkspaceCurrent => serde_json::json!({}),
+        TweakieTool::ContentRead {
+            workspace,
+            reference,
+            cursor,
+        } => {
+            let mut object = Map::new();
+            if let Some(workspace) = workspace {
+                object.insert("workspace".into(), workspace.0.clone().into());
+            }
+            if let Some(reference) = reference {
+                object.insert("ref".into(), reference.0.clone().into());
+            }
+            if let Some(cursor) = cursor {
+                object.insert("cursor".into(), cursor.clone().into());
+            }
+            Value::Object(object)
+        }
+        TweakieTool::ContentEdit { request } => {
+            let mut object = Map::new();
+            object.insert("ref".into(), request.reference.0.clone().into());
+            object.insert(
+                "op".into(),
+                match request.op {
+                    EditOp::Replace => "replace",
+                    EditOp::Insert => "insert",
+                }
+                .into(),
+            );
+            object.insert("value".into(), request.value.clone().into());
+            object.insert(
+                "mode".into(),
+                match request.mode {
+                    EditMode::Propose => "propose",
+                    EditMode::Apply => "apply",
+                }
+                .into(),
+            );
+            if let Some(version) = &request.expected_version {
+                object.insert(
+                    "expected_version".into(),
+                    serde_json::to_value(version).unwrap_or(Value::Null),
+                );
+            }
+            if let Some(proposal_id) = &request.proposal_id {
+                object.insert("proposal_id".into(), proposal_id.clone().into());
+            }
+            Value::Object(object)
+        }
         TweakieTool::DesktopSnapshot { scope } => {
             let scope = match scope {
                 SnapshotScope::Foreground => "foreground",
@@ -22,7 +72,7 @@ pub(crate) fn tool_input(tool: &TweakieTool) -> serde_json::Value {
             "snapshot": reference.snapshot.0,
             "node": reference.node.0,
         }),
-        TweakieTool::Act { request } => serde_json::json!({
+        TweakieTool::DesktopAct { request } => serde_json::json!({
             "verb": request.verb,
             "target": request.target,
             "args": request.args,
@@ -32,33 +82,22 @@ pub(crate) fn tool_input(tool: &TweakieTool) -> serde_json::Value {
         // the matching `<tool_notes>` explains why the call did not run (#431 review F2).
         TweakieTool::Unknown { input, .. } => serde_json::from_str(input)
             .ok()
-            .filter(serde_json::Value::is_object)
+            .filter(Value::is_object)
             .unwrap_or_else(|| serde_json::json!({})),
     }
 }
 
 /// A provider's call as the typed surface. An unknown name or a missing argument becomes
 /// `TweakieTool::Unknown`: it is answered with an error result, never executed (P2 §6.4).
-pub(crate) fn parse_tool(name: &str, input: &serde_json::Value) -> TweakieTool {
+pub(crate) fn parse_tool(name: &str, input: &Value) -> TweakieTool {
     let unknown = || TweakieTool::Unknown {
         name: name.to_owned(),
         input: input.to_string(),
     };
     match ToolName::parse(name) {
-        Some(ToolName::ContextExpand) => {
-            match input.get("handle").and_then(|value| value.as_str()) {
-                Some(handle) => TweakieTool::Expand {
-                    handle: EvidenceHandle(handle.into()),
-                },
-                None => unknown(),
-            }
-        }
-        Some(ToolName::ContextHunt) => match input.get("goal").and_then(|value| value.as_str()) {
-            Some(goal) if !goal.trim().is_empty() => TweakieTool::Hunt {
-                goal: goal.to_owned(),
-            },
-            _ => unknown(),
-        },
+        Some(ToolName::WorkspaceCurrent) => TweakieTool::WorkspaceCurrent,
+        Some(ToolName::ContentRead) => parse_content_read(input).unwrap_or_else(unknown),
+        Some(ToolName::ContentEdit) => parse_content_edit(input).unwrap_or_else(unknown),
         Some(ToolName::DesktopSnapshot) => {
             match input.get("scope").and_then(|value| value.as_str()) {
                 Some("foreground") => TweakieTool::DesktopSnapshot {
@@ -86,17 +125,82 @@ pub(crate) fn parse_tool(name: &str, input: &serde_json::Value) -> TweakieTool {
             }
             _ => unknown(),
         },
-        Some(ToolName::Act) => parse_act(input),
+        Some(ToolName::DesktopAct) => parse_act(input),
         None => unknown(),
     }
 }
 
-/// `act`'s arguments as an [`ActionRequest`]: a non-blank verb, one target and an optional
-/// object of arguments. Anything else is `Unknown`, so the dispatcher answers with a note
-/// instead of running a half-specified action.
-fn parse_act(input: &serde_json::Value) -> TweakieTool {
+/// A present optional string: absent or `null` is `Ok(None)`, a non-blank string is
+/// `Ok(Some(..))`, and a blank string or another type is an error so the call becomes `Unknown`.
+fn optional_text(object: &Map<String, Value>, key: &str) -> Result<Option<String>, ()> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) if !text.trim().is_empty() => Ok(Some(text.clone())),
+        Some(_) => Err(()),
+    }
+}
+
+/// `content.read`: the workspace, ref and cursor are all optional, but a present one must be a
+/// non-blank string.
+fn parse_content_read(input: &Value) -> Option<TweakieTool> {
+    let object = input.as_object()?;
+    Some(TweakieTool::ContentRead {
+        workspace: optional_text(object, "workspace").ok()?.map(WorkspaceId),
+        reference: optional_text(object, "ref").ok()?.map(ContentRef),
+        cursor: optional_text(object, "cursor").ok()?,
+    })
+}
+
+/// `content.edit`: the node, the operation, the value and the mode are required; the prior read
+/// is named by an optional `expected_version` or `proposal_id`. A version of the wrong shape or
+/// with a blank part is `Unknown`, never coerced. Whether an apply names a read at all is
+/// checked by the handler, which can say which requirement is missing.
+fn parse_content_edit(input: &Value) -> Option<TweakieTool> {
+    let object = input.as_object()?;
+    let reference = ContentRef(optional_text(object, "ref").ok()??);
+    let op = match object.get("op")?.as_str()? {
+        "replace" => EditOp::Replace,
+        "insert" => EditOp::Insert,
+        _ => return None,
+    };
+    let value = match object.get("value")? {
+        Value::String(value) => value.clone(),
+        _ => return None,
+    };
+    let mode = match object.get("mode")?.as_str()? {
+        "propose" => EditMode::Propose,
+        "apply" => EditMode::Apply,
+        _ => return None,
+    };
+    let expected_version = match object.get("expected_version") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let version: TargetVersion = serde_json::from_value(value.clone()).ok()?;
+            if !version.is_well_formed() {
+                return None;
+            }
+            Some(version)
+        }
+    };
+    let proposal_id = optional_text(object, "proposal_id").ok()?;
+    Some(TweakieTool::ContentEdit {
+        request: ContentEditRequest {
+            reference,
+            op,
+            value,
+            mode,
+            expected_version,
+            proposal_id,
+        },
+    })
+}
+
+/// `desktop.act`'s arguments as an [`ActionRequest`]: a non-blank verb, one target and an
+/// optional object of arguments. Anything else is `Unknown`, so the dispatcher answers with a
+/// note instead of running a half-specified action.
+fn parse_act(input: &Value) -> TweakieTool {
     let unknown = || TweakieTool::Unknown {
-        name: ACT.into(),
+        name: DESKTOP_ACT.into(),
         input: input.to_string(),
     };
     let Some(object) = input.as_object() else {
@@ -104,7 +208,7 @@ fn parse_act(input: &serde_json::Value) -> TweakieTool {
     };
     let Some(verb) = object
         .get("verb")
-        .and_then(serde_json::Value::as_str)
+        .and_then(Value::as_str)
         .filter(|verb| !verb.trim().is_empty())
     else {
         return unknown();
@@ -112,7 +216,7 @@ fn parse_act(input: &serde_json::Value) -> TweakieTool {
     let Some(target) = object.get("target") else {
         return unknown();
     };
-    let Ok(target) = serde_json::from_value::<ActionTarget>(target.clone()) else {
+    let Ok(target) = serde_json::from_value::<contracts::ActionTarget>(target.clone()) else {
         return unknown();
     };
     let args = match object.get("args") {
@@ -120,8 +224,8 @@ fn parse_act(input: &serde_json::Value) -> TweakieTool {
         Some(value) if value.is_object() => value.clone(),
         Some(_) => return unknown(),
     };
-    TweakieTool::Act {
-        request: ActionRequest {
+    TweakieTool::DesktopAct {
+        request: contracts::ActionRequest {
             verb: verb.to_owned(),
             target: Some(target),
             args,
@@ -133,44 +237,192 @@ fn parse_act(input: &serde_json::Value) -> TweakieTool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_known_tool_parses_into_the_typed_surface() {
-        let tool = parse_tool("context.expand", &serde_json::json!({ "handle": "h-1" }));
-        assert_eq!(
-            tool,
-            TweakieTool::Expand {
-                handle: EvidenceHandle("h-1".into())
-            }
-        );
-        assert_eq!(tool.name(), "context.expand");
-        assert_eq!(tool_input(&tool), serde_json::json!({ "handle": "h-1" }));
+    fn version(anchor: &str, hash: &str) -> Value {
+        serde_json::json!({
+            "workspace_id": "w-1",
+            "document_id": "d-1",
+            "target_anchor": anchor,
+            "target_hash": hash,
+        })
     }
 
     #[test]
-    fn hunt_parses_and_echoes_its_goal() {
+    fn workspace_current_parses_with_its_catalog_name() {
+        let tool = parse_tool("workspace.current", &serde_json::json!({}));
+        assert_eq!(tool, TweakieTool::WorkspaceCurrent);
+        assert_eq!(tool.name(), "workspace.current");
+        assert_eq!(tool_input(&tool), serde_json::json!({}));
+    }
+
+    #[test]
+    fn content_read_parses_its_optional_arguments() {
         let tool = parse_tool(
-            "context.hunt",
-            &serde_json::json!({ "goal": "save button" }),
+            "content.read",
+            &serde_json::json!({ "workspace": "w-1", "ref": "r-1", "cursor": "c-1" }),
         );
         assert_eq!(
             tool,
-            TweakieTool::Hunt {
-                goal: "save button".into()
+            TweakieTool::ContentRead {
+                workspace: Some(WorkspaceId("w-1".into())),
+                reference: Some(ContentRef("r-1".into())),
+                cursor: Some("c-1".into()),
             }
         );
-        assert_eq!(tool.name(), "context.hunt");
+        assert_eq!(tool.name(), "content.read");
         assert_eq!(
             tool_input(&tool),
-            serde_json::json!({ "goal": "save button" })
+            serde_json::json!({ "workspace": "w-1", "ref": "r-1", "cursor": "c-1" })
         );
+        let bare = parse_tool("content.read", &serde_json::json!({}));
+        assert_eq!(
+            bare,
+            TweakieTool::ContentRead {
+                workspace: None,
+                reference: None,
+                cursor: None,
+            }
+        );
+        assert_eq!(tool_input(&bare), serde_json::json!({}));
+        for input in [
+            serde_json::json!({ "ref": " " }),
+            serde_json::json!({ "ref": 7 }),
+            serde_json::json!({ "cursor": {} }),
+        ] {
+            let tool = parse_tool("content.read", &input);
+            assert!(
+                matches!(&tool, TweakieTool::Unknown { name, .. } if name == "content.read"),
+                "{input} parsed to {tool:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn content_edit_parses_a_proposal_and_echoes_it() {
+        let input = serde_json::json!({
+            "ref": "r-1",
+            "op": "replace",
+            "value": "shorter",
+            "mode": "propose"
+        });
+        let tool = parse_tool("content.edit", &input);
+        assert_eq!(tool.name(), "content.edit");
+        let TweakieTool::ContentEdit { request } = &tool else {
+            panic!("content.edit parsed to {tool:?}");
+        };
+        assert_eq!(request.reference, ContentRef("r-1".into()));
+        assert_eq!(request.op, EditOp::Replace);
+        assert_eq!(request.value, "shorter");
+        assert_eq!(request.mode, EditMode::Propose);
+        assert_eq!(request.expected_version, None);
+        assert_eq!(request.proposal_id, None);
+        assert_eq!(tool_input(&tool), input);
+    }
+
+    #[test]
+    fn null_optional_fields_parse_as_absent() {
+        let read = parse_tool(
+            "content.read",
+            &serde_json::json!({ "workspace": null, "ref": null, "cursor": null }),
+        );
+        assert_eq!(
+            read,
+            TweakieTool::ContentRead {
+                workspace: None,
+                reference: None,
+                cursor: None,
+            }
+        );
+        let edit = parse_tool(
+            "content.edit",
+            &serde_json::json!({
+                "ref": "r-1",
+                "op": "replace",
+                "value": "x",
+                "mode": "apply",
+                "proposal_id": "proposal-1",
+                "expected_version": null
+            }),
+        );
+        let TweakieTool::ContentEdit { request } = &edit else {
+            panic!("content.edit parsed to {edit:?}");
+        };
+        assert_eq!(request.expected_version, None);
+        assert_eq!(request.proposal_id.as_deref(), Some("proposal-1"));
+    }
+
+    #[test]
+    fn content_edit_parses_an_apply_naming_its_prior_read() {
+        let tool = parse_tool(
+            "content.edit",
+            &serde_json::json!({
+                "ref": "r-1",
+                "op": "insert",
+                "value": "more",
+                "mode": "apply",
+                "expected_version": version("p:2", "h-1")
+            }),
+        );
+        let TweakieTool::ContentEdit { request } = &tool else {
+            panic!("content.edit parsed to {tool:?}");
+        };
+        assert_eq!(
+            request.expected_version,
+            Some(TargetVersion {
+                workspace_id: WorkspaceId("w-1".into()),
+                document_id: contracts::DocumentId("d-1".into()),
+                target_anchor: contracts::TargetAnchor("p:2".into()),
+                target_hash: contracts::TargetHash("h-1".into()),
+            })
+        );
+        assert!(tool_input(&tool)["expected_version"].is_object());
+
+        let staged = parse_tool(
+            "content.edit",
+            &serde_json::json!({
+                "ref": "r-1",
+                "op": "replace",
+                "value": "x",
+                "mode": "apply",
+                "proposal_id": "proposal-1"
+            }),
+        );
+        let TweakieTool::ContentEdit { request } = &staged else {
+            panic!("content.edit parsed to {staged:?}");
+        };
+        assert_eq!(request.proposal_id.as_deref(), Some("proposal-1"));
+        assert_eq!(tool_input(&staged)["proposal_id"], "proposal-1");
+    }
+
+    #[test]
+    fn a_malformed_content_edit_is_unknown() {
         for input in [
             serde_json::json!({}),
-            serde_json::json!({ "goal": "  " }),
-            serde_json::json!({ "goal": 7 }),
+            serde_json::json!({ "ref": "r-1", "op": "replace", "value": "x" }),
+            serde_json::json!({ "ref": "r-1", "op": "move", "value": "x", "mode": "propose" }),
+            serde_json::json!({ "ref": "r-1", "op": "replace", "value": 7, "mode": "propose" }),
+            serde_json::json!({ "ref": " ", "op": "replace", "value": "x", "mode": "propose" }),
+            serde_json::json!({
+                "ref": "r-1", "op": "replace", "value": "x", "mode": "apply",
+                "expected_version": { "workspace_id": "w-1" }
+            }),
+            serde_json::json!({
+                "ref": "r-1", "op": "replace", "value": "x", "mode": "apply",
+                "expected_version": {
+                    "workspace_id": "w-1", "document_id": "d-1",
+                    "target_anchor": "p:1", "target_hash": ""
+                }
+            }),
+            serde_json::json!({
+                "ref": "r-1", "op": "replace", "value": "x", "mode": "propose",
+                "expected_version": {
+                    "workspace_id": "w-1", "document_id": "d-1",
+                    "target_anchor": "p:1", "target_hash": "h-1", "revision": "rev-2"
+                }
+            }),
         ] {
-            let tool = parse_tool("context.hunt", &input);
+            let tool = parse_tool("content.edit", &input);
             assert!(
-                matches!(&tool, TweakieTool::Unknown { name, .. } if name == "context.hunt"),
+                matches!(&tool, TweakieTool::Unknown { name, .. } if name == "content.edit"),
                 "{input} parsed to {tool:?}"
             );
         }
@@ -236,21 +488,21 @@ mod tests {
     }
 
     #[test]
-    fn act_parses_into_a_node_request_and_echoes_its_arguments() {
+    fn desktop_act_parses_into_a_node_request_and_echoes_its_arguments() {
         let input = serde_json::json!({
             "verb": "invoke",
             "target": { "node": { "snapshot": "s-1", "node": "uia-rt:1.2" } },
             "args": {}
         });
-        let tool = parse_tool("act", &input);
-        assert_eq!(tool.name(), "act");
-        let TweakieTool::Act { request } = &tool else {
-            panic!("act parsed to {tool:?}");
+        let tool = parse_tool("desktop.act", &input);
+        assert_eq!(tool.name(), "desktop.act");
+        let TweakieTool::DesktopAct { request } = &tool else {
+            panic!("desktop.act parsed to {tool:?}");
         };
         assert_eq!(request.verb, "invoke");
         assert_eq!(
             request.target,
-            Some(ActionTarget::Node(NodeRef {
+            Some(contracts::ActionTarget::Node(NodeRef {
                 snapshot: contracts::SnapshotId("s-1".into()),
                 node: contracts::NodeId("uia-rt:1.2".into()),
             }))
@@ -259,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn an_incomplete_or_malformed_act_is_unknown() {
+    fn an_incomplete_or_malformed_desktop_act_is_unknown() {
         for input in [
             serde_json::json!({}),
             serde_json::json!({ "verb": "invoke" }),
@@ -274,10 +526,24 @@ mod tests {
                 "args": []
             }),
         ] {
-            let tool = parse_tool("act", &input);
+            let tool = parse_tool("desktop.act", &input);
             assert!(
-                matches!(&tool, TweakieTool::Unknown { name, .. } if name == "act"),
+                matches!(&tool, TweakieTool::Unknown { name, .. } if name == "desktop.act"),
                 "{input} parsed to {tool:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_old_names_are_not_offered() {
+        for retired in ["act", "context.expand", "context.hunt"] {
+            let tool = parse_tool(
+                retired,
+                &serde_json::json!({ "handle": "h-1", "goal": "save" }),
+            );
+            assert!(
+                matches!(&tool, TweakieTool::Unknown { name, .. } if name == retired),
+                "{retired} parsed to {tool:?}"
             );
         }
     }
@@ -296,19 +562,19 @@ mod tests {
         assert_eq!(unknown.name(), "web.search");
         assert_eq!(tool_input(&unknown), serde_json::json!({ "q": "x" }));
 
-        let malformed = parse_tool("context.expand", &serde_json::json!({ "h": 1 }));
+        let malformed = parse_tool("content.read", &serde_json::json!({ "ref": 1 }));
         assert!(
-            matches!(malformed, TweakieTool::Unknown { ref name, .. } if name == "context.expand")
+            matches!(malformed, TweakieTool::Unknown { ref name, .. } if name == "content.read")
         );
         // A valid but unexpected object is echoed unchanged; only non-object text falls back.
-        assert_eq!(tool_input(&malformed), serde_json::json!({ "h": 1 }));
+        assert_eq!(tool_input(&malformed), serde_json::json!({ "ref": 1 }));
         let broken = TweakieTool::Unknown {
-            name: "context.expand".into(),
+            name: "content.read".into(),
             input: "{not json".into(),
         };
         assert_eq!(tool_input(&broken), serde_json::json!({}));
         let scalar = TweakieTool::Unknown {
-            name: "context.expand".into(),
+            name: "content.read".into(),
             input: "42".into(),
         };
         assert_eq!(tool_input(&scalar), serde_json::json!({}));

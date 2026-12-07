@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Tier;
-use crate::{ActionRequest, ActionSummary, ContextBundle, EvidenceHandle, Issue, NodeRef};
+use crate::{
+    ActionRequest, ActionSummary, ContentEditRequest, ContentRef, ContextBundle, Issue, NodeRef,
+    WorkspaceId,
+};
 
 /// What a hunt tool declares about itself: MCP-shaped (name, description, input schema), the tier
 /// its evidence occupies and its side-effect class (spec §6 rule 7). The rest of the manifest is
@@ -44,39 +47,45 @@ pub enum SnapshotScope {
     BoundWindow,
 }
 
-/// Every tool name Tweakie offers, in one catalog (#430, #431). The provider declaration, the
-/// parse, the echo, the dispatcher and the policy all read names from here, so no layer keeps
-/// its own copy. Adding a tool adds one variant here and its handler; nothing else matches on a
-/// name string.
+/// Every tool name Tweakie offers the model, in one catalog (#430, #431). The provider
+/// declaration, the parse, the echo, the dispatcher and the policy all read names from here, so
+/// no layer keeps its own copy. v1 offers exactly six (R2): three content tools over the bound
+/// workspace and three desktop tools as the CUA fallback. The old `context.*` tools and the bare
+/// `act` name are gone; there is no second spelling for any tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolName {
-    ContextExpand,
-    /// Goal-directed search of the captured window's accessibility tree (P2-hunt).
-    ContextHunt,
+    /// The workspace this ask is bound to: identity, attention and capabilities.
+    WorkspaceCurrent,
+    /// A bounded read of the bound workspace, from an optional ref or cursor.
+    ContentRead,
+    /// A proposal or an apply of a replacement or insertion in the bound workspace.
+    ContentEdit,
     DesktopSnapshot,
     DesktopRead,
-    /// The one write tool (P6): an action on the captured window, behind Guard.
-    Act,
+    /// The one desktop write tool: an action on the captured window, behind Guard.
+    DesktopAct,
 }
 
 impl ToolName {
     /// Every name this build offers, in declaration order.
-    pub const ALL: [Self; 5] = [
-        Self::ContextExpand,
-        Self::ContextHunt,
+    pub const ALL: [Self; 6] = [
+        Self::WorkspaceCurrent,
+        Self::ContentRead,
+        Self::ContentEdit,
         Self::DesktopSnapshot,
         Self::DesktopRead,
-        Self::Act,
+        Self::DesktopAct,
     ];
 
     /// The name a provider sees on the wire.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::ContextExpand => "context.expand",
-            Self::ContextHunt => "context.hunt",
+            Self::WorkspaceCurrent => "workspace.current",
+            Self::ContentRead => "content.read",
+            Self::ContentEdit => "content.edit",
             Self::DesktopSnapshot => "desktop.snapshot",
             Self::DesktopRead => "desktop.read",
-            Self::Act => "act",
+            Self::DesktopAct => "desktop.act",
         }
     }
 
@@ -86,27 +95,38 @@ impl ToolName {
     }
 }
 
-/// The provider-facing name of `context.expand`.
-pub const CONTEXT_EXPAND: &str = ToolName::ContextExpand.as_str();
-/// The provider-facing name of `context.hunt`.
-pub const CONTEXT_HUNT: &str = ToolName::ContextHunt.as_str();
+/// The provider-facing name of `workspace.current`.
+pub const WORKSPACE_CURRENT: &str = ToolName::WorkspaceCurrent.as_str();
+/// The provider-facing name of `content.read`.
+pub const CONTENT_READ: &str = ToolName::ContentRead.as_str();
+/// The provider-facing name of `content.edit`.
+pub const CONTENT_EDIT: &str = ToolName::ContentEdit.as_str();
 /// The provider-facing name of `desktop.snapshot`.
 pub const DESKTOP_SNAPSHOT: &str = ToolName::DesktopSnapshot.as_str();
 /// The provider-facing name of `desktop.read`.
 pub const DESKTOP_READ: &str = ToolName::DesktopRead.as_str();
-/// The provider-facing name of `act`.
-pub const ACT: &str = ToolName::Act.as_str();
+/// The provider-facing name of `desktop.act`.
+pub const DESKTOP_ACT: &str = ToolName::DesktopAct.as_str();
 
 /// The typed tool surface (#430). A provider's JSON arguments are parsed into one of these at
 /// the adapter boundary; an unknown name or a malformed argument is a tool error, never a
-/// free-form command. `act`'s JSON arguments have no `Eq`/`Hash`, so neither does the surface.
+/// free-form command. `desktop.act`'s JSON arguments have no `Eq`/`Hash`, so neither does the
+/// surface.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TweakieTool {
-    /// Return the full cached item behind an evidence handle, re-fitted to the budget.
-    Expand { handle: EvidenceHandle },
-    /// Search the captured window's accessibility tree for nodes relevant to a goal, and make
-    /// the matching nodes addressable in a fresh snapshot. Read-only: no screenshot or focus read.
-    Hunt { goal: String },
+    /// The bound workspace's identity, attention and capabilities. Read-only.
+    WorkspaceCurrent,
+    /// Read the bound workspace from a ref or cursor. Read-only and bounded; a missing adapter
+    /// is `Unsupported`, never fabricated content.
+    ContentRead {
+        workspace: Option<WorkspaceId>,
+        /// The node to read, as returned by an earlier read. Opaque.
+        reference: Option<ContentRef>,
+        cursor: Option<String>,
+    },
+    /// Propose or apply an edit to one node. A proposal has no external effect; an apply names
+    /// the read it is based on and is gated by Guard in a later step.
+    ContentEdit { request: ContentEditRequest },
     /// Read the captured (or bound) window's accessibility tree and make its nodes addressable
     /// inside one snapshot. Read-only: no screenshot, pixel or focus read.
     DesktopSnapshot { scope: SnapshotScope },
@@ -115,7 +135,7 @@ pub enum TweakieTool {
     DesktopRead { reference: NodeRef },
     /// Act on the captured window through the quiet accessibility engine, behind Guard (P6).
     /// The model names a verb and a target; it never names an engine or confirms its own action.
-    Act { request: ActionRequest },
+    DesktopAct { request: ActionRequest },
     /// A call this run does not offer (or whose arguments did not parse). It is never executed:
     /// the dispatcher answers it with an error result the model can correct, and the original
     /// name and raw arguments are echoed back unchanged (#431).
@@ -127,11 +147,12 @@ impl TweakieTool {
     /// provider sent for a call that did not parse.
     pub fn name(&self) -> &str {
         match self {
-            Self::Expand { .. } => CONTEXT_EXPAND,
-            Self::Hunt { .. } => CONTEXT_HUNT,
+            Self::WorkspaceCurrent => WORKSPACE_CURRENT,
+            Self::ContentRead { .. } => CONTENT_READ,
+            Self::ContentEdit { .. } => CONTENT_EDIT,
             Self::DesktopSnapshot { .. } => DESKTOP_SNAPSHOT,
             Self::DesktopRead { .. } => DESKTOP_READ,
-            Self::Act { .. } => ACT,
+            Self::DesktopAct { .. } => DESKTOP_ACT,
             Self::Unknown { name, .. } => name,
         }
     }
@@ -145,8 +166,8 @@ pub struct ToolCall {
 }
 
 /// A tool's answer: the assembled, fenced bundle plus its own notes. `cached` says the result
-/// came from the ask's evidence cache rather than a new capture. An `act` call also carries the
-/// ticket-free [`ActionSummary`]; the full report and its ticket stay on the UI side.
+/// came from the ask's evidence cache rather than a new capture. A `desktop.act` call also
+/// carries the ticket-free [`ActionSummary`]; the full report and its ticket stay on the UI side.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolResult {
     pub id: ToolCallId,
@@ -175,52 +196,63 @@ mod tests {
 
     #[test]
     fn the_catalog_is_the_only_source_of_tool_names() {
-        assert_eq!(ToolName::ALL.len(), 5);
+        assert_eq!(ToolName::ALL.len(), 6);
         for name in ToolName::ALL {
             assert_eq!(ToolName::parse(name.as_str()), Some(name));
         }
-        assert_eq!(ToolName::parse("web.search"), None);
-        assert_eq!(CONTEXT_EXPAND, "context.expand");
-        assert_eq!(CONTEXT_HUNT, "context.hunt");
+        assert_eq!(
+            ToolName::ALL.map(ToolName::as_str),
+            [
+                "workspace.current",
+                "content.read",
+                "content.edit",
+                "desktop.snapshot",
+                "desktop.read",
+                "desktop.act",
+            ]
+        );
+        // The old names are gone, not aliased: one tool, one spelling.
+        for retired in ["act", "context.expand", "context.hunt", "web.search"] {
+            assert_eq!(ToolName::parse(retired), None, "{retired} is not offered");
+        }
+        assert_eq!(WORKSPACE_CURRENT, "workspace.current");
+        assert_eq!(CONTENT_READ, "content.read");
+        assert_eq!(CONTENT_EDIT, "content.edit");
         assert_eq!(DESKTOP_SNAPSHOT, "desktop.snapshot");
         assert_eq!(DESKTOP_READ, "desktop.read");
-        assert_eq!(ACT, "act");
+        assert_eq!(DESKTOP_ACT, "desktop.act");
     }
 
     #[test]
     fn a_typed_call_echoes_its_catalog_name() {
-        let expand = TweakieTool::Expand {
-            handle: EvidenceHandle("h-1".into()),
+        let current = TweakieTool::WorkspaceCurrent;
+        assert_eq!(current.name(), WORKSPACE_CURRENT);
+        let read = TweakieTool::ContentRead {
+            workspace: None,
+            reference: Some(ContentRef("r-1".into())),
+            cursor: None,
         };
-        assert_eq!(expand.name(), CONTEXT_EXPAND);
-        assert_eq!(
-            ToolName::parse(expand.name()),
-            Some(ToolName::ContextExpand)
-        );
-        let hunt = TweakieTool::Hunt {
-            goal: "the save button".into(),
-        };
-        assert_eq!(hunt.name(), CONTEXT_HUNT);
-        assert_eq!(ToolName::parse(hunt.name()), Some(ToolName::ContextHunt));
+        assert_eq!(read.name(), CONTENT_READ);
+        assert_eq!(ToolName::parse(read.name()), Some(ToolName::ContentRead));
         let snapshot = TweakieTool::DesktopSnapshot {
             scope: SnapshotScope::Foreground,
         };
         assert_eq!(snapshot.name(), DESKTOP_SNAPSHOT);
-        let read = TweakieTool::DesktopRead {
+        let node = TweakieTool::DesktopRead {
             reference: NodeRef {
                 snapshot: crate::SnapshotId("s-1".into()),
                 node: crate::NodeId("n-1".into()),
             },
         };
-        assert_eq!(read.name(), DESKTOP_READ);
-        let act = TweakieTool::Act {
+        assert_eq!(node.name(), DESKTOP_READ);
+        let act = TweakieTool::DesktopAct {
             request: crate::ActionRequest {
                 verb: "invoke".into(),
                 target: None,
                 args: serde_json::json!({}),
             },
         };
-        assert_eq!(act.name(), ACT);
+        assert_eq!(act.name(), DESKTOP_ACT);
         // An unparsed call keeps the provider's own name so the result can echo it.
         let unknown = TweakieTool::Unknown {
             name: "web.search".into(),

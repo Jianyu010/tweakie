@@ -11,10 +11,14 @@ pub use crate::diff::DiffBaseline;
 pub use crate::digest::{
     Coverage, Episode, IntervalDigest, MAX_EPISODES, MAX_SPANS, SPAN_CHARS, SpanExcerpt, digest,
 };
-pub use crate::harness::act::{ActTools, ActionOffer, act_spec};
+pub use crate::harness::act::{ActTools, ActionOffer, desktop_act_spec};
 pub use crate::harness::agent_run::{
     ACTION_NOTICE, AgentRun, CancelReason, FINAL_ROUND_NOTICE, FinalizeReason, RunLimits, RunState,
     RunStep,
+};
+pub use crate::harness::content::{
+    CONTENT_EDIT, CONTENT_READ, ContentTools, WORKSPACE_CURRENT, content_edit_spec,
+    content_read_spec, workspace_current_spec,
 };
 pub use crate::harness::context_engine::{
     AssembledContext, ContextEngine, UNTRUSTED_CLOSE, UNTRUSTED_OPEN,
@@ -23,14 +27,12 @@ pub use crate::harness::desktop::{
     ActionGate, DESKTOP_READ, DESKTOP_SNAPSHOT, DesktopBinding, DesktopTools, desktop_read_spec,
     desktop_snapshot_spec, tool_specs,
 };
-pub use crate::harness::tool_dispatch::{
-    CONTEXT_EXPAND, ContextExpand, ToolDispatchPort, ToolPolicyPort, context_expand_spec,
-};
+pub use crate::harness::tool_dispatch::{ToolDispatchPort, ToolPolicyPort};
 pub use crate::harness::tool_host::ToolHost;
 pub use crate::harness::workflow_management::{
     AmbientAnalysis, AmbientTask, FlowOutcome, MetadataPort, WorkflowManagement,
 };
-pub use crate::hunt::{HuntInput, expand, fallback, hunt};
+pub use crate::hunt::{HuntInput, fallback, hunt};
 pub use crate::judge_schedule::{Digest, JudgeSchedule, LookSignals, MIN_LOOK_GAP, NotDueReason};
 pub use crate::lanes::Lane;
 pub use crate::ledger::{

@@ -109,7 +109,7 @@ impl Hunter {
         outcome
     }
 
-    /// More of one piece of evidence, for `context.expand` (#4, slice E): the full item the
+    /// More of one piece of evidence (#4, slice E): the full item the
     /// cache stored before the hunt's fit, re-trimmed to `budget` for `target`. The handle is not
     /// minted again, so expanding the same handle twice works. A handle the session no longer
     /// holds — cleared at a session switch, evicted, or from another session — is `Expired`.
