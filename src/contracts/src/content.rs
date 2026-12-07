@@ -42,9 +42,10 @@ pub struct TargetVersion {
 
 impl TargetVersion {
     /// Whether two reads address the same unchanged slice. The document revision is not part of
-    /// the tuple, so a change there alone does not make a ref stale.
+    /// the tuple, so a change there alone does not make a ref stale. A malformed version on
+    /// either side never matches, even though two equally blank versions compare equal.
     pub fn matches(&self, other: &Self) -> bool {
-        self == other
+        self.is_well_formed() && other.is_well_formed() && self == other
     }
 
     /// Every part names the slice: an empty or blank part is a malformed version, not a match
@@ -177,6 +178,9 @@ pub struct ContentEditRequest {
 pub enum EditRequestRefusal {
     /// An apply names neither `expected_version` nor a non-blank `proposal_id`.
     MissingVersion,
+    /// An apply carries an `expected_version` with a blank part. It is refused wherever the
+    /// request was built, not only where the JSON was parsed.
+    MalformedVersion,
 }
 
 impl EditRequestRefusal {
@@ -186,6 +190,10 @@ impl EditRequestRefusal {
                 "an apply edit must name the read it is based on, as expected_version or \
                  proposal_id"
             }
+            Self::MalformedVersion => {
+                "the expected_version of an apply edit must name a workspace, document, anchor \
+                 and hash"
+            }
         }
     }
 }
@@ -193,8 +201,15 @@ impl EditRequestRefusal {
 impl ContentEditRequest {
     /// The first reason this request cannot run, if any.
     pub fn refusal(&self) -> Option<EditRequestRefusal> {
-        if self.mode == EditMode::Apply
-            && self.expected_version.is_none()
+        if self.mode != EditMode::Apply {
+            return None;
+        }
+        if let Some(version) = &self.expected_version
+            && !version.is_well_formed()
+        {
+            return Some(EditRequestRefusal::MalformedVersion);
+        }
+        if self.expected_version.is_none()
             && !self
                 .proposal_id
                 .as_deref()
@@ -257,10 +272,12 @@ mod tests {
 
     #[test]
     fn a_blank_part_is_not_a_match_for_another_blank_part() {
-        // Equality alone would accept two equally malformed versions; callers check
-        // `is_well_formed` first, and this pins why that check is required.
+        // Equality alone would accept two equally malformed versions; `matches` refuses a
+        // malformed side, so no caller can treat one as a valid prior read.
         assert_eq!(version("", ""), version("", ""));
         assert!(!version("", "").is_well_formed());
+        assert!(!version("", "").matches(&version("", "")));
+        assert!(!version("p:1", "h-1").matches(&version("", "")));
     }
 
     #[test]
@@ -316,6 +333,16 @@ mod tests {
             ..base.clone()
         };
         assert_eq!(named.refusal(), None);
+        // A malformed version is refused wherever the request was built, not only when parsed.
+        let malformed = ContentEditRequest {
+            expected_version: Some(version("", "h-1")),
+            proposal_id: Some("proposal-1".into()),
+            ..base.clone()
+        };
+        assert_eq!(
+            malformed.refusal(),
+            Some(EditRequestRefusal::MalformedVersion)
+        );
         // A proposal has no external effect, so it needs no prior read.
         let propose = ContentEditRequest {
             mode: EditMode::Propose,

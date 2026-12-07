@@ -130,11 +130,11 @@ pub(crate) fn parse_tool(name: &str, input: &Value) -> TweakieTool {
     }
 }
 
-/// A present optional string: absent is `Ok(None)`, a non-blank string is `Ok(Some(..))`, and a
-/// blank string or another type is an error so the call becomes `Unknown`.
+/// A present optional string: absent or `null` is `Ok(None)`, a non-blank string is
+/// `Ok(Some(..))`, and a blank string or another type is an error so the call becomes `Unknown`.
 fn optional_text(object: &Map<String, Value>, key: &str) -> Result<Option<String>, ()> {
     match object.get(key) {
-        None => Ok(None),
+        None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) if !text.trim().is_empty() => Ok(Some(text.clone())),
         Some(_) => Err(()),
     }
@@ -173,7 +173,7 @@ fn parse_content_edit(input: &Value) -> Option<TweakieTool> {
         _ => return None,
     };
     let expected_version = match object.get("expected_version") {
-        None => None,
+        None | Some(Value::Null) => None,
         Some(value) => {
             let version: TargetVersion = serde_json::from_value(value.clone()).ok()?;
             if !version.is_well_formed() {
@@ -316,6 +316,38 @@ mod tests {
         assert_eq!(request.expected_version, None);
         assert_eq!(request.proposal_id, None);
         assert_eq!(tool_input(&tool), input);
+    }
+
+    #[test]
+    fn null_optional_fields_parse_as_absent() {
+        let read = parse_tool(
+            "content.read",
+            &serde_json::json!({ "workspace": null, "ref": null, "cursor": null }),
+        );
+        assert_eq!(
+            read,
+            TweakieTool::ContentRead {
+                workspace: None,
+                reference: None,
+                cursor: None,
+            }
+        );
+        let edit = parse_tool(
+            "content.edit",
+            &serde_json::json!({
+                "ref": "r-1",
+                "op": "replace",
+                "value": "x",
+                "mode": "apply",
+                "proposal_id": "proposal-1",
+                "expected_version": null
+            }),
+        );
+        let TweakieTool::ContentEdit { request } = &edit else {
+            panic!("content.edit parsed to {edit:?}");
+        };
+        assert_eq!(request.expected_version, None);
+        assert_eq!(request.proposal_id.as_deref(), Some("proposal-1"));
     }
 
     #[test]

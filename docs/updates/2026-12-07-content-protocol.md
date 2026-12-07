@@ -7,10 +7,11 @@
   shared code or built by the model — a read returns it and an edit echoes it back. The version
   tuple is the whole validity rule: an edit at the target anchor or hash invalidates the ref, an
   edit elsewhere in the document does not, and the document revision is carried only for display
-  and diagnosis. A blank part is malformed rather than a match, a malformed or unknown-field
-  version is refused instead of coerced, a node declares its actions and an undeclared one is
-  refused, and an apply that names neither a read nor a proposal is refused before any adapter
-  runs. `Unsupported` and `Unknown` stay ordinary outcomes: an unwired content tool answers with
+  and diagnosis. A blank part is malformed rather than a match — for a version built anywhere,
+  not only for one that arrived as JSON — a malformed or unknown-field version is refused
+  instead of coerced, a `null` optional argument reads as absent rather than as a parse failure,
+  a node declares its actions and an undeclared one is refused, and an apply that names neither a
+  read nor a proposal is refused before any adapter runs. `Unsupported` and `Unknown` stay ordinary outcomes: an unwired content tool answers with
   a note, never with fabricated content.
 
   The model-visible catalog is now exactly six names, declared in one place
