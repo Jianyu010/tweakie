@@ -20,8 +20,11 @@
   a span that changed after the write (including the user typing into it), a read-back that is
   not the replacement, or a record that did not close leaves the edit in place instead of
   undoing what may be the user's own most recent action, and the result says which check failed.
-  A delayed programmatic undo is not offered, and undoing later is the user's own Ctrl+Z. Both
-  steps run on the bounded STA worker, and the
+  The re-check proves the target, not that the edit is still Word's newest action: an edit the
+  user makes outside the span between the read-back and the undo is indistinguishable, because
+  Word has no per-record undo. That residual window is accepted, not closed. A delayed
+  programmatic undo is not offered, and undoing later is the user's own Ctrl+Z. Both steps run
+  on the bounded STA worker, and the
   edit's timeout and cancellation notes say what was abandoned; once the write is granted the
   round trip is waited for, so a reported failure cannot overlap text that may still land. The
   permit is requested before the undo record opens, so a wait cannot group the user's typing into

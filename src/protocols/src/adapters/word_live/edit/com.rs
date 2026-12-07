@@ -222,7 +222,10 @@ mod binding {
             )));
         }
         // Only undo when the span still holds what the edit wrote; otherwise the undo step
-        // may belong to someone else. Without that proof, never run the undo at all.
+        // may belong to someone else. Without that proof, never run the undo at all. This
+        // proves the target, not that the edit is still Word's newest action: a user edit
+        // outside the span between the read-back and this call is indistinguishable, because
+        // Word offers no per-record undo. That residual window is accepted, not closed.
         let Some(applied_hash) = &undo.applied_hash else {
             return Ok(WordUndoOutcome::Refused(WordEditRefusal::new(
                 WordEditReason::UnverifiedUndo,
