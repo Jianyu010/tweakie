@@ -1434,6 +1434,14 @@ fn hover_survives_cursor_gap(latched: bool, last_seen_ms: u64, now_ms: u64) -> b
     latched && now_ms.saturating_sub(last_seen_ms) < CHATBOX_HOVER_HOLD_MS
 }
 
+/// The attention epoch's focus start as a monotonic instant, given the wall clock `now_ms`. A
+/// backward clock (`now_ms < since_ms`) is no signal rather than "just focused": rebuilding it
+/// as `now_at` would arm the settle gate on every check until the clock caught up.
+fn focus_since_at(now_ms: u64, since_ms: Option<u64>, now_at: SystemTime) -> Option<SystemTime> {
+    let elapsed = now_ms.checked_sub(since_ms?)?;
+    now_at.checked_sub(Duration::from_millis(elapsed))
+}
+
 /// Pointer-over attendance latches after the pointer enters the card: motion is the entry
 /// condition, but a pointer resting on the card keeps the cat settled. A card that slides under a
 /// parked pointer never sees that entry motion, so it does not attend itself. A moving pointer
@@ -2949,9 +2957,7 @@ fn start_companion_loop(app: AppHandle) {
                                 companion.attention_focus_since_ms(),
                             )
                         };
-                        let focus_since = focus_since_ms.and_then(|since| {
-                            now_at.checked_sub(Duration::from_millis(now.saturating_sub(since)))
-                        });
+                        let focus_since = focus_since_at(now, focus_since_ms, now_at);
                         let polled = {
                             // Lock order host -> session -> gate, as the judge worker's settle
                             // holds them; the reverse would deadlock against it.
@@ -3922,6 +3928,21 @@ mod tests {
             phys_rect: phys,
             scale,
         }
+    }
+
+    #[test]
+    fn a_focus_start_maps_onto_the_monotonic_clock() {
+        let now_at = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        assert_eq!(
+            focus_since_at(10_000, Some(7_500), now_at),
+            Some(now_at - Duration::from_millis(2_500))
+        );
+        assert_eq!(focus_since_at(10_000, None, now_at), None);
+        assert_eq!(
+            focus_since_at(7_000, Some(7_500), now_at),
+            None,
+            "a backward wall clock is no signal, not a fresh focus"
+        );
     }
 
     #[test]

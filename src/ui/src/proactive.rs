@@ -175,6 +175,11 @@ pub fn spawn_look(
             // decline (a snoozed cat, a deferral), and `shown` is false then. The host's settle
             // then records silence rather than capping the day or muting the topic for a remark
             // nobody saw.
+            //
+            // One epoch for both the decision and the settlement: a switch during placement
+            // cannot unsay a bubble that is already on screen. A later read would let the
+            // coordinator record Expired for a remark the user saw.
+            let epoch = lock(&state.companion).attention_epoch();
             let shown = match result.as_ref().ok().and_then(spoken_line) {
                 Some(line) => {
                     // A focus switch during the call makes the line about a window the user has
@@ -185,7 +190,7 @@ pub fn spawn_look(
                             let gate = lock(&state.gate);
                             gate.allow(SystemTime::now(), &look.topic) == GateDecision::Allow
                         }
-                        && lock(&state.companion).attention_epoch() == look.epoch;
+                        && epoch == look.epoch;
                     if may_speak {
                         let scene = lock(&state.companion).active_scene();
                         let mut bubble = AnalysisResult::of(&scene, OutputGrade::Bubble);
@@ -210,7 +215,6 @@ pub fn spawn_look(
                 }
                 None => false,
             };
-            let epoch = lock(&state.companion).attention_epoch();
             let outcome = {
                 // Lock order is host → session → gate, as the loop's poll holds them.
                 let mut host = lock(&host);
