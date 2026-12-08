@@ -12,8 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use common::Cancel;
 use contracts::{
     Budget, CaptureMethod, Confidence, ContextBundle, Evidence, EvidenceContent, EvidenceHandle,
-    Issue, IssueKind, NodeRef, Provenance, Redaction, RedactionStatus, SideEffect, SnapshotId,
-    SnapshotScope, Tier, ToolCall, ToolResult, Trust, TweakieTool,
+    Issue, IssueKind, NodeId, NodeRef, Provenance, Redaction, RedactionStatus, SideEffect,
+    SnapshotId, SnapshotScope, Tier, ToolCall, ToolResult, Trust, TweakieTool,
 };
 use driver::{
     CapturePolicy, DriverError, Exclusion, NodeResolution, OsDriver, SnapshotResolver,
@@ -62,8 +62,10 @@ pub fn desktop_read_spec() -> AgentToolSpec {
     AgentToolSpec {
         name: DESKTOP_READ.into(),
         description: "Read one node's role, name, value and bounds from the snapshot that \
-                      produced it. Fails when the snapshot expired, the reference is from \
-                      another snapshot, or the node has no stable identity. Read-only."
+                      produced it. A reference from an earlier snapshot, or no current \
+                      snapshot, is re-read once in a fresh snapshot and the result names its \
+                      id; a node missing from the current snapshot, or an ambiguous one, is \
+                      not re-snapshotted. Read-only."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
@@ -203,8 +205,38 @@ impl DesktopTools {
         if cancel.is_cancelled() {
             return cancelled(call);
         }
+        let mut refreshed = None;
         let (snapshot, node_id) = match self.snapshots.resolve(reference) {
             NodeResolution::Found { snapshot, node } => (snapshot, node),
+            // An earlier or absent snapshot left the model holding a reference it cannot use.
+            // One fresh read relocates the same stable identity there; a node missing from the
+            // current snapshot, or an ambiguous one, is never re-snapshotted.
+            NodeResolution::Expired(
+                expiry @ (driver::Expiry::NoSnapshot | driver::Expiry::AnotherSnapshot),
+            ) => {
+                let Some(binding) = &self.binding else {
+                    return ToolResult::failed(
+                        call.id.clone(),
+                        Issue::new(
+                            IssueKind::PermissionDenied,
+                            "this conversation has no live capture binding",
+                        ),
+                    );
+                };
+                if let Err(issue) = self.check_binding(binding, DESKTOP_READ) {
+                    return ToolResult::failed(call.id.clone(), issue);
+                }
+                if let Err(issue) = self.check_foreground(binding, DESKTOP_READ) {
+                    return ToolResult::failed(call.id.clone(), issue);
+                }
+                match self.refresh(binding, call, reference, expiry, cancel) {
+                    Ok((snapshot, node, id)) => {
+                        refreshed = Some(id);
+                        (snapshot, node)
+                    }
+                    Err(result) => return *result,
+                }
+            }
             NodeResolution::Expired(expiry) => {
                 return ToolResult::failed(
                     call.id.clone(),
@@ -232,24 +264,38 @@ impl DesktopTools {
                 ),
             );
         };
-        let Some(binding) = &self.binding else {
-            return ToolResult::failed(
-                call.id.clone(),
-                Issue::new(
-                    IssueKind::PermissionDenied,
-                    "this conversation has no live capture binding",
-                ),
-            );
-        };
-        if let Err(issue) = self.check_binding(binding, DESKTOP_READ) {
-            return ToolResult::failed(call.id.clone(), issue);
-        }
-        if let Err(issue) = self.check_foreground(binding, DESKTOP_READ) {
-            return ToolResult::failed(call.id.clone(), issue);
+        // The refresh path already passed the capture and foreground checks before it read the
+        // window; an ordinary read checks them now, after resolution, as P5 does.
+        if refreshed.is_none() {
+            let Some(binding) = &self.binding else {
+                return ToolResult::failed(
+                    call.id.clone(),
+                    Issue::new(
+                        IssueKind::PermissionDenied,
+                        "this conversation has no live capture binding",
+                    ),
+                );
+            };
+            if let Err(issue) = self.check_binding(binding, DESKTOP_READ) {
+                return ToolResult::failed(call.id.clone(), issue);
+            }
+            if let Err(issue) = self.check_foreground(binding, DESKTOP_READ) {
+                return ToolResult::failed(call.id.clone(), issue);
+            }
         }
         // The shared renderer escapes and caps provider text exactly like the tree renderer, so
         // a name or value can never break the line or fill the result (P5 review F1).
-        let (text, text_truncated) = protocols::api::render_node_detail(node, MAX_NODE_TEXT_CHARS);
+        let (detail, text_truncated) =
+            protocols::api::render_node_detail(node, MAX_NODE_TEXT_CHARS);
+        // A refreshed read names the new snapshot once and says the old reference is gone;
+        // only this node's detail follows, never the tree.
+        let text = match &refreshed {
+            Some(id) => format!(
+                "snapshot {} (the earlier reference expired; this node was re-read there)\n{detail}",
+                id.0
+            ),
+            None => detail,
+        };
         let mut issues = Vec::new();
         if text_truncated {
             issues.push(Issue::new(
@@ -273,6 +319,94 @@ impl DesktopTools {
             issues,
             cached: false,
             action: None,
+        }
+    }
+
+    /// Re-read the bound window once for a reference whose snapshot is gone. The read uses the
+    /// same bounds as `desktop.snapshot`, becomes the one current snapshot, and only the same
+    /// stable node identity is resolved in it; the caller renders that node, never the tree. A
+    /// provider or budget failure returns at once: one refresh, no retry.
+    fn refresh(
+        &self,
+        binding: &DesktopBinding,
+        call: &ToolCall,
+        reference: &NodeRef,
+        expiry: driver::Expiry,
+        cancel: &Cancel,
+    ) -> Result<(Arc<UiSnapshot>, NodeId, SnapshotId), Box<ToolResult>> {
+        let request = UiTreeRequest {
+            expected_pid: Some(binding.pid),
+            expected_window: binding.window,
+            expected_started_at: binding.started_at,
+            ..UiTreeRequest::default()
+        };
+        let root = match self.driver.ui_tree(&request) {
+            Ok(root) => root,
+            Err(error) => {
+                return Err(Box::new(ToolResult::failed(
+                    call.id.clone(),
+                    issue_from(error),
+                )));
+            }
+        };
+        if cancel.is_cancelled() {
+            return Err(Box::new(cancelled(call)));
+        }
+        let now = SystemTime::now();
+        let id = next_snapshot_id(now);
+        let truncated = any_truncated(&root);
+        // Reason, old and new id, size and truncation only; the tree's text never reaches a log.
+        eprintln!(
+            "tweakie: desktop.read refreshed an expired reference: {expiry:?}, old {}, new {}, {} nodes, truncated {}",
+            reference.snapshot.0,
+            id.0,
+            node_count(&root),
+            truncated
+        );
+        self.snapshots.replace(UiSnapshot {
+            id: id.clone(),
+            window: binding.window,
+            pid: binding.pid,
+            started_at: binding.started_at,
+            captured_at: now,
+            root,
+            truncated,
+            issues: if truncated {
+                vec![Issue::new(
+                    IssueKind::Downgraded,
+                    "the accessibility tree was truncated; unlisted nodes cannot be read",
+                )]
+            } else {
+                Vec::new()
+            },
+            max_depth: request.max_depth,
+            max_nodes: request.max_nodes,
+        });
+        let refreshed = NodeRef {
+            snapshot: id.clone(),
+            node: reference.node.clone(),
+        };
+        match self.snapshots.resolve(&refreshed) {
+            NodeResolution::Found { snapshot, node } => Ok((snapshot, node, id)),
+            NodeResolution::Expired(_) => Err(Box::new(ToolResult::failed(
+                call.id.clone(),
+                Issue::new(
+                    IssueKind::Expired,
+                    format!(
+                        "the node is not in the refreshed snapshot {}; the earlier reference \
+                         expired",
+                        id.0
+                    ),
+                ),
+            ))),
+            NodeResolution::Ambiguous => Err(Box::new(ToolResult::failed(
+                call.id.clone(),
+                Issue::new(
+                    IssueKind::Ambiguous,
+                    "the node identity is ambiguous in the refreshed snapshot, so it was not \
+                     mapped by position",
+                ),
+            ))),
         }
     }
 
@@ -481,6 +615,10 @@ fn any_truncated(node: &UiNode) -> bool {
     node.truncated || node.children.iter().any(any_truncated)
 }
 
+fn node_count(node: &UiNode) -> usize {
+    1 + node.children.iter().map(node_count).sum::<usize>()
+}
+
 /// The note for a reference that no longer resolves, keeping the P5 wording per reason.
 fn expiry_note(expiry: driver::Expiry) -> &'static str {
     match expiry {
@@ -555,6 +693,7 @@ mod tests {
 
     struct Fixture {
         tree: UiNode,
+        tree_fails: bool,
         alive: bool,
         window_open: bool,
         paused: bool,
@@ -576,6 +715,7 @@ mod tests {
             Self {
                 state: Mutex::new(Fixture {
                     tree,
+                    tree_fails: false,
                     alive: true,
                     window_open: true,
                     paused: false,
@@ -656,7 +796,14 @@ mod tests {
         fn ui_tree(&self, request: &UiTreeRequest) -> driver::Result<UiNode> {
             self.reads.fetch_add(1, Ordering::Relaxed);
             self.requests.lock().unwrap().push(*request);
-            Ok(self.state.lock().unwrap().tree.clone())
+            let state = self.state.lock().unwrap();
+            if state.tree_fails {
+                return Err(DriverError::Os {
+                    operation: "ui_tree",
+                    message: "timed out".into(),
+                });
+            }
+            Ok(state.tree.clone())
         }
 
         fn perform(&self, _: &InputAction) -> driver::Result<()> {
@@ -856,21 +1003,132 @@ mod tests {
         assert_eq!(read.issues[0].kind, IssueKind::Downgraded);
     }
 
+    /// The id a refreshed read names on its first line.
+    fn refreshed_id(result: &ToolResult) -> SnapshotId {
+        let header = text(result).lines().next().expect("a header");
+        let id = header
+            .strip_prefix("snapshot ")
+            .and_then(|rest| rest.split_whitespace().next())
+            .expect("the refreshed snapshot id");
+        SnapshotId(id.into())
+    }
+
     #[test]
-    fn an_older_or_unknown_reference_is_expired_not_remapped() {
+    fn a_missing_or_ambiguous_node_takes_no_snapshot() {
+        let fake = std::sync::Arc::new(Fake::new(tree()));
+        let tools = tools(&fake);
+        let id = snapshot_id(&snapshot(&tools));
+
+        let missing = read(&tools, &id, "uia-rt:9.9");
+        assert_eq!(missing.issues[0].kind, IssueKind::Expired);
+        let ambiguous = read(&tools, &id, "position:r/1");
+        assert_eq!(ambiguous.issues[0].kind, IssueKind::Ambiguous);
+        assert_eq!(
+            fake.reads.load(Ordering::Relaxed),
+            1,
+            "neither branch re-reads the tree"
+        );
+    }
+
+    #[test]
+    fn a_stale_reference_is_reread_once_and_names_the_new_snapshot() {
         let fake = std::sync::Arc::new(Fake::new(tree()));
         let tools = tools(&fake);
         let first = snapshot_id(&snapshot(&tools));
         let second = snapshot_id(&snapshot(&tools));
 
-        assert_ne!(first, second);
-        assert_eq!(
-            read(&tools, &first, "uia-rt:1.1").issues[0].kind,
-            IssueKind::Expired
+        let recovered = read(&tools, &first, "uia-rt:1.1");
+        assert!(recovered.issues.is_empty(), "{:?}", recovered.issues);
+        assert_eq!(fake.reads.load(Ordering::Relaxed), 3);
+        let new = refreshed_id(&recovered);
+        assert_ne!(new, first);
+        assert_ne!(new, second);
+        assert!(
+            text(&recovered).contains("the earlier reference expired"),
+            "{}",
+            text(&recovered)
         );
+        assert!(text(&recovered).contains("name: \"Save\""));
+        assert!(
+            !text(&recovered).contains("Line 1"),
+            "only the node is returned, never the tree: {}",
+            text(&recovered)
+        );
+
+        // The refresh is now the current snapshot: naming it reads again without another read.
+        let again = read(&tools, &new, "uia-rt:1.1");
+        assert!(again.issues.is_empty(), "{:?}", again.issues);
+        assert_eq!(fake.reads.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn a_read_without_a_current_snapshot_takes_exactly_one() {
+        let fake = std::sync::Arc::new(Fake::new(tree()));
+        let tools = tools(&fake);
+        let unknown = SnapshotId("snap-gone".into());
+
+        let read = read(&tools, &unknown, "uia-rt:1.1");
+        assert!(read.issues.is_empty(), "{:?}", read.issues);
+        assert_eq!(fake.reads.load(Ordering::Relaxed), 1);
+        assert!(!refreshed_id(&read).0.is_empty());
+    }
+
+    #[test]
+    fn a_target_missing_from_the_refreshed_tree_fails_without_a_retry() {
+        let fake = std::sync::Arc::new(Fake::new(tree()));
+        let tools = tools(&fake);
+        let stale = snapshot_id(&snapshot(&tools));
+        let _current = snapshot_id(&snapshot(&tools));
+        fake.set(|state| {
+            let mut root = node(UiRole::Window, "Notes", "uia-rt:1.0", false);
+            root.children = vec![node(UiRole::StaticText, "Line 1", "position:r/1", true)];
+            state.tree = root;
+        });
+
+        let missing = read(&tools, &stale, "uia-rt:1.1");
+        assert_eq!(missing.issues[0].kind, IssueKind::Expired);
+        assert!(missing.issues[0].message.contains("refreshed snapshot"));
         assert_eq!(
-            read(&tools, &second, "uia-rt:9.9").issues[0].kind,
-            IssueKind::Expired
+            fake.reads.load(Ordering::Relaxed),
+            3,
+            "one refresh, no retry"
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_target_in_the_refreshed_tree_is_not_mapped() {
+        let fake = std::sync::Arc::new(Fake::new(tree()));
+        let tools = tools(&fake);
+        let stale = snapshot_id(&snapshot(&tools));
+        let _current = snapshot_id(&snapshot(&tools));
+        fake.set(|state| {
+            let mut root = node(UiRole::Window, "Notes", "uia-rt:1.0", false);
+            root.children = vec![
+                node(UiRole::Button, "Save", "uia-rt:1.1", false),
+                node(UiRole::Button, "Save again", "uia-rt:1.1", false),
+            ];
+            state.tree = root;
+        });
+
+        let ambiguous = read(&tools, &stale, "uia-rt:1.1");
+        assert_eq!(ambiguous.issues[0].kind, IssueKind::Ambiguous);
+        assert_eq!(fake.reads.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn a_refresh_that_fails_is_not_retried() {
+        let fake = std::sync::Arc::new(Fake::new(tree()));
+        let tools = tools(&fake);
+        let stale = snapshot_id(&snapshot(&tools));
+        let _current = snapshot_id(&snapshot(&tools));
+        fake.set(|state| state.tree_fails = true);
+
+        let failed = read(&tools, &stale, "uia-rt:1.1");
+        assert_eq!(failed.issues[0].kind, IssueKind::Failed);
+        assert_eq!(
+            fake.reads.load(Ordering::Relaxed),
+            3,
+            "the timed-out refresh is not attempted again"
         );
     }
 
