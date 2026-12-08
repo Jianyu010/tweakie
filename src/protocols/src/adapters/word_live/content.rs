@@ -1,0 +1,747 @@
+//! The bounded `content.read` channel for Word (part of #205).
+//!
+//! One read returns at most [`MAX_CONTENT_NODE_CHARS`] characters from one target — the
+//! selection, its paragraph, or the current page — and a cursor when the target continues. The
+//! read never starts Word, activates it, moves the selection or writes, and it never returns a
+//! whole document: a long page is paged by cursor, one bounded chunk per call. Recognized
+//! secrets are masked with the shared [`common::redact`] rule before the text leaves this crate;
+//! the version hash covers the raw text so a later edit compares against what Word holds.
+//!
+//! The cursor is an absolute Word position; the ref names the document, target and chunk start,
+//! so a ref from another document is refused rather than guessed at.
+
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+use common::redact;
+use contracts::{Issue, IssueKind};
+use sha1::{Digest, Sha1};
+
+use super::super::live::{document_identity, fresh_guards, run_bounded};
+use super::super::office::{OfficeApp, office_app};
+use super::{WORD_LIVE_TIMEOUT, WordDocument, document_id_of, edit};
+use crate::readers::ReaderContext;
+
+#[cfg(test)]
+#[path = "content_tests.rs"]
+mod tests;
+
+#[cfg(windows)]
+use super::content_com::ComBackend;
+
+#[cfg(not(windows))]
+pub(crate) struct ComBackend;
+
+#[cfg(not(windows))]
+impl WordContentBackend for ComBackend {
+    fn read(
+        &self,
+        _: WordTarget,
+        _: Option<u32>,
+        _: Option<Instant>,
+        _: &common::Cancel,
+    ) -> Result<Option<WordContentSnapshot>, Issue> {
+        Err(Issue::new(
+            IssueKind::Unsupported,
+            "Word content reads use COM on Windows; macOS needs a separate \
+             AppleScript/accessibility adapter",
+        ))
+    }
+}
+
+/// The most characters one `content.read` node carries. A longer target continues at a cursor.
+pub const MAX_CONTENT_NODE_CHARS: usize = 1_500;
+
+/// How many Word position units one fetch may cover. Word counts UTF-16 units, so this holds
+/// room for [`MAX_CONTENT_NODE_CHARS`] BMP characters before the character cut applies.
+#[cfg(any(windows, test))]
+pub(super) const CHUNK_UNITS: u32 = MAX_CONTENT_NODE_CHARS as u32 * 2;
+
+/// How far before a slice's start the backend reads to tell whether the slice begins inside a
+/// private-key block. The body is never returned to the model; it exists only for the guard.
+#[cfg(any(windows, test))]
+pub(super) const LOOKBACK_UNITS: u32 = 8_192;
+
+/// What a read targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WordTarget {
+    Selection,
+    Paragraph,
+    Page,
+}
+
+impl WordTarget {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Selection => "selection",
+            Self::Paragraph => "paragraph",
+            Self::Page => "page",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "selection" => Some(Self::Selection),
+            "paragraph" => Some(Self::Paragraph),
+            "page" => Some(Self::Page),
+            _ => None,
+        }
+    }
+
+    pub const fn kind(self) -> contracts::ContentKind {
+        match self {
+            Self::Selection => contracts::ContentKind::TextRange,
+            Self::Paragraph => contracts::ContentKind::Paragraph,
+            Self::Page => contracts::ContentKind::Page,
+        }
+    }
+
+    pub const fn from_target(target: contracts::ContentTarget) -> Self {
+        match target {
+            contracts::ContentTarget::Selection => Self::Selection,
+            contracts::ContentTarget::Paragraph => Self::Paragraph,
+            contracts::ContentTarget::Page => Self::Page,
+        }
+    }
+}
+
+/// The raw read from the platform: one target's bounds and the fetched chunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WordContentSnapshot {
+    pub full_name: String,
+    pub path_hint: String,
+    pub name: String,
+    pub saved: Option<bool>,
+    /// The target's bounds.
+    pub start: u32,
+    pub end: u32,
+    /// Where the fetched chunk starts; the text begins here.
+    pub from: u32,
+    pub text: String,
+    /// The text just before `from` in the same story, at most [`LOOKBACK_UNITS`]. Only the
+    /// private-key guard reads it; it never reaches the model.
+    pub before: String,
+    /// Whether `before` starts at the story's beginning, so nothing precedes it.
+    pub before_story_start: bool,
+    pub story: i32,
+    pub protected: bool,
+    pub read_only: bool,
+}
+
+/// One bounded slice of a target, ready to become a content node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WordContentSlice {
+    pub document: WordDocument,
+    pub target: WordTarget,
+    /// The target's whole bounds.
+    pub start: u32,
+    pub end: u32,
+    /// The slice's bounds.
+    pub chunk_start: u32,
+    pub chunk_end: u32,
+    /// The slice's text with recognized secrets masked.
+    pub text: String,
+    pub redacted: bool,
+    /// `sha1:` of the raw slice text and bounds; never of the masked text.
+    pub hash: String,
+    /// Whether the target may be edited through this read: the selection is in the body text
+    /// and the document is neither protected nor read-only.
+    pub editable: bool,
+    /// Where the next slice starts, when the target continues.
+    pub next: Option<u32>,
+}
+
+/// What one read found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WordContentRead {
+    Slice(WordContentSlice),
+    /// The selection is empty; there is nothing to read.
+    Empty,
+    NoDocument,
+    NotWord,
+}
+
+/// The platform read behind [`WordContentReader`]. Implemented for COM on Windows.
+pub trait WordContentBackend: Send + Sync {
+    fn read(
+        &self,
+        target: WordTarget,
+        from: Option<u32>,
+        deadline: Option<Instant>,
+        cancel: &common::Cancel,
+    ) -> Result<Option<WordContentSnapshot>, Issue>;
+}
+
+/// One issued position: document digest, target, chunk start, and the target's bounds at issue.
+type IssuedPosition = (String, WordTarget, u32, u32, u32);
+
+pub struct WordContentReader {
+    backend: Arc<dyn WordContentBackend>,
+    busy: Arc<AtomicBool>,
+    /// The ref and cursor positions this reader handed out, so a caller-supplied ref or cursor
+    /// cannot point anywhere else — an arbitrary offset could start inside a private-key body
+    /// where the markers no longer identify it. The target's bounds are kept with each
+    /// position: a follow-up read must land in the same target, not a moved selection or a new
+    /// page where the position happens to clamp.
+    issued: Mutex<Vec<IssuedPosition>>,
+}
+
+/// How many issued positions a reader remembers; enough for a long session, bounded so a model
+/// cannot grow it without limit.
+const MAX_ISSUED_POSITIONS: usize = 256;
+
+impl WordContentReader {
+    pub fn new() -> Self {
+        Self {
+            backend: Arc::new(ComBackend),
+            busy: fresh_guards::<1>().into_iter().next().expect("one guard"),
+            issued: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_backend(backend: Arc<dyn WordContentBackend>) -> Self {
+        Self {
+            backend,
+            busy: Arc::new(AtomicBool::new(false)),
+            issued: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn remember(&self, digest: &str, target: WordTarget, start: u32, bounds: (u32, u32)) {
+        let mut issued = self
+            .issued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if issued
+            .iter()
+            .any(|(digest_of, target_of, start_of, from_of, to_of)| {
+                digest_of == digest
+                    && *target_of == target
+                    && *start_of == start
+                    && (*from_of, *to_of) == bounds
+            })
+        {
+            return;
+        }
+        if issued.len() == MAX_ISSUED_POSITIONS {
+            issued.remove(0);
+        }
+        issued.push((digest.to_owned(), target, start, bounds.0, bounds.1));
+    }
+
+    fn was_issued(&self, digest: &str, target: WordTarget, start: u32) -> bool {
+        let issued = self
+            .issued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        issued.iter().any(|(digest_of, target_of, start_of, _, _)| {
+            digest_of == digest && *target_of == target && *start_of == start
+        })
+    }
+
+    /// Whether the position was issued for this document's current target bounds. A selection
+    /// that moved or a new page re-derives different bounds, so a stale follow-up is refused
+    /// rather than clamped into a different chunk.
+    fn was_issued_in(
+        &self,
+        digest: &str,
+        target: WordTarget,
+        start: u32,
+        bounds: (u32, u32),
+    ) -> bool {
+        let issued = self
+            .issued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        issued
+            .iter()
+            .any(|(digest_of, target_of, start_of, from_of, to_of)| {
+                digest_of == digest
+                    && *target_of == target
+                    && *start_of == start
+                    && (*from_of, *to_of) == bounds
+            })
+    }
+
+    fn was_issued_for_any_document(&self, target: WordTarget, start: u32) -> bool {
+        let issued = self
+            .issued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        issued
+            .iter()
+            .any(|(_, target_of, start_of, _, _)| *target_of == target && *start_of == start)
+    }
+
+    /// Reads one bounded slice. `target` chooses the part when neither a ref nor a cursor names
+    /// one (the selection by default); `reference` and `cursor` are the opaque values an earlier
+    /// read returned. A malformed value, or a target that contradicts the ref or cursor, is
+    /// refused instead of guessed at.
+    pub fn read(
+        &self,
+        context: &ReaderContext,
+        target: Option<WordTarget>,
+        reference: Option<&str>,
+        cursor: Option<&str>,
+        deadline: Option<Instant>,
+        cancel: &common::Cancel,
+    ) -> Result<WordContentRead, Issue> {
+        if office_app(context) != Some(OfficeApp::Word) {
+            return Ok(WordContentRead::NotWord);
+        }
+        let mut selected = target.unwrap_or(WordTarget::Selection);
+        let mut from = None;
+        let mut reference_digest = None;
+        let mut reference_start = None;
+        let mut cursor_position = None;
+        if let Some(reference) = reference {
+            let (digest, parsed, start) = parse_word_ref(reference).ok_or_else(|| {
+                Issue::new(
+                    IssueKind::Failed,
+                    "the ref was not one content.read returned; read again without a ref",
+                )
+            })?;
+            if target.is_some_and(|target| target != parsed) {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the ref names a different target than the one asked for",
+                ));
+            }
+            // A start the reader never issued is refused before any live read, so a well-formed
+            // ref cannot steer Word to an arbitrary offset.
+            if !self.was_issued_for_any_document(parsed, start) {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the ref was not one content.read returned; read again without a ref",
+                ));
+            }
+            reference_digest = Some(digest);
+            reference_start = Some(start);
+            selected = parsed;
+            from = Some(start);
+        }
+        if let Some(cursor) = cursor {
+            let (parsed, position) = parse_word_cursor(cursor).ok_or_else(|| {
+                Issue::new(
+                    IssueKind::Failed,
+                    "the cursor was not one content.read returned; read again without it",
+                )
+            })?;
+            if target.is_some_and(|target| target != parsed) {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the cursor continues a different target than the one asked for",
+                ));
+            }
+            if reference.is_some() && parsed != selected {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the cursor continues a different target than the ref names",
+                ));
+            }
+            // A position no read handed out could start anywhere, including inside a
+            // private-key body where no marker identifies it, so it is refused.
+            if !self.was_issued_for_any_document(parsed, position) {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the cursor was not one content.read returned; read again without it",
+                ));
+            }
+            cursor_position = Some(position);
+            selected = parsed;
+            from = Some(position);
+        }
+        let target = selected;
+        let backend = Arc::clone(&self.backend);
+        let snapshot = run_bounded(
+            Arc::clone(&self.busy),
+            "Word",
+            WORD_LIVE_TIMEOUT,
+            deadline,
+            cancel,
+            "tweakie-word-content",
+            move |limit, worker_cancel| backend.read(target, from, limit, &worker_cancel),
+        )?;
+        let Some(snapshot) = snapshot else {
+            return Ok(WordContentRead::NoDocument);
+        };
+        let identity = document_identity(&snapshot.full_name, &snapshot.path_hint, &snapshot.name);
+        let document = WordDocument {
+            id: document_id_of(&snapshot.full_name, &snapshot.path_hint, &snapshot.name),
+            display_name: identity.display_name,
+            saved: snapshot.saved,
+        };
+        let current_digest = document_digest(&document.id);
+        if let Some(digest) = reference_digest.as_deref()
+            && digest != current_digest
+        {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                "the ref was read from another document; read this document again",
+            ));
+        }
+        // A ref or cursor the reader did not hand out carries an unverified offset; only a
+        // position this reader issued may be read, so an arbitrary start inside a private-key
+        // body cannot bypass the marker-based guard.
+        let bounds = (snapshot.start, snapshot.end);
+        if let Some((digest, start)) = reference_digest.as_deref().zip(reference_start) {
+            if !self.was_issued(digest, target, start) {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the ref was not one content.read returned; read again without a ref",
+                ));
+            }
+            if !self.was_issued_in(digest, target, start, bounds) {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the ref's target moved since that read; read again without a ref",
+                ));
+            }
+        }
+        if let Some(position) = cursor_position {
+            if !self.was_issued(&current_digest, target, position) {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the cursor was not one content.read returned for this document; read again \
+                     without it",
+                ));
+            }
+            if !self.was_issued_in(&current_digest, target, position, bounds) {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the cursor's target moved since that read; read again without it",
+                ));
+            }
+        }
+        if target == WordTarget::Selection && snapshot.start >= snapshot.end {
+            return Ok(WordContentRead::Empty);
+        }
+        let fetched_units = snapshot.text.encode_utf16().count() as u32;
+        let has_more = snapshot.from.saturating_add(fetched_units) < snapshot.end;
+        let mut raw = snapshot.text;
+        // A fetch bound can split a surrogate pair; the replacement character is not document
+        // text, so drop it and resume at its position.
+        if has_more && raw.ends_with('\u{FFFD}') {
+            raw.pop();
+        }
+        if raw.chars().count() > MAX_CONTENT_NODE_CHARS {
+            raw = cut_at_node_bound(&raw);
+        }
+        // A target or node whose bounds end inside a private-key block cannot be masked, because
+        // masking needs both markers in one string, so the read refuses rather than returning the
+        // body in clear text. This holds whether or not the node was cut. A node that begins
+        // inside a block leaks the same way; the backend's lookback tells whether the block is
+        // still open at the slice start.
+        if ends_inside_private_key(&raw)
+            || begins_inside_private_key(&snapshot.before, &raw, snapshot.before_story_start)
+        {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                "the node bound falls inside a private key or its header; read a target that \
+                 does not contain it",
+            ));
+        }
+        let retained_units = raw.encode_utf16().count() as u32;
+        // An empty fetch for a span that is not empty cannot advance a cursor; retrying it would
+        // loop forever, so the read reports that it made no progress instead.
+        if retained_units == 0 && snapshot.from < snapshot.end {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                "Word returned no text at the requested position; the read made no progress",
+            ));
+        }
+        let chunk_end = snapshot
+            .from
+            .saturating_add(retained_units)
+            .min(snapshot.end);
+        let next = (chunk_end > snapshot.from && chunk_end < snapshot.end).then_some(chunk_end);
+        let (text, redacted) = redact::redact_secrets(&raw);
+        let hash =
+            super::selection_hash(&document.id, &raw, snapshot.from, chunk_end, next.is_some());
+        let editable =
+            snapshot.story == edit::BODY_STORY && !snapshot.protected && !snapshot.read_only;
+        let bounds = (snapshot.start, snapshot.end);
+        self.remember(&current_digest, target, snapshot.from, bounds);
+        if let Some(next) = next {
+            self.remember(&current_digest, target, next, bounds);
+        }
+        Ok(WordContentRead::Slice(WordContentSlice {
+            document,
+            target,
+            start: snapshot.start,
+            end: snapshot.end,
+            chunk_start: snapshot.from,
+            chunk_end,
+            text,
+            redacted,
+            hash,
+            editable,
+            next,
+        }))
+    }
+}
+
+impl Default for WordContentReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+const PEM_BEGIN: &str = "-----BEGIN ";
+const PEM_END: &str = "-----END ";
+const PEM_LABEL_LEN: usize = 40;
+
+/// The node cut, pulled back so it never ends inside a PEM beginning marker or header line.
+/// Otherwise the next slice would start mid-marker, carry no `-----BEGIN ` of its own, and the
+/// private-key guard would never see it.
+fn cut_at_node_bound(text: &str) -> String {
+    let mut head: String = text.chars().take(MAX_CONTENT_NODE_CHARS).collect();
+    // Ends inside the `-----BEGIN ` literal itself.
+    if let Some(len) = (1..PEM_BEGIN.len())
+        .rev()
+        .find(|&len| head.ends_with(&PEM_BEGIN[..len]))
+    {
+        head.truncate(head.len() - len);
+    }
+    // Ends inside a header line, before its closing dashes.
+    if let Some(begin) = head.rfind(PEM_BEGIN)
+        && head[begin + PEM_BEGIN.len()..]
+            .find("-----")
+            .is_none_or(|at| at > PEM_LABEL_LEN)
+    {
+        head.truncate(begin);
+    }
+    head
+}
+
+/// Whether the slice begins inside a private-key block: the lookback shows the block still open
+/// at the slice start, the slice carries an END with no BEGIN of its own, or the lookback window
+/// is nothing but key body and did not reach the story start — a key longer than the window would
+/// otherwise hide its BEGIN beyond it.
+fn begins_inside_private_key(before: &str, text: &str, reached_story_start: bool) -> bool {
+    // The window itself can start inside the header, before any complete marker; an END later in
+    // the window would otherwise make it look closed while the slice still begins in the key. A
+    // window that reaches the story start cannot be cut inside a header: its first line is the
+    // document's own text, so a dash rule or a label-like line there is not a header fragment.
+    if !reached_story_start
+        && starts_inside_key_header(before)
+        && private_key_state(before).is_none()
+    {
+        return true;
+    }
+    if has_private_marker(text, PEM_END) && !has_private_marker(text, PEM_BEGIN) {
+        return true;
+    }
+    if let Some(start) = cut_header_start(before) {
+        // The slice completes a header the window cut: judge the joined text, so a private-key
+        // header that only finishes in the slice is seen.
+        let mut joined = before[start..].to_owned();
+        joined.extend(text.chars().take(PEM_LABEL_LEN * 2));
+        if ends_inside_private_key(&joined) {
+            return true;
+        }
+    }
+    match private_key_state(before) {
+        Some(open) => open,
+        None => !reached_story_start && looks_like_key_body(before),
+    }
+}
+
+const PRIVATE_LABEL: &str = "PRIVATE KEY-----";
+
+/// Whether the window begins in the middle of a private-key header: its first line starts with
+/// the label or a suffix of it, and what follows is key body. Requiring body evidence keeps a
+/// prose line that merely mentions the literal from refusing the read.
+fn starts_inside_key_header(window: &str) -> bool {
+    let first_end = window.find(['\r', '\n', '\u{b}']).unwrap_or(window.len());
+    let first = &window[..first_end];
+    let Some(after_label) = private_header_fragment_end(first) else {
+        return false;
+    };
+    let mut body = String::from(&first[after_label..]);
+    body.push_str(&window[first_end..]);
+    body.trim().is_empty() || looks_like_key_body(&body)
+}
+
+/// How many characters of the first line the visible part of the header label takes: a complete
+/// label with no marker before it, or a suffix of the label cut by the window start.
+fn private_header_fragment_end(first: &str) -> Option<usize> {
+    if let Some(at) = first.find(PRIVATE_LABEL) {
+        let head = &first[..at];
+        return (!head.contains(PEM_BEGIN) && !head.contains(PEM_END))
+            .then_some(at + PRIVATE_LABEL.len());
+    }
+    // A window can begin on the last 1–4 dashes of the label, leaving only dashes on its first
+    // line. That is indistinguishable from a horizontal rule, so the caller still requires body
+    // evidence before refusing.
+    if (1..5).contains(&first.len()) && first.bytes().all(|byte| byte == b'-') {
+        return Some(first.len());
+    }
+    (0..=PRIVATE_LABEL.len() - 5)
+        .find(|&start| first.starts_with(&PRIVATE_LABEL[start..]))
+        .map(|start| PRIVATE_LABEL.len() - start)
+}
+
+/// Where a PEM header that runs to the end of the window starts: the window ends inside the
+/// `-----BEGIN ` literal or inside the header line, before its closing dashes.
+fn cut_header_start(window: &str) -> Option<usize> {
+    if let Some(len) = (1..PEM_BEGIN.len())
+        .rev()
+        .find(|&len| window.ends_with(&PEM_BEGIN[..len]))
+    {
+        return Some(window.len() - len);
+    }
+    let begin = window.rfind(PEM_BEGIN)?;
+    window[begin + PEM_BEGIN.len()..]
+        .find("-----")
+        .is_none_or(|at| at > PEM_LABEL_LEN)
+        .then_some(begin)
+}
+
+/// Whether the window is key body: every line is base64, blank or an encryption header, and at
+/// least one line looks like wrapped key material (long, mixed-case base64). Blank windows and
+/// numeric or single-case columns are not evidence of a key.
+fn looks_like_key_body(window: &str) -> bool {
+    let mut evidence = false;
+    for line in window.split(['\r', '\n', '\u{b}']) {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("Proc-Type:") || line.starts_with("DEK-Info:") {
+            continue;
+        }
+        if !line
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+        {
+            return false;
+        }
+        let mixed_case = line.chars().any(|c| c.is_ascii_lowercase())
+            && line.chars().any(|c| c.is_ascii_uppercase());
+        evidence |= line.len() >= 16 && mixed_case;
+    }
+    evidence
+}
+
+/// Whether the last private-key marker in the text is a BEGIN (`Some(true)`, block still open) or
+/// an END (`Some(false)`); `None` when the text holds no private-key marker.
+fn private_key_state(text: &str) -> Option<bool> {
+    let mut rest = text;
+    let mut state = None;
+    loop {
+        let begin = rest.find(PEM_BEGIN);
+        let end = rest.find(PEM_END);
+        let (at, marker, is_begin) = match (begin, end) {
+            (None, None) => break,
+            (Some(begin), None) => (begin, PEM_BEGIN, true),
+            (None, Some(end)) => (end, PEM_END, false),
+            (Some(begin), Some(end)) if begin < end => (begin, PEM_BEGIN, true),
+            (Some(_), Some(end)) => (end, PEM_END, false),
+        };
+        let label_at = at + marker.len();
+        let Some(label_len) = rest[label_at..].find("-----") else {
+            break;
+        };
+        if label_len <= PEM_LABEL_LEN
+            && rest[label_at..label_at + label_len].contains("PRIVATE KEY")
+        {
+            state = Some(is_begin);
+        }
+        rest = &rest[label_at + label_len + "-----".len()..];
+    }
+    state
+}
+
+fn has_private_marker(text: &str, marker: &str) -> bool {
+    let mut rest = text;
+    while let Some(at) = rest.find(marker) {
+        let label_at = at + marker.len();
+        let Some(label_len) = rest[label_at..].find("-----") else {
+            break;
+        };
+        if label_len <= PEM_LABEL_LEN
+            && rest[label_at..label_at + label_len].contains("PRIVATE KEY")
+        {
+            return true;
+        }
+        rest = &rest[label_at + label_len + "-----".len()..];
+    }
+    false
+}
+
+/// Whether the text opens a PEM block it does not close. Only private-key labels count, so a
+/// certificate, PGP or other PEM block reads normally; an unclosed header refuses because its
+/// label cannot be told apart from a private key's.
+fn ends_inside_private_key(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(begin) = rest.find(PEM_BEGIN) {
+        let label_at = begin + PEM_BEGIN.len();
+        let Some(label_len) = rest[label_at..].find("-----") else {
+            return true;
+        };
+        if label_len > PEM_LABEL_LEN {
+            return true;
+        }
+        let label = &rest[label_at..label_at + label_len];
+        let after = label_at + label_len + "-----".len();
+        if !label.contains("PRIVATE KEY") {
+            rest = &rest[after..];
+            continue;
+        }
+        let Some(end_at) = rest[after..].find(PEM_END) else {
+            return true;
+        };
+        let end_label_at = after + end_at + PEM_END.len();
+        let Some(end_label_len) = rest[end_label_at..].find("-----") else {
+            return true;
+        };
+        if !rest[end_label_at..end_label_at + end_label_len].contains("PRIVATE KEY") {
+            return true;
+        }
+        rest = &rest[end_label_at + end_label_len + "-----".len()..];
+    }
+    false
+}
+
+/// The ref a read returns for one slice. Opaque to the model; parsed only here.
+pub fn word_ref(document_id: &str, target: WordTarget, start: u32) -> String {
+    format!(
+        "word:{}:{}:{start}",
+        document_digest(document_id),
+        target.as_str()
+    )
+}
+
+/// The cursor that continues a target after a truncated slice.
+pub fn word_cursor(target: WordTarget, next: u32) -> String {
+    format!("{}:{next}", target.as_str())
+}
+
+fn parse_word_ref(reference: &str) -> Option<(String, WordTarget, u32)> {
+    let mut parts = reference.splitn(4, ':');
+    if parts.next()? != "word" {
+        return None;
+    }
+    let digest = parts.next()?.to_owned();
+    if digest.len() != 40 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let target = WordTarget::parse(parts.next()?)?;
+    let start = parts.next()?.parse().ok()?;
+    Some((digest, target, start))
+}
+
+fn parse_word_cursor(cursor: &str) -> Option<(WordTarget, u32)> {
+    let mut parts = cursor.splitn(2, ':');
+    let target = WordTarget::parse(parts.next()?)?;
+    let position = parts.next()?.parse().ok()?;
+    Some((target, position))
+}
+
+/// A digest of the document id for a ref, so the id itself never travels in the ref.
+fn document_digest(document_id: &str) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(document_id.as_bytes());
+    format!("{:x}", hasher.finalize())
+}

@@ -6,6 +6,10 @@ pub use crate::adapters::notepad::{
 pub use crate::adapters::office::{
     OFFICE_COM_TIMEOUT, OFFICE_DIRTY_SOURCE, OfficePositionProvider,
 };
+pub use crate::adapters::word_live::content::{
+    MAX_CONTENT_NODE_CHARS, WordContentRead, WordContentReader, WordContentSlice, WordTarget,
+    word_cursor, word_ref,
+};
 pub use crate::adapters::word_live::edit::{
     WORD_WRITE_TIMEOUT, WordEdit, WordEditEffects, WordEditOutcome, WordEditReason,
     WordEditReceipt, WordEditRefusal, WordEditor, WordRoundTrip, WordUndo, WordUndoOutcome,

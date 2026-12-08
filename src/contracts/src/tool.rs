@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::Tier;
 use crate::{
-    ActionRequest, ActionSummary, ContentEditRequest, ContentRef, ContextBundle, Issue, NodeRef,
-    WorkspaceId,
+    ActionRequest, ActionSummary, ContentEditRequest, ContentRef, ContentTarget, ContextBundle,
+    Issue, NodeRef, WorkspaceId,
 };
 
 /// What a hunt tool declares about itself: MCP-shaped (name, description, input schema), the tier
@@ -116,10 +116,12 @@ pub const DESKTOP_ACT: &str = ToolName::DesktopAct.as_str();
 pub enum TweakieTool {
     /// The bound workspace's identity, attention and capabilities. Read-only.
     WorkspaceCurrent,
-    /// Read the bound workspace from a ref or cursor. Read-only and bounded; a missing adapter
-    /// is `Unsupported`, never fabricated content.
+    /// Read the bound workspace from a target, a ref or a cursor. Read-only and bounded; a
+    /// missing adapter is `Unsupported`, never fabricated content.
     ContentRead {
         workspace: Option<WorkspaceId>,
+        /// The part to read when no ref or cursor names one; the selection by default.
+        target: Option<ContentTarget>,
         /// The node to read, as returned by an earlier read. Opaque.
         reference: Option<ContentRef>,
         cursor: Option<String>,
@@ -228,6 +230,7 @@ mod tests {
         let current = TweakieTool::WorkspaceCurrent;
         assert_eq!(current.name(), WORKSPACE_CURRENT);
         let read = TweakieTool::ContentRead {
+            target: None,
             workspace: None,
             reference: Some(ContentRef("r-1".into())),
             cursor: None,

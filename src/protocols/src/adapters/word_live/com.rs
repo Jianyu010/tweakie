@@ -27,7 +27,7 @@ mod binding {
     };
 
     /// The Word application's CLSID.
-    const WORD_CLSID: GUID = GUID::from_u128(0x000209FF_0000_0000_C000_000000000046);
+    pub(crate) const WORD_CLSID: GUID = GUID::from_u128(0x000209FF_0000_0000_C000_000000000046);
 
     pub(crate) struct ComBackend;
 
@@ -176,4 +176,4 @@ mod binding {
 }
 
 #[cfg(windows)]
-pub(crate) use binding::ComBackend;
+pub(crate) use binding::{ComBackend, WORD_CLSID};

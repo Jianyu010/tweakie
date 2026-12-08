@@ -1,0 +1,184 @@
+//! The Windows COM binding for the bounded content read.
+//!
+//! Every call attaches to a running Word with `GetActiveObject`, resolves a detached range for
+//! the target and reads at most one chunk from it. The selection target is the selection's own
+//! range; the paragraph target is the paragraph's range; the page target is the `\page` bookmark
+//! Word keeps for the selection's page. None of them moves the selection, activates a window or
+//! writes.
+
+use std::time::Instant;
+
+use common::Cancel;
+use contracts::{Issue, IssueKind};
+
+use super::super::dispatch::{self, Object, Session};
+use super::com::WORD_CLSID;
+use super::content::{
+    CHUNK_UNITS, LOOKBACK_UNITS, WordContentBackend, WordContentSnapshot, WordTarget,
+};
+
+pub(crate) struct ComBackend;
+
+impl WordContentBackend for ComBackend {
+    fn read(
+        &self,
+        target: WordTarget,
+        from: Option<u32>,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<WordContentSnapshot>, Issue> {
+        let _session = Session::enter("Word")?;
+        let Some(application) = dispatch::attach_clsid(&WORD_CLSID, "Word")? else {
+            return Ok(None);
+        };
+        check(deadline, cancel)?;
+        let documents = application.object("Documents")?;
+        if documents.integer("Count")? <= 0 {
+            return Ok(None);
+        }
+        let document = application.object("ActiveDocument").map_err(|error| {
+            Issue::new(
+                IssueKind::Failed,
+                format!(
+                    "Word has a document open but its active document could not be read: {}",
+                    error.message
+                ),
+            )
+        })?;
+        check(deadline, cancel)?;
+        let full_name = document.text_or_empty("FullName")?;
+        let name = document.text("Name")?;
+        if full_name.trim().is_empty() && name.trim().is_empty() {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                "Word has a document open but reported no identity for it",
+            ));
+        }
+        let path_hint = document.text_or_empty("Path")?;
+        let saved = document.boolean("Saved").ok();
+        // An unreadable protection or read-only state is reported as restricted, so a read never
+        // claims an edit capability the document may not have.
+        let protected = document.integer("ProtectionType").ok() != Some(-1);
+        let read_only = document.boolean("ReadOnly").unwrap_or(true);
+        let window = document.object("ActiveWindow")?;
+        let selection = window.object("Selection")?;
+        let base = selection.object("Range")?;
+        let range = match target {
+            WordTarget::Selection => base,
+            WordTarget::Paragraph => paragraph_range(&base)?,
+            WordTarget::Page => page_range(&document)?,
+        };
+        // The edit gate follows the selection, but the lookback must read the story of the range
+        // actually read: a page target lives in the body even when the caret sits in a header.
+        let story = selection.integer("StoryType").unwrap_or(0);
+        let read_story = range.integer("StoryType").unwrap_or(story);
+        let start = u32::try_from(range.integer("Start")?).unwrap_or(0);
+        let end = u32::try_from(range.integer("End")?).unwrap_or(0);
+        let from = from.unwrap_or(start).clamp(start, end);
+        let chunk_end = from.saturating_add(CHUNK_UNITS).min(end);
+        let text = if from < chunk_end {
+            let sub_range = range.object("Duplicate")?;
+            choose(&sub_range, from, chunk_end)?;
+            sub_range.text_or_empty("Text")?
+        } else {
+            String::new()
+        };
+        let lookback = lookback(&document, read_story, from)?;
+        check(deadline, cancel)?;
+        Ok(Some(WordContentSnapshot {
+            full_name,
+            path_hint,
+            name,
+            saved,
+            start,
+            end,
+            from,
+            text,
+            before: lookback.text,
+            before_story_start: lookback.reached_story_start,
+            story,
+            protected,
+            read_only,
+        }))
+    }
+}
+
+struct Lookback {
+    text: String,
+    reached_story_start: bool,
+}
+
+/// The story text just before `from`, up to [`LOOKBACK_UNITS`], so the guard can tell whether a
+/// slice starts inside a private-key block. The guard cannot run without it, so an unreadable
+/// story refuses the read instead of returning unguarded text.
+fn lookback(document: &Object, story: i32, from: u32) -> Result<Lookback, Issue> {
+    let stories = document.object("StoryRanges")?;
+    let story_range = stories.call_object("Item", story).map_err(|error| {
+        Issue::new(
+            IssueKind::Unsupported,
+            format!(
+                "Word could not expose the story before the target ({}); the private-key guard \
+                 cannot run",
+                error.message
+            ),
+        )
+    })?;
+    let story_start = story_range
+        .integer("Start")
+        .ok()
+        .and_then(|start| u32::try_from(start).ok())
+        .unwrap_or(0);
+    let lo = from.saturating_sub(LOOKBACK_UNITS).max(story_start);
+    if lo >= from {
+        return Ok(Lookback {
+            text: String::new(),
+            reached_story_start: true,
+        });
+    }
+    let range = story_range.object("Duplicate")?;
+    choose(&range, lo, from)?;
+    Ok(Lookback {
+        text: range.text_or_empty("Text")?,
+        reached_story_start: lo == story_start,
+    })
+}
+
+/// `Range.Paragraphs.Item(1).Range`: the first paragraph the selection touches.
+fn paragraph_range(range: &Object) -> Result<Object, Issue> {
+    let paragraphs = range.object("Paragraphs")?;
+    let paragraph = paragraphs.call_object("Item", 1)?;
+    paragraph.object("Range")
+}
+
+/// `ActiveDocument.Bookmarks.Item("\page").Range`: the page containing the selection.
+fn page_range(document: &Object) -> Result<Object, Issue> {
+    let bookmarks = document.object("Bookmarks")?;
+    let page = bookmarks
+        .call_text_object("Item", "\\page")
+        .map_err(|error| {
+            Issue::new(
+                IssueKind::Unsupported,
+                format!(
+                    "Word could not expose the current page ({}); read the paragraph or selection",
+                    error.message
+                ),
+            )
+        })?;
+    page.object("Range")
+}
+
+fn choose(range: &Object, from: u32, to: u32) -> Result<(), Issue> {
+    let first = i32::try_from(from).unwrap_or(i32::MAX);
+    let second = i32::try_from(to).unwrap_or(i32::MAX);
+    if first >= second {
+        return Err(Issue::new(
+            IssueKind::OverBudget,
+            "the read bound is larger than a Word position supports",
+        ));
+    }
+    range.call2("SetRange", first, second)
+}
+
+fn check(deadline: Option<Instant>, cancel: &Cancel) -> Result<(), Issue> {
+    dispatch::check(deadline, cancel, "Word")
+}

@@ -14,7 +14,7 @@ use engines::api::{Engines, QuietNodeEngine, quiet_rung};
 use guard::api::Guard;
 
 use crate::harness::act::{ActTools, ActionOffer};
-use crate::harness::content::{ContentTools, WorkspaceReadPort};
+use crate::harness::content::{ContentReadPort, ContentTools, WorkspaceReadPort};
 use crate::harness::desktop::{ActionGate, DesktopBinding, DesktopTools};
 use crate::harness::tool_dispatch::ToolDispatchPort;
 
@@ -32,6 +32,7 @@ impl ToolHost {
         policy: CapturePolicy,
         binding: Option<DesktopBinding>,
         workspace: Arc<dyn WorkspaceReadPort>,
+        content: Arc<dyn ContentReadPort>,
         guard: Arc<Guard>,
     ) -> Self {
         // One snapshot store per run: `desktop.snapshot` writes it, `desktop.read` resolves
@@ -55,7 +56,7 @@ impl ToolHost {
             Arc::new(Mutex::new(None)),
         );
         Self {
-            content: ContentTools::new(workspace),
+            content: ContentTools::new(workspace, content),
             desktop: DesktopTools::new(driver, policy, binding, snapshots),
             act,
             gate,
@@ -157,12 +158,26 @@ mod tests {
         }
     }
 
+    /// No content adapter: `content.read` answers that this ask has none.
+    struct NoContent;
+
+    impl ContentReadPort for NoContent {
+        fn read(
+            &self,
+            _: &crate::harness::content::ContentReadRequest,
+            _: &Cancel,
+        ) -> crate::harness::content::ContentRead {
+            crate::harness::content::ContentRead::NotWorkspace
+        }
+    }
+
     fn host() -> ToolHost {
         ToolHost::new(
             Arc::new(driver::UnsupportedDriver),
             CapturePolicy::default(),
             None,
             Arc::new(NoWorkspace),
+            Arc::new(NoContent),
             guard(),
         )
     }
@@ -226,13 +241,14 @@ mod tests {
         let read = call(
             &host,
             TweakieTool::ContentRead {
+                target: None,
                 workspace: None,
                 reference: None,
                 cursor: None,
             },
         );
         assert_eq!(read.issues[0].kind, IssueKind::Unsupported);
-        assert!(read.issues[0].message.contains("content.read"));
+        assert!(read.issues[0].message.contains("document workspace"));
 
         // `desktop.snapshot` reaches the desktop handler: with no binding it is refused for
         // that reason, not as an unoffered tool.

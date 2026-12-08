@@ -36,6 +36,9 @@ use super::office::{OfficeApp, office_app};
 use crate::readers::ReaderContext;
 
 mod com;
+pub mod content;
+#[cfg(windows)]
+mod content_com;
 pub mod edit;
 
 /// The longest a single live read may wait for Word, even without a caller deadline.

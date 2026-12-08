@@ -3,6 +3,7 @@
 //! `cargo run -p probe-cli -- daemon [--port <port>] [--allow <stable-id>]... [--remember-text]`
 //! `cargo run -p probe-cli -- word-gate [--replacement <text>] [--runs <1-15>] [--accept]`
 //! `cargo run -p probe-cli -- workspace-gate [--runs <1-50>]`
+//! `cargo run -p probe-cli -- content-gate [--runs <1-50>]`
 //!
 //! Captures context through this platform's driver and prints what the model would see,
 //! plus the capture notes. `--ui-tree` also prints the focused window's UI tree;
@@ -48,9 +49,10 @@ use probe::api::{
 use protocols::api::{
     AccessibleTextReader, AudioReader, DocumentReader, LivePositionProviders,
     NotepadPositionProvider, OfficePositionProvider, PdfReader, ReaderApp, ReaderContext,
-    ReaderRegistry, VideoReader, WebPageReader, WordEdit, WordEditOutcome, WordEditor,
-    WordLiveRead, WordRoundTrip, WordSelectionReader, WordUndoOutcome, WordWorkspaceRead,
-    WordWorkspaceReader, WpsPositionProvider,
+    ReaderRegistry, VideoReader, WebPageReader, WordContentRead, WordContentReader, WordEdit,
+    WordEditOutcome, WordEditor, WordLiveRead, WordRoundTrip, WordSelectionReader, WordTarget,
+    WordUndoOutcome, WordWorkspaceRead, WordWorkspaceReader, WpsPositionProvider, word_cursor,
+    word_ref,
 };
 use recorder::api::Recorder;
 use rules::DebounceRules;
@@ -77,6 +79,10 @@ fn main() -> ExitCode {
     if args.peek().is_some_and(|arg| arg == "workspace-gate") {
         args.next();
         return workspace_gate(args.collect());
+    }
+    if args.peek().is_some_and(|arg| arg == "content-gate") {
+        args.next();
+        return content_gate(args.collect());
     }
     let mut screenshot_path = None;
     let mut show_tree = false;
@@ -769,6 +775,194 @@ fn workspace_gate(args: Vec<String>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// The live bounded-read gate: reads the active Word selection `--runs` times, follows a returned
+/// cursor once, and reads the current page through a ref. Prints bounds, counts, flags and timings
+/// only — never the document path, name or text.
+fn content_gate(args: Vec<String>) -> ExitCode {
+    let mut runs = 10usize;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--runs" => match args.next().and_then(|value| value.parse().ok()) {
+                Some(value) => runs = value,
+                None => return usage(),
+            },
+            _ => return usage(),
+        }
+    }
+    if runs == 0 || runs > 50 {
+        eprintln!("content gate: --runs must be between 1 and 50");
+        return usage();
+    }
+    let apps = match current_driver().running_apps() {
+        Ok(apps) => apps,
+        Err(error) => {
+            println!("content gate: the driver could not list running apps: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let reader = WordContentReader::new();
+    let cancel = Cancel::default();
+    let mut samples = Vec::new();
+    let Some(word) = apps.iter().find(|app| is_word_app(app)) else {
+        println!("content gate: Word is not running; start it with a document");
+        return ExitCode::FAILURE;
+    };
+    let context = ReaderContext {
+        app: Some(ReaderApp {
+            id: Some(word.id.clone()),
+            name: Some(word.label.clone()),
+            ..ReaderApp::default()
+        }),
+        ..ReaderContext::default()
+    };
+    let mut first = None;
+    for run in 1..=runs {
+        let started = Instant::now();
+        let read = match reader.read(&context, None, None, None, None, &cancel) {
+            Ok(read) => read,
+            Err(issue) => {
+                println!("content gate: the read failed: {}", issue.message);
+                return ExitCode::FAILURE;
+            }
+        };
+        match read {
+            WordContentRead::Slice(slice) => {
+                samples.push(started.elapsed());
+                if run == 1 {
+                    println!(
+                        "content gate: {} target {}..{} of {}..{}, {} chars, redacted={}, \
+                         editable={}, continues={}, dirty={}",
+                        slice.target.as_str(),
+                        slice.chunk_start,
+                        slice.chunk_end,
+                        slice.start,
+                        slice.end,
+                        slice.text.chars().count(),
+                        slice.redacted,
+                        slice.editable,
+                        slice.next.is_some(),
+                        match slice.document.saved {
+                            Some(true) => "no",
+                            Some(false) => "yes",
+                            None => "unknown",
+                        }
+                    );
+                    first = Some(slice);
+                }
+            }
+            WordContentRead::Empty => {
+                println!("content gate: the selection is empty (run {run}); select text and rerun");
+                return ExitCode::FAILURE;
+            }
+            WordContentRead::NoDocument => {
+                println!("content gate: Word is running with no open document");
+                return ExitCode::FAILURE;
+            }
+            WordContentRead::NotWord => {
+                println!("content gate: a Word app was selected but the read answered not-Word");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let first = first.expect("the loop read at least once");
+    if let Some(next) = first.next {
+        let cursor = word_cursor(first.target, next);
+        match reader.read(&context, None, None, Some(&cursor), None, &cancel) {
+            Ok(WordContentRead::Slice(slice))
+                if slice.chunk_start == next && !slice.text.is_empty() =>
+            {
+                println!(
+                    "content gate: the cursor continued at {}, {} chars; no whole target was \
+                     returned",
+                    slice.chunk_start,
+                    slice.text.chars().count()
+                );
+            }
+            Ok(_) => {
+                println!("content gate: the cursor did not continue the target");
+                return ExitCode::FAILURE;
+            }
+            Err(issue) => {
+                println!("content gate: the cursor read failed: {}", issue.message);
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        println!("content gate: the selection fits one node; no cursor was offered");
+    }
+    let page = match reader.read(&context, Some(WordTarget::Page), None, None, None, &cancel) {
+        Ok(WordContentRead::Slice(slice)) if !slice.text.is_empty() => slice,
+        Ok(WordContentRead::Slice(_)) => {
+            println!("content gate: the page target read an empty chunk");
+            return ExitCode::FAILURE;
+        }
+        Ok(other) => {
+            println!("content gate: the page target answered {other:?}");
+            return ExitCode::FAILURE;
+        }
+        Err(issue) => {
+            println!("content gate: the page read failed: {}", issue.message);
+            return ExitCode::FAILURE;
+        }
+    };
+    let page_ref = word_ref(&page.document.id, WordTarget::Page, page.chunk_start);
+    match reader.read(&context, None, Some(&page_ref), None, None, &cancel) {
+        Ok(WordContentRead::Slice(slice))
+            if slice.chunk_start == page.chunk_start && !slice.text.is_empty() =>
+        {
+            println!(
+                "content gate: page target {}..{}, {} chars, continues={}",
+                slice.chunk_start,
+                slice.chunk_end,
+                slice.text.chars().count(),
+                slice.next.is_some()
+            );
+        }
+        Ok(_) => {
+            println!("content gate: the page ref did not re-read the page");
+            return ExitCode::FAILURE;
+        }
+        Err(issue) => {
+            println!("content gate: the page ref read failed: {}", issue.message);
+            return ExitCode::FAILURE;
+        }
+    }
+    // The non-Word case must cost no COM read and answer distinctly from "no document".
+    if let Some(app) = apps.iter().find(|app| !is_word_app(app)) {
+        let context = ReaderContext {
+            app: Some(ReaderApp {
+                id: Some(app.id.clone()),
+                name: Some(app.label.clone()),
+                ..ReaderApp::default()
+            }),
+            ..ReaderContext::default()
+        };
+        match reader.read(&context, None, None, None, None, &cancel) {
+            Ok(WordContentRead::NotWord) => {
+                println!("content gate: a non-Word app answers not-a-workspace")
+            }
+            Ok(_) => {
+                println!("content gate: a non-Word app answered content; the detection disagrees");
+                return ExitCode::FAILURE;
+            }
+            Err(issue) => {
+                println!("content gate: the non-Word read failed: {}", issue.message);
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        println!("content gate: no non-Word app is running; the non-Word case was not checked");
+    }
+    let (p50, p95) = percentiles(samples);
+    println!(
+        "content gate: read p50={:.1} ms p95={:.1} ms",
+        millis(p50),
+        millis(p95)
+    );
+    ExitCode::SUCCESS
+}
+
 /// A digest of the document id, not the id itself: the probe prints no document path or name.
 fn digest(id: &str) -> String {
     protocols::api::selection_hash(id, "", 0, 0, false)
@@ -1305,7 +1499,8 @@ fn usage() -> ExitCode {
          [--attention <seconds>] [--allow <app-id>]... [--stop-recorder]\n\
          \x20      probe-cli daemon [--port <port>] [--allow <stable-id>]... [--remember-text]\n\
          \x20      probe-cli word-gate [--replacement <text>] [--runs <1-15>] [--accept]\n\
-         \x20      probe-cli workspace-gate [--runs <1-50>]"
+         \x20      probe-cli workspace-gate [--runs <1-50>]\n\
+         \x20      probe-cli content-gate [--runs <1-50>]"
     );
     ExitCode::from(2)
 }

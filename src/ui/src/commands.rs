@@ -5,14 +5,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
     ActionOffer, ActionOutcomeView, ActionView, AgentRun, AgentSessionPort, BubbleOutcome, Cancel,
-    CancelReason, Consent, ContextEngine, GrantBudgetView, HuntInput, Lane, ModelMode, ModelRouter,
-    PanelState, RunLimits, RunState, RunStep, Session, ToolDispatchPort, ToolHost, ToolPolicyPort,
-    UsageTotals, WorkspaceRead, WorkspaceReadPort, fallback, hour_start, hunt, tool_specs,
+    CancelReason, Consent, ContentRead, ContentReadPort, ContentReadRequest, ContentReadResult,
+    ContextEngine, GrantBudgetView, HuntInput, Lane, ModelMode, ModelRouter, PanelState, RunLimits,
+    RunState, RunStep, Session, ToolDispatchPort, ToolHost, ToolPolicyPort, UsageTotals,
+    WorkspaceRead, WorkspaceReadPort, fallback, hour_start, hunt, tool_specs,
 };
 use contracts::{
-    ActMode, ActionOutcome, ActionReport, ActionTarget, Budget, ConfirmTicket, ContextBundle,
-    EvidenceContent, ImageConsent, Issue, IssueKind, TargetModel, ToolCall, ToolName, ToolResult,
-    UsageMode, UsageOutcome, UsageTrigger,
+    ActMode, ActionOutcome, ActionReport, ActionTarget, Budget, ConfirmTicket, ContentAction,
+    ContentNode, ContentRef, ContentSource, ContextBundle, DocumentId, EvidenceContent,
+    ImageConsent, Issue, IssueKind, TargetAnchor, TargetHash, TargetModel, TargetVersion, ToolCall,
+    ToolName, ToolResult, UsageMode, UsageOutcome, UsageTrigger, WorkspaceId,
 };
 use driver::{Permission, PermissionState};
 use guard::api::{AuthorizationScope, DEFAULT_AUTHORIZATION_BUDGET};
@@ -68,11 +70,12 @@ impl AgentSessionPort for ProviderAgentPort {
 /// it inside the engine registry, so a granted verb is still required for it to run.
 struct ToolCatalog;
 
-/// The ask's live workspace metadata: the Word document in the app this conversation captured.
-/// It reads through the same bounded STA worker as the other live Word reads; a non-Word
-/// capture answers `NotWorkspace` without a COM call.
+/// The ask's live workspace metadata and bounded content reads: the Word document in the app this
+/// conversation captured. Both read through the same bounded STA workers as the other live Word
+/// reads; a non-Word capture answers `NotWorkspace` without a COM call.
 struct LiveWorkspace {
     reader: protocols::api::WordWorkspaceReader,
+    content: protocols::api::WordContentReader,
     context: protocols::api::ReaderContext,
 }
 
@@ -80,6 +83,7 @@ impl LiveWorkspace {
     fn for_packet(packet: &contracts::ContextPacket) -> Self {
         Self {
             reader: protocols::api::WordWorkspaceReader::new(),
+            content: protocols::api::WordContentReader::new(),
             context: protocols::api::context_from_capture(packet, None),
         }
     }
@@ -95,6 +99,67 @@ impl WorkspaceReadPort for LiveWorkspace {
             Ok(protocols::api::WordWorkspaceRead::NotWord) => WorkspaceRead::NotWorkspace,
             Err(issue) => WorkspaceRead::Failed(issue),
         }
+    }
+}
+
+impl ContentReadPort for LiveWorkspace {
+    fn read(&self, request: &ContentReadRequest, cancel: &Cancel) -> ContentRead {
+        let read = self.content.read(
+            &self.context,
+            request.target.map(protocols::api::WordTarget::from_target),
+            request
+                .reference
+                .as_ref()
+                .map(|reference| reference.0.as_str()),
+            request.cursor.as_deref(),
+            None,
+            cancel,
+        );
+        match read {
+            Ok(protocols::api::WordContentRead::Slice(slice)) => {
+                let dirty = slice.document.saved.map(|saved| !saved);
+                let next = slice.next;
+                let cursor = next.map(|next| protocols::api::word_cursor(slice.target, next));
+                let redacted = slice.redacted;
+                ContentRead::Nodes(ContentReadResult {
+                    nodes: vec![word_content_node(slice)],
+                    cursor,
+                    redacted,
+                    dirty,
+                })
+            }
+            Ok(protocols::api::WordContentRead::Empty) => ContentRead::Empty,
+            Ok(protocols::api::WordContentRead::NoDocument) => ContentRead::NoDocument,
+            Ok(protocols::api::WordContentRead::NotWord) => ContentRead::NotWorkspace,
+            Err(issue) => ContentRead::Failed(issue),
+        }
+    }
+}
+
+/// One Word slice as a content node. The ref names the document, target and chunk; the version
+/// hashes the raw slice, so a later edit compares against what Word holds, not the masked text.
+fn word_content_node(slice: protocols::api::WordContentSlice) -> ContentNode {
+    let mut actions = vec![ContentAction::Read];
+    if slice.editable {
+        actions.push(ContentAction::Replace);
+        actions.push(ContentAction::Insert);
+    }
+    let reference = protocols::api::word_ref(&slice.document.id, slice.target, slice.chunk_start);
+    ContentNode {
+        reference: ContentRef(reference),
+        kind: slice.target.kind(),
+        text: Some(slice.text),
+        value: None,
+        actions,
+        version: TargetVersion {
+            workspace_id: WorkspaceId(protocols::api::WORD_WORKSPACE_ID.into()),
+            document_id: DocumentId(slice.document.id),
+            target_anchor: TargetAnchor(format!("{}:{}", slice.target.as_str(), slice.chunk_start)),
+            target_hash: TargetHash(slice.hash),
+        },
+        source: ContentSource::Com,
+        revision: None,
+        children: Vec::new(),
     }
 }
 
@@ -1013,11 +1078,13 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         // The content tools read the bound workspace; the desktop tools read the accessibility
         // tree of the window this conversation captured. None of them captures again, clicks,
         // focuses or moves the pointer.
+        let workspace = Arc::new(LiveWorkspace::for_packet(&packet));
         let tools = ToolHost::new(
             state.driver.clone(),
             state.driver.capture_policy(),
             lock(&state.session).desktop_binding().cloned(),
-            Arc::new(LiveWorkspace::for_packet(&packet)),
+            workspace.clone(),
+            workspace,
             Arc::clone(&state.guard),
         );
         let policy = ToolCatalog;
@@ -3701,6 +3768,7 @@ mod tests {
         let read = ToolCall {
             id: contracts::ToolCallId("call-1".into()),
             tool: TweakieTool::ContentRead {
+                target: None,
                 workspace: None,
                 reference: None,
                 cursor: None,
@@ -4217,6 +4285,12 @@ mod tests {
                 WorkspaceRead::NotWorkspace
             }
         }
+        struct NoContent;
+        impl ContentReadPort for NoContent {
+            fn read(&self, _: &ContentReadRequest, _: &Cancel) -> ContentRead {
+                ContentRead::NotWorkspace
+            }
+        }
         let tools = ToolHost::new(
             driver.clone(),
             driver.capture_policy(),
@@ -4227,6 +4301,7 @@ mod tests {
                 started_at,
             }),
             Arc::new(NoWorkspace),
+            Arc::new(NoContent),
             Arc::new(guard::api::Guard::new(
                 Arc::new(Deny),
                 Arc::new(NoAudit) as Arc<dyn guard::api::AuditPort>,

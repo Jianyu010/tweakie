@@ -107,6 +107,35 @@ impl ContentKind {
     }
 }
 
+/// The part of the workspace a read targets when it names no ref or cursor. The default is the
+/// current selection; a paragraph or the current page is an explicit choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentTarget {
+    Selection,
+    Paragraph,
+    Page,
+}
+
+impl ContentTarget {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Selection => "selection",
+            Self::Paragraph => "paragraph",
+            Self::Page => "page",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "selection" => Some(Self::Selection),
+            "paragraph" => Some(Self::Paragraph),
+            "page" => Some(Self::Page),
+            _ => None,
+        }
+    }
+}
+
 /// A node's typed value. `text` is the plain rendering; the value carries the structured form.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
