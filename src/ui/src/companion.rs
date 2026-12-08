@@ -967,9 +967,12 @@ impl CompanionCoordinator {
     /// Takes a proactive bubble that is still on screen, returning its text. The attention epoch
     /// changed, so the remark is about a window the user has left: it must not stay visible over
     /// the new one, and the caller may keep the text in the tray instead. An answer bubble is
-    /// left alone; it belongs to the open conversation.
-    pub fn take_proactive_bubble(&mut self) -> Option<String> {
-        if self.bubble.as_ref()?.origin != BubbleOrigin::Proactive {
+    /// left alone; it belongs to the open conversation. A bubble already past its TTL is left in
+    /// place: the tick reports it as an expiry (an ignore), and an expired remark must not be
+    /// offered again as a live draft.
+    pub fn take_proactive_bubble(&mut self, now_ms: u64) -> Option<String> {
+        let bubble = self.bubble.as_ref()?;
+        if bubble.origin != BubbleOrigin::Proactive || now_ms >= bubble.expires_at_ms {
             return None;
         }
         self.bubble.take().map(|bubble| bubble.text)
@@ -1975,21 +1978,40 @@ mod tests {
         res.text = Some("Worth a look".into());
         coord.submit_analysis_as(1_000, res, None, BubbleOrigin::Proactive);
         assert_eq!(
-            coord.take_proactive_bubble().as_deref(),
+            coord.take_proactive_bubble(1_100).as_deref(),
             Some("Worth a look")
         );
         assert!(
             !coord.bubble_view(2_000).visible,
             "the remark about the old workspace is gone"
         );
-        assert_eq!(coord.take_proactive_bubble(), None);
+        assert_eq!(coord.take_proactive_bubble(1_100), None);
 
         // An answer bubble belongs to the open conversation; a focus change leaves it alone.
         let mut answer = AnalysisResult::of("IDE", OutputGrade::Bubble);
         answer.text = Some("Done".into());
         coord.submit_analysis_as(2_000, answer, None, BubbleOrigin::Answer);
-        assert_eq!(coord.take_proactive_bubble(), None);
+        assert_eq!(coord.take_proactive_bubble(2_100), None);
         assert!(coord.bubble_view(3_000).visible);
+    }
+
+    #[test]
+    fn an_expired_proactive_bubble_is_not_reoffered_as_a_draft() {
+        let coord = &mut CompanionCoordinator::new();
+        let mut res = AnalysisResult::of("IDE", OutputGrade::Bubble);
+        res.text = Some("Worth a look".into());
+        coord.submit_analysis_as(1_000, res, None, BubbleOrigin::Proactive);
+        // The TTL passed before the epoch change: the remark is not migrated, and the tick still
+        // reports the expiry so the gate counts it as ignored.
+        assert_eq!(coord.take_proactive_bubble(10_000_000), None);
+        let display = ScreenRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        };
+        coord.tick(10_000_000, display, (10.0, 10.0), &[], None, None);
+        assert_eq!(coord.take_expired_bubble(), Some(BubbleOrigin::Proactive));
     }
 
     #[test]

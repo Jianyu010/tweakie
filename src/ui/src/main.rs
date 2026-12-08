@@ -736,6 +736,9 @@ impl App {
             // the conversation reset.
             self.guard.reset_session();
             commands::clear_action(self);
+            // The tray may hold text captured under the revoked policy; it must not outlive it.
+            lock(&self.drafts).discard();
+            sync_draft_item(self);
         }
     }
 
@@ -3068,7 +3071,7 @@ fn start_companion_loop(app: AppHandle) {
             if epoch != last_attention_epoch {
                 let previous = last_attention_epoch;
                 last_attention_epoch = epoch;
-                let stale = lock(&state.companion).take_proactive_bubble();
+                let stale = lock(&state.companion).take_proactive_bubble(now);
                 if let Some(text) = stale
                     && lock(&state.gate).delivery_allowed()
                     && lock(&state.drafts).offer(
@@ -3573,9 +3576,18 @@ fn open_draft(app: &AppHandle) {
     }
     let draft = lock(&state.drafts).take(SystemTime::now());
     sync_draft_item(&state);
-    if let Some(draft) = draft {
-        show_panel_with_prefill(app, Some(draft.text));
+    let Some(draft) = draft else { return };
+    // The policy may have changed since the draft was written: text captured from an app the
+    // user has since revoked is not opened.
+    if let Some(workspace) = &draft.workspace
+        && !state.capture_allows(workspace)
+    {
+        return;
     }
+    // The same opening as every other ask (hotkey, avatar, bubble Expand): fresh capture, a new
+    // session payload and a cleared action card, so the draft becomes a proper new ask rather
+    // than text in a stale conversation.
+    ask_with_prefill(app.clone(), Some(draft.text));
 }
 
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {

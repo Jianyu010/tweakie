@@ -19,21 +19,27 @@
   At most one draft waits. A newer look replaces the older draft, the draft expires after 60
   seconds, and it is never shown automatically: the tray's "Open draft" item is enabled only
   while a live draft exists, its label carries no text, and clicking it opens the panel with the
-  draft pre-filled. Turning the proactive switch off, revoking capture, or the draft expiring
-  drops it. A proactive bubble already on screen is dismissed and moved to the tray when the
-  attention epoch changes, so a remark about the previous workspace is not left on the new one.
+  draft pre-filled through the same fresh-ask path as the hotkey, avatar and bubble Expand — a
+  new capture and session payload, not text in a stale conversation. A draft whose workspace
+  app is no longer allowed is not opened. Turning the proactive switch off, revoking capture
+  (including an allowlist change), or the draft expiring drops it. A proactive bubble already on
+  screen is dismissed and moved to the tray when the attention epoch changes, so a remark about
+  the previous workspace is not left on the new one; a bubble already past its TTL is not
+  migrated, and the tick still records its expiry as an ignore.
   The tray item is refreshed on offer, on consumption and on the one-second expiry sweep.
 
   Cost and accounting are unchanged in shape: the judge call, reservation, release and charge
   live on the same path. The call deadline is the configured one-shot limit clamped to the
-  packet's remaining lifetime, so a slow answer cannot outlive the data it read; a call with no
-  remaining time is skipped before it is made. The output-token estimate counts the draft's
+  packet's remaining lifetime, recomputed immediately before the call (building the packet is
+  live Word work), so a slow answer cannot outlive the data it read; a call with no remaining
+  time is skipped, and its reservation released, instead of being made. The output-token estimate counts the draft's
   characters as well as the line's. Diagnostics gain `judge_drafted` and `draft_tray` counts and
   a delivery outcome per look (bubble, tray, gated, unplaced, expired), recorded once — a tray
   copy of a spoken line is never counted as a second delivery. Acceptance is pinned by unit tests
   for the channel choice, draft bounds and cleanup, replacement and expiry, one-time consumption,
   settlement outcomes for tray and bubble, the gate that lets the tray through without the
-  bubble caps, the epoch migration of an on-screen bubble, and the deadline clamp, plus the local
-  format, lint, workspace test, layer, i18n and use-case gates.
+  bubble caps, the epoch migration of an on-screen bubble, an expired bubble that is not
+  migrated, and the deadline clamp, plus the local format, lint, workspace test, layer, i18n and
+  use-case gates.
   - Closes [#504](https://github.com/Jianyu010/tweakie/issues/504), part of #205. Refs #496,
     #499, #503.

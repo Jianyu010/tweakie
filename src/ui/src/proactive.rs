@@ -398,12 +398,6 @@ pub fn spawn_look(
                 return;
             }
             let output_limit = budgets.oneshot_model_max_tokens.max(1);
-            let budget = Budget {
-                time: Some(call_time(budgets.oneshot_model_time_secs, remaining)),
-                tokens: Some(output_limit),
-                ..Budget::default()
-            };
-            let judge = InferenceJudge { agent, budget };
             // The ring was valid when the loop copied it, but the worker may have waited behind
             // another look. A lock, Secure Input, a revocation, a stopped recorder or a switch to
             // an excluded app in that gap means the prompt's interval is gone: skip without a
@@ -504,6 +498,27 @@ pub fn spawn_look(
             look.input_chars = rendered.chars;
             look.target_version = built.target_version.clone();
             look.reservation = Some(reservation);
+            // The call's budget is clamped to the packet's remaining lifetime now, after the
+            // packet was built: building it is live Word work, and a budget computed before
+            // that could let the call outlive the data it reads.
+            let remaining = look
+                .deadline
+                .duration_since(SystemTime::now())
+                .unwrap_or_default();
+            if remaining.is_zero() {
+                eprintln!("tweakie: proactive look skipped: the packet expired before the call");
+                lock(&state.session)
+                    .ledger_mut()
+                    .release_reservation(reservation);
+                lock(&host).abandon(look_at);
+                return;
+            }
+            let budget = Budget {
+                time: Some(call_time(budgets.oneshot_model_time_secs, remaining)),
+                tokens: Some(output_limit),
+                ..Budget::default()
+            };
+            let judge = InferenceJudge { agent, budget };
             let started = Instant::now();
             let result = judge.judge(&look.prompt);
             let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
