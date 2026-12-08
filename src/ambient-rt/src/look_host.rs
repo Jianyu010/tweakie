@@ -510,8 +510,9 @@ impl LookHost {
 }
 
 /// Whether the target slice moved between the look and its settle. An expected version with no
-/// current one names a workspace that is gone, which is a move too.
-fn target_moved(expected: Option<&TargetVersion>, current: Option<&TargetVersion>) -> bool {
+/// current one names a workspace that is gone, which is a move too. Shared with the UI worker so
+/// its pre-placement check and the settle's withholding rule cannot drift apart.
+pub fn target_moved(expected: Option<&TargetVersion>, current: Option<&TargetVersion>) -> bool {
     match (expected, current) {
         (None, _) => false,
         (Some(expected), Some(current)) => !expected.matches(current),

@@ -14,8 +14,8 @@
 //! drop, and never the whole document. Diagnostics see sizes, hashes and versions only.
 //!
 //! The input budget is a declared number, not the rendered size: a call reserves the declared
-//! input plus the configured output ceiling before it starts, so an estimate that comes in short
-//! does not quietly widen what an hour may spend.
+//! input, the judge system prompt's estimate and the configured output ceiling before it starts,
+//! so an estimate that comes in short does not quietly widen what an hour may spend.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Duration;
@@ -25,6 +25,7 @@ use common::tokens::{char_quarters, text_tokens};
 use contracts::TargetVersion;
 
 use crate::harness::context_engine::{UNTRUSTED_CLOSE, UNTRUSTED_OPEN, fence_safe};
+use crate::look_host::SYSTEM_TOKENS;
 
 /// The default input budget a packet is fitted to (T3.4).
 pub const DEFAULT_INPUT_TOKENS: u64 = 1_500;
@@ -171,8 +172,8 @@ pub struct RenderedPacket {
     pub chars: u64,
     /// The estimated input tokens of `text`, on the shared basis.
     pub tokens: u64,
-    /// What the caller must reserve before the call: the declared input budget plus the output
-    /// ceiling.
+    /// What the caller must reserve before the call: the declared input budget, the judge system
+    /// prompt's estimate and the output ceiling.
     pub reservation: u64,
     /// How many content nodes (slices, interval, actions, said lines) made it in.
     pub nodes: usize,
@@ -353,9 +354,10 @@ impl WorkPacket {
     }
 }
 
-/// The reservation a call at `input_limit` with `output_limit` must hold before it starts.
+/// The reservation a call at `input_limit` with `output_limit` must hold before it starts. It
+/// includes the judge system prompt that settle charges on top of the packet text.
 fn reservation_with(input_limit: u64, output_limit: u64) -> u64 {
-    input_limit.min(HARD_INPUT_TOKENS) + output_limit.max(1)
+    input_limit.min(HARD_INPUT_TOKENS) + SYSTEM_TOKENS + output_limit.max(1)
 }
 
 /// The reservation a call at `input_limit` must hold with the default output ceiling.
@@ -540,7 +542,7 @@ mod tests {
         assert!(rendered.tokens <= DEFAULT_INPUT_TOKENS);
         assert_eq!(
             rendered.reservation,
-            DEFAULT_INPUT_TOKENS + MAX_OUTPUT_TOKENS
+            DEFAULT_INPUT_TOKENS + SYSTEM_TOKENS + MAX_OUTPUT_TOKENS
         );
         assert_eq!(rendered.nodes, 5);
         assert!(rendered.chars > 0);
@@ -630,7 +632,7 @@ mod tests {
             let rendered = packet.render_with(limit);
             let ceiling = limit.min(HARD_INPUT_TOKENS);
             assert!(rendered.tokens <= ceiling, "limit {limit}");
-            assert!(rendered.reservation <= HARD_INPUT_TOKENS + MAX_OUTPUT_TOKENS);
+            assert!(rendered.reservation <= HARD_INPUT_TOKENS + SYSTEM_TOKENS + MAX_OUTPUT_TOKENS);
             assert!(!rendered.over_budget, "the fit is guaranteed");
         }
         // A budget too small for even the header is a refusal, not a malformed packet.
@@ -659,11 +661,17 @@ mod tests {
 
     #[test]
     fn caps_and_reservation_follow_the_declared_budget() {
-        assert_eq!(reservation_for(1_500), 3_548);
-        assert_eq!(reservation_for(3_000), 5_048);
+        assert_eq!(
+            reservation_for(1_500),
+            1_500 + SYSTEM_TOKENS + MAX_OUTPUT_TOKENS
+        );
+        assert_eq!(
+            reservation_for(3_000),
+            3_000 + SYSTEM_TOKENS + MAX_OUTPUT_TOKENS
+        );
         assert_eq!(
             reservation_for(9_000),
-            HARD_INPUT_TOKENS + MAX_OUTPUT_TOKENS
+            HARD_INPUT_TOKENS + SYSTEM_TOKENS + MAX_OUTPUT_TOKENS
         );
     }
 
@@ -671,11 +679,11 @@ mod tests {
     fn the_reservation_follows_the_configured_output_limit() {
         assert_eq!(
             packet().render_for(512).reservation,
-            DEFAULT_INPUT_TOKENS + 512
+            DEFAULT_INPUT_TOKENS + SYSTEM_TOKENS + 512
         );
         assert_eq!(
             packet().render_for(0).reservation,
-            DEFAULT_INPUT_TOKENS + 1,
+            DEFAULT_INPUT_TOKENS + SYSTEM_TOKENS + 1,
             "a zero ceiling still reserves one token"
         );
     }

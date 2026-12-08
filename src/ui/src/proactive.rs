@@ -470,6 +470,14 @@ pub fn spawn_look(
             // read. A packet already past its deadline is not placed at all.
             let at = SystemTime::now();
             let epoch = lock(&state.companion).attention_epoch();
+            // The target's version now, read before the placement decision: an answer about a
+            // selection the user has since changed must not be shown at all, and settle withholds
+            // it on the same comparison. With no expected version the epoch is the only gate.
+            let current_version = if look.target_version.is_some() {
+                current_target_version(&packet)
+            } else {
+                None
+            };
             let shown = match result.as_ref().ok().and_then(spoken_line) {
                 Some(line) => {
                     // A focus switch during the call makes the line about a window the user has
@@ -485,7 +493,11 @@ pub fn spawn_look(
                             gate.allow(at, &look.topic) == GateDecision::Allow
                         }
                         && !look.expired(at)
-                        && epoch == look.epoch;
+                        && epoch == look.epoch
+                        && !ambient_rt::api::target_moved(
+                            look.target_version.as_ref(),
+                            current_version.as_ref(),
+                        );
                     if may_speak {
                         let scene = lock(&state.companion).active_scene();
                         let mut bubble = AnalysisResult::of(&scene, OutputGrade::Bubble);
@@ -509,13 +521,6 @@ pub fn spawn_look(
                     }
                 }
                 None => false,
-            };
-            // The target's version now, so an answer about a selection the user has since
-            // changed is withheld. With no expected version the epoch is the only gate.
-            let current_version = if look.target_version.is_some() {
-                current_target_version(&packet)
-            } else {
-                None
             };
             let outcome = {
                 // Lock order is host → session → gate, as the loop's poll holds them.

@@ -47,6 +47,7 @@ pub use crate::look_diagnostics::{
 pub use crate::look_host::{
     Judge, JudgePrompt, Look, LookHost, LookInput, LookOutcome, MAX_IN_FLIGHT, Poll, SAID_RECENTLY,
     SYSTEM_TOKENS, Settlement, current_body_hash, focus_started_at, look_topic, spoken_line,
+    target_moved,
 };
 pub use crate::media_port::media_port;
 pub use crate::model_router::{

@@ -17,14 +17,15 @@
   app before the read ends the look without a call, so no content from a workspace the user left
   leaves the machine.
 
-  Before the judge call the worker reserves the declared input budget plus the configured
-  one-shot output ceiling (`oneshot-model-max-tokens`, 2,048 by default) against the proactive
-  hour. A failed reservation is silence, recorded as an `OverBudget` diagnostic line; nothing is
+  Before the judge call the worker reserves the declared input budget, the judge system prompt's
+  estimated size and the configured one-shot output ceiling (`oneshot-model-max-tokens`, 2,048 by
+  default) against the proactive hour, so the hold covers everything settle later charges. A failed reservation is silence, recorded as an `OverBudget` diagnostic line; nothing is
   spent first and accounted afterwards. Settling releases the hold before it charges, so only the
   actual usage counts against the hour, and a hold whose worker died expires with its hour. The
-  settle-time target gate re-reads the same target the packet named: the selection's version, or
-  the paragraph window's when the selection is empty (a bare caret). A different version, or a
-  failed read, withholds the line while still charging the call. With no version at all the
+  target gate re-reads the same target the packet named — the selection's version, or the
+  paragraph window's when the selection is empty (a bare caret) — before the placement decision,
+  so a line about a changed target is not shown at all; settle repeats the comparison and
+  withholds it while still charging the call. With no version at all the
   attention epoch remains the only gate, as before.
 
   Diagnostics keep the packet's size, estimated input tokens, reservation, node count, hash and a
