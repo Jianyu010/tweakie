@@ -238,7 +238,7 @@ mod binding {
             )));
         };
         let text = read_span(&document, undo.start, undo.applied_end)?;
-        if span_hash(&id, undo.start, undo.applied_end, text, false) != *applied_hash {
+        if span_hash(&id, undo.start, undo.applied_end, text, undo.continues) != *applied_hash {
             return Ok(WordUndoOutcome::Refused(WordEditRefusal::new(
                 WordEditReason::TargetChanged,
             )));
@@ -250,7 +250,7 @@ mod binding {
         // invites a second undo.
         let hash = read_span(&document, undo.start, undo.end)
             .ok()
-            .map(|text| span_hash(&id, undo.start, undo.end, text, false));
+            .map(|text| span_hash(&id, undo.start, undo.end, text, undo.continues));
         let restored = hash.as_deref() == Some(undo.expected_hash.as_str());
         let selection = selection_bounds(&document).ok();
         Ok(WordUndoOutcome::Undone(WordUndoReceipt {

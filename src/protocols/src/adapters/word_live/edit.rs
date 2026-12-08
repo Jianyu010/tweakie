@@ -243,6 +243,9 @@ pub struct WordUndo {
     pub applied_end: u32,
     pub expected_hash: String,
     pub applied_hash: Option<String>,
+    /// Whether the edit's target continues past `end`, so both hashes repeat the read's
+    /// truncation flag exactly as the apply did.
+    pub continues: bool,
 }
 
 impl WordUndo {
@@ -256,6 +259,7 @@ impl WordUndo {
             applied_end: receipt.end,
             expected_hash: edit.expected_hash.clone(),
             applied_hash: receipt.hash.clone(),
+            continues: edit.continues,
         }
     }
 }
@@ -791,8 +795,38 @@ mod tests {
                 applied_end: 132,
                 expected_hash: edit().expected_hash,
                 applied_hash: Some("sha1:applied".into()),
+                continues: false,
             }
         );
+    }
+
+    #[test]
+    fn an_undo_repeats_the_edits_truncation_flag() {
+        let selection = selection();
+        let mut edit = WordEdit::for_slice(
+            selection.document.id.clone(),
+            120,
+            125,
+            selection.hash.clone(),
+            true,
+            "Tweakie".into(),
+        );
+        edit.check_end = 125;
+        let receipt = WordEditReceipt {
+            document_id: edit.document_id.clone(),
+            start: 120,
+            end: 127,
+            hash: None,
+            replacement_verified: true,
+            undo_record_closed: true,
+            effects: WordEditEffects {
+                focus_changed: false,
+                selection_known: false,
+                selection_start: 120,
+                selection_end: 125,
+            },
+        };
+        assert!(WordUndo::for_edit(&edit, &receipt).continues);
     }
 
     #[test]

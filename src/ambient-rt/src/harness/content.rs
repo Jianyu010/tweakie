@@ -634,6 +634,13 @@ impl ContentTools {
                          the target again before the next edit",
                     ));
                 }
+                if !applied.undo_record_closed {
+                    issues.push(Issue::new(
+                        IssueKind::Downgraded,
+                        "the edit was applied, but Word did not close its undo record; it may not \
+                         be one undo step",
+                    ));
+                }
                 ToolResult {
                     id: call.id.clone(),
                     bundle: ContextBundle {

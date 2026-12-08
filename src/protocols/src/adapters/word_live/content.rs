@@ -233,6 +233,14 @@ pub struct WordContentReader {
 /// cannot grow it without limit.
 const MAX_ISSUED_POSITIONS: usize = 256;
 
+/// The refusal a follow-up read gets when the ref's target bounds changed. The apply reports it
+/// as a target change rather than a read failure, so a caller sees one refusal channel.
+const REF_TARGET_MOVED: &str = "the ref's target moved since that read; read again without a ref";
+
+fn is_ref_target_moved(issue: &Issue) -> bool {
+    issue.kind == IssueKind::Failed && issue.message == REF_TARGET_MOVED
+}
+
 /// Where a bounded read starts: a target, a ref or a cursor, exactly as the caller asked.
 #[derive(Clone, Copy)]
 struct ReadFrom<'a> {
@@ -473,10 +481,7 @@ impl WordContentReader {
                 ));
             }
             if !after_write && !self.was_issued_in(digest, target, start, bounds) {
-                return Err(Issue::new(
-                    IssueKind::Failed,
-                    "the ref's target moved since that read; read again without a ref",
-                ));
+                return Err(Issue::new(IssueKind::Failed, REF_TARGET_MOVED));
             }
         }
         if let Some(position) = cursor_position {
@@ -582,7 +587,17 @@ impl WordContentReader {
         if office_app(context) != Some(OfficeApp::Word) {
             return Ok(WordContentApply::NotWord);
         }
-        let read = self.read(context, None, Some(&edit.reference), None, deadline, cancel)?;
+        // A target whose bounds moved is a refusal, not a read failure: the apply's contract is
+        // one `NotDone(TargetChanged)` channel for every kind of move.
+        let read = match self.read(context, None, Some(&edit.reference), None, deadline, cancel) {
+            Ok(read) => read,
+            Err(issue) if is_ref_target_moved(&issue) => {
+                return Ok(WordContentApply::NotDone(
+                    edit::WordEditReason::TargetChanged,
+                ));
+            }
+            Err(issue) => return Err(issue),
+        };
         let slice = match read {
             WordContentRead::Slice(slice) => slice,
             // A bare caret is an empty target, not a missing document: the reader opened the
@@ -639,8 +654,11 @@ impl WordContentReader {
             edit::WordEditOutcome::Applied(receipt) => receipt,
         };
         // The ref names the document, target and start, and this reader issued it, so the read
-        // follows the write to the same position and returns the new text's version.
-        let (hash, next, chunk_end) = match self.read_inner(
+        // follows the write to the same position and returns the new text's version. The
+        // re-read does not re-check the target bounds (the write may have changed them), so its
+        // own chunk start is used with its hash rather than pairing the write start with a slice
+        // that began elsewhere.
+        let (hash, next, chunk_start, chunk_end) = match self.read_inner(
             context,
             ReadFrom {
                 target: None,
@@ -651,13 +669,18 @@ impl WordContentReader {
             cancel,
             true,
         ) {
-            Ok(WordContentRead::Slice(slice)) => (Some(slice.hash), slice.next, slice.chunk_end),
-            _ => (None, None, receipt.end),
+            Ok(WordContentRead::Slice(slice)) => (
+                Some(slice.hash),
+                slice.next,
+                slice.chunk_start,
+                slice.chunk_end,
+            ),
+            _ => (None, None, start, receipt.end),
         };
         Ok(WordContentApply::Applied(WordContentApplied {
             document_id: receipt.document_id,
             target: slice.target,
-            chunk_start: start,
+            chunk_start,
             chunk_end,
             hash,
             next,

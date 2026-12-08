@@ -1094,6 +1094,35 @@ fn a_stale_version_or_anchor_is_not_done_before_any_write() {
 }
 
 #[test]
+fn a_target_that_moved_between_the_read_and_the_apply_is_not_done_without_a_write() {
+    let (reader, content, editor, backend, slice, reference) = apply_setup("hello");
+    content.start_shift.store(10, Ordering::SeqCst);
+    let outcome = reader
+        .apply(
+            &word_context(),
+            &editor,
+            &WordContentEdit {
+                reference,
+                op: contracts::EditOp::Replace,
+                value: "world".into(),
+                expected: version_of(&slice),
+            },
+            None,
+            &common::Cancel::default(),
+        )
+        .expect("a refusal is not an error");
+    assert_eq!(
+        outcome,
+        WordContentApply::NotDone(edit::WordEditReason::TargetChanged)
+    );
+    assert_eq!(
+        backend.calls.load(Ordering::SeqCst),
+        0,
+        "nothing was written"
+    );
+}
+
+#[test]
 fn a_read_only_slice_and_a_gate_refusal_are_not_done() {
     let mut content = FakeContentBackend::with("hello");
     Arc::get_mut(&mut content).unwrap().protected = true;

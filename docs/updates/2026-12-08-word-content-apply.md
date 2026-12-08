@@ -10,7 +10,9 @@
   parts — workspace, document, anchor and hash — against what Word holds now. A mismatch, a
   non-body story, or a protected or read-only document is `NotDone` before any COM write; the
   target is never overwritten; a protected or read-only document and an empty target each carry
-  their own refusal reason instead of reading as "not body text". A replace writes the slice's
+  their own refusal reason instead of reading as "not body text", and a target whose bounds moved
+  since the read comes back as the same `TargetChanged` refusal as any other stale version rather
+  than as a read error. A replace writes the slice's
   own span; an insert writes an empty span immediately before the slice's text, and its gate
   hashes the slice beside it rather than an empty span, so text that moved after the read cannot
   match. The editor uses a detached `Range`, never the live
@@ -22,13 +24,16 @@
   changed on every apply.
 
   After the write the same ref is read again, so the receipt carries a fresh ref and the new
-  version; the previous version is stale from that moment. The receipt is one untrusted text
+  version — built from that re-read's own slice start, not the write's, when the write changed
+  where the slice begins; the previous version is stale from that moment. An undo repeats the
+  edit's truncation flag in both of its span hashes, so a continuing slice restores and verifies
+  under the same hash convention the apply used. The receipt is one untrusted text
   block: mode, op, proposal id when used, the new ref, workspace, document, anchor and hash, source,
   `verified` from the editor's read-back of the replacement, `undo.record` closed and its state
   as the evidence one Ctrl+Z covers the edit (Word exposes no record id), and the measured
-  focus and selection effects. A replacement that could not be read back or a new version that
-  could not be read is still reported as applied, with a `Downgraded` note and no fabricated
-  success.
+  focus and selection effects. A replacement that could not be read back, an undo record Word did
+  not close, or a new version that could not be read is still reported as applied, with a
+  `Downgraded` note and no fabricated success.
 
   Authorization is not decided here: asking Guard without the authorization card would
   default-deny every apply, so the gate, the card and the per-run write budget belong to the
