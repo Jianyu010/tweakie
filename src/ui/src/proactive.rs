@@ -468,17 +468,20 @@ pub fn spawn_look(
             // during placement cannot unsay a bubble that is already on screen, and a line
             // placed just before the packet deadline is not recorded Expired by a later clock
             // read. A packet already past its deadline is not placed at all.
-            let at = SystemTime::now();
-            let epoch = lock(&state.companion).attention_epoch();
+            let line = result.as_ref().ok().and_then(spoken_line);
             // The target's version now, read before the placement decision: an answer about a
             // selection the user has since changed must not be shown at all, and settle withholds
-            // it on the same comparison. With no expected version the epoch is the only gate.
-            let current_version = if look.target_version.is_some() {
-                current_target_version(&packet)
-            } else {
-                None
+            // it on the same comparison. Only a line that could be placed needs the read; with no
+            // expected version the epoch is the only gate.
+            let current_version = match (&line, look.target_version.is_some()) {
+                (Some(_), true) => current_target_version(&packet),
+                _ => None,
             };
-            let shown = match result.as_ref().ok().and_then(spoken_line) {
+            // Taken after the read, so a focus switch while it ran is caught by the epoch below
+            // rather than crossing the placement check with a stale one.
+            let at = SystemTime::now();
+            let epoch = lock(&state.companion).attention_epoch();
+            let shown = match line {
                 Some(line) => {
                     // A focus switch during the call makes the line about a window the user has
                     // left: settle would withhold it anyway, so it is not placed either.
