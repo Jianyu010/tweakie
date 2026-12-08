@@ -73,8 +73,6 @@ const UI_TREE_WALK_BUDGET: Duration = Duration::from_secs(8);
 /// A quiet action should stay low-latency: locate the node within this budget or refuse.
 const NODE_ACTION_TIMEOUT: Duration = Duration::from_secs(5);
 const NODE_ACTION_WALK_BUDGET: Duration = Duration::from_secs(3);
-/// A target-only state read after an action must not hold the caller; a cut leaves it unknown.
-const NODE_STATE_READ_BUDGET: Duration = Duration::from_secs(1);
 /// The re-read value a set-value action reports back; the caller only compares it.
 const MAX_ACTION_VALUE_CHARS: usize = driver::ACTION_VALUE_READ_CAP;
 /// Hard caps even when a caller asks for more: an accessibility tree can be enormous and every
@@ -1185,11 +1183,12 @@ fn node_action(
                     format!("the node refused the invoke: {error}"),
                 )
             })?;
-            let state = read_node_state(&element, Instant::now() + NODE_STATE_READ_BUDGET);
+            // Nothing after an invoke is read: the caller has no facet to consume yet, and the
+            // action is already applied, so no provider call should follow it unbudgeted.
             Ok(NodeActionResult {
                 dispatched: true,
                 observed_value: None,
-                state,
+                state: NodeState::default(),
             })
         }
         NodeAction::SetValue(value) => {
@@ -1214,12 +1213,19 @@ fn node_action(
                     format!("the node refused the value: {error}"),
                 )
             })?;
-            // One bounded re-read of the target only. Its value is the observation; a cut or a
-            // failed read leaves `None` (not evidence of failure) and the state unknown.
-            let state = read_node_state(&element, Instant::now() + NODE_STATE_READ_BUDGET);
+            // One re-read of the target's value only — the facet this action consumes. The read
+            // shares the value pattern already held, so no pattern is looked up again; a failed
+            // read leaves `None` (not evidence of failure) and the state's other facets unknown.
+            let observed = unsafe { pattern.CurrentValue() }
+                .ok()
+                .map(|value| bounded_verbatim(&value.to_string(), MAX_ACTION_VALUE_CHARS));
+            let state = NodeState {
+                value: observed.clone(),
+                ..NodeState::default()
+            };
             Ok(NodeActionResult {
                 dispatched: true,
-                observed_value: state.value.clone(),
+                observed_value: observed,
                 state,
             })
         }
@@ -1678,13 +1684,16 @@ struct Probed {
 /// element and cannot focus, click or change it. `None` means the deadline cut the probe short,
 /// so the caller never mistakes an incomplete answer for the node's full set.
 fn probe_node(element: &IUIAutomationElement, role: UiRole, deadline: Instant) -> Option<Probed> {
-    probe_with(deadline, |pattern| pattern_facts(element, pattern, role))
+    probe_with(deadline, |pattern| {
+        pattern_facts(element, pattern, role, deadline)
+    })
 }
 
-/// Run the six pattern queries in order, checking the deadline before each cross-process call.
+/// Run the six pattern queries in order. A step that reaches its deadline is a cut, never a
+/// partial answer; `pattern_facts` applies the same check before every provider call.
 fn probe_with(
     deadline: Instant,
-    mut facts: impl FnMut(PatternQuery) -> PatternFacts,
+    mut facts: impl FnMut(PatternQuery) -> Option<PatternFacts>,
 ) -> Option<Probed> {
     let mut support = PatternSupport::default();
     let mut state = NodeState::default();
@@ -1692,7 +1701,7 @@ fn probe_with(
         if Instant::now() >= deadline {
             return None;
         }
-        Some(facts(pattern))
+        facts(pattern)
     };
     support.invoke = step(PatternQuery::Invoke)?.present;
     let found = step(PatternQuery::Value)?;
@@ -1717,83 +1726,119 @@ fn probe_with(
 /// Query one pattern and read the state it carries. A provider without the pattern returns an
 /// error for that pattern only; nothing here invokes, focuses or writes. A text field's value
 /// was already read once by the node reader, so the probe leaves it to the caller to reuse.
+/// Each step performs up to three provider calls, so the deadline is checked before every one;
+/// `None` means a call would start past the deadline and the caller must treat it as a cut.
 fn pattern_facts(
     element: &IUIAutomationElement,
     pattern: PatternQuery,
     role: UiRole,
-) -> PatternFacts {
+    deadline: Instant,
+) -> Option<PatternFacts> {
+    // SAFETY: each call reads the element's pattern or its state; no state is changed.
     match pattern {
-        // SAFETY: each call reads the element's pattern or its state; no state is changed.
-        PatternQuery::Invoke => PatternFacts {
-            present: unsafe {
-                element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-            }
-            .is_ok(),
-            ..PatternFacts::default()
-        },
-        PatternQuery::Value => match unsafe {
-            element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-        } {
-            Ok(pattern) => PatternFacts {
+        PatternQuery::Invoke => {
+            ready(deadline)?;
+            Some(PatternFacts {
+                present: unsafe {
+                    element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                }
+                .is_ok(),
+                ..PatternFacts::default()
+            })
+        }
+        PatternQuery::Value => {
+            ready(deadline)?;
+            let Ok(pattern) = (unsafe {
+                element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            }) else {
+                return Some(PatternFacts::default());
+            };
+            let mut facts = PatternFacts {
                 present: true,
+                ..PatternFacts::default()
+            };
+            if role != UiRole::TextField {
                 // The same password guard as the node reader: a value that cannot be proven
                 // safe never leaves the provider. `is_password` fails closed.
-                value: (role != UiRole::TextField && !is_password(element))
-                    .then(|| unsafe { pattern.CurrentValue() })
-                    .and_then(|value| value.ok())
-                    .map(|value| bounded_verbatim(&value.to_string(), MAX_ACTION_VALUE_CHARS)),
-                ..PatternFacts::default()
-            },
-            Err(_) => PatternFacts::default(),
-        },
-        PatternQuery::Toggle => match unsafe {
-            element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
-        } {
-            Ok(pattern) => PatternFacts {
+                ready(deadline)?;
+                if is_password(element) {
+                    return Some(facts);
+                }
+                ready(deadline)?;
+                facts.value = unsafe { pattern.CurrentValue() }
+                    .ok()
+                    .map(|value| bounded_verbatim(&value.to_string(), MAX_ACTION_VALUE_CHARS));
+            }
+            Some(facts)
+        }
+        PatternQuery::Toggle => {
+            ready(deadline)?;
+            let Ok(pattern) = (unsafe {
+                element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+            }) else {
+                return Some(PatternFacts::default());
+            };
+            ready(deadline)?;
+            Some(PatternFacts {
                 present: true,
                 toggled: unsafe { pattern.CurrentToggleState() }
                     .ok()
                     .and_then(toggle_state),
                 ..PatternFacts::default()
-            },
-            Err(_) => PatternFacts::default(),
-        },
-        PatternQuery::Select => match unsafe {
-            element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
-                UIA_SelectionItemPatternId,
-            )
-        } {
-            Ok(pattern) => PatternFacts {
+            })
+        }
+        PatternQuery::Select => {
+            ready(deadline)?;
+            let Ok(pattern) = (unsafe {
+                element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                    UIA_SelectionItemPatternId,
+                )
+            }) else {
+                return Some(PatternFacts::default());
+            };
+            ready(deadline)?;
+            Some(PatternFacts {
                 present: true,
                 selected: unsafe { pattern.CurrentIsSelected() }
                     .ok()
                     .map(|selected| selected.as_bool()),
                 ..PatternFacts::default()
-            },
-            Err(_) => PatternFacts::default(),
-        },
-        PatternQuery::ExpandCollapse => match unsafe {
-            element.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
-                UIA_ExpandCollapsePatternId,
-            )
-        } {
-            Ok(pattern) => PatternFacts {
+            })
+        }
+        PatternQuery::ExpandCollapse => {
+            ready(deadline)?;
+            let Ok(pattern) = (unsafe {
+                element.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                    UIA_ExpandCollapsePatternId,
+                )
+            }) else {
+                return Some(PatternFacts::default());
+            };
+            ready(deadline)?;
+            Some(PatternFacts {
                 present: true,
                 expanded: unsafe { pattern.CurrentExpandCollapseState() }
                     .ok()
                     .and_then(expand_state),
                 ..PatternFacts::default()
-            },
-            Err(_) => PatternFacts::default(),
-        },
-        PatternQuery::Scroll => PatternFacts {
-            present: unsafe {
-                element.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
-            }
-            .is_ok(),
-            ..PatternFacts::default()
-        },
+            })
+        }
+        PatternQuery::Scroll => {
+            ready(deadline)?;
+            Some(PatternFacts {
+                present: unsafe {
+                    element.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+                }
+                .is_ok(),
+                ..PatternFacts::default()
+            })
+        }
     }
+}
+
+/// Proceed only while the budget allows another provider call.
+fn ready(deadline: Instant) -> Option<()> {
+    (Instant::now() < deadline).then_some(())
 }
 
 /// Map UI Automation's expansion state; an id outside the known set is unknown.
@@ -1817,44 +1862,6 @@ fn toggle_state(state: UiaToggleState) -> Option<ToggleState> {
         id if id == ToggleState_Indeterminate.0 => Some(ToggleState::Indeterminate),
         _ => None,
     }
-}
-
-/// Re-read one node's state after an action. Only the target element is queried, under its own
-/// short deadline; a cut leaves the unread fields unknown and records only that fact.
-fn read_node_state(element: &IUIAutomationElement, deadline: Instant) -> NodeState {
-    let mut state = NodeState::default();
-    let step = |pattern: PatternQuery| {
-        if Instant::now() >= deadline {
-            return None;
-        }
-        Some(pattern_facts(element, pattern, UiRole::Unknown))
-    };
-    // Value first: a set-value's observation comes from it, so it must not be starved by the
-    // unrelated patterns when the provider is slow.
-    let Some(facts) = step(PatternQuery::Value) else {
-        return cut_state(state);
-    };
-    state.value = facts.value;
-    let Some(facts) = step(PatternQuery::Select) else {
-        return cut_state(state);
-    };
-    state.selected = facts.selected;
-    let Some(facts) = step(PatternQuery::ExpandCollapse) else {
-        return cut_state(state);
-    };
-    state.expanded = facts.expanded;
-    let Some(facts) = step(PatternQuery::Toggle) else {
-        return cut_state(state);
-    };
-    state.toggled = facts.toggled;
-    state
-}
-
-/// Record a state read cut by its deadline and return what it read. Unread fields stay unknown;
-/// no text or value reaches the log.
-fn cut_state(state: NodeState) -> NodeState {
-    eprintln!("tweakie: node state read stopped at its deadline; unread state is unknown");
-    state
 }
 
 /// The element's fallback platform identity when UIA reports no `RuntimeId`: an `AutomationId`
@@ -2439,23 +2446,36 @@ mod tests {
             if queries.len() == 1 {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            PatternFacts {
+            Some(PatternFacts {
                 present: true,
                 ..PatternFacts::default()
-            }
+            })
         });
         assert!(outcome.is_none(), "a partial answer must not be a set");
         assert_eq!(queries, vec![PatternQuery::Invoke]);
     }
 
     #[test]
+    fn a_step_that_runs_out_of_budget_inside_it_is_a_cut_not_a_partial_set() {
+        let mut queries = Vec::new();
+        let outcome = probe_with(Instant::now() + Duration::from_secs(1), |pattern| {
+            queries.push(pattern);
+            None
+        });
+        assert!(outcome.is_none());
+        assert_eq!(queries, vec![PatternQuery::Invoke]);
+    }
+
+    #[test]
     fn a_probe_inside_its_deadline_returns_the_full_set_and_its_state() {
-        let outcome = probe_with(Instant::now() + Duration::from_secs(1), |_| PatternFacts {
-            present: true,
-            selected: Some(true),
-            expanded: Some(ExpandedState::Collapsed),
-            toggled: Some(ToggleState::On),
-            value: Some("v".into()),
+        let outcome = probe_with(Instant::now() + Duration::from_secs(1), |_| {
+            Some(PatternFacts {
+                present: true,
+                selected: Some(true),
+                expanded: Some(ExpandedState::Collapsed),
+                toggled: Some(ToggleState::On),
+                value: Some("v".into()),
+            })
         });
         let probed = outcome.expect("a probe inside its deadline");
         assert_eq!(
@@ -2533,7 +2553,6 @@ mod tests {
         assert_eq!(children_to_scan(0, 3), 0);
         assert_eq!(children_to_scan(-1, 3), 0);
         assert!(UI_TREE_WALK_BUDGET < UI_TREE_TIMEOUT);
-        assert!(NODE_STATE_READ_BUDGET < NODE_ACTION_TIMEOUT);
     }
 
     fn count_nodes(node: &UiNode) -> usize {

@@ -1084,10 +1084,11 @@ pub struct NodeActionRequest {
 pub struct NodeActionResult {
     pub dispatched: bool,
     pub observed_value: Option<String>,
-    /// The target node's state after the action. Only the target is re-read, never the tree;
-    /// a deadline or provider failure leaves fields unknown. A `set-value` reports its value as
-    /// `observed_value`; the remaining facets are retained for the post-action verdict that
-    /// consumes them.
+    /// The target node's state after the action. Only facets the caller consumes are read, and
+    /// only from the target element — never a tree re-read or a screenshot. A `set-value` reads
+    /// back its value and reports it here as well as in `observed_value`; an `invoke` reads
+    /// nothing, because the action is already applied and no unbudgeted call should follow it.
+    /// A failed read leaves its facet unknown.
     pub state: NodeState,
 }
 

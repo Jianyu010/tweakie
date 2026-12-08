@@ -17,13 +17,14 @@
   `desktop.read` lists them; the generic accessible-tree evidence and reader text keep their
   previous shape.
 
-  A quiet action's result now carries the target node's state, read after dispatch for that
-  element only — no whole-tree re-read, no screenshot, no focus change. The read has its own
-  1 s deadline; a cut leaves the unread facets unknown and records that reason without any text
-  or value. The `set-value` observation is that same value read rather than a second one, and
-  the value facet is read first so a slow provider's unrelated pattern queries cannot starve it.
-  Windows implements the probing; macOS keeps the shared interface and an unknown state with
-  probing deferred.
+  A quiet action's result carries the target node's state, but reads only what the action
+  consumes: `set-value` reads back the target's value, and that read fills both
+  `observed_value` and the state's `value` facet; `invoke` reads nothing, because the action is
+  already applied and no unbudgeted provider call should follow it. There is no whole-tree
+  re-read, no screenshot and no focus change, and a failed read leaves its facet unknown. A
+  post-action verdict that needs more facets will add them with its own budget. Windows
+  implements the probing; macOS keeps the shared interface and an unknown state with probing
+  deferred.
 
   `probe-cli node-state` is the live gate: it snapshots the window in front and prints node,
   interactive and state-reporting counts plus a per-role facet histogram, never a name, value or
