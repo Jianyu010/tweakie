@@ -7,6 +7,7 @@ pub use crate::bubble_gate::{
     MIN_IGNORE_SAMPLES, topic_key,
 };
 pub use crate::core::{Core, CoreDecision, CoreOutcome};
+pub use crate::delivery::{DRAFT_TTL, Draft, DraftLane, DraftSource, Route, route};
 pub use crate::diff::DiffBaseline;
 pub use crate::digest::{
     Coverage, Episode, IntervalDigest, MAX_EPISODES, MAX_SPANS, SPAN_CHARS, SpanExcerpt, digest,
@@ -46,9 +47,9 @@ pub use crate::look_diagnostics::{
     LookObservation, LookStage, MAX_ENTRIES, PacketObservation, PollReason, RETAIN,
 };
 pub use crate::look_host::{
-    Judge, JudgePrompt, Look, LookHost, LookInput, LookOutcome, MAX_IN_FLIGHT, Poll, SAID_RECENTLY,
-    SYSTEM_TOKENS, Settlement, current_body_hash, focus_started_at, look_topic, spoken_line,
-    target_moved,
+    Delivered, Judge, JudgePrompt, Look, LookHost, LookInput, LookOutcome, MAX_IN_FLIGHT, MIN_IDLE,
+    Poll, SAID_RECENTLY, SYSTEM_TOKENS, Settlement, current_body_hash, focus_started_at,
+    look_topic, spoken_line, target_moved,
 };
 pub use crate::media_port::media_port;
 pub use crate::model_router::{

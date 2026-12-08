@@ -224,6 +224,10 @@ pub enum Freshness {
     Unknown,
 }
 
+/// The longest draft the tray keeps, in characters. A draft is glance-sized text the user may
+/// want after the moment passed; it is not a document.
+pub const MAX_DRAFT_CHARS: usize = 600;
+
 /// The proactive judge's answer (`inference::judge`, #297 §4.3). It is a cross-crate value:
 /// `ambient-rt` reads it and the UI shows `line`, so it lives in `contracts` (D4).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,6 +238,10 @@ pub struct Verdict {
     pub line: String,
     /// Why it spoke or stayed silent; for logs and threshold tuning, never shown in the UI.
     pub why: String,
+    /// A bounded draft for the tray, never a bubble. Empty when there is nothing to keep. A
+    /// verdict that both speaks and offers a draft is a bubble: one look, one delivery.
+    #[serde(default)]
+    pub draft: String,
 }
 
 #[cfg(test)]

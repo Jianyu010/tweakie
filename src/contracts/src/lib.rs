@@ -52,8 +52,8 @@ pub use packet::{
     ContextPacket, ContextSummary, EarlierFrame, ReaderSummary, RecorderSummary, describe_tail,
 };
 pub use payload::{
-    BodyAnchor, ContextPayload, Freshness, ImageConsent, ImagePart, ImageReason, ReaderPart,
-    RecorderPart, SensorsPart, TargetKey, TextSpan, Verdict,
+    BodyAnchor, ContextPayload, Freshness, ImageConsent, ImagePart, ImageReason, MAX_DRAFT_CHARS,
+    ReaderPart, RecorderPart, SensorsPart, TargetKey, TextSpan, Verdict,
 };
 pub use presentation::{
     AvatarAnimate, AvatarMove, DockEdge, OutputGrade, PresentationCommand, PresentationSurface,

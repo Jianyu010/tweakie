@@ -7,7 +7,7 @@
 //! the budget the plan set for it.
 
 use common::Cancel;
-use contracts::{Budget, Issue, Verdict};
+use contracts::{Budget, Issue, MAX_DRAFT_CHARS, Verdict};
 use serde_json::{Value, json};
 
 use crate::api::{StructuredAgent, StructuredRequest};
@@ -31,8 +31,12 @@ on their own screen. Most of the time the right answer is silence.
 
 When you speak: one sentence, at most 30 characters, in the user's language. No greeting, no \
 repeat of what is already visible, no question that expects an answer. When you stay silent, \
-leave the line empty. Put a short reason in why for our logs; the user never sees it. Return the \
-verdict as structured data.";
+leave the line empty. Put a short reason in why for our logs; the user never sees it.
+
+When the user would benefit from a longer text they can reuse — a reply, a sentence, a short \
+list — but it is not worth interrupting them, put it in draft (at most 600 characters) and \
+leave speak false. A draft waits in the tray; it never appears as a bubble. Never fill both \
+line and draft. Return the verdict as structured data.";
 
 /// What the judge receives: the interval digest already rendered by `ambient-rt`
 /// (`IntervalDigest::render`), and the lines it spoke recently, newest last. Plain strings keep
@@ -63,6 +67,13 @@ impl Schema for Verdict {
                     "type": "string",
                     "description": "A short internal reason for the decision; never shown to \
                                     the user.",
+                },
+                "draft": {
+                    "type": "string",
+                    "maxLength": MAX_DRAFT_CHARS,
+                    "description": "A bounded text for the tray when the user would benefit \
+                                    from it later but should not be interrupted now. Empty \
+                                    when there is no draft. Never set together with a line.",
                 },
             },
             "required": ["speak", "line", "why"],
@@ -131,6 +142,7 @@ pub fn judge(
 /// provider, the bubble is one line, and a verdict may not contradict itself.
 fn normalize(mut verdict: Verdict) -> Verdict {
     verdict.line = one_line(&verdict.line);
+    verdict.draft = bounded_draft(&verdict.draft);
     if verdict.speak && verdict.line.is_empty() {
         verdict.speak = false;
         if verdict.why.trim().is_empty() {
@@ -142,8 +154,57 @@ fn normalize(mut verdict: Verdict) -> Verdict {
     if !verdict.speak {
         // A silent verdict has nothing to show; a model may still echo a stale line.
         verdict.line.clear();
+    } else {
+        // One look, one delivery: an explicit interruption wins, and the tray gets no copy of
+        // text the user is about to see anyway.
+        verdict.draft.clear();
     }
     verdict
+}
+
+/// Clean a draft to the tray's contract: no carriage returns, at most two consecutive newlines,
+/// no control or reordering characters, and at most [`MAX_DRAFT_CHARS`] visible characters. An
+/// empty or invisible draft becomes empty rather than a blank tray entry.
+fn bounded_draft(draft: &str) -> String {
+    if draft.trim().is_empty() {
+        return String::new();
+    }
+    let mut flat = String::with_capacity(draft.len());
+    let mut newlines = 0;
+    for c in draft.chars() {
+        match c {
+            '\r' => continue,
+            '\n' => {
+                newlines += 1;
+                if newlines <= 2 {
+                    flat.push('\n');
+                }
+            }
+            '\t' => {
+                newlines = 0;
+                flat.push(' ');
+            }
+            c if c.is_control() || (is_format(c) && !matches!(c, '\u{200c}' | '\u{200d}')) => {}
+            c => {
+                newlines = 0;
+                flat.push(c);
+            }
+        }
+    }
+    let trimmed = flat.trim();
+    // Joiners and other format characters are kept when they shape text but carry no glyph; a
+    // draft made only of them is invisible, and must not become a blank tray entry.
+    if !trimmed
+        .chars()
+        .any(|c| !c.is_whitespace() && !c.is_control() && !is_format(c))
+    {
+        return String::new();
+    }
+    let mut bounded: String = trimmed.chars().take(MAX_DRAFT_CHARS).collect();
+    if trimmed.chars().count() > MAX_DRAFT_CHARS {
+        bounded.push('…');
+    }
+    bounded
 }
 
 /// Collapse the bubble's text to a single clean line and apply [`MAX_LINE_CHARS`]. A line with
@@ -236,7 +297,70 @@ mod tests {
             json!(MAX_LINE_CHARS)
         );
         assert_eq!(schema["properties"]["why"]["type"], "string");
+        assert_eq!(
+            schema["properties"]["draft"]["maxLength"],
+            json!(MAX_DRAFT_CHARS),
+            "the draft is optional and bounded"
+        );
+        assert!(
+            !schema["required"]
+                .as_array()
+                .expect("required")
+                .contains(&json!("draft")),
+            "an answer without a draft is valid"
+        );
         assert_eq!(schema["additionalProperties"], false);
+    }
+
+    #[test]
+    fn a_draft_is_cleaned_and_cut_to_the_tray_bound() {
+        let draft = normalize(Verdict {
+            speak: false,
+            line: String::new(),
+            why: "a draft is more useful than a bubble".into(),
+            draft: "Line one\r\nLine two\u{202e}\n\n\nLine three\tend".into(),
+        });
+        assert!(!draft.speak);
+        assert_eq!(draft.draft, "Line one\nLine two\n\nLine three end");
+
+        let long = normalize(Verdict {
+            speak: false,
+            line: String::new(),
+            why: "long".into(),
+            draft: "字".repeat(MAX_DRAFT_CHARS + 10),
+        });
+        assert_eq!(long.draft.chars().count(), MAX_DRAFT_CHARS + 1);
+        assert!(long.draft.ends_with('…'));
+
+        let invisible = normalize(Verdict {
+            speak: false,
+            line: String::new(),
+            why: "nothing".into(),
+            draft: "\u{200b}\u{202e} \n".into(),
+        });
+        assert_eq!(invisible.draft, "");
+
+        // Joiners survive normalization inside text, but a draft made only of them is invisible.
+        let joiners = normalize(Verdict {
+            speak: false,
+            line: String::new(),
+            why: "nothing".into(),
+            draft: "\u{200d}\u{200c}".into(),
+        });
+        assert_eq!(joiners.draft, "");
+    }
+
+    #[test]
+    fn a_speaking_verdict_keeps_no_draft() {
+        let verdict = normalize(Verdict {
+            speak: true,
+            line: "Try the other tab".into(),
+            why: "worth it".into(),
+            draft: "a longer draft".into(),
+        });
+        assert!(verdict.speak);
+        assert_eq!(verdict.line, "Try the other tab");
+        assert_eq!(verdict.draft, "", "one look delivers once; the bubble wins");
     }
 
     #[test]
@@ -258,6 +382,7 @@ mod tests {
             speak: true,
             line: long,
             why: "test".into(),
+            draft: String::new(),
         });
         assert_eq!(verdict.line.chars().count(), MAX_LINE_CHARS);
         assert!(verdict.speak);
@@ -269,6 +394,7 @@ mod tests {
             speak: true,
             line: "   ".into(),
             why: String::new(),
+            draft: String::new(),
         });
         assert!(!verdict.speak);
         assert_eq!(verdict.line, "");
@@ -281,6 +407,7 @@ mod tests {
             speak: true,
             line: "Try\nthe\tother \u{200b} tab  ".into(),
             why: String::new(),
+            draft: String::new(),
         });
         assert_eq!(verdict.line, "Try the other tab");
         assert!(verdict.speak);
@@ -289,6 +416,7 @@ mod tests {
             speak: true,
             line: "Try\u{200b}the".into(),
             why: String::new(),
+            draft: String::new(),
         });
         assert_eq!(
             zero_width_space.line, "Try the",
@@ -299,6 +427,7 @@ mod tests {
             speak: true,
             line: "你好\u{200b}世界".into(),
             why: String::new(),
+            draft: String::new(),
         });
         assert_eq!(
             cjk_break.line, "你好世界",
@@ -310,6 +439,7 @@ mod tests {
                 speak: true,
                 line: line.into(),
                 why: String::new(),
+                draft: String::new(),
             });
             assert!(!invisible.speak, "{line:?} has nothing to show");
             assert_eq!(invisible.line, "");
@@ -319,6 +449,7 @@ mod tests {
             speak: true,
             line: "a\u{202e}b".into(),
             why: String::new(),
+            draft: String::new(),
         });
         assert_eq!(bidi.line, "ab", "bidi controls are dropped, not spaced");
 
@@ -326,6 +457,7 @@ mod tests {
             speak: true,
             line: "👩\u{200d}💻 می\u{200c}خواهم".into(),
             why: String::new(),
+            draft: String::new(),
         });
         assert_eq!(
             joined.line, "👩\u{200d}💻 می\u{200c}خواهم",
@@ -339,6 +471,7 @@ mod tests {
             speak: false,
             line: "You were on the docs tab".into(),
             why: "not worth it".into(),
+            draft: String::new(),
         });
         assert!(!verdict.speak);
         assert_eq!(verdict.line, "");
@@ -373,6 +506,7 @@ mod tests {
                 speak: true,
                 line: "Try the other tab".into(),
                 why: "the digest shows a return".into(),
+                draft: String::new(),
             }
         );
 
@@ -392,6 +526,11 @@ mod tests {
             request["tools"][0]["function"]["parameters"],
             Verdict::json_schema(),
             "the request carries the Verdict schema"
+        );
+        assert_eq!(
+            request["tools"].as_array().map(Vec::len),
+            Some(1),
+            "the one-shot lane exposes the answer schema and no executable tool"
         );
     }
 

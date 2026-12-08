@@ -72,18 +72,23 @@ pub enum PollReason {
 pub enum JudgeAnswer {
     /// The verdict asked to speak and carried a non-empty line.
     Spoke,
+    /// The verdict offered bounded text for the tray instead of a bubble.
+    Drafted,
     /// The verdict chose silence (or carried an empty line).
     Silent,
     /// The call failed; a look's failure is silence, not a hard error.
     Error,
 }
 
-/// What happened to the line the judge returned.
+/// What happened to the text the judge returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BubbleDelivery {
     /// The surface placed the bubble and the gate still allowed its topic.
     Shown,
-    /// The surface could not place it (snoozed, deferred, no window): the user never saw it.
+    /// The text went to the tray instead: a draft, or a line kept back because the user had
+    /// left, the surface would not take it, or its topic was gated.
+    Tray,
+    /// The surface could not place the bubble and nothing was kept.
     Unplaced,
     /// The gate stopped allowing the topic while the call was in flight.
     Gated,
@@ -170,9 +175,13 @@ pub struct LookCounts {
     /// Packets that had to shorten a body with a marker.
     pub packet_truncated: u64,
     pub judge_spoke: u64,
+    /// Verdicts that offered a tray draft instead of a bubble.
+    pub judge_drafted: u64,
     pub judge_silent: u64,
     pub judge_error: u64,
     pub bubble_shown: u64,
+    /// Texts the tray kept instead of showing a bubble.
+    pub draft_tray: u64,
     /// Bubbles the judge wanted but the user never saw (unplaced or re-gated).
     pub bubble_suppressed: u64,
 }
@@ -280,6 +289,9 @@ impl LookDiagnostics {
                 }
                 LookStage::Judge(judge) => match judge.answer {
                     JudgeAnswer::Spoke => counts.judge_spoke = counts.judge_spoke.saturating_add(1),
+                    JudgeAnswer::Drafted => {
+                        counts.judge_drafted = counts.judge_drafted.saturating_add(1)
+                    }
                     JudgeAnswer::Silent => {
                         counts.judge_silent = counts.judge_silent.saturating_add(1)
                     }
@@ -287,6 +299,9 @@ impl LookDiagnostics {
                 },
                 LookStage::Bubble(BubbleDelivery::Shown) => {
                     counts.bubble_shown = counts.bubble_shown.saturating_add(1)
+                }
+                LookStage::Bubble(BubbleDelivery::Tray) => {
+                    counts.draft_tray = counts.draft_tray.saturating_add(1)
                 }
                 LookStage::Bubble(
                     BubbleDelivery::Unplaced | BubbleDelivery::Gated | BubbleDelivery::Expired,
@@ -370,6 +385,8 @@ mod tests {
         diagnostics.record_judge(at(45), JudgeAnswer::Spoke, 700, 1_500);
         diagnostics.record_bubble(at(45), BubbleDelivery::Unplaced);
         diagnostics.record_bubble(at(50), BubbleDelivery::Expired);
+        diagnostics.record_judge(at(55), JudgeAnswer::Drafted, 600, 1_400);
+        diagnostics.record_bubble(at(55), BubbleDelivery::Tray);
 
         let counts = diagnostics.counts();
         assert_eq!(counts.polls, 11);
@@ -384,11 +401,13 @@ mod tests {
         assert_eq!(counts.over_budget, 1);
         assert_eq!(counts.skipped, 1);
         assert_eq!(counts.judge_spoke, 2);
+        assert_eq!(counts.judge_drafted, 1);
         assert_eq!(counts.judge_silent, 1);
         assert_eq!(counts.judge_error, 1);
         assert_eq!(counts.bubble_shown, 1);
+        assert_eq!(counts.draft_tray, 1);
         assert_eq!(counts.bubble_suppressed, 2);
-        assert_eq!(diagnostics.observations().len(), 18);
+        assert_eq!(diagnostics.observations().len(), 20);
     }
 
     #[test]
@@ -426,8 +445,10 @@ mod tests {
         diagnostics.record_bubble(at(0), BubbleDelivery::Shown);
         diagnostics.record_bubble(at(1), BubbleDelivery::Unplaced);
         diagnostics.record_bubble(at(2), BubbleDelivery::Gated);
+        diagnostics.record_bubble(at(3), BubbleDelivery::Tray);
         let counts = diagnostics.counts();
         assert_eq!((counts.bubble_shown, counts.bubble_suppressed), (1, 2));
+        assert_eq!(counts.draft_tray, 1);
     }
 
     #[test]

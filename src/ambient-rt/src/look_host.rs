@@ -175,10 +175,22 @@ pub struct Settlement<'a> {
     /// The reservation taken before the call; settling releases it before charging, so only the
     /// actual usage counts against the hour.
     pub reservation: Option<Reservation>,
-    /// Whether the caller actually placed the bubble on screen. The coordinator or the arbiter
-    /// may still decline it (a snoozed cat, a deferral), and a remark the user never saw must not
-    /// spend the daily cap, mute its topic or enter the next prompt as something already said.
-    pub shown: bool,
+    /// Where the caller actually put the text, if anywhere. The coordinator or the arbiter may
+    /// still decline the bubble (a snoozed cat, a deferral), and a remark the user never saw must
+    /// not spend the daily cap, mute its topic or enter the next prompt as something already
+    /// said. A look delivers once, so this names one surface at most.
+    pub delivery: Delivered,
+}
+
+/// Where a settled look's text went. One look has at most one destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivered {
+    /// Nothing was placed: silence, a withheld answer, or a surface that declined.
+    None,
+    /// One short bubble on screen.
+    Bubble,
+    /// Bounded text kept in the tray, anchored to the workspace it was about.
+    Tray,
 }
 
 /// What one settled look did.
@@ -367,9 +379,9 @@ impl LookHost {
 
     /// Record the judge's answer: charge the proactive bucket, and release the line through the
     /// gate only when the caller placed the bubble and the gate still allows its topic (the
-    /// switch may have moved while the call was in flight). A caller that could not place the
-    /// line still charges the call as silent: the tokens were spent, but the remark was not seen.
-    /// Never panics on a judge error.
+    /// switch may have moved while the call was in flight). A caller that kept the text in the
+    /// tray, or could not place it at all, still charges the call: the tokens were spent, but
+    /// nothing was spoken. Never panics on a judge error.
     pub fn settle(&mut self, look: &Look, settlement: Settlement<'_>) -> LookOutcome {
         let Settlement {
             result,
@@ -381,13 +393,15 @@ impl LookHost {
             epoch,
             target_version,
             reservation,
-            shown,
+            delivery,
         } = settlement;
         // A worker that outlived MAX_IN_FLIGHT may settle after the loop recovered and started
         // a newer look; releasing that look's mark here would allow a third concurrent call.
         if self.in_flight_since == Some(look.at) {
             self.in_flight_since = None;
         }
+        let shown = delivery == Delivered::Bubble;
+        let trayed = delivery == Delivered::Tray;
         if let Some(reservation) = reservation {
             ledger.release_reservation(reservation);
         }
@@ -406,6 +420,9 @@ impl LookHost {
             Err(issue) => (None, None, Some(issue)),
         };
         let wanted = candidate.is_some();
+        let drafted = verdict.as_ref().is_some_and(|verdict| {
+            crate::delivery::route(verdict) == crate::delivery::Route::Draft
+        });
         // The diagnostic answer is taken before the release below mutates the gate: a line the
         // judge wanted but the user did not see is still "wanted", and why it was withheld is
         // what the timeline must keep.
@@ -413,11 +430,15 @@ impl LookHost {
             JudgeAnswer::Error
         } else if wanted {
             JudgeAnswer::Spoke
+        } else if drafted {
+            JudgeAnswer::Drafted
         } else {
             JudgeAnswer::Silent
         };
-        let bubble = candidate.as_ref().map(|_| {
-            if superseded {
+        let record = if trayed {
+            Some(BubbleDelivery::Tray)
+        } else if candidate.is_some() {
+            Some(if superseded {
                 BubbleDelivery::Expired
             } else if !shown {
                 BubbleDelivery::Unplaced
@@ -425,8 +446,18 @@ impl LookHost {
                 BubbleDelivery::Shown
             } else {
                 BubbleDelivery::Gated
-            }
-        });
+            })
+        } else if drafted {
+            // A draft the caller did not keep: the packet had already expired, or the proactive
+            // switch/capture changed under the call.
+            Some(if superseded {
+                BubbleDelivery::Expired
+            } else {
+                BubbleDelivery::Unplaced
+            })
+        } else {
+            None
+        };
         // A line is released only if it still describes the current target, the UI placed it,
         // and the gate still allows this topic now; a switch turned off during the call wins
         // over the answer it bought.
@@ -465,9 +496,13 @@ impl LookHost {
                     .sum();
                 (
                     (look.input_chars + said_chars) / 4 + SYSTEM_TOKENS,
-                    verdict
-                        .as_ref()
-                        .map_or(0, |verdict| verdict.line.trim().chars().count() as u64 / 4),
+                    verdict.as_ref().map_or(0, |verdict| {
+                        // The draft is output too, even when the tray kept it rather than the
+                        // bubble: the provider charged for those tokens.
+                        let chars = verdict.line.trim().chars().count()
+                            + verdict.draft.trim().chars().count();
+                        chars as u64 / 4
+                    }),
                 )
             }
             _ => (0, 0),
@@ -488,11 +523,11 @@ impl LookHost {
         });
         self.diagnostics
             .record_judge(at, answer, latency_ms, charged);
-        if let Some(outcome) = bubble {
+        if let Some(outcome) = record {
             self.diagnostics.record_bubble(at, outcome);
         }
         let issue = judge_issue.or_else(|| {
-            (superseded && wanted).then(|| {
+            (superseded && wanted && delivery != Delivered::Tray).then(|| {
                 Issue::new(
                     IssueKind::Downgraded,
                     "the look's answer arrived after its packet expired or the target changed; \
@@ -707,6 +742,19 @@ mod tests {
                     speak: true,
                     line: line.into(),
                     why: "test".into(),
+                    draft: String::new(),
+                })]),
+            }
+        }
+
+        fn drafting(draft: &str) -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                answers: Mutex::new(vec![Ok(Verdict {
+                    speak: false,
+                    line: String::new(),
+                    why: "a draft is more useful later".into(),
+                    draft: draft.into(),
                 })]),
             }
         }
@@ -718,6 +766,7 @@ mod tests {
                     speak: false,
                     line: String::new(),
                     why: "quiet".into(),
+                    draft: String::new(),
                 })]),
             }
         }
@@ -743,6 +792,7 @@ mod tests {
                     speak: false,
                     line: String::new(),
                     why: "empty".into(),
+                    draft: String::new(),
                 })
             } else {
                 answers.remove(0)
@@ -835,7 +885,7 @@ mod tests {
                 target_version: look.target_version.clone(),
                 reservation: None,
                 at: at(901),
-                shown: true,
+                delivery: Delivered::Bubble,
             },
         );
 
@@ -879,6 +929,7 @@ mod tests {
                     speak: false,
                     line: String::new(),
                     why: "quiet".into(),
+                    draft: String::new(),
                 }),
                 model: None,
                 latency_ms: 1,
@@ -888,7 +939,7 @@ mod tests {
                 target_version: look.target_version.clone(),
                 reservation: look.reservation,
                 at: at(901),
-                shown: true,
+                delivery: Delivered::Bubble,
             },
         );
         assert_eq!(
@@ -917,6 +968,7 @@ mod tests {
                     speak: true,
                     line: "first remark".into(),
                     why: "test".into(),
+                    draft: String::new(),
                 }),
                 model: Some("mock-model".into()),
                 latency_ms: 1,
@@ -926,7 +978,7 @@ mod tests {
                 target_version: first.target_version.clone(),
                 reservation: None,
                 at: at(901),
-                shown: true,
+                delivery: Delivered::Bubble,
             },
         );
 
@@ -960,7 +1012,7 @@ mod tests {
                 target_version: look.target_version.clone(),
                 reservation: None,
                 at: at(901),
-                shown: false,
+                delivery: Delivered::None,
             },
         );
 
@@ -1009,7 +1061,7 @@ mod tests {
                 target_version: look.target_version.clone(),
                 reservation: None,
                 at: at(901),
-                shown: true,
+                delivery: Delivered::Bubble,
             },
         );
 
@@ -1044,7 +1096,7 @@ mod tests {
                 target_version: look.target_version.clone(),
                 reservation: None,
                 at: at(901),
-                shown: true,
+                delivery: Delivered::Bubble,
             },
         );
 
@@ -1180,6 +1232,7 @@ mod tests {
                     speak: true,
                     line: "first remark".into(),
                     why: "test".into(),
+                    draft: String::new(),
                 }),
                 model: Some("mock-model".into()),
                 latency_ms: 1,
@@ -1189,7 +1242,7 @@ mod tests {
                 target_version: first.target_version.clone(),
                 reservation: None,
                 at: at(901),
-                shown: true,
+                delivery: Delivered::Bubble,
             },
         );
 
@@ -1382,7 +1435,7 @@ mod tests {
                 target_version: look.target_version.clone(),
                 reservation: None,
                 at: at(901),
-                shown: true,
+                delivery: Delivered::Bubble,
             },
         );
         assert!(outcome.spoke());
@@ -1432,7 +1485,7 @@ mod tests {
                 target_version: look.target_version.clone(),
                 reservation: None,
                 at: at(901),
-                shown: false,
+                delivery: Delivered::None,
             },
         );
         let counts = host.diagnostics().counts();
@@ -1441,6 +1494,100 @@ mod tests {
             last_stage(&host),
             &LookStage::Bubble(BubbleDelivery::Unplaced)
         );
+    }
+
+    #[test]
+    fn settle_keeps_a_draft_in_the_tray_without_spending_the_bubble() {
+        let rules = rules();
+        let mut gate = open_gate(&rules);
+        let mut ledger = Ledger::memory();
+        let mut host = LookHost::new(&rules);
+        let judge = FakeJudge::drafting("A reply you can reuse");
+
+        let look = due_look(&mut host, &ledger, &gate, &rules);
+        let outcome = host.settle(
+            &look,
+            Settlement {
+                result: judge.judge(&look.prompt),
+                model: judge.model(),
+                latency_ms: 5,
+                ledger: &mut ledger,
+                gate: &mut gate,
+                epoch: look.epoch,
+                target_version: look.target_version.clone(),
+                reservation: None,
+                at: at(901),
+                delivery: Delivered::Tray,
+            },
+        );
+        assert!(!outcome.spoke(), "a draft is not a bubble");
+        assert_eq!(
+            outcome
+                .verdict
+                .as_ref()
+                .map(|verdict| verdict.draft.as_str()),
+            Some("A reply you can reuse")
+        );
+        let counts = host.diagnostics().counts();
+        assert_eq!(
+            (counts.judge_drafted, counts.draft_tray, counts.bubble_shown),
+            (1, 1, 0)
+        );
+        assert_eq!(last_stage(&host), &LookStage::Bubble(BubbleDelivery::Tray));
+        assert!(
+            host.said_recently().is_empty(),
+            "a draft is not something the judge said"
+        );
+        assert_eq!(
+            gate.allow(at(902), &look.topic),
+            GateDecision::Allow,
+            "the draft spent neither the daily cap nor the topic's quiet window"
+        );
+        assert!(
+            ledger.hour_totals_for(at(901), UsageMode::Proactive).tokens > 0,
+            "the call that produced the draft still costs"
+        );
+    }
+
+    #[test]
+    fn a_line_kept_in_the_tray_is_delivered_once_and_not_spoken() {
+        let rules = rules();
+        let mut gate = open_gate(&rules);
+        let mut ledger = Ledger::memory();
+        let mut host = LookHost::new(&rules);
+        let judge = FakeJudge::speaking("about the last window");
+
+        let look = due_look(&mut host, &ledger, &gate, &rules);
+        let outcome = host.settle(
+            &look,
+            Settlement {
+                result: judge.judge(&look.prompt),
+                model: judge.model(),
+                latency_ms: 2,
+                ledger: &mut ledger,
+                gate: &mut gate,
+                // The user switched while the call ran: the line belongs to the old epoch and
+                // goes to the tray instead of over the new app.
+                epoch: look.epoch + 1,
+                target_version: look.target_version.clone(),
+                reservation: None,
+                at: at(901),
+                delivery: Delivered::Tray,
+            },
+        );
+        assert!(outcome.line.is_none(), "nothing was spoken");
+        assert!(outcome.issue.is_none(), "a tray fallback is not a failure");
+        assert!(host.said_recently().is_empty());
+        let counts = host.diagnostics().counts();
+        assert_eq!(
+            (
+                counts.judge_spoke,
+                counts.draft_tray,
+                counts.bubble_suppressed
+            ),
+            (1, 1, 0)
+        );
+        assert_eq!(last_stage(&host), &LookStage::Bubble(BubbleDelivery::Tray));
     }
 
     #[test]
@@ -1466,7 +1613,7 @@ mod tests {
                 target_version: look.target_version.clone(),
                 reservation: None,
                 at: at(901),
-                shown: true,
+                delivery: Delivered::Bubble,
             },
         );
         assert_eq!(last_stage(&host), &LookStage::Bubble(BubbleDelivery::Gated));
@@ -1488,6 +1635,7 @@ mod tests {
                     speak: false,
                     line: String::new(),
                     why: "quiet".into(),
+                    draft: String::new(),
                 }),
                 model: Some("mock-model".into()),
                 latency_ms: 3,
@@ -1497,7 +1645,7 @@ mod tests {
                 target_version: look.target_version.clone(),
                 reservation: None,
                 at: at(901),
-                shown: true,
+                delivery: Delivered::Bubble,
             },
         );
         assert!(matches!(
@@ -1527,7 +1675,7 @@ mod tests {
                 target_version: look.target_version.clone(),
                 reservation: None,
                 at: at(1_801),
-                shown: true,
+                delivery: Delivered::Bubble,
             },
         );
         assert!(matches!(
@@ -1644,6 +1792,7 @@ mod tests {
                     speak: false,
                     line: String::new(),
                     why: "quiet".into(),
+                    draft: String::new(),
                 }),
                 model: None,
                 latency_ms: 1,
@@ -1653,7 +1802,7 @@ mod tests {
                 target_version: look.target_version.clone(),
                 reservation: None,
                 at: at(906),
-                shown: true,
+                delivery: Delivered::Bubble,
             },
         );
         assert!(
@@ -1737,6 +1886,7 @@ mod tests {
                 result: Ok(Verdict {
                     speak: false,
                     line: String::new(),
+                    draft: String::new(),
                     why: "quiet".into(),
                 }),
                 model: None,
@@ -1747,7 +1897,7 @@ mod tests {
                 target_version: first.target_version.clone(),
                 at: at(1951),
                 reservation: None,
-                shown: false,
+                delivery: Delivered::None,
             },
         );
         assert_eq!(
@@ -1797,6 +1947,7 @@ mod tests {
                     speak: true,
                     line: "a late remark".into(),
                     why: "test".into(),
+                    draft: String::new(),
                 }),
                 model: Some("mock-model".into()),
                 latency_ms: 31_000,
@@ -1806,7 +1957,7 @@ mod tests {
                 target_version: look.target_version.clone(),
                 reservation: None,
                 at: look.deadline + Duration::from_secs(1),
-                shown: true,
+                delivery: Delivered::Bubble,
             },
         );
         assert!(!outcome.spoke());
@@ -1845,6 +1996,7 @@ mod tests {
                     speak: true,
                     line: "about the last window".into(),
                     why: "test".into(),
+                    draft: String::new(),
                 }),
                 model: Some("mock-model".into()),
                 latency_ms: 2_000,
@@ -1854,7 +2006,7 @@ mod tests {
                 target_version: look.target_version.clone(),
                 reservation: None,
                 at: at(910),
-                shown: true,
+                delivery: Delivered::Bubble,
             },
         );
         assert!(!outcome.spoke(), "the answer names a window the user left");

@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use ambient_rt::api::{
-    ActTools, ActionGate, BubbleGate, HuntInput, Judge, JudgePrompt, Lane, Ledger, LookHost,
-    LookInput, LookSignals, Poll, Settlement, ToolDispatchPort, current_body_hash,
+    ActTools, ActionGate, BubbleGate, Delivered, HuntInput, Judge, JudgePrompt, Lane, Ledger,
+    LookHost, LookInput, LookSignals, Poll, Settlement, ToolDispatchPort, current_body_hash,
     focus_started_at, hunt,
 };
 use common::Cancel;
@@ -767,7 +767,7 @@ fn look_and_check(site: LookSite<'_>, state: &mut LookRun) -> Attempt {
             reservation: None,
             // The case stands in for the bubble's placement so the decision's line can be
             // checked; the production settle then charges and deduplicates as it would.
-            shown: true,
+            delivery: Delivered::Bubble,
         },
     );
     let metrics = Metrics {

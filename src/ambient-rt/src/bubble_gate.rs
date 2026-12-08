@@ -157,6 +157,13 @@ impl BubbleGate {
         self.cooling
     }
 
+    /// Whether the proactive path may keep text in the tray: the switch is on and the user
+    /// granted consent. The tray is not an interruption, so the daily cap and the topic's quiet
+    /// window do not apply; a draft still never appears on its own.
+    pub fn delivery_allowed(&self) -> bool {
+        self.rules.enabled && self.consent == Consent::Granted
+    }
+
     /// Whether a bubble about `topic` may be shown at `at`.
     pub fn allow(&self, at: SystemTime, topic: &str) -> GateDecision {
         if !self.rules.enabled || self.consent == Consent::Declined {
@@ -331,6 +338,31 @@ mod tests {
         assert_eq!(declined.allow(at(0), "docs"), GateDecision::Off);
         declined.grant_consent();
         assert_eq!(declined.allow(at(0), "docs"), GateDecision::Allow);
+    }
+
+    #[test]
+    fn the_tray_needs_the_switch_and_consent_but_not_the_bubble_caps() {
+        let mut gate = granted(ProactiveRules {
+            enabled: true,
+            max_bubbles_per_day: 0,
+            ..ProactiveRules::default()
+        });
+        gate.show(at(0), "docs");
+        assert_eq!(
+            gate.allow(at(0), "docs"),
+            GateDecision::DailyCap,
+            "the bubble cap is spent"
+        );
+        assert!(
+            gate.delivery_allowed(),
+            "a tray draft is not an interruption, so the daily cap does not apply"
+        );
+        gate.set_enabled(false);
+        assert!(!gate.delivery_allowed(), "the switch still stops the tray");
+        let mut declined = BubbleGate::new(ProactiveRules::default());
+        declined.decline_consent();
+        declined.set_enabled(true);
+        assert!(!declined.delivery_allowed(), "a declined answer stays off");
     }
 
     #[test]
