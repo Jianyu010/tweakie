@@ -12,8 +12,11 @@
   and an ambiguous identity keeps its `Ambiguous` answer, and neither takes a snapshot. A
   reference that resolves in the refreshed tree is read normally; one that disappears from it
   fails as missing there, and one that becomes ambiguous is not mapped by position — both with no
-  retry. A read that resolves in the current snapshot still passes the same binding and
-  foreground checks as before, and no path focuses, clicks or reads a pixel.
+  retry. A refreshed tree that hit the driver's walk budget is reported as `Downgraded` and its
+  evidence as low confidence, and a node outside that partial tree is reported as missing under a
+  truncated tree rather than as definitively gone. A read that resolves in the current snapshot
+  still passes the same binding and foreground checks as before, and no path focuses, clicks or
+  reads a pixel.
 
   `desktop.act` is unchanged: a reference from an earlier snapshot, or with no snapshot current,
   is still refused before Guard or an engine runs, and it never guesses a node by position. Its

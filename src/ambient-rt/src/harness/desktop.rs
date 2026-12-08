@@ -303,12 +303,21 @@ impl DesktopTools {
                 "the node text was capped; read again after the content changes",
             ));
         }
+        // A refreshed tree that hit the driver's walk budget is partial; say so, as
+        // `desktop.snapshot` does, instead of presenting the node as fully observed.
+        let tree_truncated = refreshed.is_some() && snapshot.truncated;
+        if tree_truncated {
+            issues.push(Issue::new(
+                IssueKind::Downgraded,
+                "the accessibility tree was truncated; unlisted nodes cannot be read",
+            ));
+        }
         let evidence = evidence(
             DESKTOP_READ,
             snapshot.root.name.as_deref(),
             text,
             EvidenceHandle(format!("node:{}#{}", snapshot.id.0, reference.node.0)),
-            text_truncated,
+            text_truncated || tree_truncated,
         );
         ToolResult {
             id: call.id.clone(),
@@ -355,10 +364,17 @@ impl DesktopTools {
         let now = SystemTime::now();
         let id = next_snapshot_id(now);
         let truncated = any_truncated(&root);
-        // Reason, old and new id, size and truncation only; the tree's text never reaches a log.
+        // Reason, ids, size and truncation only; the caller-supplied old id is flattened so it
+        // cannot forge a log line, and the tree's text never reaches a log.
+        let old = reference
+            .snapshot
+            .0
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(96)
+            .collect::<String>();
         eprintln!(
-            "tweakie: desktop.read refreshed an expired reference: {expiry:?}, old {}, new {}, {} nodes, truncated {}",
-            reference.snapshot.0,
+            "tweakie: desktop.read refreshed an expired reference: {expiry:?}, old {old}, new {}, {} nodes, truncated {}",
             id.0,
             node_count(&root),
             truncated
@@ -392,11 +408,19 @@ impl DesktopTools {
                 call.id.clone(),
                 Issue::new(
                     IssueKind::Expired,
-                    format!(
-                        "the node is not in the refreshed snapshot {}; the earlier reference \
-                         expired",
-                        id.0
-                    ),
+                    if truncated {
+                        format!(
+                            "the accessibility tree was truncated; the node is not among the \
+                             listed nodes of snapshot {}",
+                            id.0
+                        )
+                    } else {
+                        format!(
+                            "the node is not in the refreshed snapshot {}; the earlier reference \
+                             expired",
+                            id.0
+                        )
+                    },
                 ),
             ))),
             NodeResolution::Ambiguous => Err(Box::new(ToolResult::failed(
@@ -1129,6 +1153,46 @@ mod tests {
             fake.reads.load(Ordering::Relaxed),
             3,
             "the timed-out refresh is not attempted again"
+        );
+    }
+
+    #[test]
+    fn a_truncated_refreshed_tree_is_reported_as_partial() {
+        let fake = std::sync::Arc::new(Fake::new(tree()));
+        let tools = tools(&fake);
+        let stale = snapshot_id(&snapshot(&tools));
+        let _current = snapshot_id(&snapshot(&tools));
+        fake.set(|state| state.tree.truncated = true);
+
+        let read = read(&tools, &stale, "uia-rt:1.1");
+        assert_eq!(read.issues.len(), 1, "{:?}", read.issues);
+        assert_eq!(read.issues[0].kind, IssueKind::Downgraded);
+        assert_eq!(
+            read.bundle.evidence[0].provenance.confidence,
+            Confidence::Low,
+            "a node read from a partial tree is not high confidence"
+        );
+    }
+
+    #[test]
+    fn a_truncated_refreshed_tree_explains_a_missing_node() {
+        let fake = std::sync::Arc::new(Fake::new(tree()));
+        let tools = tools(&fake);
+        let stale = snapshot_id(&snapshot(&tools));
+        let _current = snapshot_id(&snapshot(&tools));
+        fake.set(|state| {
+            let mut root = node(UiRole::Window, "Notes", "uia-rt:1.0", false);
+            root.truncated = true;
+            root.children = vec![node(UiRole::StaticText, "Line 1", "position:r/1", true)];
+            state.tree = root;
+        });
+
+        let missing = read(&tools, &stale, "uia-rt:1.1");
+        assert_eq!(missing.issues[0].kind, IssueKind::Expired);
+        assert!(
+            missing.issues[0].message.contains("truncated"),
+            "the walk budget, not the node's absence, may explain it: {}",
+            missing.issues[0].message
         );
     }
 
