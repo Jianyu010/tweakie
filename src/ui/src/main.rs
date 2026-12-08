@@ -3073,18 +3073,25 @@ fn start_companion_loop(app: AppHandle) {
             if epoch != last_attention_epoch {
                 let previous = last_attention_epoch;
                 last_attention_epoch = epoch;
-                let stale = lock(&state.companion).take_proactive_bubble(now);
-                if let Some(text) = stale
-                    && lock(&state.gate).delivery_allowed()
-                    && lock(&state.drafts).offer(
-                        SystemTime::now(),
-                        previous,
-                        "proactive",
-                        None,
-                        &text,
-                        DraftSource::Degraded,
-                    )
-                {
+                // The take and the offer share `policy_change` with an allowlist save: the save
+                // either drops the bubble before this takes it or discards the draft this
+                // offers, so revoked text never reaches the tray through the migration.
+                let offered = {
+                    let _change = lock(&state.policy_change);
+                    let stale = lock(&state.companion).take_proactive_bubble(now);
+                    stale.is_some_and(|text| {
+                        lock(&state.gate).delivery_allowed()
+                            && lock(&state.drafts).offer(
+                                SystemTime::now(),
+                                previous,
+                                "proactive",
+                                None,
+                                &text,
+                                DraftSource::Degraded,
+                            )
+                    })
+                };
+                if offered {
                     sync_draft_item(&state);
                 }
             }

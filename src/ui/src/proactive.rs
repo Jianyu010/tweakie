@@ -301,6 +301,12 @@ impl Drop for RunningFlag {
 /// recorder holds capture.
 fn capture_unchanged(state: &App, policy_revision: u64) -> bool {
     let _change = lock(&state.policy_change);
+    capture_unchanged_locked(state, policy_revision)
+}
+
+/// [`capture_unchanged`] with `policy_change` already held: the check and the text-keeping action
+/// it guards happen in one critical section, so a revocation cannot land between them.
+fn capture_unchanged_locked(state: &App, policy_revision: u64) -> bool {
     state.driver.capture_policy_revision() == policy_revision && !state.recorder.capture_paused()
 }
 
@@ -601,12 +607,14 @@ pub fn spawn_look(
                         if placed {
                             // The epoch or the capture policy may have moved between the
                             // decision and the surface taking the bubble. A remark about the
-                            // workspace the user left, or captured under a policy since
-                            // revoked, is removed at once; its text waits in the tray as the
-                            // fallback below would have kept it.
+                            // workspace the user left is removed at once and may still reach
+                            // the tray; one captured under a policy since revoked is removed
+                            // and its text dropped. The companion lock is released before
+                            // `capture_unchanged` takes `policy_change`, as the allowlist save
+                            // holds them in the opposite order.
+                            let current = lock(&state.companion).attention_epoch();
                             let still_current =
-                                lock(&state.companion).attention_epoch() == look.epoch
-                                    && capture_unchanged(&state, policy_revision);
+                                current == look.epoch && capture_unchanged(&state, policy_revision);
                             if still_current {
                                 delivery = Delivered::Bubble;
                             } else {
@@ -621,42 +629,57 @@ pub fn spawn_look(
                             lock(&state.companion).discard_bubble(BubbleOrigin::Proactive, &line);
                         }
                     }
-                    if delivery == Delivered::None
-                        && may_text
-                        && !moved
-                        && lock(&state.drafts).offer(
-                            at,
-                            look.epoch,
-                            &look.topic,
-                            built.workspace.app.clone(),
-                            &line,
-                            DraftSource::Degraded,
-                        )
-                    {
-                        delivery = Delivered::Tray;
+                    if delivery == Delivered::None {
+                        // Text may wait in the tray only while the policy that allowed capturing
+                        // it is still in force; the check and the offer share `policy_change`,
+                        // so a revocation either lands before this (dropping the text) or after
+                        // (discarding the draft). An epoch change alone still falls through.
+                        let kept = {
+                            let _change = lock(&state.policy_change);
+                            capture_unchanged_locked(&state, policy_revision)
+                                && !look.expired(at)
+                                && lock(&state.gate).delivery_allowed()
+                                && !moved
+                                && lock(&state.drafts).offer(
+                                    at,
+                                    look.epoch,
+                                    &look.topic,
+                                    built.workspace.app.clone(),
+                                    &line,
+                                    DraftSource::Degraded,
+                                )
+                        };
+                        if kept {
+                            delivery = Delivered::Tray;
+                        }
                     }
                 }
                 Route::Draft => {
                     // A draft is only about the workspace it was written for: a switch or a
                     // changed target before delivery makes it stale, and it is dropped rather
-                    // than kept.
+                    // than kept. It is kept only while the capture policy that allowed the look
+                    // still holds; the check and the offer share `policy_change`.
                     let draft = result
                         .as_ref()
                         .ok()
                         .map(|verdict| verdict.draft.clone())
                         .unwrap_or_default();
-                    if may_text
-                        && epoch == look.epoch
-                        && !moved
-                        && lock(&state.drafts).offer(
-                            at,
-                            look.epoch,
-                            &look.topic,
-                            built.workspace.app.clone(),
-                            &draft,
-                            DraftSource::Routed,
-                        )
-                    {
+                    let kept = {
+                        let _change = lock(&state.policy_change);
+                        capture_unchanged_locked(&state, policy_revision)
+                            && !look.expired(at)
+                            && epoch == look.epoch
+                            && !moved
+                            && lock(&state.drafts).offer(
+                                at,
+                                look.epoch,
+                                &look.topic,
+                                built.workspace.app.clone(),
+                                &draft,
+                                DraftSource::Routed,
+                            )
+                    };
+                    if kept {
                         delivery = Delivered::Tray;
                     }
                 }
