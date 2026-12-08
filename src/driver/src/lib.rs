@@ -1085,7 +1085,9 @@ pub struct NodeActionResult {
     pub dispatched: bool,
     pub observed_value: Option<String>,
     /// The target node's state after the action. Only the target is re-read, never the tree;
-    /// a deadline or provider failure leaves fields unknown.
+    /// a deadline or provider failure leaves fields unknown. A `set-value` reports its value as
+    /// `observed_value`; the remaining facets are retained for the post-action verdict that
+    /// consumes them.
     pub state: NodeState,
 }
 

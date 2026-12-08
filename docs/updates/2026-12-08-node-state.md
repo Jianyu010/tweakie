@@ -2,7 +2,9 @@
   now carries a bounded state alongside its action set: `selected`, `expanded` (expanded /
   collapsed / partially expanded / leaf), `toggled` (on / off / indeterminate) and `value`. Each
   facet is filled only when the platform's accessibility pattern exposes it and the read
-  succeeds; an absent facet is unknown, never `false` and never an empty default.
+  succeeds; an absent facet is unknown, never `false` and never an empty default. A value read
+  keeps the reader's password guard: a control the provider marks as a password never has its
+  value read or rendered.
 
   The snapshot walk reads state for the interactive roles it already probes, once per node,
   through the same pattern lookup, inside the existing 8 s tree-walk budget with the deadline
@@ -18,7 +20,8 @@
   A quiet action's result now carries the target node's state, read after dispatch for that
   element only — no whole-tree re-read, no screenshot, no focus change. The read has its own
   1 s deadline; a cut leaves the unread facets unknown and records that reason without any text
-  or value, and the `set-value` observation is that same value read rather than a second one.
+  or value. The `set-value` observation is that same value read rather than a second one, and
+  the value facet is read first so a slow provider's unrelated pattern queries cannot starve it.
   Windows implements the probing; macOS keeps the shared interface and an unknown state with
   probing deferred.
 

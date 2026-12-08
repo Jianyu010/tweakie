@@ -1736,7 +1736,9 @@ fn pattern_facts(
         } {
             Ok(pattern) => PatternFacts {
                 present: true,
-                value: (role != UiRole::TextField)
+                // The same password guard as the node reader: a value that cannot be proven
+                // safe never leaves the provider. `is_password` fails closed.
+                value: (role != UiRole::TextField && !is_password(element))
                     .then(|| unsafe { pattern.CurrentValue() })
                     .and_then(|value| value.ok())
                     .map(|value| bounded_verbatim(&value.to_string(), MAX_ACTION_VALUE_CHARS)),
@@ -1827,6 +1829,12 @@ fn read_node_state(element: &IUIAutomationElement, deadline: Instant) -> NodeSta
         }
         Some(pattern_facts(element, pattern, UiRole::Unknown))
     };
+    // Value first: a set-value's observation comes from it, so it must not be starved by the
+    // unrelated patterns when the provider is slow.
+    let Some(facts) = step(PatternQuery::Value) else {
+        return cut_state(state);
+    };
+    state.value = facts.value;
     let Some(facts) = step(PatternQuery::Select) else {
         return cut_state(state);
     };
@@ -1839,10 +1847,6 @@ fn read_node_state(element: &IUIAutomationElement, deadline: Instant) -> NodeSta
         return cut_state(state);
     };
     state.toggled = facts.toggled;
-    let Some(facts) = step(PatternQuery::Value) else {
-        return cut_state(state);
-    };
-    state.value = facts.value;
     state
 }
 
