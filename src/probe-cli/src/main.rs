@@ -1567,13 +1567,13 @@ fn desktop_ref(args: Vec<String>) -> ExitCode {
     };
     println!(
         "desktop gate: snapshot {first} expired by {second}; the read re-read the node in \
-         {recovered} ({}, {} issues)",
+         {recovered} ({}; issues {})",
         if recovered == second {
             "the current snapshot"
         } else {
             "a fresh snapshot"
         },
-        expired.issues.len()
+        issue_kinds(&expired)
     );
     // The same reference against a store that holds no snapshot takes the other expiry branch.
     let fresh = DesktopTools::new(
@@ -1592,8 +1592,8 @@ fn desktop_ref(args: Vec<String>) -> ExitCode {
     };
     println!(
         "desktop gate: no current snapshot; the read re-read the node in {recovered} \
-         ({} issues)",
-        absent.issues.len()
+         (issues {})",
+        issue_kinds(&absent)
     );
     ExitCode::SUCCESS
 }
@@ -1683,7 +1683,7 @@ fn first_addressable_node(text: &str) -> Option<String> {
 
 /// The snapshot id a recovered read names, or `None` when the result is not that recovery.
 fn recovered_snapshot(result: &ToolResult) -> Option<String> {
-    if result.action.is_some() || !result.issues.is_empty() {
+    if recovery_blocked(result.action.is_some(), &result.issues) {
         return None;
     }
     let first = tool_text(result)?.lines().next()?;
@@ -1694,16 +1694,32 @@ fn recovered_snapshot(result: &ToolResult) -> Option<String> {
     rest.split_whitespace().next().map(str::to_owned)
 }
 
+/// A downgrade is a successful recovery with a partial tree or capped text, not a refusal; any
+/// other issue, or an action, means the read did not recover.
+fn recovery_blocked(action: bool, issues: &[Issue]) -> bool {
+    action
+        || issues
+            .iter()
+            .any(|issue| issue.kind != IssueKind::Downgraded)
+}
+
 fn issue_list(result: &ToolResult) -> String {
     if result.issues.is_empty() {
         return String::new();
     }
-    let kinds: Vec<String> = result
+    format!(": {}", issue_kinds(result))
+}
+
+fn issue_kinds(result: &ToolResult) -> String {
+    if result.issues.is_empty() {
+        return "none".into();
+    }
+    result
         .issues
         .iter()
         .map(|issue| format!("{:?}", issue.kind))
-        .collect();
-    format!(": {}", kinds.join(", "))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn usage() -> ExitCode {
@@ -1827,6 +1843,20 @@ fn wait(for_: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_downgraded_desktop_recovery_is_not_a_failure() {
+        let downgraded = Issue::new(IssueKind::Downgraded, "the tree was truncated");
+        assert!(!recovery_blocked(false, &[downgraded]));
+        assert!(recovery_blocked(
+            false,
+            &[Issue::new(IssueKind::Expired, "the node is gone")]
+        ));
+        assert!(
+            recovery_blocked(true, &[]),
+            "a dispatched action is never a read recovery"
+        );
+    }
 
     #[test]
     fn the_desktop_gate_reads_the_snapshot_id_and_the_first_addressable_line() {
