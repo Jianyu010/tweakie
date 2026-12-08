@@ -2,9 +2,10 @@
 //! becomes one `Evidence` item the assembler can rank, budget and fence.
 //!
 //! The text is deliberately compact: one line per element, two spaces per level, the normalized
-//! role first, then the name, bounds, a text field's value, the semantic actions the node
-//! reports, and focus or disabled state. Element names and values come from other apps and their
-//! pages, so the evidence is `Trust::Untrusted` (spec §6 rule 10); fencing is the assembler's job.
+//! role first, then the name, bounds, a text field's value, and focus or disabled state. Snapshot
+//! lines additionally carry the node's stable id and its reported semantic actions, for an
+//! executor to reference. Element names and values come from other apps and their pages, so the
+//! evidence is `Trust::Untrusted` (spec §6 rule 10); fencing is the assembler's job.
 
 use std::time::{Duration, Instant, SystemTime};
 
@@ -246,8 +247,9 @@ fn line_for(node: &UiNode, include_ids: bool) -> Option<String> {
         line.push_str(" value=");
         line.push_str(&quoted(value, MAX_VALUE_CHARS));
     }
-    // Only probed actions are printed; an empty set means unknown or unprobed, not unsupported.
-    if !node.actions.is_empty() {
+    // Only snapshot lines carry actions, for the executor that references them; the generic
+    // reader text stays as before. An empty set means unknown or unprobed, not unsupported.
+    if include_ids && !node.actions.is_empty() {
         line.push_str(" actions=");
         line.push_str(&action_codes(&node.actions));
     }
@@ -496,6 +498,10 @@ mod tests {
         assert!(!truncated);
         assert!(text.contains("actions=invoke,value"), "{text}");
         assert!(text.contains("actions=toggle"), "{text}");
+        assert!(
+            !render(&root).text.contains("actions="),
+            "the generic reader text stays free of action metadata"
+        );
 
         let mut unprobed = node(UiRole::Button, "Unknown");
         unprobed.id = Some(NodeId("uia-rt:1.5".into()));

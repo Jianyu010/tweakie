@@ -8,13 +8,15 @@
 
   On Windows only interactive roles are probed — button, text field, link, list, list item, menu,
   menu item, check box, radio button and combo box. Each element is visited once per snapshot and
-  probed at most once, inside the tree walk's existing 8 s budget; a node reached after the
-  deadline keeps an empty set while the tree is marked truncated. Non-interactive roles are not
-  probed and report no actions. Exposing the ExpandCollapse pattern advertises both `expand` and
-  `collapse`, because the pattern offers both directions; which one applies is a later state
-  read's job. Probing only queries patterns — it never invokes, focuses, scrolls or writes.
-  RadioButton and ComboBox gain explicit role mappings. macOS keeps the shared role vocabulary
-  and interface and reports an empty action set, with probing deferred.
+  probed at most once, inside the tree walk's existing 8 s budget; the deadline is checked before
+  every cross-process pattern query, so a probe that cannot finish reports no set at all rather
+  than a partial one. A node reached without budget keeps an empty set while the tree is marked
+  truncated. Non-interactive roles are not probed and report no actions. Exposing the
+  ExpandCollapse pattern advertises both `expand` and `collapse`, because the pattern offers both
+  directions; which one applies is a later state read's job. Probing only queries patterns — it
+  never invokes, focuses, scrolls or writes. RadioButton and ComboBox gain explicit role
+  mappings. macOS keeps the shared role vocabulary and interface and reports an empty action set,
+  with probing deferred.
 
   A node with no printable stable identity is now rendered `(unaddressable)` instead of `[-]`, so
   the marker says what it means and is not confused with a missing value or a clipped field. The
@@ -29,5 +31,8 @@
   `scroll`, and no non-interactive node reports an action. Acceptance is also pinned by unit
   tests for the pattern-to-code mapping, the interactive-role set, the deadline gate, the
   action rendering and the `(unaddressable)` marker, plus the local format, lint, workspace test,
-  layer, i18n and use-case gates.
+  layer, i18n and use-case gates. Action codes appear only on snapshot lines: the generic
+  accessible-tree evidence and reader text keep their previous shape. The live gate counts an
+  unaddressable node by the same rendered rule the snapshot uses, so its totals cannot diverge
+  from the lines it validates.
   - Closes [#512](https://github.com/Jianyu010/tweakie/issues/512), part of #425, #210.

@@ -1697,7 +1697,11 @@ fn count_actions(
 ) {
     totals.nodes += 1;
     totals.truncated |= node.truncated;
-    if node.id.is_none() || node.id_is_fallback {
+    // Count exactly what the snapshot would mark, so the gate cannot disagree with the line it
+    // validates: no usable identity, a fallback, or an id the renderer refuses to print.
+    if protocols::api::render_snapshot_line(node)
+        .is_some_and(|line| line.starts_with("(unaddressable)"))
+    {
         totals.unaddressable += 1;
     }
     if node.role.is_interactive() {
