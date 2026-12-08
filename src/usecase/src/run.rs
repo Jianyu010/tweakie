@@ -758,7 +758,10 @@ fn look_and_check(site: LookSite<'_>, state: &mut LookRun) -> Attempt {
             latency_ms: u64::try_from(latency.as_millis()).unwrap_or(u64::MAX),
             ledger: &mut state.ledger,
             gate: &mut state.gate,
-            at: SystemTime::now(),
+            // The case stands in for the decision at the instant the look came due, so a slow
+            // endpoint does not turn a successful call into an expired packet. Wall-clock
+            // latency is still reported separately.
+            at: look.at,
             epoch: look.epoch,
             target_version: look.target_version.clone(),
             // The case stands in for the bubble's placement so the decision's line can be
