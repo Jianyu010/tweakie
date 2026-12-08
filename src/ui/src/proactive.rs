@@ -198,8 +198,12 @@ pub fn spawn_look(
                 Some(line) => {
                     // A focus switch during the call makes the line about a window the user has
                     // left: settle would withhold it anyway, so it is not placed either.
+                    // A question submitted during the call makes the ask the user's priority, so a
+                    // remark waits rather than interleaves. The session lock alone keeps the
+                    // host → session → gate order settle uses.
                     let may_speak = capture_unchanged(&state, policy_revision)
                         && front_allowed(&state)
+                        && !lock(&state.session).is_busy()
                         && {
                             let gate = lock(&state.gate);
                             gate.allow(at, &look.topic) == GateDecision::Allow

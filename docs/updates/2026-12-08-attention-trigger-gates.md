@@ -15,7 +15,8 @@
   `Look` now carries its epoch, an optional target version and a 30-second deadline; `settle`
   withholds a line whose packet expired, whose epoch advanced, or whose target slice no longer
   matches, and records it as an expired bubble — the call is still charged as silence because its
-  tokens were spent. The target-version gate is exercised by the host; this build's proactive
+  tokens were spent. The worker also re-checks the session's busy state just before placing, so a
+  question submitted during the call keeps the ask as the user's priority. The target-version gate is exercised by the host; this build's proactive
   caller has no target slice of its own, so the epoch is its only gate until the work packet
   supplies the selection version (#503). The UI passes the session's busy state, the driver's
   idle time and the companion's attention epoch; the case harness has no such sensors and passes
