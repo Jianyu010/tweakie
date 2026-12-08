@@ -9,7 +9,8 @@
 
   Delivery stays one per look. A bubble is shown only when the capture did not change, the
   proactive switch and consent allow delivery, the attention epoch is still the packet's, the
-  foreground window is allowed and the idle check passes. A line the judge wanted to speak but
+  foreground window is allowed, and neither an ask is being answered nor the user is under the
+  idle threshold. A line the judge wanted to speak but
   could not surface — the epoch moved, the surface would not take it, or the gate refused the
   bubble caps — is kept as a tray draft anchored to the epoch it was written for. A routed draft
   is kept only while its epoch is current, so an answer never lands on a workspace the user has
