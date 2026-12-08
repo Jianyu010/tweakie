@@ -5,7 +5,11 @@
   that view through new `LookInput` fields and refuses — naming the reason in the diagnostics
   timeline — while a look is in flight (one at a time, with the mark presumed lost after two
   minutes so one stuck worker cannot silence the feature; the loop clears its own one-at-a-time
-  flag after the same window, so recovery does not depend on `poll` being reached), while an ask
+  flag after the same window, so recovery does not depend on `poll` being reached; a worker that
+  reports after that recovery releases only its own look, because settlement and abandonment clear
+  the in-flight mark only while it names their look and the loop's flag records the running
+  look's generation; an age made unmeasurable by a backward clock step stays busy rather than
+  presumed lost), while an ask
   is being answered, while the user is still acting (under five seconds idle; an unreadable idle
   time is no signal), or while the current workspace took focus less than five seconds ago. A due
   `Look` now carries its epoch, an optional target version and a 30-second deadline; `settle`

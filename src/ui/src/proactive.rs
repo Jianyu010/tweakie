@@ -5,7 +5,7 @@
 //! worker that makes the blocking call off the companion loop. The model call is the only
 //! blocking part of a look, so it runs on its own thread and the loop keeps drawing.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -80,12 +80,19 @@ impl Judge for InferenceJudge {
     }
 }
 
-/// Clears the one-look-at-a-time flag however the worker ends, including a panic.
-struct RunningFlag(Arc<AtomicBool>);
+/// Clears this look's slot in the one-look-at-a-time flag however the worker ends, including a
+/// panic. The flag holds the running look's generation, so a worker that outlived the in-flight
+/// window and reports late cannot clear a newer look's slot.
+struct RunningFlag {
+    running: Arc<AtomicU64>,
+    generation: u64,
+}
 
 impl Drop for RunningFlag {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        let _ =
+            self.running
+                .compare_exchange(self.generation, 0, Ordering::Release, Ordering::Acquire);
     }
 }
 
@@ -116,23 +123,28 @@ fn front_allowed(state: &App) -> bool {
 /// Makes the blocking judge call for `look` on a worker, places the line it returned, and settles
 /// with whether the bubble actually appeared. `policy_revision` is the capture policy the ring
 /// was copied under; the worker re-checks it (and the pause state) before sending and again
-/// before showing. `running` is set by the caller before this is called; it is cleared here when
-/// the worker ends.
+/// before showing. `running` is set by the caller to `generation` before this is called; the
+/// worker clears that slot, and only that slot, when it ends.
 pub fn spawn_look(
     app: &AppHandle,
     host: Arc<Mutex<LookHost>>,
     look: Look,
     policy_revision: u64,
-    running: Arc<AtomicBool>,
+    generation: u64,
+    running: Arc<AtomicU64>,
 ) {
     let handle = app.clone();
     let flag = Arc::clone(&running);
+    let look_at = look.at;
     // Kept outside the worker so a failed spawn can still release the host's in-flight mark.
     let unstarted_host = Arc::clone(&host);
     let spawned = std::thread::Builder::new()
         .name("proactive-judge".into())
         .spawn(move || {
-            let _running = RunningFlag(flag);
+            let _running = RunningFlag {
+                running: flag,
+                generation,
+            };
             let state = handle.state::<App>();
             // The loop checks this before polling; a Settings change between the two is the only
             // way to get here without one, and then no call was made, so nothing is charged.
@@ -140,7 +152,7 @@ pub fn spawn_look(
                 JudgeStatus::Ready(agent) => agent,
                 JudgeStatus::Unavailable(reason) => {
                     eprintln!("tweakie: proactive look skipped: {reason}");
-                    lock(&host).abandon();
+                    lock(&host).abandon(look_at);
                     return;
                 }
             };
@@ -162,7 +174,7 @@ pub fn spawn_look(
                 eprintln!(
                     "tweakie: proactive look skipped: capture or front changed before the call"
                 );
-                lock(&host).abandon();
+                lock(&host).abandon(look_at);
                 return;
             }
             let started = Instant::now();
@@ -246,8 +258,8 @@ pub fn spawn_look(
             }
         });
     if let Err(error) = spawned {
-        running.store(false, Ordering::Release);
-        lock(&unstarted_host).abandon();
+        let _ = running.compare_exchange(generation, 0, Ordering::Release, Ordering::Acquire);
+        lock(&unstarted_host).abandon(look_at);
         eprintln!("tweakie: could not start the proactive judge: {error}");
     }
 }
@@ -273,5 +285,24 @@ mod tests {
         let status = JudgeStatus::Ready(Arc::new(Inference::default()));
         assert!(status.is_ready());
         assert_eq!(status.reason(), None);
+    }
+
+    #[test]
+    fn a_stale_worker_does_not_clear_a_newer_run() {
+        let running = Arc::new(AtomicU64::new(2));
+        drop(RunningFlag {
+            running: Arc::clone(&running),
+            generation: 1,
+        });
+        assert_eq!(
+            running.load(Ordering::Acquire),
+            2,
+            "the recovered look still holds its slot"
+        );
+        drop(RunningFlag {
+            running: Arc::clone(&running),
+            generation: 2,
+        });
+        assert_eq!(running.load(Ordering::Acquire), 0);
     }
 }

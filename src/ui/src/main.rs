@@ -15,7 +15,7 @@ mod settings;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -2571,7 +2571,10 @@ fn start_companion_loop(app: AppHandle) {
         let look_host = Arc::new(Mutex::new(LookHost::new(
             &lock(&app.state::<App>().rules).proactive,
         )));
-        let look_running = Arc::new(AtomicBool::new(false));
+        // The flag holds the running look's generation (0 = none), so a worker that outlived the
+        // in-flight window cannot release the slot of the look that replaced it.
+        let look_running = Arc::new(AtomicU64::new(0));
+        let mut look_generation: u64 = 0;
         let mut look_started_at: Option<std::time::Instant> = None;
         let mut last_look_check_ms: u64 = 0;
         let mut last_look_rules = lock(&app.state::<App>().rules).proactive.clone();
@@ -2881,13 +2884,15 @@ fn start_companion_loop(app: AppHandle) {
             // recovery only runs when poll is reached; after its in-flight window, clear the
             // flag so the next poll can time the mark out. The stale look is past its packet
             // deadline, so it cannot place a line even if it wakes.
-            if look_running.load(Ordering::Acquire)
+            if look_running.load(Ordering::Acquire) != 0
                 && !look_within_in_flight(look_started_at, std::time::Instant::now())
             {
-                look_running.store(false, Ordering::Release);
+                // The worker keeps its generation, so its late report cannot clear the slot of
+                // the look that replaces it.
+                look_running.store(0, Ordering::Release);
                 eprintln!("tweakie: proactive look exceeded the in-flight window; recovering");
             }
-            if !look_running.load(Ordering::Acquire)
+            if look_running.load(Ordering::Acquire) == 0
                 && now.wrapping_sub(last_look_check_ms) >= LOOK_CHECK_MS
             {
                 last_look_check_ms = now;
@@ -3005,13 +3010,15 @@ fn start_companion_loop(app: AppHandle) {
                             )
                         };
                         if let Poll::Due(look) = polled {
-                            look_running.store(true, Ordering::Release);
+                            look_generation = look_generation.wrapping_add(1).max(1);
+                            look_running.store(look_generation, Ordering::Release);
                             look_started_at = Some(std::time::Instant::now());
                             proactive::spawn_look(
                                 &app,
                                 look_host.clone(),
                                 look,
                                 ring.policy_revision,
+                                look_generation,
                                 look_running.clone(),
                             );
                         }

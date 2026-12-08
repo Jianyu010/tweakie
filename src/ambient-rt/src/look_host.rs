@@ -250,9 +250,13 @@ impl LookHost {
     }
 
     /// The look will never settle (the worker skipped before making its call, or could not
-    /// start): drop the in-flight mark so the next check is not refused as busy.
-    pub fn abandon(&mut self) {
-        self.in_flight_since = None;
+    /// start): drop its in-flight mark so the next check is not refused as busy. A worker that
+    /// outlived [`MAX_IN_FLIGHT`] may report after the loop recovered with a newer look; only
+    /// the mark that still belongs to `look_at` is dropped.
+    pub fn abandon(&mut self, look_at: SystemTime) {
+        if self.in_flight_since == Some(look_at) {
+            self.in_flight_since = None;
+        }
     }
 
     /// Cheap check: pause/exclusion, then the bubble gate, the hourly bucket and the schedule.
@@ -273,12 +277,14 @@ impl LookHost {
         }
         if let Some(since) = self.in_flight_since {
             // A worker that dies or skips without settling would otherwise hold this mark
-            // forever; past MAX_IN_FLIGHT the mark is presumed lost and the check may run.
-            if input
+            // forever; past MAX_IN_FLIGHT the mark is presumed lost and the check may run. An
+            // unprovable age (a backward clock step) stays busy: dropping the mark then would
+            // let a second call overlap the first.
+            let timed_out = input
                 .now
                 .duration_since(since)
-                .is_ok_and(|age| age < MAX_IN_FLIGHT)
-            {
+                .is_ok_and(|age| age >= MAX_IN_FLIGHT);
+            if !timed_out {
                 self.diagnostics
                     .record_poll(input.now, PollReason::Busy, budget);
                 return Poll::InFlight;
@@ -362,7 +368,11 @@ impl LookHost {
             target_version,
             shown,
         } = settlement;
-        self.in_flight_since = None;
+        // A worker that outlived MAX_IN_FLIGHT may settle after the loop recovered and started
+        // a newer look; releasing that look's mark here would allow a third concurrent call.
+        if self.in_flight_since == Some(look.at) {
+            self.in_flight_since = None;
+        }
         // The answer describes what the user was looking at when the look was issued. If the
         // packet is past its TTL, a focus switch moved the epoch, or the target slice changed,
         // the line is no longer about anything on screen and is withheld — but the tokens were
@@ -1608,12 +1618,89 @@ mod tests {
 
         // A worker that skipped before its call reports it, so no timeout is spent.
         let mut host = LookHost::new(&rules);
-        let _look = due_look(&mut host, &ledger, &gate, &rules);
-        host.abandon();
+        let look = due_look(&mut host, &ledger, &gate, &rules);
+        host.abandon(look.at);
         assert!(!matches!(
             check(&mut host, &ledger, &gate, &rules, at(905), &interval, &[]),
             Poll::InFlight
         ));
+    }
+
+    #[test]
+    fn a_stale_worker_does_not_release_a_newer_look() {
+        let rules = rules();
+        let mut gate = open_gate(&rules);
+        let mut ledger = Ledger::memory();
+        let mut host = LookHost::new(&rules);
+        let first = due_look(&mut host, &ledger, &gate, &rules);
+        let interval = [
+            focus(at(0), "com.apple.Safari", "Docs"),
+            click(at(800)),
+            click(at(1600)),
+        ];
+
+        // The first worker outlives its window; the check treats the mark as lost and the
+        // schedule, past its minimum gap and with a fresh click, issues a second look.
+        let second = match check(&mut host, &ledger, &gate, &rules, at(1900), &interval, &[]) {
+            Poll::Due(look) => look,
+            other => panic!("expected a recovered look, got {other:?}"),
+        };
+
+        // The stale worker reports late. Neither its abandonment nor its settlement may release
+        // the newer look's mark, or a third call could overlap the second.
+        host.abandon(first.at);
+        assert_eq!(
+            check(&mut host, &ledger, &gate, &rules, at(1950), &interval, &[]),
+            Poll::InFlight
+        );
+        host.settle(
+            &first,
+            Settlement {
+                result: Ok(Verdict {
+                    speak: false,
+                    line: String::new(),
+                    why: "quiet".into(),
+                }),
+                model: None,
+                latency_ms: 1,
+                ledger: &mut ledger,
+                gate: &mut gate,
+                epoch: first.epoch,
+                target_version: first.target_version.clone(),
+                at: at(1951),
+                shown: false,
+            },
+        );
+        assert_eq!(
+            check(&mut host, &ledger, &gate, &rules, at(1952), &interval, &[]),
+            Poll::InFlight,
+            "the second look is still running"
+        );
+
+        // The second worker's own report does release it.
+        host.abandon(second.at);
+        assert_ne!(
+            check(&mut host, &ledger, &gate, &rules, at(1953), &interval, &[]),
+            Poll::InFlight
+        );
+    }
+
+    #[test]
+    fn a_backward_clock_does_not_release_the_in_flight_mark() {
+        let rules = rules();
+        let gate = open_gate(&rules);
+        let ledger = Ledger::memory();
+        let mut host = LookHost::new(&rules);
+        let _look = due_look(&mut host, &ledger, &gate, &rules);
+        let interval = [focus(at(0), "com.apple.Safari", "Docs"), click(at(800))];
+
+        // The wall clock stepped back, so the age cannot be proven. The mark stays, because
+        // releasing it could start a second call beside the first.
+        assert_eq!(
+            check(&mut host, &ledger, &gate, &rules, at(800), &interval, &[]),
+            Poll::InFlight
+        );
+        assert_eq!(last_stage(&host), &LookStage::Poll(PollReason::Busy));
     }
 
     #[test]
