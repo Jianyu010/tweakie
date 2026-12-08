@@ -17,12 +17,15 @@
   version hash, source and `effects: none`, then a diff of only the changed part — the common
   start and end are trimmed — with removed lines marked `- ` and added lines `+ `. Each side is
   cut at half of 2,000 characters with an explicit `[...]` marker and a `Downgraded` issue, while
-  the held proposal keeps the full value.
+  the held proposal keeps the full value. When the re-read masked text, the receipt carries the
+  same applied redaction rule a read receipt does.
 
   Proposals live in the run, not in the model: ids come from one counter, each entry expires
-  after ten minutes, and the store keeps at most 32, dropping the oldest. Lookup prunes expired
-  entries, so the apply path (a later slice) can refuse an unknown or expired id instead of
-  writing. Proposing again is always allowed and yields its own id, so a rejected proposal is
+  after ten minutes on a monotonic clock so a wall-clock step cannot expire a fresh proposal or
+  keep an old one, and the store keeps at most 32, dropping the oldest. The value an apply would
+  write is capped at 4,000 characters, and an oversized one is refused before the target is
+  read. Lookup prunes expired entries, so the apply path (a later slice) can refuse an unknown or
+  expired id instead of writing. Proposing again is always allowed and yields its own id, so a rejected proposal is
   simply replaced.
 
   `content.edit(mode=apply)` remains an `Unsupported` note naming the missing write adapter; an

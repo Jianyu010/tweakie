@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use common::tokens::text_tokens;
 use common::{Cancel, one_line};
@@ -38,6 +38,10 @@ pub const MAX_PROPOSALS: usize = 32;
 
 /// The most characters of removed and added text one proposal receipt carries.
 pub const MAX_DIFF_CHARS: usize = 2_000;
+
+/// The most characters one held proposal may carry. The receipt trims its diff, but the stored
+/// value is what an apply would write, so it is capped here rather than left to the model.
+pub const MAX_PROPOSAL_CHARS: usize = 4_000;
 
 /// What `workspace.current` found. An absent workspace or document is an ordinary answer; only
 /// an unreadable app is an error.
@@ -94,7 +98,8 @@ struct Proposal {
     op: EditOp,
     value: String,
     version: TargetVersion,
-    created_at: SystemTime,
+    /// Monotonic, so a wall-clock step cannot expire a fresh proposal or keep an old one.
+    created_at: Instant,
 }
 
 /// The run's proposals, pruned by age and bounded in count so a model cannot grow them without
@@ -120,7 +125,7 @@ impl ProposalStore {
         op: EditOp,
         value: String,
         version: TargetVersion,
-        now: SystemTime,
+        now: Instant,
     ) -> String {
         self.prune(now);
         while self.entries.len() >= MAX_PROPOSALS {
@@ -141,17 +146,14 @@ impl ProposalStore {
 
     /// The proposal the apply path will consume; proposals expire on lookup.
     #[allow(dead_code)]
-    fn get(&mut self, id: &str, now: SystemTime) -> Option<&Proposal> {
+    fn get(&mut self, id: &str, now: Instant) -> Option<&Proposal> {
         self.prune(now);
         self.entries.iter().find(|proposal| proposal.id == id)
     }
 
-    fn prune(&mut self, now: SystemTime) {
+    fn prune(&mut self, now: Instant) {
         self.entries
-            .retain(|proposal| match now.duration_since(proposal.created_at) {
-                Ok(age) => age < PROPOSAL_TTL,
-                Err(_) => false,
-            });
+            .retain(|proposal| now.saturating_duration_since(proposal.created_at) < PROPOSAL_TTL);
     }
 }
 
@@ -455,6 +457,19 @@ impl ContentTools {
                 ),
             );
         }
+        if request.value.chars().count() > MAX_PROPOSAL_CHARS {
+            return ToolResult::failed(
+                call.id.clone(),
+                Issue::new(
+                    IssueKind::Failed,
+                    format!(
+                        "the proposed value is {} characters; a proposal holds at most \
+                         {MAX_PROPOSAL_CHARS}",
+                        request.value.chars().count()
+                    ),
+                ),
+            );
+        }
         if let Some(version) = &request.expected_version
             && !version.is_well_formed()
         {
@@ -577,7 +592,7 @@ impl ContentTools {
                 request.op,
                 request.value.clone(),
                 node.version.clone(),
-                SystemTime::now(),
+                Instant::now(),
             );
         let text = proposal_receipt(&id, node, request.op, &diff);
         ToolResult {
@@ -595,8 +610,19 @@ impl ContentTools {
                         confidence: Confidence::High,
                     },
                     trust: Trust::Untrusted,
-                    redaction: Redaction {
-                        status: RedactionStatus::None,
+                    // The proposal is built from the same read the receipt's text came from, so
+                    // it reports the same masking: a redacted target does not become unredacted
+                    // by being proposed against.
+                    redaction: if result.redacted {
+                        Redaction {
+                            status: RedactionStatus::Applied {
+                                rule: common::redact::RULE.into(),
+                            },
+                        }
+                    } else {
+                        Redaction {
+                            status: RedactionStatus::None,
+                        }
                     },
                     cost: Budget::default(),
                     estimate_tokens: None,
@@ -667,9 +693,11 @@ fn diff_block(original: &str, value: &str) -> (String, bool) {
         push_side(&mut out, "- ", &text);
         truncated |= cut;
     }
-    let (text, cut) = cut_chars(&added, MAX_DIFF_CHARS / 2);
-    push_side(&mut out, "+ ", &text);
-    truncated |= cut;
+    if !added.is_empty() {
+        let (text, cut) = cut_chars(&added, MAX_DIFF_CHARS / 2);
+        push_side(&mut out, "+ ", &text);
+        truncated |= cut;
+    }
     (out, truncated)
 }
 
@@ -1421,9 +1449,54 @@ mod tests {
     }
 
     #[test]
+    fn a_pure_deletion_shows_no_empty_added_line() {
+        let (tools, _) = nodes_tools("The quick brown fox.");
+        let text = evidence_text(&tools.call(
+            &edit(propose_request("The quick brown fox")),
+            &Cancel::default(),
+        ));
+        assert!(text.contains("- ."), "{text:?}");
+        assert!(
+            !text.contains("\n+ "),
+            "a pure deletion has no added side: {text:?}"
+        );
+    }
+
+    #[test]
+    fn a_proposal_on_a_redacted_target_reports_the_masking() {
+        let port = Arc::new(FakeContent {
+            read: ContentRead::Nodes(ContentReadResult {
+                nodes: vec![node("hello")],
+                cursor: None,
+                redacted: true,
+                dirty: None,
+            }),
+            seen: Mutex::new(None),
+        });
+        let tools = ContentTools::new(Arc::new(FakeWorkspace(WorkspaceRead::NotWorkspace)), port);
+        let result = tools.call(&edit(propose_request("bye")), &Cancel::default());
+        assert_eq!(
+            result.bundle.evidence[0].redaction.status,
+            RedactionStatus::Applied {
+                rule: common::redact::RULE.into()
+            }
+        );
+    }
+
+    #[test]
+    fn an_oversized_value_is_refused_before_the_read() {
+        let (tools, port) = nodes_tools("hello");
+        let big = "x".repeat(MAX_PROPOSAL_CHARS + 1);
+        let result = tools.call(&edit(propose_request(&big)), &Cancel::default());
+        assert_eq!(result.issues[0].kind, IssueKind::Failed);
+        assert!(result.issues[0].message.contains("at most"));
+        assert_eq!(*port.seen.lock().unwrap(), None, "nothing was read");
+    }
+
+    #[test]
     fn a_large_diff_is_cut_at_its_size_limit_and_still_held() {
         let (tools, _) = nodes_tools("short");
-        let big = "word ".repeat(2_000);
+        let big = "word ".repeat(250);
         let result = tools.call(&edit(propose_request(&big)), &Cancel::default());
         let text = evidence_text(&result);
         assert!(text.contains("[...]"));
@@ -1449,7 +1522,7 @@ mod tests {
     #[test]
     fn proposals_expire_and_the_store_stays_bounded() {
         let mut store = ProposalStore::new();
-        let now = SystemTime::now();
+        let now = Instant::now();
         let version = node_version();
         let expired_at = now
             .checked_sub(PROPOSAL_TTL + Duration::from_secs(1))
