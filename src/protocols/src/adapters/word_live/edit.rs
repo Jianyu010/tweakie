@@ -59,7 +59,7 @@ pub struct WordEdit {
     pub start: u32,
     /// Word's 0-based character position one past the accepted span end.
     pub end: u32,
-    /// The read's [`super::WordSelection::hash`].
+    /// The read's hash for the span `check_start..check_end`.
     pub expected_hash: String,
     /// The span the gate hashes before writing. It equals `start..end` for a replacement; an
     /// insert writes an empty span, so it verifies the slice beside it instead of hashing
@@ -97,8 +97,8 @@ impl WordEdit {
     }
 
     /// The edit for one bounded content slice. `expected_hash` is the hash that read returned
-    /// for `start..end`; `continues` repeats whether the target ran past `end` when it did, so
-    /// a re-read of the same text hashes identically.
+    /// for the checked span, which starts as `start..end`; `continues` repeats whether the
+    /// target ran past `end` when it did, so a re-read of the same text hashes identically.
     pub fn for_slice(
         document_id: String,
         start: u32,
@@ -647,6 +647,33 @@ mod tests {
     #[test]
     fn an_unchanged_target_passes_the_gate() {
         assert_eq!(gate(&edit(), &observations()), None);
+    }
+
+    #[test]
+    fn an_insert_gates_on_the_slice_beside_it() {
+        let selection = selection();
+        let mut insert = WordEdit::for_slice(
+            selection.document.id.clone(),
+            selection.start,
+            selection.start,
+            selection.hash.clone(),
+            false,
+            "Tweakie ".into(),
+        );
+        insert.check_end = selection.end;
+        let unchanged = EditObservations {
+            selection_start: 0,
+            selection_end: 0,
+            ..observations()
+        };
+        assert_eq!(gate(&insert, &unchanged), None);
+        // The slice text changed while the insertion point still exists. An empty-span hash
+        // would match at that offset again; the slice hash does not.
+        let changed = EditObservations {
+            span_hash: "sha1:other".into(),
+            ..unchanged
+        };
+        assert_eq!(gate(&insert, &changed), Some(WordEditReason::TargetChanged));
     }
 
     #[test]

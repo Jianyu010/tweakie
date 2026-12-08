@@ -12,11 +12,10 @@ use ambient_rt::api::{
     WorkspaceRead, WorkspaceReadPort, fallback, hour_start, hunt, tool_specs,
 };
 use contracts::{
-    ActMode, ActionOutcome, ActionReport, ActionTarget, Budget, ConfirmTicket,
-    ContentAction, ContentNode, ContentRef, ContentSource, ContextBundle, DocumentId,
-    EvidenceContent, ImageConsent, Issue, IssueKind, TargetAnchor, TargetHash, TargetModel,
-    TargetVersion, ToolCall, ToolName, ToolResult, UsageMode, UsageOutcome, UsageTrigger,
-    WorkspaceId,
+    ActMode, ActionOutcome, ActionReport, ActionTarget, Budget, ConfirmTicket, ContentAction,
+    ContentNode, ContentRef, ContentSource, ContextBundle, DocumentId, EvidenceContent,
+    ImageConsent, Issue, IssueKind, TargetAnchor, TargetHash, TargetModel, TargetVersion, ToolCall,
+    ToolName, ToolResult, UsageMode, UsageOutcome, UsageTrigger, WorkspaceId,
 };
 use driver::{Permission, PermissionState};
 use guard::api::{AuthorizationScope, DEFAULT_AUTHORIZATION_BUDGET};

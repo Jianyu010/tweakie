@@ -599,6 +599,11 @@ impl WordContentReader {
         if !slice.editable {
             return Ok(WordContentApply::NotDone(edit::WordEditReason::NotBodyText));
         }
+        // An empty slice has no text to hash, so the gate could not tell whether its position
+        // still addresses the same place.
+        if slice.chunk_end <= slice.chunk_start {
+            return Ok(WordContentApply::NotDone(edit::WordEditReason::EmptyTarget));
+        }
         let anchor = format!("{}:{}", slice.target.as_str(), slice.chunk_start);
         let unchanged = edit.expected.is_well_formed()
             && edit.expected.workspace_id.0 == super::WORD_WORKSPACE_ID
@@ -610,24 +615,22 @@ impl WordContentReader {
                 edit::WordEditReason::TargetChanged,
             ));
         }
-        // A replace writes the slice's span. An insert writes an empty span at its start, but the
-        // gate still hashes the read slice beside it: an empty span hashes the same wherever it
-        // lands, so it cannot prove the target did not move.
-        let (start, end, expected_hash) = match edit.op {
-            contracts::EditOp::Replace => (slice.chunk_start, slice.chunk_end, slice.hash.clone()),
-            contracts::EditOp::Insert => (slice.chunk_start, slice.chunk_start, slice.hash.clone()),
+        // A replace writes the slice's span; an insert writes an empty span at its start. Either
+        // way the gate hashes the read slice: an empty-span hash would match wherever that
+        // offset lands.
+        let (start, end) = match edit.op {
+            contracts::EditOp::Replace => (slice.chunk_start, slice.chunk_end),
+            contracts::EditOp::Insert => (slice.chunk_start, slice.chunk_start),
         };
         let mut word_edit = edit::WordEdit::for_slice(
             slice.document.id.clone(),
             start,
             end,
-            expected_hash,
+            slice.hash.clone(),
             slice.next.is_some(),
             edit.value.clone(),
         );
-        if edit.op == contracts::EditOp::Insert {
-            word_edit.check_end = slice.chunk_end;
-        }
+        word_edit.check_end = slice.chunk_end;
         let outcome = editor.apply(context, &word_edit, deadline, cancel)?;
         let receipt = match outcome {
             edit::WordEditOutcome::Refused(refusal) => {
