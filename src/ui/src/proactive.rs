@@ -171,10 +171,9 @@ pub fn build_packet(look: &Look, input: &PacketInput) -> WorkPacket {
     );
     // The selection is what an edit would target, so its version is the packet's; the paragraph's
     // stands in when the selection is empty.
-    let target_version = selection
-        .as_ref()
-        .map(|(_, version)| version.clone())
-        .or_else(|| local_window.as_ref().map(|(_, version)| version.clone()));
+    let selection_version = selection.as_ref().map(|(_, version)| version.clone());
+    let window_version = local_window.as_ref().map(|(_, version)| version.clone());
+    let target_version = packet_target_version(&selection_version, &window_version);
     WorkPacket {
         epoch: input.epoch,
         workspace: WorkspaceIdentity {
@@ -225,6 +224,9 @@ fn read_slice(
             let version = version_of(&slice);
             let mut packet_slice = PacketSlice::new(kind, PacketSource::Com, slice.text);
             packet_slice.hash = Some(slice.hash);
+            // The reader caps one slice and names the rest through `next`; the packet says so
+            // instead of letting the cut pass as the whole target.
+            packet_slice.truncated = slice.next.is_some();
             Some((packet_slice, version))
         }
         // Empty, no document, not Word or a failed read: the packet carries no slice rather than
@@ -242,25 +244,40 @@ fn version_of(slice: &WordContentSlice) -> TargetVersion {
     }
 }
 
-/// The selection's version right now, for the settle-time target check. `None` when it cannot be
-/// read: a packet that named a version is then withheld as moved rather than shown against an
-/// unverified target.
+/// The version a packet names: the selection's, else the paragraph window's. Build and settle
+/// share this rule, so the settle-time re-read compares against the target the packet used.
+fn packet_target_version(
+    selection: &Option<TargetVersion>,
+    window: &Option<TargetVersion>,
+) -> Option<TargetVersion> {
+    selection.clone().or_else(|| window.clone())
+}
+
+/// The version of the same target `build_packet` chose, for the settle-time check: the
+/// selection's, or the paragraph window's when there is no selection (a bare caret). `None` when
+/// neither can be read: a packet that named a version is then withheld as moved rather than
+/// shown against an unverified target.
 fn current_target_version(input: &PacketInput) -> Option<TargetVersion> {
     let reader = WordContentReader::new();
     let context = reader_context(input);
     let cancel = Cancel::default();
     let deadline = Instant::now() + Duration::from_secs(1);
-    match reader.read(
+    let read = |target: WordTarget| match reader.read(
         &context,
-        Some(WordTarget::Selection),
+        Some(target),
         None,
         None,
         Some(deadline),
         &cancel,
     ) {
-        Ok(WordContentRead::Slice(slice)) => Some(version_of(&slice)),
+        Ok(WordContentRead::Slice(slice)) if !slice.text.trim().is_empty() => {
+            Some(version_of(&slice))
+        }
         _ => None,
-    }
+    };
+    let selection = read(WordTarget::Selection);
+    let window = read(WordTarget::ParagraphWindow);
+    packet_target_version(&selection, &window)
 }
 
 impl Drop for RunningFlag {
@@ -285,13 +302,15 @@ fn capture_unchanged(state: &App, policy_revision: u64) -> bool {
 /// bubble over a private or unidentified app would speak about what they left. Tweakie's own
 /// windows are never a look target, as the recorder excludes them.
 fn front_allowed(state: &App) -> bool {
+    front_app(state).is_some_and(|id| state.capture_allows(&id))
+}
+
+/// The frontmost app's id or name, when it is not Tweakie itself.
+fn front_app(state: &App) -> Option<String> {
     common::counters::os_query();
     match state.driver.focused_app() {
-        Ok(front) if front.pid != Some(std::process::id()) => front
-            .id
-            .or(front.name)
-            .is_some_and(|id| state.capture_allows(&id)),
-        _ => false,
+        Ok(front) if front.pid != Some(std::process::id()) => front.id.or(front.name),
+        _ => None,
     }
 }
 
@@ -336,9 +355,10 @@ pub fn spawn_look(
             // The lane's budget is the decision table's (`[budgets]`), read per call so a rule
             // save applies to the next look.
             let budgets = lock(&state.rules).budgets.clone();
+            let output_limit = budgets.oneshot_model_max_tokens.max(1);
             let budget = Budget {
                 time: Some(Duration::from_secs(budgets.oneshot_model_time_secs.max(1))),
-                tokens: Some(budgets.oneshot_model_max_tokens.max(1)),
+                tokens: Some(output_limit),
                 ..Budget::default()
             };
             let judge = InferenceJudge { agent, budget };
@@ -346,8 +366,14 @@ pub fn spawn_look(
             // another look. A lock, Secure Input, a revocation, a stopped recorder or a switch to
             // an excluded app in that gap means the prompt's interval is gone: skip without a
             // call, so nothing is spent. The loop's `allowed` came from a geometry snapshot that
-            // can be seconds old; this is the call-time front.
-            if !capture_unchanged(&state, policy_revision) || !front_allowed(&state) {
+            // can be seconds old; this is the call-time front. It must also still be the app the
+            // ring copied, or the live slice would describe a workspace the user has left.
+            let front = front_app(&state);
+            let front_ok = match packet.app.as_deref() {
+                Some(app) => front.as_deref() == Some(app) && state.capture_allows(app),
+                None => front.as_deref().is_some_and(|id| state.capture_allows(id)),
+            };
+            if !capture_unchanged(&state, policy_revision) || !front_ok {
                 eprintln!(
                     "tweakie: proactive look skipped: capture or front changed before the call"
                 );
@@ -358,7 +384,7 @@ pub fn spawn_look(
             // in front now rather than what the ring copied. It is fitted to the default input
             // budget; a packet that cannot fit is not sent at all.
             let built = build_packet(&look, &packet);
-            let rendered = built.render();
+            let rendered = built.render_for(output_limit);
             if rendered.over_budget {
                 eprintln!("tweakie: proactive look skipped: the packet did not fit its budget");
                 lock(&host).abandon(look_at);
@@ -592,6 +618,31 @@ mod tests {
                 .any(|action| action.contains("account")),
             "the clicked element's text never enters the packet"
         );
+    }
+
+    #[test]
+    fn the_packet_version_prefers_the_selection_and_falls_back_to_the_window() {
+        let selection = TargetVersion {
+            workspace_id: WorkspaceId("word".into()),
+            document_id: DocumentId("doc".into()),
+            target_anchor: TargetAnchor("selection:0".into()),
+            target_hash: TargetHash("sha1:sel".into()),
+        };
+        let window = TargetVersion {
+            target_anchor: TargetAnchor("paragraph:0".into()),
+            target_hash: TargetHash("sha1:win".into()),
+            ..selection.clone()
+        };
+        assert_eq!(
+            packet_target_version(&Some(selection.clone()), &Some(window.clone())),
+            Some(selection.clone())
+        );
+        assert_eq!(
+            packet_target_version(&None, &Some(window.clone())),
+            Some(window),
+            "a bare caret is judged against the paragraph window"
+        );
+        assert_eq!(packet_target_version(&None, &None), None);
     }
 
     #[test]

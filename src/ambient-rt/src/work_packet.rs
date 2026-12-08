@@ -14,8 +14,8 @@
 //! drop, and never the whole document. Diagnostics see sizes, hashes and versions only.
 //!
 //! The input budget is a declared number, not the rendered size: a call reserves the declared
-//! input plus the fixed output ceiling before it starts, so an estimate that comes in short does
-//! not quietly widen what an hour may spend.
+//! input plus the configured output ceiling before it starts, so an estimate that comes in short
+//! does not quietly widen what an hour may spend.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Duration;
@@ -32,8 +32,12 @@ pub const DEFAULT_INPUT_TOKENS: u64 = 1_500;
 /// The hard input ceiling: a packet is never sent above this, whatever budget it was fitted to.
 pub const HARD_INPUT_TOKENS: u64 = 3_000;
 
-/// The fixed output ceiling of a look's one-shot call (`oneshot-model-max-tokens`).
+/// The default output ceiling of a look's one-shot call (`oneshot-model-max-tokens`).
 pub const MAX_OUTPUT_TOKENS: u64 = 2_048;
+
+/// The longest header field the packet prints. A window title is attacker-controlled, so it is
+/// cut here rather than allowed to eat the input budget and silence every look for that app.
+const MAX_HEADER_CHARS: usize = 60;
 
 /// At most this many nodes travel in one packet (T3.4). The builder emits far fewer; the bound
 /// exists so a future source cannot grow the packet without a decision.
@@ -183,14 +187,23 @@ pub struct RenderedPacket {
 }
 
 impl WorkPacket {
+    /// Render at the default input budget, reserving the configured output ceiling.
+    pub fn render_for(&self, output_limit: u64) -> RenderedPacket {
+        self.render_with_limits(DEFAULT_INPUT_TOKENS, output_limit)
+    }
+
     /// Render at the default input budget.
     pub fn render(&self) -> RenderedPacket {
-        self.render_with(DEFAULT_INPUT_TOKENS)
+        self.render_for(MAX_OUTPUT_TOKENS)
     }
 
     /// Render fitted to at most `input_limit` tokens. A limit above [`HARD_INPUT_TOKENS`] is
     /// clamped: the hard ceiling is a property of the packet, not of a caller's request.
     pub fn render_with(&self, input_limit: u64) -> RenderedPacket {
+        self.render_with_limits(input_limit, MAX_OUTPUT_TOKENS)
+    }
+
+    fn render_with_limits(&self, input_limit: u64, output_limit: u64) -> RenderedPacket {
         let limit = input_limit.min(HARD_INPUT_TOKENS);
         let mut remaining = limit;
         let mut parts = Vec::new();
@@ -207,7 +220,7 @@ impl WorkPacket {
                 text: String::new(),
                 chars: 0,
                 tokens: 0,
-                reservation: reservation_for(input_limit),
+                reservation: reservation_with(input_limit, output_limit),
                 nodes: 0,
                 truncated: false,
                 omitted: 0,
@@ -303,7 +316,7 @@ impl WorkPacket {
         RenderedPacket {
             chars: text.chars().count() as u64,
             tokens,
-            reservation: reservation_for(input_limit),
+            reservation: reservation_with(input_limit, output_limit),
             nodes,
             truncated,
             omitted,
@@ -340,17 +353,33 @@ impl WorkPacket {
     }
 }
 
-/// The reservation a call at `input_limit` must hold before it starts.
+/// The reservation a call at `input_limit` with `output_limit` must hold before it starts.
+fn reservation_with(input_limit: u64, output_limit: u64) -> u64 {
+    input_limit.min(HARD_INPUT_TOKENS) + output_limit.max(1)
+}
+
+/// The reservation a call at `input_limit` must hold with the default output ceiling.
 pub fn reservation_for(input_limit: u64) -> u64 {
-    input_limit.min(HARD_INPUT_TOKENS) + MAX_OUTPUT_TOKENS
+    reservation_with(input_limit, MAX_OUTPUT_TOKENS)
 }
 
 /// Fence one slice within `available` tokens. `None` when even the fence's own overhead does not
 /// fit: an empty block would say nothing, so the look goes without it.
 fn render_slice(slice: &PacketSlice, available: u64) -> Option<(String, bool)> {
+    // A slice the reader already cut names what it was cut from, so the model can tell the body
+    // is not the whole selection rather than reading it as complete.
+    let body = if slice.truncated {
+        let marker = match &slice.hash {
+            Some(hash) => format!("…[truncated; {}]", fence_safe(hash)),
+            None => "…[truncated]".to_owned(),
+        };
+        format!("{}\n{marker}", slice.text)
+    } else {
+        slice.text.clone()
+    };
     render_bounded(
         &format!("{}-{}", slice.kind.as_str(), slice.source.as_str()),
-        &slice.text,
+        &body,
         slice.kind.char_cap(),
         available,
     )
@@ -433,9 +462,10 @@ fn truncation_marker(text: &str) -> String {
     format!("…[truncated; {:016x}]", hash_text(text))
 }
 
-/// A header field: masked, one line, and unable to forge or close a fence.
+/// A header field: masked, one line, length-capped, and unable to forge or close a fence.
 fn field(value: &str) -> String {
-    fence_safe(&one_line(&redact_secrets(value).0))
+    let line = one_line(&redact_secrets(value).0);
+    fence_safe(&line.chars().take(MAX_HEADER_CHARS).collect::<String>())
 }
 
 /// A body reduced to one line, for header fields.
@@ -635,5 +665,52 @@ mod tests {
             reservation_for(9_000),
             HARD_INPUT_TOKENS + MAX_OUTPUT_TOKENS
         );
+    }
+
+    #[test]
+    fn the_reservation_follows_the_configured_output_limit() {
+        assert_eq!(
+            packet().render_for(512).reservation,
+            DEFAULT_INPUT_TOKENS + 512
+        );
+        assert_eq!(
+            packet().render_for(0).reservation,
+            DEFAULT_INPUT_TOKENS + 1,
+            "a zero ceiling still reserves one token"
+        );
+    }
+
+    #[test]
+    fn a_reader_cut_slice_names_its_source_hash() {
+        let mut packet = packet();
+        packet.selection = Some(PacketSlice {
+            truncated: true,
+            hash: Some("sha1:full".into()),
+            ..PacketSlice::new(SliceKind::Selection, PacketSource::Com, "the visible head")
+        });
+        let rendered = packet.render();
+        assert!(rendered.truncated);
+        assert!(
+            rendered
+                .text
+                .contains("the visible head\n…[truncated; sha1:full]"),
+            "{:?}",
+            rendered.text
+        );
+    }
+
+    #[test]
+    fn a_long_window_title_is_capped_and_does_not_silence_the_packet() {
+        let mut packet = packet();
+        packet.workspace.title = Some("T".repeat(10_000));
+        let rendered = packet.render();
+        assert!(!rendered.over_budget);
+        let title = rendered
+            .text
+            .lines()
+            .find(|line| line.starts_with("title: "))
+            .expect("the title line");
+        assert_eq!(title.chars().count(), "title: ".len() + MAX_HEADER_CHARS);
+        assert!(rendered.tokens <= DEFAULT_INPUT_TOKENS);
     }
 }
