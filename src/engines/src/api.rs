@@ -479,6 +479,7 @@ mod tests {
                 result: Ok(NodeActionResult {
                     dispatched: true,
                     observed_value: observed.map(str::to_string),
+                    state: Default::default(),
                 }),
             }
         }
@@ -489,6 +490,7 @@ mod tests {
                 result: Ok(NodeActionResult {
                     dispatched: true,
                     observed_value: Some(value),
+                    state: Default::default(),
                 }),
             }
         }

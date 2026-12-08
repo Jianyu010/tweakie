@@ -3,9 +3,9 @@
 //!
 //! The text is deliberately compact: one line per element, two spaces per level, the normalized
 //! role first, then the name, bounds, a text field's value, and focus or disabled state. Snapshot
-//! lines additionally carry the node's stable id and its reported semantic actions, for an
-//! executor to reference. Element names and values come from other apps and their pages, so the
-//! evidence is `Trust::Untrusted` (spec §6 rule 10); fencing is the assembler's job.
+//! lines additionally carry the node's stable id, its reported platform state and its semantic
+//! actions, for an executor to reference. Element names and values come from other apps and their
+//! pages, so the evidence is `Trust::Untrusted` (spec §6 rule 10); fencing is the assembler's job.
 
 use std::time::{Duration, Instant, SystemTime};
 
@@ -247,11 +247,32 @@ fn line_for(node: &UiNode, include_ids: bool) -> Option<String> {
         line.push_str(" value=");
         line.push_str(&quoted(value, MAX_VALUE_CHARS));
     }
-    // Only snapshot lines carry actions, for the executor that references them; the generic
-    // reader text stays as before. An empty set means unknown or unprobed, not unsupported.
-    if include_ids && !node.actions.is_empty() {
-        line.push_str(" actions=");
-        line.push_str(&action_codes(&node.actions));
+    // Only snapshot lines carry state and actions, for the executor that references them; the
+    // generic reader text stays as before. An absent facet means unknown or unprobed, never a
+    // default value, and an empty action set is not "unsupported".
+    if include_ids {
+        if let Some(selected) = node.state.selected {
+            line.push_str(if selected { " selected" } else { " unselected" });
+        }
+        if let Some(expanded) = node.state.expanded {
+            line.push(' ');
+            line.push_str(expanded.code());
+        }
+        if let Some(toggled) = node.state.toggled {
+            line.push_str(" toggled=");
+            line.push_str(toggled.code());
+        }
+        // A text field's value is already the line's `value=`; only other nodes add this one.
+        if node.role != UiRole::TextField
+            && let Some(value) = node.state.value.as_deref()
+        {
+            line.push_str(" value=");
+            line.push_str(&quoted(value, MAX_VALUE_CHARS));
+        }
+        if !node.actions.is_empty() {
+            line.push_str(" actions=");
+            line.push_str(&action_codes(&node.actions));
+        }
     }
     if node.focused {
         line.push_str(" focused");
@@ -325,6 +346,23 @@ pub fn render_node_detail(node: &UiNode, value_cap: usize) -> (String, bool) {
     if !node.enabled {
         text.push_str("disabled\n");
     }
+    // Known platform state only; an absent facet is unknown and gets no line.
+    if let Some(selected) = node.state.selected {
+        text.push_str(&format!("selected: {selected}\n"));
+    }
+    if let Some(expanded) = node.state.expanded {
+        text.push_str(&format!("expanded: {}\n", expanded.code()));
+    }
+    if let Some(toggled) = node.state.toggled {
+        text.push_str(&format!("toggled: {}\n", toggled.code()));
+    }
+    if node.role != UiRole::TextField
+        && let Some(value) = node.state.value.as_deref()
+    {
+        let (value, clipped) = quoted_with_clip(value, value_cap);
+        truncated |= clipped;
+        text.push_str(&format!("state value: {value}\n"));
+    }
     (text, truncated)
 }
 
@@ -361,7 +399,10 @@ fn quoted_with_clip(text: &str, cap: usize) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use driver::{DisplayId, HotKey, Key, Modifiers, NodeId, Permission, Platform, Rect};
+    use driver::{
+        DisplayId, ExpandedState, HotKey, Key, Modifiers, NodeId, Permission, Platform, Rect,
+        ToggleState,
+    };
 
     fn evidence(tree: UiNode) -> Evidence {
         let elapsed = Duration::from_millis(7);
@@ -511,6 +552,74 @@ mod tests {
                 .contains("actions="),
             "an empty set is unknown, not a claim of no actions"
         );
+    }
+
+    #[test]
+    fn snapshot_shows_reported_state_and_leaves_unknown_facets_out() {
+        let mut root = node(UiRole::Window, "Notes");
+        root.id = Some(NodeId("uia-rt:2.1".into()));
+        let mut check = node(UiRole::CheckBox, "Bold");
+        check.id = Some(NodeId("uia-rt:2.2".into()));
+        check.state.selected = Some(true);
+        check.state.toggled = Some(ToggleState::On);
+        let mut tab = node(UiRole::ListItem, "General");
+        tab.id = Some(NodeId("uia-rt:2.3".into()));
+        tab.state.expanded = Some(ExpandedState::Collapsed);
+        let mut combo = node(UiRole::ComboBox, "Size");
+        combo.id = Some(NodeId("uia-rt:2.4".into()));
+        combo.state.value = Some("Large".into());
+        let mut unknown = node(UiRole::Button, "Unknown");
+        unknown.id = Some(NodeId("uia-rt:2.5".into()));
+        root.children = vec![check, tab, combo, unknown.clone()];
+
+        let (text, truncated) = render_snapshot_tree(&root);
+        assert!(!truncated);
+        assert!(
+            text.contains("CheckBox \"Bold\" selected toggled=on"),
+            "{text}"
+        );
+        assert!(text.contains("ListItem \"General\" collapsed"), "{text}");
+        assert!(text.contains("ComboBox \"Size\" value=\"Large\""), "{text}");
+        let unknown_line = render_snapshot_line(&unknown).unwrap();
+        for facet in [
+            " selected",
+            " unselected",
+            " toggled=",
+            " collapsed",
+            " expanded",
+            " value=",
+        ] {
+            assert!(
+                !unknown_line.contains(facet),
+                "an unknown facet is not rendered: {unknown_line}"
+            );
+        }
+        // The generic reader text keeps its previous shape; state is snapshot-only.
+        let generic = render(&root).text;
+        assert!(!generic.contains("toggled="), "{generic}");
+        assert!(!generic.contains(" selected"), "{generic}");
+    }
+
+    #[test]
+    fn node_detail_lists_only_known_state() {
+        let mut check = node(UiRole::CheckBox, "Bold");
+        check.state.selected = Some(false);
+        check.state.expanded = Some(ExpandedState::PartiallyExpanded);
+        check.state.toggled = Some(ToggleState::Indeterminate);
+        let (text, truncated) = render_node_detail(&check, 32);
+        assert!(!truncated);
+        assert!(text.contains("selected: false"), "{text}");
+        assert!(text.contains("expanded: partially-expanded"), "{text}");
+        assert!(text.contains("toggled: indeterminate"), "{text}");
+
+        let unknown = node(UiRole::Button, "Save");
+        let (text, _) = render_node_detail(&unknown, 32);
+        for facet in ["selected:", "expanded:", "toggled:", "state value:"] {
+            assert!(
+                !text.contains(facet),
+                "an unknown facet gets no line: {text}"
+            );
+        }
     }
 
     #[test]

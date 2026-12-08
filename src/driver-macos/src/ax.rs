@@ -10,8 +10,8 @@ use std::ptr::{self, NonNull};
 use std::time::{Duration, Instant};
 
 use driver::{
-    DisplayId, DriverError, NodeAction, NodeActionResult, NodeId, Permission, Rect, Result, UiNode,
-    UiRole, UiTreeRequest,
+    DisplayId, DriverError, NodeAction, NodeActionResult, NodeId, NodeState, Permission, Rect,
+    Result, UiNode, UiRole, UiTreeRequest,
 };
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{
@@ -329,8 +329,9 @@ fn read_node(
         enabled: boolean(element, "AXEnabled").unwrap_or(true),
         id: stable_node_id(element),
         id_is_fallback: false,
-        // Probing is Windows-only for now; an empty set means unknown.
+        // Probing is Windows-only for now; an empty set and an empty state mean unknown.
         actions: Vec::new(),
+        state: NodeState::default(),
         truncated: false,
         children: Vec::new(),
     };
@@ -599,6 +600,8 @@ pub fn act_on_node(
                 AXError::Success => Ok(NodeActionResult {
                     dispatched: true,
                     observed_value: None,
+                    // State probing is Windows-only for now; unknown here.
+                    state: NodeState::default(),
                 }),
                 AXError::APIDisabled => {
                     Err(DriverError::PermissionDenied(Permission::Accessibility))
@@ -658,6 +661,8 @@ pub fn act_on_node(
             Ok(NodeActionResult {
                 dispatched: true,
                 observed_value: observed,
+                // State probing is Windows-only for now; unknown here.
+                state: NodeState::default(),
             })
         }
     }
