@@ -5,7 +5,9 @@
   second write tool in the same run is answered `Unsupported` without running or writing. The
   budget is spent when a write actually completes — applied or waiting for the user — not when
   it is asked for: a refused apply rides the next round, so the model can correct its request
-  and retry the same proposal id. The completed write closes the tools, so the model's next
+  and retry the same proposal id. An apply waiting on the authorization card counts as waiting:
+  its result carries a `needs_authorization` action summary even though no evidence exists yet,
+  so the run closes and the model cannot queue a second write behind the panel. The completed write closes the tools, so the model's next
   round is a closing answer (the notice says the run's one write is spent or waiting, not that
   it "is done"). `content.edit(mode=propose)` writes nothing and stays free.
 
@@ -35,7 +37,8 @@
   next write offer a card again.
 
   Acceptance is pinned by unit tests for the shared write budget and the closing notice, a
-  refused apply that keeps the run open for a retry, a proposal that does not spend the budget,
+  refused apply that keeps the run open for a retry, an authorization-pending apply that spends
+  the write and closes the run, a proposal that does not spend the budget,
   the apply-after-act refusal, the offer recorded for the panel with the resolved request and
   the "nothing written yet" note, the foreground/idle/pause decisions including the authorized
   click's exemption, a range edit under a non-body selection, and the card's structural target

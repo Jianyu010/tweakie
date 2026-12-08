@@ -17,10 +17,11 @@ use std::time::{Duration, Instant, SystemTime};
 use common::tokens::text_tokens;
 use common::{Cancel, one_line};
 use contracts::{
-    Budget, CaptureMethod, Confidence, ContentEditRequest, ContentNode, ContentRef, ContentSource,
-    ContentTarget, ContextBundle, EditMode, EditOp, Evidence, EvidenceContent, EvidenceHandle,
-    Issue, IssueKind, Provenance, Redaction, RedactionStatus, SideEffect, TargetVersion, Tier,
-    ToolCall, ToolResult, Trust, TweakieTool, WorkspaceId, WorkspaceInfo,
+    ActionEffects, ActionSummary, Budget, CaptureMethod, Confidence, ContentEditRequest,
+    ContentNode, ContentRef, ContentSource, ContentTarget, ContextBundle, EditMode, EditOp,
+    Evidence, EvidenceContent, EvidenceHandle, Issue, IssueKind, Provenance, Redaction,
+    RedactionStatus, SideEffect, TargetVersion, Tier, ToolCall, ToolResult, Trust, TweakieTool,
+    WorkspaceId, WorkspaceInfo,
 };
 use model_call::api::AgentToolSpec;
 
@@ -707,7 +708,9 @@ impl ContentTools {
                     request: apply_request,
                     app: app.clone(),
                 });
-                ToolResult::failed(
+                // The summary marks the write as waiting, so the run spends its one write here
+                // rather than letting the model queue another apply behind the panel.
+                let mut result = ToolResult::failed(
                     call.id.clone(),
                     Issue::new(
                         IssueKind::PermissionDenied,
@@ -716,7 +719,17 @@ impl ContentTools {
                              asking, and nothing has been written yet"
                         ),
                     ),
-                )
+                );
+                result.action = Some(ActionSummary {
+                    verb: CONTENT_EDIT.into(),
+                    rung: None,
+                    dispatched: false,
+                    verified: false,
+                    effects: ActionEffects::default(),
+                    needs_confirmation: false,
+                    needs_authorization: true,
+                });
+                result
             }
             ContentApply::NotDone(issue) => ToolResult::failed(call.id.clone(), issue),
             ContentApply::NotWorkspace => ToolResult::failed(

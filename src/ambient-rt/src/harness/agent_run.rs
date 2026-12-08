@@ -41,15 +41,23 @@ fn is_write_tool(tool: &TweakieTool) -> bool {
 }
 
 /// Whether a write call's result means the run's one write is spent or waiting: an applied
-/// action, one awaiting the user, or an applied content edit (its evidence is written only on
-/// success). A pure refusal leaves it unspent, so the model can correct the request and retry
-/// within the run instead of the run closing as if something had been written.
+/// action, one awaiting the user, an applied content edit (its evidence is written only on
+/// success), or an apply waiting on the authorization card. A pure refusal leaves it unspent,
+/// so the model can correct the request and retry within the run instead of the run closing as
+/// if something had been written.
 fn write_completed(tool: &TweakieTool, result: &ToolResult) -> bool {
     match tool {
         TweakieTool::DesktopAct { .. } => result.action.as_ref().is_some_and(|summary| {
             summary.dispatched || summary.needs_confirmation || summary.needs_authorization
         }),
-        TweakieTool::ContentEdit { .. } => !result.bundle.evidence.is_empty(),
+        // Applied edits carry evidence; one waiting for the panel is marked in the summary.
+        TweakieTool::ContentEdit { .. } => {
+            result
+                .action
+                .as_ref()
+                .is_some_and(|summary| summary.needs_authorization)
+                || !result.bundle.evidence.is_empty()
+        }
         _ => false,
     }
 }
@@ -491,9 +499,10 @@ impl AgentRun {
 mod tests {
     use super::*;
     use contracts::{
-        CaptureMethod, Confidence, ContentEditRequest, ContentRef, DocumentId, EditOp, Evidence,
-        EvidenceContent, EvidenceHandle, Provenance, Redaction, RedactionStatus, TargetAnchor,
-        TargetHash, TargetVersion, Tier, ToolCallId, Trust, WorkspaceId,
+        ActionEffects, ActionSummary, CaptureMethod, Confidence, ContentEditRequest, ContentRef,
+        DocumentId, EditOp, Evidence, EvidenceContent, EvidenceHandle, Provenance, Redaction,
+        RedactionStatus, TargetAnchor, TargetHash, TargetVersion, Tier, ToolCallId, Trust,
+        WorkspaceId,
     };
 
     fn tool_specs() -> Vec<AgentToolSpec> {
@@ -1086,6 +1095,27 @@ mod tests {
         )
     }
 
+    /// An apply waiting for the panel's authorization: no evidence, a summary that says so.
+    fn authorization_pending_edit_result(call: &ToolCall) -> ToolResult {
+        let mut result = ToolResult::failed(
+            call.id.clone(),
+            Issue::new(
+                IssueKind::PermissionDenied,
+                "the edit needs the user's authorization",
+            ),
+        );
+        result.action = Some(ActionSummary {
+            verb: "content.edit".into(),
+            rung: None,
+            dispatched: false,
+            verified: false,
+            effects: ActionEffects::default(),
+            needs_confirmation: false,
+            needs_authorization: true,
+        });
+        result
+    }
+
     #[test]
     fn an_apply_closes_the_tools_like_an_act() {
         let mut run = looping();
@@ -1126,6 +1156,30 @@ mod tests {
             vec![RunStep::Finalize {
                 reason: FinalizeReason::ActionUsed
             }]
+        );
+    }
+
+    #[test]
+    fn an_authorization_pending_apply_spends_the_write() {
+        let mut run = looping();
+        run.take_round();
+        let call = edit_call("edit-1", EditMode::Apply);
+        run.observe(AgentOutput::ToolCall(call.clone()), Duration::ZERO);
+        let steps = run.complete_tool(authorization_pending_edit_result(&call), Duration::ZERO);
+        assert_eq!(
+            steps,
+            vec![RunStep::Finalize {
+                reason: FinalizeReason::ActionUsed
+            }],
+            "a write waiting for the panel closes the run instead of allowing a second apply"
+        );
+        let another = edit_call("edit-2", EditMode::Apply);
+        let steps = run.observe(AgentOutput::ToolCall(another), Duration::ZERO);
+        assert!(
+            !steps
+                .iter()
+                .any(|step| matches!(step, RunStep::ToolCall(_))),
+            "a spent write cannot dispatch another: {steps:?}"
         );
     }
 
