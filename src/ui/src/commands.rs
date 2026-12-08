@@ -80,11 +80,19 @@ const WRITE_IDLE_GUARD: Duration = Duration::from_millis(500);
 /// the user must have paused. A different foreground app would make this a background write; a
 /// recent keystroke or click means the target may change under the write. An unreadable focus is
 /// refused rather than assumed; unreadable idle time is no signal.
+///
+/// A write the user just authorized is exempt: the click that granted it is itself a recent
+/// input and puts Tweakie's panel in front, so both checks would refuse every authorized write.
+/// The editor's span, document and IME checks still gate it.
 fn write_ready(
     focused: driver::Result<driver::FocusedApp>,
     idle: driver::Result<Option<Duration>>,
     captured_app: Option<&str>,
+    user_initiated: bool,
 ) -> Result<(), Issue> {
+    if user_initiated {
+        return Ok(());
+    }
     match focused {
         Ok(focused) if focused.id.as_deref() == captured_app => {}
         Ok(_) => {
@@ -190,6 +198,23 @@ impl ContentReadPort for LiveWorkspace {
 
 impl ContentWritePort for LiveWorkspace {
     fn apply(&self, request: &ContentApplyRequest, cancel: &Cancel) -> ContentApply {
+        self.write(request, cancel, false)
+    }
+
+    fn apply_authorized(&self, request: &ContentApplyRequest, cancel: &Cancel) -> ContentApply {
+        self.write(request, cancel, true)
+    }
+}
+
+impl LiveWorkspace {
+    /// The one write path. `user_initiated` marks the rerun the card's click starts, which is
+    /// the user's authorization and therefore exempt from the hands gate.
+    fn write(
+        &self,
+        request: &ContentApplyRequest,
+        cancel: &Cancel,
+        user_initiated: bool,
+    ) -> ContentApply {
         // Guard comes first: an unauthorized apply makes no write. NeedsAuthorization is the
         // panel's card, and a granted card reruns the held request.
         let Some(app) = self.context.app.as_ref().and_then(|app| app.id.as_deref()) else {
@@ -227,6 +252,7 @@ impl ContentWritePort for LiveWorkspace {
             self.driver.focused_app(),
             self.driver.idle_time(),
             self.context.app.as_ref().and_then(|app| app.id.as_deref()),
+            user_initiated,
         ) {
             return ContentApply::NotDone(issue);
         }
@@ -876,7 +902,7 @@ fn run_authorized_content(
             },
             Ok(_) => match pending
                 .write
-                .apply(&pending.offer.request, &Cancel::default())
+                .apply_authorized(&pending.offer.request, &Cancel::default())
             {
                 ContentApply::Applied(applied) => ActionOutcomeView::Done {
                     // Word applies the edit through one COM range write; the adapter verified
@@ -4059,23 +4085,41 @@ mod tests {
             write_ready(
                 Ok(word.clone()),
                 Ok(Some(Duration::from_secs(5))),
-                Some("Word")
+                Some("Word"),
+                false
             )
             .is_ok()
         );
         // An unreadable idle time is no signal, not a refusal.
-        assert!(write_ready(Ok(word.clone()), Ok(None), Some("Word")).is_ok());
+        assert!(write_ready(Ok(word.clone()), Ok(None), Some("Word"), false).is_ok());
+        // The click that authorized the write is itself a recent input in Tweakie's own panel:
+        // a user-initiated rerun is exempt, and the editor's span and IME gates still apply.
+        assert!(
+            write_ready(
+                Ok(other.clone()),
+                Ok(Some(Duration::from_millis(0))),
+                Some("Word"),
+                true
+            )
+            .is_ok()
+        );
 
         let issue = write_ready(
             Ok(word.clone()),
             Ok(Some(Duration::from_millis(100))),
             Some("Word"),
+            false,
         )
         .unwrap_err();
         assert!(issue.message.contains("typing"));
 
-        let issue =
-            write_ready(Ok(other), Ok(Some(Duration::from_secs(5))), Some("Word")).unwrap_err();
+        let issue = write_ready(
+            Ok(other),
+            Ok(Some(Duration::from_secs(5))),
+            Some("Word"),
+            false,
+        )
+        .unwrap_err();
         assert!(issue.message.contains("foreground"));
 
         let issue = write_ready(
@@ -4085,6 +4129,7 @@ mod tests {
             )),
             Ok(None),
             Some("Word"),
+            false,
         )
         .unwrap_err();
         assert!(issue.message.contains("could not confirm"));

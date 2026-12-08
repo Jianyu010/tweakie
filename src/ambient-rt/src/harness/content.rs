@@ -155,6 +155,13 @@ pub struct ContentOffer {
 /// the receipt wording.
 pub trait ContentWritePort: Send + Sync {
     fn apply(&self, request: &ContentApplyRequest, cancel: &Cancel) -> ContentApply;
+
+    /// Runs a write the user just authorized with a click on the card. The click is the
+    /// consent, so the port may skip checks that exist to refuse a write behind the user's back;
+    /// every check that proves the target still matches the read stays.
+    fn apply_authorized(&self, request: &ContentApplyRequest, cancel: &Cancel) -> ContentApply {
+        self.apply(request, cancel)
+    }
 }
 
 /// One proposal the run holds: the target it was made against, the op and the full value. A

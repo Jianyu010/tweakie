@@ -25,10 +25,10 @@ use model_call::api::{
 pub const FINAL_ROUND_NOTICE: &str =
     "The tool budget is spent. Answer with what you have; do not call tools.";
 
-/// The closing round after the run's one write (P6, #502): the effect may be waiting for the
-/// user's confirmation, so the model answers rather than chaining another write.
-pub const ACTION_NOTICE: &str = "One write is done for this run. Answer with what you have; do \
-                                 not call tools.";
+/// The closing round after the run's one write (P6, #502): the effect may still be waiting for
+/// the user, so the model answers rather than chaining another write.
+pub const ACTION_NOTICE: &str = "The run's one write is spent or waiting for the user. Answer \
+                                 with what you have; do not call tools.";
 
 /// Does this call write outside the conversation? `desktop.act` and `content.edit(mode=apply)`
 /// share the run's one-write budget (#502); reads, proposals and drafts do not.
@@ -36,6 +36,20 @@ fn is_write_tool(tool: &TweakieTool) -> bool {
     match tool {
         TweakieTool::DesktopAct { .. } => true,
         TweakieTool::ContentEdit { request } => request.mode == EditMode::Apply,
+        _ => false,
+    }
+}
+
+/// Whether a write call's result means the run's one write is spent or waiting: an applied
+/// action, one awaiting the user, or an applied content edit (its evidence is written only on
+/// success). A pure refusal leaves it unspent, so the model can correct the request and retry
+/// within the run instead of the run closing as if something had been written.
+fn write_completed(tool: &TweakieTool, result: &ToolResult) -> bool {
+    match tool {
+        TweakieTool::DesktopAct { .. } => result.action.as_ref().is_some_and(|summary| {
+            summary.dispatched || summary.needs_confirmation || summary.needs_authorization
+        }),
+        TweakieTool::ContentEdit { .. } => !result.bundle.evidence.is_empty(),
         _ => false,
     }
 }
@@ -144,8 +158,9 @@ pub struct AgentRun {
     repeat_run: u32,
     tools_closed: bool,
     final_sent: bool,
-    /// The run's one write — `desktop.act`, `content.edit(mode=apply)` or `send` — has been
-    /// asked for (#502). A second write is refused and the tools close when the first completes;
+    /// The run's one write — `desktop.act` or `content.edit(mode=apply)` — is spent or waiting
+    /// for the user (#502). Set when a write completes, not when it is asked for: a refused
+    /// write spends nothing. A second write is refused and the tools close when it completes;
     /// `propose` reads and stays free.
     write_used: bool,
 }
@@ -361,9 +376,6 @@ impl AgentRun {
             return self.finalize(FinalizeReason::WallLimit);
         }
         self.tool_calls_used += 1;
-        if is_write_tool(&call.tool) {
-            self.write_used = true;
-        }
         self.pending_call = Some(call.clone());
         self.state = RunState::AwaitingTool;
         vec![RunStep::ToolCall(call)]
@@ -421,13 +433,15 @@ impl AgentRun {
             return vec![RunStep::Failed(issue)];
         }
         self.pending_call = None;
-        let wrote = is_write_tool(&call.tool);
+        // A refused write spends nothing: the model gets another round to correct it.
+        let write_done = is_write_tool(&call.tool) && write_completed(&call.tool, &result);
         self.messages.push(AgentMessage::AssistantToolCall(call));
         self.messages.push(AgentMessage::ToolResult(result));
         self.state = RunState::AwaitingModel;
-        // One write per run (#502): once it is done — or waiting for the user's confirmation —
-        // the model answers instead of chaining another write.
-        if wrote {
+        // One write per run (#502): once it is done — or waiting for the user — the model
+        // answers instead of chaining another write.
+        if write_done {
+            self.write_used = true;
             return self.finalize(FinalizeReason::ActionUsed);
         }
         if elapsed >= self.limits.max_wall {
@@ -477,8 +491,9 @@ impl AgentRun {
 mod tests {
     use super::*;
     use contracts::{
-        ContentEditRequest, ContentRef, DocumentId, EditOp, TargetAnchor, TargetHash,
-        TargetVersion, ToolCallId, WorkspaceId,
+        CaptureMethod, Confidence, ContentEditRequest, ContentRef, DocumentId, EditOp, Evidence,
+        EvidenceContent, EvidenceHandle, Provenance, Redaction, RedactionStatus, TargetAnchor,
+        TargetHash, TargetVersion, Tier, ToolCallId, Trust, WorkspaceId,
     };
 
     fn tool_specs() -> Vec<AgentToolSpec> {
@@ -1033,14 +1048,42 @@ mod tests {
         }
     }
 
+    /// An applied edit: the receipt is its one evidence item.
     fn edit_result(call: &ToolCall) -> ToolResult {
         ToolResult {
             id: call.id.clone(),
-            bundle: ContextBundle::default(),
+            bundle: ContextBundle {
+                evidence: vec![Evidence {
+                    handle: EvidenceHandle("edit:r-1".into()),
+                    tier: Tier::Text,
+                    content: EvidenceContent::Text("applied".into()),
+                    provenance: Provenance {
+                        tool: "content.edit".into(),
+                        source: Some("d-1".into()),
+                        at: std::time::SystemTime::now(),
+                        method: CaptureMethod::Adapter,
+                        confidence: Confidence::High,
+                    },
+                    trust: Trust::Untrusted,
+                    redaction: Redaction {
+                        status: RedactionStatus::None,
+                    },
+                    cost: Budget::default(),
+                    estimate_tokens: None,
+                }],
+                return_tail: None,
+            },
             issues: Vec::new(),
             cached: false,
             action: None,
         }
+    }
+
+    fn refused_edit_result(call: &ToolCall) -> ToolResult {
+        ToolResult::failed(
+            call.id.clone(),
+            Issue::new(IssueKind::Failed, "the target changed; nothing was written"),
+        )
     }
 
     #[test]
@@ -1051,6 +1094,33 @@ mod tests {
         let steps = run.observe(AgentOutput::ToolCall(call.clone()), Duration::ZERO);
         assert!(matches!(steps.as_slice(), [RunStep::ToolCall(_)]));
         let steps = run.complete_tool(edit_result(&call), Duration::ZERO);
+        assert_eq!(
+            steps,
+            vec![RunStep::Finalize {
+                reason: FinalizeReason::ActionUsed
+            }]
+        );
+    }
+
+    #[test]
+    fn a_refused_apply_keeps_the_run_open_for_a_retry() {
+        let mut run = looping();
+        run.take_round();
+        let call = edit_call("edit-1", EditMode::Apply);
+        run.observe(AgentOutput::ToolCall(call.clone()), Duration::ZERO);
+        assert!(
+            run.complete_tool(refused_edit_result(&call), Duration::ZERO)
+                .is_empty(),
+            "a refusal does not close the tools"
+        );
+        // The same proposal id can be retried in this run.
+        let retry = edit_call("edit-2", EditMode::Apply);
+        let steps = run.observe(AgentOutput::ToolCall(retry.clone()), Duration::ZERO);
+        assert!(
+            matches!(steps.as_slice(), [RunStep::ToolCall(_)]),
+            "{steps:?}"
+        );
+        let steps = run.complete_tool(edit_result(&retry), Duration::ZERO);
         assert_eq!(
             steps,
             vec![RunStep::Finalize {
