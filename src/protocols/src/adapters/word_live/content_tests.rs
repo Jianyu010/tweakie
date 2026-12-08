@@ -474,6 +474,16 @@ fn a_window_that_starts_in_the_final_dashes_of_the_label_is_refused() {
 }
 
 #[test]
+fn a_story_that_opens_with_a_dash_rule_is_not_refused() {
+    let backend = FakeContentBackend::with("hello");
+    let mut backend = backend;
+    Arc::get_mut(&mut backend).unwrap().story_before = "---\n".into();
+    let reader = WordContentReader::with_backend(backend);
+    let slice = slice(&reader, None, None);
+    assert_eq!(slice.text, "hello");
+}
+
+#[test]
 fn a_window_that_starts_in_dashes_before_prose_is_not_refused() {
     let mut story = String::from("a----\nthe report is due\n");
     story.push_str(&"word ".repeat(1_633));

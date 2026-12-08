@@ -474,8 +474,13 @@ fn cut_at_node_bound(text: &str) -> String {
 /// otherwise hide its BEGIN beyond it.
 fn begins_inside_private_key(before: &str, text: &str, reached_story_start: bool) -> bool {
     // The window itself can start inside the header, before any complete marker; an END later in
-    // the window would otherwise make it look closed while the slice still begins in the key.
-    if starts_inside_key_header(before) && private_key_state(before).is_none() {
+    // the window would otherwise make it look closed while the slice still begins in the key. A
+    // window that reaches the story start cannot be cut inside a header: its first line is the
+    // document's own text, so a dash rule or a label-like line there is not a header fragment.
+    if !reached_story_start
+        && starts_inside_key_header(before)
+        && private_key_state(before).is_none()
+    {
         return true;
     }
     if has_private_marker(text, PEM_END) && !has_private_marker(text, PEM_BEGIN) {
