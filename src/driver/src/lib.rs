@@ -829,6 +829,10 @@ pub struct UiNode {
     /// `id` is a positional fallback rather than a platform identity. A fallback names this
     /// read's tree shape, not the element: a later read must not treat it as stable.
     pub id_is_fallback: bool,
+    /// Semantic actions the platform's accessibility patterns report for this node. Probed only
+    /// for interactive roles, once per snapshot, within the tree-read budget. Empty means
+    /// unknown or unprobed, never "unsupported".
+    pub actions: Vec<NodeActionKind>,
     /// The walk stopped at a depth, node or time bound before this element's subtree was
     /// complete. An untruncated tree has this `false` on every node.
     pub truncated: bool,
@@ -894,11 +898,61 @@ pub enum UiRole {
     Menu,
     MenuItem,
     CheckBox,
+    RadioButton,
+    ComboBox,
     Image,
     Group,
     Document,
     #[default]
     Unknown,
+}
+
+impl UiRole {
+    /// Roles worth probing for semantic actions. A node outside this set reports no actions
+    /// because it was not probed, which is not a claim that it supports none.
+    pub fn is_interactive(self) -> bool {
+        matches!(
+            self,
+            Self::Button
+                | Self::TextField
+                | Self::Link
+                | Self::List
+                | Self::ListItem
+                | Self::Menu
+                | Self::MenuItem
+                | Self::CheckBox
+                | Self::RadioButton
+                | Self::ComboBox
+        )
+    }
+}
+
+/// One semantic action a node's accessibility patterns advertise. Metadata only: it does not
+/// grant the action, which still goes through policy, Guard and the engine ladder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NodeActionKind {
+    Invoke,
+    Value,
+    Toggle,
+    Select,
+    Expand,
+    Collapse,
+    Scroll,
+}
+
+impl NodeActionKind {
+    /// The short code used in snapshot lines and diagnostics.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Invoke => "invoke",
+            Self::Value => "value",
+            Self::Toggle => "toggle",
+            Self::Select => "select",
+            Self::Expand => "expand",
+            Self::Collapse => "collapse",
+            Self::Scroll => "scroll",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

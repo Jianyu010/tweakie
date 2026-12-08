@@ -20,8 +20,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use driver::{
-    CaretField, CaretRequest, DriverError, NodeAction, NodeActionResult, NodeId, NodeRef, Rect,
-    Result, TextCaret, UiNode, UiRole, UiTreeRequest,
+    CaretField, CaretRequest, DriverError, NodeAction, NodeActionKind, NodeActionResult, NodeId,
+    NodeRef, Rect, Result, TextCaret, UiNode, UiRole, UiTreeRequest,
 };
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Com::{
@@ -33,19 +33,22 @@ use windows::Win32::System::Ole::{
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCondition, IUIAutomationElement,
-    IUIAutomationElementArray, IUIAutomationInvokePattern, IUIAutomationTextPattern,
-    IUIAutomationTextPattern2, IUIAutomationTextRange, IUIAutomationValuePattern,
-    TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Line,
-    TreeScope_Children, TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
-    UIA_ControlTypePropertyId, UIA_CustomControlTypeId, UIA_DataGridControlTypeId,
-    UIA_DataItemControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    IUIAutomationElementArray, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+    IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern, IUIAutomationTextPattern,
+    IUIAutomationTextPattern2, IUIAutomationTextRange, IUIAutomationTogglePattern,
+    IUIAutomationValuePattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
+    TextUnit_Line, TreeScope_Children, TreeScope_Descendants, UIA_ButtonControlTypeId,
+    UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
+    UIA_CustomControlTypeId, UIA_DataGridControlTypeId, UIA_DataItemControlTypeId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ExpandCollapsePatternId,
     UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
     UIA_InvokePatternId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
     UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
-    UIA_PaneControlTypeId, UIA_SplitButtonControlTypeId, UIA_TabControlTypeId,
+    UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollPatternId,
+    UIA_SelectionItemPatternId, UIA_SplitButtonControlTypeId, UIA_TabControlTypeId,
     UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId, UIA_TextPattern2Id,
-    UIA_TextPatternId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
-    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+    UIA_TextPatternId, UIA_TogglePatternId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId,
+    UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor};
 use windows::core::{BOOL, BSTR, IUnknown, Interface};
@@ -1414,6 +1417,11 @@ impl Walk<'_> {
         remaining: &mut u32,
     ) -> UiNode {
         let mut node = node_from(element, self.display);
+        // One pattern probe per interactive node, inside the shared 8 s budget. A node reached
+        // after the deadline keeps an empty set, which means unknown, not unsupported.
+        if should_probe(node.role, self.deadline) {
+            node.actions = probe_actions(element);
+        }
         assign_identity(&mut node, path, &mut self.used_ids);
         if *remaining == 0 || Instant::now() >= self.deadline {
             node.truncated = true;
@@ -1548,9 +1556,97 @@ fn node_from(element: &IUIAutomationElement, display: Option<RECT>) -> UiNode {
         enabled: unsafe { element.CurrentIsEnabled() }.is_ok_and(|enabled| enabled.as_bool()),
         id,
         id_is_fallback: false,
+        // Probed by the walk for interactive roles only; a node outside that set reports no
+        // actions because it was not probed.
+        actions: Vec::new(),
         truncated: false,
         children: Vec::new(),
     }
+}
+
+/// Which semantic patterns one provider query run found, kept apart from COM so the mapping to
+/// action codes is unit-testable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PatternSupport {
+    invoke: bool,
+    value: bool,
+    toggle: bool,
+    select: bool,
+    expand_collapse: bool,
+    scroll: bool,
+}
+
+/// The short action set a pattern set advertises, in a stable order.
+fn actions_for(support: PatternSupport) -> Vec<NodeActionKind> {
+    let mut actions = Vec::new();
+    if support.invoke {
+        actions.push(NodeActionKind::Invoke);
+    }
+    if support.value {
+        actions.push(NodeActionKind::Value);
+    }
+    if support.toggle {
+        actions.push(NodeActionKind::Toggle);
+    }
+    if support.select {
+        actions.push(NodeActionKind::Select);
+    }
+    if support.expand_collapse {
+        // One pattern exposes both directions; which one applies is the later state read's job.
+        actions.push(NodeActionKind::Expand);
+        actions.push(NodeActionKind::Collapse);
+    }
+    if support.scroll {
+        actions.push(NodeActionKind::Scroll);
+    }
+    actions
+}
+
+/// Whether this node is probed at all: interactive roles only, and only while the walk still has
+/// budget. A skipped node keeps an empty action set, which the caller must read as unknown.
+fn should_probe(role: UiRole, deadline: Instant) -> bool {
+    role.is_interactive() && Instant::now() < deadline
+}
+
+/// Ask one node's provider which semantic patterns it exposes. Only interactive roles reach
+/// here, once per node per walk, inside the walk's own deadline; a query only reads the element
+/// and cannot focus, click or change it.
+fn probe_actions(element: &IUIAutomationElement) -> Vec<NodeActionKind> {
+    // SAFETY: pattern queries read the element; a provider without the pattern returns an error.
+    let invoke =
+        unsafe { element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
+            .is_ok();
+    // SAFETY: as above.
+    let value =
+        unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+            .is_ok();
+    // SAFETY: as above.
+    let toggle =
+        unsafe { element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) }
+            .is_ok();
+    // SAFETY: as above.
+    let select = unsafe {
+        element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+    }
+    .is_ok();
+    // SAFETY: as above.
+    let expand_collapse = unsafe {
+        element
+            .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+    }
+    .is_ok();
+    // SAFETY: as above.
+    let scroll =
+        unsafe { element.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) }
+            .is_ok();
+    actions_for(PatternSupport {
+        invoke,
+        value,
+        toggle,
+        select,
+        expand_collapse,
+        scroll,
+    })
 }
 
 /// The element's fallback platform identity when UIA reports no `RuntimeId`: an `AutomationId`
@@ -1644,6 +1740,8 @@ fn role_name(control_type: i32) -> Option<(UiRole, &'static str)> {
         id if id == UIA_MenuBarControlTypeId.0 => (UiRole::Menu, "MenuBar"),
         id if id == UIA_MenuItemControlTypeId.0 => (UiRole::MenuItem, "MenuItem"),
         id if id == UIA_CheckBoxControlTypeId.0 => (UiRole::CheckBox, "CheckBox"),
+        id if id == UIA_RadioButtonControlTypeId.0 => (UiRole::RadioButton, "RadioButton"),
+        id if id == UIA_ComboBoxControlTypeId.0 => (UiRole::ComboBox, "ComboBox"),
         id if id == UIA_ImageControlTypeId.0 => (UiRole::Image, "Image"),
         id if id == UIA_GroupControlTypeId.0 => (UiRole::Group, "Group"),
         id if id == UIA_PaneControlTypeId.0 => (UiRole::Group, "Pane"),
@@ -1886,6 +1984,14 @@ mod tests {
             (UiRole::TextField, "Edit".to_string())
         );
         assert_eq!(classify(UIA_SplitButtonControlTypeId.0).0, UiRole::Button);
+        assert_eq!(
+            classify(UIA_RadioButtonControlTypeId.0),
+            (UiRole::RadioButton, "RadioButton".to_string())
+        );
+        assert_eq!(
+            classify(UIA_ComboBoxControlTypeId.0),
+            (UiRole::ComboBox, "ComboBox".to_string())
+        );
         assert_eq!(classify(UIA_PaneControlTypeId.0).0, UiRole::Group);
         assert_eq!(
             classify(UIA_TabControlTypeId.0),
@@ -2033,6 +2139,80 @@ mod tests {
                 ..UiTreeRequest::default()
             }),
             (0, MAX_TREE_NODES)
+        );
+    }
+
+    #[test]
+    fn patterns_map_to_the_short_action_codes() {
+        assert_eq!(actions_for(PatternSupport::default()), Vec::new());
+        assert_eq!(
+            actions_for(PatternSupport {
+                toggle: true,
+                ..PatternSupport::default()
+            }),
+            vec![NodeActionKind::Toggle]
+        );
+        assert_eq!(
+            actions_for(PatternSupport {
+                invoke: true,
+                value: true,
+                toggle: true,
+                select: true,
+                expand_collapse: true,
+                scroll: true,
+            }),
+            vec![
+                NodeActionKind::Invoke,
+                NodeActionKind::Value,
+                NodeActionKind::Toggle,
+                NodeActionKind::Select,
+                NodeActionKind::Expand,
+                NodeActionKind::Collapse,
+                NodeActionKind::Scroll,
+            ],
+            "one expand/collapse pattern advertises both directions"
+        );
+    }
+
+    #[test]
+    fn only_interactive_roles_are_probed() {
+        for role in [
+            UiRole::Button,
+            UiRole::TextField,
+            UiRole::Link,
+            UiRole::List,
+            UiRole::ListItem,
+            UiRole::Menu,
+            UiRole::MenuItem,
+            UiRole::CheckBox,
+            UiRole::RadioButton,
+            UiRole::ComboBox,
+        ] {
+            assert!(role.is_interactive(), "{role:?} is interactive");
+        }
+        for role in [
+            UiRole::Window,
+            UiRole::StaticText,
+            UiRole::Image,
+            UiRole::Group,
+            UiRole::Document,
+            UiRole::Unknown,
+        ] {
+            assert!(!role.is_interactive(), "{role:?} is not probed");
+        }
+    }
+
+    #[test]
+    fn probing_stops_at_the_walk_deadline_and_skips_non_interactive_roles() {
+        let now = Instant::now();
+        assert!(should_probe(UiRole::Button, now + Duration::from_secs(1)));
+        assert!(!should_probe(
+            UiRole::StaticText,
+            now + Duration::from_secs(1)
+        ));
+        assert!(
+            !should_probe(UiRole::Button, now),
+            "a node reached with no budget left is unprobed, not unsupported"
         );
     }
 

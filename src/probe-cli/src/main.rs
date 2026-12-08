@@ -5,6 +5,7 @@
 //! `cargo run -p probe-cli -- workspace-gate [--runs <1-50>]`
 //! `cargo run -p probe-cli -- content-gate [--runs <1-50>]`
 //! `cargo run -p probe-cli -- desktop-ref`
+//! `cargo run -p probe-cli -- node-actions`
 //!
 //! Captures context through this platform's driver and prints what the model would see,
 //! plus the capture notes. `--ui-tree` also prints the focused window's UI tree;
@@ -22,6 +23,7 @@
 //! died in (#149). The Recorder's own thread is not instrumented, so a crash there can show the
 //! main thread's current marker. The quickest way to check a driver while writing it.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -38,7 +40,9 @@ use contracts::{
     ObserveRequest, ObserveResponse, PROTOCOL_VERSION, ScreenMeta, SnapshotId, SnapshotScope,
     ToolCall, ToolCallId, ToolResult, TraceEvent, TweakieTool,
 };
-use driver::{OsDriver, PauseReason, RunningApp, SnapshotStore, UiNode, UiTreeRequest};
+use driver::{
+    NodeActionKind, OsDriver, PauseReason, RunningApp, SnapshotStore, UiNode, UiTreeRequest,
+};
 use guard::api::{
     ActionPolicyPort, AuditPort, AuthorizationScope, DEFAULT_AUTHORIZATION_BUDGET, Guard,
     GuardVerdict, Subject,
@@ -90,6 +94,10 @@ fn main() -> ExitCode {
     if args.peek().is_some_and(|arg| arg == "desktop-ref") {
         args.next();
         return desktop_ref(args.collect());
+    }
+    if args.peek().is_some_and(|arg| arg == "node-actions") {
+        args.next();
+        return node_actions(args.collect());
     }
     let mut screenshot_path = None;
     let mut show_tree = false;
@@ -1598,6 +1606,130 @@ fn desktop_ref(args: Vec<String>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// The live node-actions gate: snapshots the window in front and prints, per interactive role,
+/// how many nodes report each action. Counts only — never a name, value or window title.
+fn node_actions(args: Vec<String>) -> ExitCode {
+    if let Some(arg) = args.first() {
+        eprintln!("node actions gate: unknown argument {arg:?}");
+        return usage();
+    }
+    let driver = current_driver();
+    let app = match driver.focused_app() {
+        Ok(app) => app,
+        Err(error) => {
+            println!("node actions gate: the driver could not name the app in front: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (Some(app_id), Some(pid)) = (app.id.clone(), app.pid) else {
+        println!("node actions gate: the app in front exposes no stable id and process id");
+        return ExitCode::FAILURE;
+    };
+    driver.set_allowed_apps(vec![app_id]);
+    let started_at = match driver.process_identity(pid) {
+        Ok(identity) => identity.and_then(|identity| identity.started_at),
+        Err(error) => {
+            println!("node actions gate: the driver could not read the process identity: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let request = UiTreeRequest {
+        expected_pid: Some(pid),
+        expected_window: app.window,
+        expected_started_at: started_at,
+        ..UiTreeRequest::default()
+    };
+    let root = match driver.ui_tree(&request) {
+        Ok(root) => root,
+        Err(error) => {
+            println!("node actions gate: the tree read failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut stats: BTreeMap<String, [usize; 8]> = BTreeMap::new();
+    let mut totals = ActionTotals::default();
+    count_actions(&root, &mut stats, &mut totals);
+    println!(
+        "node actions gate: {} nodes, truncated {}, {} interactive, {} report actions, {} unaddressable",
+        totals.nodes,
+        if totals.truncated { "yes" } else { "no" },
+        totals.interactive,
+        totals.with_actions,
+        totals.unaddressable
+    );
+    let codes = [
+        "invoke", "value", "toggle", "select", "expand", "collapse", "scroll",
+    ];
+    for (role, counts) in &stats {
+        let mut line = format!("node actions gate: {role} {} nodes", counts[0]);
+        for (index, code) in codes.iter().enumerate() {
+            let count = counts[index + 1];
+            if count > 0 {
+                line.push_str(&format!(", {code} {count}"));
+            }
+        }
+        println!("{line}");
+    }
+    if totals.misreported > 0 {
+        println!(
+            "node actions gate: {} non-interactive nodes report actions; they must report none",
+            totals.misreported
+        );
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+#[derive(Default)]
+struct ActionTotals {
+    nodes: usize,
+    interactive: usize,
+    with_actions: usize,
+    unaddressable: usize,
+    misreported: usize,
+    truncated: bool,
+}
+
+fn count_actions(
+    node: &UiNode,
+    stats: &mut BTreeMap<String, [usize; 8]>,
+    totals: &mut ActionTotals,
+) {
+    totals.nodes += 1;
+    totals.truncated |= node.truncated;
+    if node.id.is_none() || node.id_is_fallback {
+        totals.unaddressable += 1;
+    }
+    if node.role.is_interactive() {
+        totals.interactive += 1;
+        if !node.actions.is_empty() {
+            totals.with_actions += 1;
+        }
+        let counts = stats.entry(format!("{:?}", node.role)).or_insert([0; 8]);
+        counts[0] += 1;
+        for action in &node.actions {
+            counts[action_index(*action) + 1] += 1;
+        }
+    } else if !node.actions.is_empty() {
+        totals.misreported += 1;
+    }
+    for child in &node.children {
+        count_actions(child, stats, totals);
+    }
+}
+
+fn action_index(action: NodeActionKind) -> usize {
+    match action {
+        NodeActionKind::Invoke => 0,
+        NodeActionKind::Value => 1,
+        NodeActionKind::Toggle => 2,
+        NodeActionKind::Select => 3,
+        NodeActionKind::Expand => 4,
+        NodeActionKind::Collapse => 5,
+        NodeActionKind::Scroll => 6,
+    }
+}
+
 fn desktop_call(id: &str, tool: TweakieTool) -> ToolCall {
     ToolCall {
         id: ToolCallId(id.into()),
@@ -1673,7 +1805,7 @@ fn snapshot_id_of(text: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The id of the first line that offers a reference (`[-]` lines offer none).
+/// The id of the first line that offers a reference (`(unaddressable)` lines offer none).
 fn first_addressable_node(text: &str) -> Option<String> {
     text.lines().find_map(|line| {
         let (id, _) = line.trim_start().strip_prefix('[')?.split_once(']')?;
@@ -1730,7 +1862,8 @@ fn usage() -> ExitCode {
          \x20      probe-cli word-gate [--replacement <text>] [--runs <1-15>] [--accept]\n\
          \x20      probe-cli workspace-gate [--runs <1-50>]\n\
          \x20      probe-cli content-gate [--runs <1-50>]\n\
-         \x20      probe-cli desktop-ref"
+         \x20      probe-cli desktop-ref\n\
+         \x20      probe-cli node-actions"
     );
     ExitCode::from(2)
 }
@@ -1845,6 +1978,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_node_actions_gate_counts_only_interactive_roles() {
+        let mut root = UiNode {
+            role: driver::UiRole::Window,
+            ..UiNode::default()
+        };
+        root.children = vec![
+            UiNode {
+                role: driver::UiRole::Button,
+                actions: vec![NodeActionKind::Invoke],
+                ..UiNode::default()
+            },
+            UiNode {
+                role: driver::UiRole::StaticText,
+                actions: vec![NodeActionKind::Value],
+                ..UiNode::default()
+            },
+        ];
+        let mut stats = BTreeMap::new();
+        let mut totals = ActionTotals::default();
+        count_actions(&root, &mut stats, &mut totals);
+        assert_eq!(totals.nodes, 3);
+        assert_eq!(totals.interactive, 1);
+        assert_eq!(totals.with_actions, 1);
+        assert_eq!(
+            totals.misreported, 1,
+            "a non-interactive node must not report actions"
+        );
+        assert_eq!(stats["Button"], [1, 1, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
     fn a_downgraded_desktop_recovery_is_not_a_failure() {
         let downgraded = Issue::new(IssueKind::Downgraded, "the tree was truncated");
         assert!(!recovery_blocked(false, &[downgraded]));
@@ -1860,14 +2024,17 @@ mod tests {
 
     #[test]
     fn the_desktop_gate_reads_the_snapshot_id_and_the_first_addressable_line() {
-        let text = "snapshot snap-1\n[-] Pane\n  [uia-rt:2.1] Button \"Save\"\n";
+        let text = "snapshot snap-1\n(unaddressable) Pane\n  [uia-rt:2.1] Button \"Save\"\n";
         assert_eq!(snapshot_id_of(text).as_deref(), Some("snap-1"));
         assert_eq!(
             first_addressable_node(text).as_deref(),
             Some("uia-rt:2.1"),
-            "a `[-]` line offers no reference"
+            "an `(unaddressable)` line offers no reference"
         );
-        assert_eq!(first_addressable_node("snapshot snap-1\n[-] Pane\n"), None);
+        assert_eq!(
+            first_addressable_node("snapshot snap-1\n(unaddressable) Pane\n"),
+            None
+        );
     }
 
     fn parse(args: &[&str], env: &[(&str, &str)]) -> Result<DaemonConfig, String> {

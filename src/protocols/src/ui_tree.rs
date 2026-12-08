@@ -2,9 +2,9 @@
 //! becomes one `Evidence` item the assembler can rank, budget and fence.
 //!
 //! The text is deliberately compact: one line per element, two spaces per level, the normalized
-//! role first, then the name, bounds, a text field's value, and focus or disabled state. Element
-//! names and values come from other apps and their pages, so the evidence is `Trust::Untrusted`
-//! (spec §6 rule 10); fencing is the assembler's job.
+//! role first, then the name, bounds, a text field's value, the semantic actions the node
+//! reports, and focus or disabled state. Element names and values come from other apps and their
+//! pages, so the evidence is `Trust::Untrusted` (spec §6 rule 10); fencing is the assembler's job.
 
 use std::time::{Duration, Instant, SystemTime};
 
@@ -12,7 +12,7 @@ use contracts::{
     Budget, CaptureMethod, Confidence, Evidence, EvidenceContent, EvidenceHandle, Issue, IssueKind,
     Provenance, Redaction, RedactionStatus, Tier, Trust,
 };
-use driver::{DriverError, OsDriver, UiNode, UiRole, UiTreeRequest};
+use driver::{DriverError, NodeActionKind, OsDriver, UiNode, UiRole, UiTreeRequest};
 
 /// The hardened upper bound on one block. The caller's token budget is the assembler's job; this
 /// only keeps one huge tree from producing an unbounded string.
@@ -113,8 +113,8 @@ pub(crate) fn render_text(root: &UiNode) -> (String, bool) {
 
 /// Render a tree for `desktop.snapshot` (P5): the reader's bounded text plus each node's stable
 /// identity, so the model can name a node in `desktop.read`. A node with no stable identity is
-/// printed `[-]` and must not be referenced. The identity is escaped and capped like any other
-/// provider-supplied string.
+/// printed `(unaddressable)` and must not be referenced. The identity is escaped and capped like
+/// any other provider-supplied string.
 pub fn render_snapshot_tree(root: &UiNode) -> (String, bool) {
     let rendered = render_with(root, true);
     (rendered.text, rendered.truncated)
@@ -122,7 +122,7 @@ pub fn render_snapshot_tree(root: &UiNode) -> (String, bool) {
 
 /// One node as the `desktop.snapshot` line a model can reference, without indentation, or
 /// `None` when the node carries nothing a model could use. Snapshot results use this exact
-/// form, so the escaping and `[-]` rules stay in one place.
+/// form, so the escaping and `(unaddressable)` rules stay in one place.
 pub fn render_snapshot_line(node: &UiNode) -> Option<String> {
     line_for(node, true)
 }
@@ -210,8 +210,9 @@ fn line_for(node: &UiNode, include_ids: bool) -> Option<String> {
     let mut line = String::new();
     if include_ids {
         // Only an id that can be copied back verbatim is offered. A fallback, a missing id, or
-        // an id that would need escaping or truncation to print is `[-]`: the model must not be
-        // handed a reference that cannot round-trip through `desktop.read` (P5 review F3).
+        // an id that would need escaping or truncation to print is `(unaddressable)`: the model
+        // must not be handed a reference that cannot round-trip through `desktop.read` (P5
+        // review F3).
         match node
             .id
             .as_ref()
@@ -223,7 +224,7 @@ fn line_for(node: &UiNode, include_ids: bool) -> Option<String> {
                 line.push_str(&id);
                 line.push_str("] ");
             }
-            None => line.push_str("[-] "),
+            None => line.push_str("(unaddressable) "),
         }
     }
     line.push_str(&format!("{:?}", node.role));
@@ -245,6 +246,11 @@ fn line_for(node: &UiNode, include_ids: bool) -> Option<String> {
         line.push_str(" value=");
         line.push_str(&quoted(value, MAX_VALUE_CHARS));
     }
+    // Only probed actions are printed; an empty set means unknown or unprobed, not unsupported.
+    if !node.actions.is_empty() {
+        line.push_str(" actions=");
+        line.push_str(&action_codes(&node.actions));
+    }
     if node.focused {
         line.push_str(" focused");
     }
@@ -254,9 +260,19 @@ fn line_for(node: &UiNode, include_ids: bool) -> Option<String> {
     Some(line)
 }
 
+/// The short comma-separated codes for a node's probed actions.
+fn action_codes(actions: &[NodeActionKind]) -> String {
+    actions
+        .iter()
+        .map(|action| action.code())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// One printable node id, or `None` when printing it would change it: a character that needs
 /// escaping, the bracket that closes the reference, or a value beyond the display cap cannot be
-/// copied back verbatim. The id is then shown as `[-]` instead of a reference that fails later.
+/// copied back verbatim. The id is then shown as `(unaddressable)` instead of a reference that
+/// fails later.
 fn snapshot_id_text(id: &str) -> Option<String> {
     let mut out = String::with_capacity(id.len());
     for character in id.chars() {
@@ -432,7 +448,10 @@ mod tests {
         assert!(!truncated);
         assert!(text.contains("[uia-rt:1.2] Window \"Notes\""), "{text}");
         assert!(text.contains("[uia-rt:1.3] Button \"Save\""), "{text}");
-        assert!(text.contains("[-] StaticText \"Line 1\""), "{text}");
+        assert!(
+            text.contains("(unaddressable) StaticText \"Line 1\""),
+            "{text}"
+        );
         // The reader's own text stays identity-free.
         assert!(!render(&root).text.contains("uia-rt"));
     }
@@ -458,7 +477,34 @@ mod tests {
         assert!(!truncated);
         // An identity that printing would change is unreadable, exactly like a fallback.
         assert!(!text.contains("ax:"), "{text}");
-        assert_eq!(text.matches("[-] Button").count(), 4, "{text}");
+        assert_eq!(text.matches("(unaddressable) Button").count(), 4, "{text}");
+    }
+
+    #[test]
+    fn snapshot_shows_probed_actions_and_leaves_an_unprobed_set_empty() {
+        let mut root = node(UiRole::Window, "Notes");
+        root.id = Some(NodeId("uia-rt:1.2".into()));
+        let mut button = node(UiRole::Button, "Save");
+        button.id = Some(NodeId("uia-rt:1.3".into()));
+        button.actions = vec![NodeActionKind::Invoke, NodeActionKind::Value];
+        let mut check = node(UiRole::CheckBox, "Bold");
+        check.id = Some(NodeId("uia-rt:1.4".into()));
+        check.actions = vec![NodeActionKind::Toggle];
+        root.children = vec![button, check];
+
+        let (text, truncated) = render_snapshot_tree(&root);
+        assert!(!truncated);
+        assert!(text.contains("actions=invoke,value"), "{text}");
+        assert!(text.contains("actions=toggle"), "{text}");
+
+        let mut unprobed = node(UiRole::Button, "Unknown");
+        unprobed.id = Some(NodeId("uia-rt:1.5".into()));
+        assert!(
+            !render_snapshot_line(&unprobed)
+                .unwrap()
+                .contains("actions="),
+            "an empty set is unknown, not a claim of no actions"
+        );
     }
 
     #[test]
