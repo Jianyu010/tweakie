@@ -329,6 +329,8 @@ fn read_node(
         enabled: boolean(element, "AXEnabled").unwrap_or(true),
         id: stable_node_id(element),
         id_is_fallback: false,
+        // Probing is Windows-only for now; an empty set means unknown.
+        actions: Vec::new(),
         truncated: false,
         children: Vec::new(),
     };

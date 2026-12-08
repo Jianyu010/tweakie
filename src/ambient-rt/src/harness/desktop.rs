@@ -43,8 +43,10 @@ pub fn desktop_snapshot_spec() -> AgentToolSpec {
         name: DESKTOP_SNAPSHOT.into(),
         description: "Read the captured window's accessibility tree. Returns one snapshot id \
                       and one line per element: a line starting with [id] can be read with \
-                      desktop.read; [-] means the node has no addressable identity. Read-only: \
-                      it never screenshots, focuses or moves the pointer."
+                      desktop.read; (unaddressable) means the node has no usable identity. An \
+                      actions= list names the semantic actions the node reports; no list means \
+                      unknown, not unsupported. Read-only: it never screenshots, focuses or \
+                      moves the pointer."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
@@ -973,7 +975,7 @@ mod tests {
             text(&taken)
         );
         assert!(
-            text(&taken).contains("[-] StaticText \"Line 1\""),
+            text(&taken).contains("(unaddressable) StaticText \"Line 1\""),
             "{}",
             text(&taken)
         );
