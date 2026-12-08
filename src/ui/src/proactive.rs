@@ -176,9 +176,11 @@ pub fn spawn_look(
             // then records silence rather than capping the day or muting the topic for a remark
             // nobody saw.
             //
-            // One epoch for both the decision and the settlement: a switch during placement
-            // cannot unsay a bubble that is already on screen. A later read would let the
-            // coordinator record Expired for a remark the user saw.
+            // One instant and one epoch for both the decision and the settlement. A switch
+            // during placement cannot unsay a bubble that is already on screen, and a line
+            // placed just before the packet deadline is not recorded Expired by a later clock
+            // read. A packet already past its deadline is not placed at all.
+            let at = SystemTime::now();
             let epoch = lock(&state.companion).attention_epoch();
             let shown = match result.as_ref().ok().and_then(spoken_line) {
                 Some(line) => {
@@ -188,8 +190,9 @@ pub fn spawn_look(
                         && front_allowed(&state)
                         && {
                             let gate = lock(&state.gate);
-                            gate.allow(SystemTime::now(), &look.topic) == GateDecision::Allow
+                            gate.allow(at, &look.topic) == GateDecision::Allow
                         }
+                        && !look.expired(at)
                         && epoch == look.epoch;
                     if may_speak {
                         let scene = lock(&state.companion).active_scene();
@@ -228,7 +231,7 @@ pub fn spawn_look(
                         latency_ms,
                         ledger: session.ledger_mut(),
                         gate: &mut gate,
-                        at: SystemTime::now(),
+                        at,
                         epoch,
                         // The proactive packet carries no content ref in this build; the version
                         // gate is the attention epoch.
