@@ -291,8 +291,8 @@ impl ContentTools {
                         .then(|| {
                             Issue::new(
                                 IssueKind::Downgraded,
-                                "the read was cut at its token limit; a later node was dropped \
-                                 and no cursor continues past it, so read a narrower target",
+                                "the read was cut at its token limit; a node was dropped and no \
+                                 cursor continues past it, so read a narrower target",
                             )
                         })
                         .into_iter()
@@ -388,6 +388,9 @@ fn content_block(result: &ContentReadResult) -> (String, bool) {
     let suffix_cost = text_tokens(&suffix);
     let mut spent = text_tokens(&block);
     let mut dropped = false;
+    // The continuation line is dropped before the node it follows: a node that fits alone must
+    // not vanish because the cursor tail does not fit beside it.
+    let mut cursor_withheld = false;
     for node in &result.nodes {
         let mut part = String::new();
         let _ = writeln!(
@@ -438,15 +441,22 @@ fn content_block(result: &ContentReadResult) -> (String, bool) {
         part.push_str(node.text.as_deref().unwrap_or("(empty)"));
         part.push('\n');
         let cost = text_tokens(&part);
-        if spent.saturating_add(cost).saturating_add(suffix_cost) > MAX_CONTENT_READ_TOKENS {
+        let after = spent.saturating_add(cost);
+        if after > MAX_CONTENT_READ_TOKENS {
             dropped = true;
             break;
         }
-        spent += cost;
+        if !cursor_withheld && after.saturating_add(suffix_cost) > MAX_CONTENT_READ_TOKENS {
+            cursor_withheld = true;
+        }
+        spent = after;
         block.push_str(&part);
     }
-    if !dropped {
+    if !dropped && !cursor_withheld {
         block.push_str(&suffix);
+    }
+    if cursor_withheld {
+        block.push_str("more: withheld (token limit)\n");
     }
     if dropped {
         block.push_str("truncated: yes (token limit)\n");
@@ -827,6 +837,36 @@ mod tests {
         // The adapter's cursor continues past the dropped node, so it is withheld.
         assert!(!text.contains("more: yes"));
         assert_eq!(result.issues[0].kind, IssueKind::Downgraded);
+    }
+
+    #[test]
+    fn a_node_that_fits_without_the_cursor_is_still_shown() {
+        // Size the body from an empty node's block, so the difference is exactly the CJK text.
+        let bare = content_tools(ContentRead::Nodes(ContentReadResult {
+            nodes: vec![node("")],
+            cursor: None,
+            redacted: false,
+            dirty: None,
+        }))
+        .call(&read_call(None, None), &Cancel::default());
+        let baseline = text_tokens(&evidence_text(&bare));
+        let cursor = "c".repeat(200);
+        let suffix_cost = text_tokens(&format!("cursor: {cursor}\nmore: yes\n"));
+        assert!(suffix_cost > 1);
+        let fits = MAX_CONTENT_READ_TOKENS - baseline - 1;
+        assert!(fits > 100, "the test needs room under the cap");
+        let result = content_tools(ContentRead::Nodes(ContentReadResult {
+            nodes: vec![node(&"中".repeat(fits as usize))],
+            cursor: Some(cursor),
+            redacted: false,
+            dirty: None,
+        }))
+        .call(&read_call(None, None), &Cancel::default());
+        let text = evidence_text(&result);
+        assert_eq!(text.matches("kind: text_range").count(), 1);
+        assert!(text.contains("more: withheld (token limit)"));
+        assert!(!text.contains("truncated: yes"));
+        assert!(result.issues.is_empty());
     }
 
     #[test]

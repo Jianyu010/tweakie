@@ -174,13 +174,18 @@ pub trait WordContentBackend: Send + Sync {
     ) -> Result<Option<WordContentSnapshot>, Issue>;
 }
 
+/// One issued position: document digest, target, chunk start, and the target's bounds at issue.
+type IssuedPosition = (String, WordTarget, u32, u32, u32);
+
 pub struct WordContentReader {
     backend: Arc<dyn WordContentBackend>,
     busy: Arc<AtomicBool>,
     /// The ref and cursor positions this reader handed out, so a caller-supplied ref or cursor
     /// cannot point anywhere else — an arbitrary offset could start inside a private-key body
-    /// where the markers no longer identify it.
-    issued: Mutex<Vec<(String, WordTarget, u32)>>,
+    /// where the markers no longer identify it. The target's bounds are kept with each
+    /// position: a follow-up read must land in the same target, not a moved selection or a new
+    /// page where the position happens to clamp.
+    issued: Mutex<Vec<IssuedPosition>>,
 }
 
 /// How many issued positions a reader remembers; enough for a long session, bounded so a model
@@ -205,20 +210,26 @@ impl WordContentReader {
         }
     }
 
-    fn remember(&self, digest: &str, target: WordTarget, start: u32) {
+    fn remember(&self, digest: &str, target: WordTarget, start: u32, bounds: (u32, u32)) {
         let mut issued = self
             .issued
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if issued.iter().any(|(digest_of, target_of, start_of)| {
-            digest_of == digest && *target_of == target && *start_of == start
-        }) {
+        if issued
+            .iter()
+            .any(|(digest_of, target_of, start_of, from_of, to_of)| {
+                digest_of == digest
+                    && *target_of == target
+                    && *start_of == start
+                    && (*from_of, *to_of) == bounds
+            })
+        {
             return;
         }
         if issued.len() == MAX_ISSUED_POSITIONS {
             issued.remove(0);
         }
-        issued.push((digest.to_owned(), target, start));
+        issued.push((digest.to_owned(), target, start, bounds.0, bounds.1));
     }
 
     fn was_issued(&self, digest: &str, target: WordTarget, start: u32) -> bool {
@@ -226,9 +237,33 @@ impl WordContentReader {
             .issued
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        issued.iter().any(|(digest_of, target_of, start_of)| {
+        issued.iter().any(|(digest_of, target_of, start_of, _, _)| {
             digest_of == digest && *target_of == target && *start_of == start
         })
+    }
+
+    /// Whether the position was issued for this document's current target bounds. A selection
+    /// that moved or a new page re-derives different bounds, so a stale follow-up is refused
+    /// rather than clamped into a different chunk.
+    fn was_issued_in(
+        &self,
+        digest: &str,
+        target: WordTarget,
+        start: u32,
+        bounds: (u32, u32),
+    ) -> bool {
+        let issued = self
+            .issued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        issued
+            .iter()
+            .any(|(digest_of, target_of, start_of, from_of, to_of)| {
+                digest_of == digest
+                    && *target_of == target
+                    && *start_of == start
+                    && (*from_of, *to_of) == bounds
+            })
     }
 
     fn was_issued_for_any_document(&self, target: WordTarget, start: u32) -> bool {
@@ -238,7 +273,7 @@ impl WordContentReader {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         issued
             .iter()
-            .any(|(_, target_of, start_of)| *target_of == target && *start_of == start)
+            .any(|(_, target_of, start_of, _, _)| *target_of == target && *start_of == start)
     }
 
     /// Reads one bounded slice. `target` chooses the part when neither a ref nor a cursor names
@@ -351,22 +386,35 @@ impl WordContentReader {
         // A ref or cursor the reader did not hand out carries an unverified offset; only a
         // position this reader issued may be read, so an arbitrary start inside a private-key
         // body cannot bypass the marker-based guard.
-        if let Some((digest, start)) = reference_digest.as_deref().zip(reference_start)
-            && !self.was_issued(digest, target, start)
-        {
-            return Err(Issue::new(
-                IssueKind::Failed,
-                "the ref was not one content.read returned; read again without a ref",
-            ));
+        let bounds = (snapshot.start, snapshot.end);
+        if let Some((digest, start)) = reference_digest.as_deref().zip(reference_start) {
+            if !self.was_issued(digest, target, start) {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the ref was not one content.read returned; read again without a ref",
+                ));
+            }
+            if !self.was_issued_in(digest, target, start, bounds) {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the ref's target moved since that read; read again without a ref",
+                ));
+            }
         }
-        if let Some(position) = cursor_position
-            && !self.was_issued(&current_digest, target, position)
-        {
-            return Err(Issue::new(
-                IssueKind::Failed,
-                "the cursor was not one content.read returned for this document; read again \
-                 without it",
-            ));
+        if let Some(position) = cursor_position {
+            if !self.was_issued(&current_digest, target, position) {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the cursor was not one content.read returned for this document; read again \
+                     without it",
+                ));
+            }
+            if !self.was_issued_in(&current_digest, target, position, bounds) {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the cursor's target moved since that read; read again without it",
+                ));
+            }
         }
         if target == WordTarget::Selection && snapshot.start >= snapshot.end {
             return Ok(WordContentRead::Empty);
@@ -415,9 +463,10 @@ impl WordContentReader {
             super::selection_hash(&document.id, &raw, snapshot.from, chunk_end, next.is_some());
         let editable =
             snapshot.story == edit::BODY_STORY && !snapshot.protected && !snapshot.read_only;
-        self.remember(&current_digest, target, snapshot.from);
+        let bounds = (snapshot.start, snapshot.end);
+        self.remember(&current_digest, target, snapshot.from, bounds);
         if let Some(next) = next {
-            self.remember(&current_digest, target, next);
+            self.remember(&current_digest, target, next, bounds);
         }
         Ok(WordContentRead::Slice(WordContentSlice {
             document,

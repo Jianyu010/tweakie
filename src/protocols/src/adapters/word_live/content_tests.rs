@@ -1,5 +1,5 @@
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use super::*;
 use crate::readers::ReaderApp;
@@ -10,6 +10,8 @@ struct FakeContentBackend {
     story_before: String,
     text: String,
     start: u32,
+    /// The target's bounds moving after a read, as a moved selection or a new page does.
+    start_shift: AtomicU32,
     /// Extra UTF-16 units the reported end covers beyond the text, for an empty fetch.
     end_extra: u32,
     story: i32,
@@ -27,6 +29,7 @@ impl FakeContentBackend {
             story_before: String::new(),
             text: text.into(),
             start: 120,
+            start_shift: AtomicU32::new(0),
             end_extra: 0,
             story: edit::BODY_STORY,
             protected: false,
@@ -37,8 +40,12 @@ impl FakeContentBackend {
         })
     }
 
+    fn start(&self) -> u32 {
+        self.start + self.start_shift.load(Ordering::SeqCst)
+    }
+
     fn end(&self) -> u32 {
-        self.start + self.text.encode_utf16().count() as u32 + self.end_extra
+        self.start() + self.text.encode_utf16().count() as u32 + self.end_extra
     }
 }
 
@@ -52,8 +59,8 @@ impl WordContentBackend for FakeContentBackend {
     ) -> Result<Option<WordContentSnapshot>, Issue> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         *self.last.lock().unwrap() = Some((target, from));
-        let from = from.unwrap_or(self.start).clamp(self.start, self.end());
-        let offset = (from - self.start) as usize;
+        let from = from.unwrap_or(self.start()).clamp(self.start(), self.end());
+        let offset = (from - self.start()) as usize;
         let text: String = self
             .text
             .chars()
@@ -200,6 +207,37 @@ fn a_ref_names_its_document_target_and_chunk_and_another_documents_ref_is_refuse
         .unwrap_err();
     assert_eq!(error.kind, IssueKind::Failed);
     assert!(error.message.contains("content.read returned"));
+}
+
+#[test]
+fn a_follow_up_read_is_refused_after_the_target_moves() {
+    let backend = FakeContentBackend::with("hello");
+    let reader = WordContentReader::with_backend(backend.clone());
+    let first = slice(&reader, None, None);
+    let reference = word_ref(
+        r"C:\docs\Report.docx",
+        WordTarget::Selection,
+        first.chunk_start,
+    );
+    let cursor = word_cursor(WordTarget::Selection, first.chunk_start);
+    backend.start_shift.store(10, Ordering::SeqCst);
+    for (reference, cursor) in [
+        (Some(reference.as_str()), None),
+        (None, Some(cursor.as_str())),
+    ] {
+        let error = reader
+            .read(
+                &word_context(),
+                None,
+                reference,
+                cursor,
+                None,
+                &common::Cancel::default(),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind, IssueKind::Failed);
+        assert!(error.message.contains("moved"), "{error:?}");
+    }
 }
 
 #[test]

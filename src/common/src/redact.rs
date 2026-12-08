@@ -31,6 +31,18 @@ fn mask_private_keys(text: &str) -> Option<String> {
         // header is kept and the search moves past it.
         let label_at = begin + "-----BEGIN ".len();
         let Some(label_len) = rest[label_at..].find("-----") else {
+            // A header truncated before its closing dashes cannot be delimited. When the label
+            // still names a private key, everything after the marker is key material and is
+            // masked to the end, matching the unterminated-block rule above.
+            let line_end = rest[label_at..]
+                .find(['\r', '\n'])
+                .map_or(rest.len(), |at| label_at + at);
+            if rest[label_at..line_end].contains("PRIVATE KEY") {
+                out.push_str(&rest[..begin]);
+                out.push_str("[redacted private key]");
+                rest = "";
+                changed = true;
+            }
             break;
         };
         let after_header = label_at + label_len + "-----".len();
@@ -368,6 +380,17 @@ mod tests {
         let (text, applied) = redact_secrets("before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEow");
         assert!(applied);
         assert_eq!(text, "before\n[redacted private key]");
+    }
+
+    #[test]
+    fn a_header_truncated_before_its_closing_dashes_is_masked() {
+        let (text, applied) = redact_secrets("before\n-----BEGIN RSA PRIVATE KEY\nMIIEow");
+        assert!(applied, "a truncated private-key header fails closed");
+        assert_eq!(text, "before\n[redacted private key]");
+
+        let (text, applied) = redact_secrets("-----BEGIN CERTIFICATE\nMIIB");
+        assert!(!applied, "a truncated non-private header is not a key");
+        assert_eq!(text, "-----BEGIN CERTIFICATE\nMIIB");
     }
 
     #[test]
