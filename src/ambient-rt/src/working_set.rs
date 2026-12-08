@@ -9,9 +9,12 @@
 //!
 //! $$\text{AttentionScore}(w, t) = w_{\text{focus}} + w_{\text{visible\_ratio}} + \sum_{e} \text{weight}(e) \cdot e^{-\lambda (t - t_e)}$$
 
-use contracts::ScreenRect;
+use contracts::{ScreenRect, TargetVersion, WorkspaceInfo};
 
 use crate::behavior_engine::WindowFrame;
+
+/// How many recent foreground switches the attention view exposes for diagnosis.
+pub const MAX_SWITCH_CHAIN: usize = 8;
 
 /// Interaction events that contribute to a window's temporal attention heat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +102,43 @@ struct RecordedInteraction {
     kind: InteractionKind,
 }
 
+/// What the caller already knows and the view folds in. The working set never reads these
+/// itself: a workspace adapter supplies the metadata, the driver the idle time.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AttentionInputs {
+    /// How long the user has been idle, in milliseconds.
+    pub idle_ms: u64,
+    /// The focused workspace's metadata, when a document channel could report it.
+    pub workspace: Option<WorkspaceInfo>,
+    /// The target slice's version, when a bounded read issued one.
+    pub target_version: Option<TargetVersion>,
+    /// Capture pause, Secure Input or the lock screen.
+    pub paused: bool,
+    pub locked: bool,
+}
+
+/// One read-only view of what holds the user's attention: the working set's own history (epoch,
+/// focus start, ping-pong, switch chain) combined with the caller's metadata. Nothing in it is
+/// body text, and nothing in it is a second attention model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttentionView {
+    /// Advances on every foreground focus change; a pending look from an older epoch is void.
+    pub epoch: u64,
+    /// The app holding focus, when one is known.
+    pub current: Option<String>,
+    /// When the current focus episode began, in the caller's clock.
+    pub focus_since_ms: Option<u64>,
+    pub idle_ms: u64,
+    pub ping_pong_active: bool,
+    /// Recent focus switches, oldest first, at most [`MAX_SWITCH_CHAIN`].
+    pub switch_chain: Vec<(u64, String)>,
+    /// The focused workspace's metadata, including its selection and conservative `secure` flag.
+    pub workspace: Option<WorkspaceInfo>,
+    pub target_version: Option<TargetVersion>,
+    pub paused: bool,
+    pub locked: bool,
+}
+
 /// Tracks the user's multi-window `AttentionWorkingSet` over time using pure geometry and
 /// interaction timestamps.
 #[derive(Debug, Clone)]
@@ -109,6 +149,9 @@ pub struct AttentionWorkingSet {
     last_focused_app: Option<String>,
     last_dwell_sample: Option<(u64, String)>,
     active_windows: Vec<WorkingWindow>,
+    /// The current focus episode; every change advances it.
+    epoch: u64,
+    focus_since_ms: Option<u64>,
 }
 
 impl Default for AttentionWorkingSet {
@@ -126,11 +169,40 @@ impl AttentionWorkingSet {
             last_focused_app: None,
             last_dwell_sample: None,
             active_windows: Vec::new(),
+            epoch: 0,
+            focus_since_ms: None,
         }
     }
 
     pub fn config(&self) -> &WorkingSetConfig {
         &self.config
+    }
+
+    /// The current focus episode; a look made under one epoch is void after a switch.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// When the current focus episode began, in the caller's clock.
+    pub fn focus_since_ms(&self) -> Option<u64> {
+        self.focus_since_ms
+    }
+
+    /// One read-only attention view at `now_ms`, folding in what the caller already knows.
+    pub fn view(&self, now_ms: u64, inputs: AttentionInputs) -> AttentionView {
+        let start = self.focus_switches.len().saturating_sub(MAX_SWITCH_CHAIN);
+        AttentionView {
+            epoch: self.epoch,
+            current: self.last_focused_app.clone(),
+            focus_since_ms: self.focus_since_ms,
+            idle_ms: inputs.idle_ms,
+            ping_pong_active: self.is_ping_pong_active(now_ms),
+            switch_chain: self.focus_switches[start..].to_vec(),
+            workspace: inputs.workspace,
+            target_version: inputs.target_version,
+            paused: inputs.paused,
+            locked: inputs.locked,
+        }
     }
 
     /// Records an explicit interaction event (`Focus`, `Click`, `HoverScroll`, `CursorDwell`)
@@ -145,7 +217,7 @@ impl AttentionWorkingSet {
             if self.last_focused_app.is_some() {
                 self.focus_switches.push((now_ms, app.clone()));
             }
-            self.last_focused_app = Some(app.clone());
+            self.note_focus(now_ms, app.clone());
         }
         self.events.push(RecordedInteraction {
             at_ms: now_ms,
@@ -184,7 +256,7 @@ impl AttentionWorkingSet {
             if self.last_focused_app.is_some() {
                 self.focus_switches.push((now_ms, focused.to_string()));
             }
-            self.last_focused_app = Some(focused.to_string());
+            self.note_focus(now_ms, focused.to_string());
             self.events.push(RecordedInteraction {
                 at_ms: now_ms,
                 app: focused.to_string(),
@@ -333,6 +405,14 @@ impl AttentionWorkingSet {
             .map(|(_, app)| app.as_str())
             .collect();
         recent.len() >= self.config.ping_pong_min_switches
+    }
+
+    /// Starts a new focus episode: the epoch advances and the start time resets. Every new
+    /// app, including the first, opens one.
+    fn note_focus(&mut self, now_ms: u64, app: String) {
+        self.epoch = self.epoch.saturating_add(1);
+        self.focus_since_ms = Some(now_ms);
+        self.last_focused_app = Some(app);
     }
 
     fn prune(&mut self, now_ms: u64) {
@@ -546,5 +626,110 @@ mod tests {
         // After the 5s ping-pong window elapses without switches, ping-pong hold clears.
         ws.update(8_000, &windows, Some("A"), None);
         assert!(!ws.is_ping_pong_active(8_000));
+    }
+
+    fn two_windows() -> Vec<WindowFrame> {
+        vec![
+            WindowFrame {
+                rect: rect(0.0, 0.0, 960.0, 1080.0),
+                app: "A".into(),
+            },
+            WindowFrame {
+                rect: rect(960.0, 0.0, 960.0, 1080.0),
+                app: "B".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn the_attention_view_advances_its_epoch_on_each_focus_episode() {
+        let windows = two_windows();
+        let mut ws = AttentionWorkingSet::default();
+        let view = ws.view(0, AttentionInputs::default());
+        assert_eq!(view.epoch, 0, "no focus has been observed yet");
+        assert!(view.current.is_none() && view.focus_since_ms.is_none());
+
+        ws.update(1_000, &windows, Some("A"), None);
+        let view = ws.view(1_000, AttentionInputs::default());
+        assert_eq!(view.epoch, 1);
+        assert_eq!(view.current.as_deref(), Some("A"));
+        assert_eq!(view.focus_since_ms, Some(1_000));
+        assert!(view.switch_chain.is_empty(), "the first focus is no switch");
+
+        ws.update(1_600, &windows, Some("B"), None);
+        ws.update(2_200, &windows, Some("A"), None);
+        let view = ws.view(2_200, AttentionInputs::default());
+        assert_eq!(view.epoch, 3);
+        assert_eq!(view.current.as_deref(), Some("A"));
+        assert_eq!(view.focus_since_ms, Some(2_200));
+        assert_eq!(
+            view.switch_chain,
+            vec![(1_600, "B".to_string()), (2_200, "A".to_string())]
+        );
+        assert!(view.ping_pong_active, "two rapid switches is ping-pong");
+    }
+
+    #[test]
+    fn the_switch_chain_stays_bounded() {
+        let windows = two_windows();
+        let mut ws = AttentionWorkingSet::default();
+        let mut now = 0;
+        for i in 0..12 {
+            now += 100;
+            let app = if i % 2 == 0 { "A" } else { "B" };
+            ws.update(now, &windows, Some(app), None);
+        }
+        let view = ws.view(now, AttentionInputs::default());
+        assert_eq!(view.epoch, 12);
+        assert_eq!(view.switch_chain.len(), MAX_SWITCH_CHAIN);
+        assert_eq!(
+            view.switch_chain.last().map(|(_, app)| app.as_str()),
+            Some("B"),
+            "the newest switch is kept"
+        );
+    }
+
+    #[test]
+    fn the_view_carries_the_callers_metadata_unchanged() {
+        use contracts::{
+            ContentAction, ContentKind, ContentSource, DocumentId, TargetAnchor, TargetHash,
+            WorkspaceId, WorkspaceSelection,
+        };
+        let info = WorkspaceInfo {
+            workspace_id: WorkspaceId("word".into()),
+            document_id: DocumentId("C:/docs/report.docx".into()),
+            kind: ContentKind::Document,
+            label: Some("report.docx".into()),
+            dirty: Some(true),
+            secure: false,
+            selection: Some(WorkspaceSelection {
+                start: 120,
+                end: 125,
+                caret: 125,
+            }),
+            actions: vec![ContentAction::Read],
+            source: ContentSource::Com,
+        };
+        let version = TargetVersion {
+            workspace_id: WorkspaceId("word".into()),
+            document_id: DocumentId("C:/docs/report.docx".into()),
+            target_anchor: TargetAnchor("text_range:120".into()),
+            target_hash: TargetHash("sha1:raw".into()),
+        };
+        let ws = AttentionWorkingSet::default();
+        let view = ws.view(
+            55,
+            AttentionInputs {
+                idle_ms: 5_400,
+                workspace: Some(info.clone()),
+                target_version: Some(version.clone()),
+                paused: true,
+                locked: false,
+            },
+        );
+        assert_eq!(view.idle_ms, 5_400);
+        assert_eq!(view.workspace, Some(info));
+        assert_eq!(view.target_version, Some(version));
+        assert!(view.paused && !view.locked);
     }
 }

@@ -1003,6 +1003,17 @@ impl CompanionCoordinator {
         }
     }
 
+    /// The attention epoch: advances on every foreground focus change, so a proactive look from
+    /// an older epoch can be recognized as describing a window the user has left.
+    pub fn attention_epoch(&self) -> u64 {
+        self.working_set.epoch()
+    }
+
+    /// When the current focus episode began, in the coordinator's monotonic clock.
+    pub fn attention_focus_since_ms(&self) -> Option<u64> {
+        self.working_set.focus_since_ms()
+    }
+
     /// Records a user input interaction (`Focus`, `Click`, `HoverScroll`, `CursorDwell`) for
     /// multi-window working-set scoring and triggers a subtle companion reaction on active input.
     pub fn record_interaction(&mut self, now_ms: u64, app: &str, kind: InteractionKind) {
@@ -2620,5 +2631,25 @@ mod tests {
         assert!(!coord.is_teleporting());
         assert_eq!(coord.avatar_view().animation, "idle");
         assert_eq!(coord.avatar_rect(), source);
+    }
+
+    #[test]
+    fn attention_epoch_and_focus_start_follow_the_working_set() {
+        let mut coord = CompanionCoordinator::new();
+        assert_eq!(coord.attention_epoch(), 0);
+        assert_eq!(coord.attention_focus_since_ms(), None);
+
+        coord.record_interaction(1_000, "IDE", InteractionKind::Focus);
+        assert_eq!(coord.attention_epoch(), 1);
+        assert_eq!(coord.attention_focus_since_ms(), Some(1_000));
+
+        coord.record_interaction(1_500, "Browser", InteractionKind::Focus);
+        assert_eq!(coord.attention_epoch(), 2);
+        assert_eq!(coord.attention_focus_since_ms(), Some(1_500));
+
+        // A click inside the same window is not a new episode.
+        coord.record_interaction(1_900, "Browser", InteractionKind::Click);
+        assert_eq!(coord.attention_epoch(), 2);
+        assert_eq!(coord.attention_focus_since_ms(), Some(1_500));
     }
 }

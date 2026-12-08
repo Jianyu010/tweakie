@@ -15,15 +15,15 @@ mod settings;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
     ActionGate, ActionOffer, ActionView, AnalysisResult, BubbleOutcome, Cancel, Consent,
     DesktopBinding, GateDecision, InteractionKind, Ledger, LookHost, LookInput, LookSignals,
-    ModelCallOrigin, ModelMode, ModelRouter, PanelState, Poll, PollReason, PostTail, Session,
-    Tails, WindowFrame, current_body_hash, focus_started_at, system_proxy,
+    MAX_IN_FLIGHT, ModelCallOrigin, ModelMode, ModelRouter, PanelState, Poll, PollReason, PostTail,
+    Session, Tails, WindowFrame, current_body_hash, focus_started_at, system_proxy,
 };
 use contracts::{AttentionTail, ModelRouteKind, OutputGrade, ScreenRect};
 use driver::{DisplayId, DriverError, HotKey, HotKeyId, InputEvent, Key, Modifiers, OsDriver};
@@ -1434,6 +1434,21 @@ fn hover_survives_cursor_gap(latched: bool, last_seen_ms: u64, now_ms: u64) -> b
     latched && now_ms.saturating_sub(last_seen_ms) < CHATBOX_HOVER_HOLD_MS
 }
 
+/// Whether the one-at-a-time flag still reflects a live look. A worker older than the host's
+/// in-flight window is presumed hung; the loop clears the flag so a later poll can time the
+/// host's mark out instead of the feature staying silent for the rest of the session.
+fn look_within_in_flight(started: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    started.is_some_and(|at| now.saturating_duration_since(at) < MAX_IN_FLIGHT)
+}
+
+/// The attention epoch's focus start as a monotonic instant, given the wall clock `now_ms`. A
+/// backward clock (`now_ms < since_ms`) is no signal rather than "just focused": rebuilding it
+/// as `now_at` would arm the settle gate on every check until the clock caught up.
+fn focus_since_at(now_ms: u64, since_ms: Option<u64>, now_at: SystemTime) -> Option<SystemTime> {
+    let elapsed = now_ms.checked_sub(since_ms?)?;
+    now_at.checked_sub(Duration::from_millis(elapsed))
+}
+
 /// Pointer-over attendance latches after the pointer enters the card: motion is the entry
 /// condition, but a pointer resting on the card keeps the cat settled. A card that slides under a
 /// parked pointer never sees that entry motion, so it does not attend itself. A moving pointer
@@ -2556,7 +2571,11 @@ fn start_companion_loop(app: AppHandle) {
         let look_host = Arc::new(Mutex::new(LookHost::new(
             &lock(&app.state::<App>().rules).proactive,
         )));
-        let look_running = Arc::new(AtomicBool::new(false));
+        // The flag holds the running look's generation (0 = none), so a worker that outlived the
+        // in-flight window cannot release the slot of the look that replaced it.
+        let look_running = Arc::new(AtomicU64::new(0));
+        let mut look_generation: u64 = 0;
+        let mut look_started_at: Option<std::time::Instant> = None;
         let mut last_look_check_ms: u64 = 0;
         let mut last_look_rules = lock(&app.state::<App>().rules).proactive.clone();
         // The resource recipe (#405, spec §7): one log line a minute with the delta, counts only.
@@ -2861,7 +2880,19 @@ fn start_companion_loop(app: AppHandle) {
             // lightweight ring view (events and bodies, no frames and no OS probe) and the host
             // re-checks the switch, consent, pause, allowlist and hourly caps, so the switch
             // being off, or a paused or unidentified front, skips the read entirely.
-            if !look_running.load(Ordering::Acquire)
+            // A worker that hangs rather than panics holds this flag, and the host's own
+            // recovery only runs when poll is reached; after its in-flight window, clear the
+            // flag so the next poll can time the mark out. The stale look is past its packet
+            // deadline, so it cannot place a line even if it wakes.
+            if look_running.load(Ordering::Acquire) != 0
+                && !look_within_in_flight(look_started_at, std::time::Instant::now())
+            {
+                // The worker keeps its generation, so its late report cannot clear the slot of
+                // the look that replaces it.
+                look_running.store(0, Ordering::Release);
+                eprintln!("tweakie: proactive look exceeded the in-flight window; recovering");
+            }
+            if look_running.load(Ordering::Acquire) == 0
                 && now.wrapping_sub(last_look_check_ms) >= LOOK_CHECK_MS
             {
                 last_look_check_ms = now;
@@ -2937,6 +2968,19 @@ fn start_companion_loop(app: AppHandle) {
                     (None, Some(ring)) => {
                         let focus_at = focus_started_at(&ring.events);
                         let body_hash = current_body_hash(&ring.spans, focus_at);
+                        // The trigger gates read the caller's clocks rather than sensing them
+                        // again: the session's idle time and the companion's attention epoch
+                        // say whether this is a moment worth a look. An unreadable idle time is
+                        // no signal, and a new focus episode starts the settle window.
+                        let idle = state.driver.idle_time().ok().flatten();
+                        let (epoch, focus_since_ms) = {
+                            let companion = lock(&state.companion);
+                            (
+                                companion.attention_epoch(),
+                                companion.attention_focus_since_ms(),
+                            )
+                        };
+                        let focus_since = focus_since_at(now, focus_since_ms, now_at);
                         let polled = {
                             // Lock order host -> session -> gate, as the judge worker's settle
                             // holds them; the reverse would deadlock against it.
@@ -2957,16 +3001,24 @@ fn start_companion_loop(app: AppHandle) {
                                     rules: &proactive,
                                     paused: ring.paused,
                                     allowed,
+                                    idle,
+                                    focus_since,
+                                    explicit_busy: session.is_busy(),
+                                    epoch,
+                                    target_version: None,
                                 },
                             )
                         };
                         if let Poll::Due(look) = polled {
-                            look_running.store(true, Ordering::Release);
+                            look_generation = look_generation.wrapping_add(1).max(1);
+                            look_running.store(look_generation, Ordering::Release);
+                            look_started_at = Some(std::time::Instant::now());
                             proactive::spawn_look(
                                 &app,
                                 look_host.clone(),
                                 look,
                                 ring.policy_revision,
+                                look_generation,
                                 look_running.clone(),
                             );
                         }
@@ -3902,6 +3954,33 @@ mod tests {
             phys_rect: phys,
             scale,
         }
+    }
+
+    #[test]
+    fn a_focus_start_maps_onto_the_monotonic_clock() {
+        let now_at = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        assert_eq!(
+            focus_since_at(10_000, Some(7_500), now_at),
+            Some(now_at - Duration::from_millis(2_500))
+        );
+        assert_eq!(focus_since_at(10_000, None, now_at), None);
+        assert_eq!(
+            focus_since_at(7_000, Some(7_500), now_at),
+            None,
+            "a backward wall clock is no signal, not a fresh focus"
+        );
+    }
+
+    #[test]
+    fn a_hung_look_stops_holding_the_one_at_a_time_flag() {
+        let now = std::time::Instant::now();
+        assert!(look_within_in_flight(Some(now), now));
+        assert!(look_within_in_flight(
+            Some(now - MAX_IN_FLIGHT + Duration::from_secs(1)),
+            now
+        ));
+        assert!(!look_within_in_flight(Some(now - MAX_IN_FLIGHT), now));
+        assert!(!look_within_in_flight(None, now));
     }
 
     #[test]
