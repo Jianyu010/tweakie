@@ -4,9 +4,10 @@
 //! surface and no adapter invents its own. `workspace.current` answers from the injected
 //! metadata read and never renders body text; `content.read` answers from the injected bounded
 //! read with the 2,000-token cap owned here. `content.edit(mode=propose)` re-reads the target,
-//! checks the version the model saw and holds a bounded proposal in this run; nothing is written
-//! until an apply, which is still an `Unsupported` note — never fabricated content and never a
-//! silent success.
+//! checks the version the model saw and holds a bounded proposal in this run. `mode=apply`
+//! resolves a proposal id or the version the model echoed, then hands the edit to the injected
+//! write port, which re-reads the target, writes one range and returns the new version. A
+//! changed target is `NotDone`, never overwritten — no fabricated content and no silent success.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -16,10 +17,10 @@ use std::time::{Duration, Instant, SystemTime};
 use common::tokens::text_tokens;
 use common::{Cancel, one_line};
 use contracts::{
-    Budget, CaptureMethod, Confidence, ContentEditRequest, ContentNode, ContentRef, ContentTarget,
-    ContextBundle, EditMode, EditOp, Evidence, EvidenceContent, EvidenceHandle, Issue, IssueKind,
-    Provenance, Redaction, RedactionStatus, SideEffect, TargetVersion, Tier, ToolCall, ToolResult,
-    Trust, TweakieTool, WorkspaceId, WorkspaceInfo,
+    Budget, CaptureMethod, Confidence, ContentEditRequest, ContentNode, ContentRef, ContentSource,
+    ContentTarget, ContextBundle, EditMode, EditOp, Evidence, EvidenceContent, EvidenceHandle,
+    Issue, IssueKind, Provenance, Redaction, RedactionStatus, SideEffect, TargetVersion, Tier,
+    ToolCall, ToolResult, Trust, TweakieTool, WorkspaceId, WorkspaceInfo,
 };
 use model_call::api::AgentToolSpec;
 
@@ -89,6 +90,59 @@ pub enum ContentRead {
     Failed(Issue),
 }
 
+/// One apply after the runtime resolved which read it is based on. The version is the one the
+/// port must still find at the ref.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContentApplyRequest {
+    pub reference: ContentRef,
+    pub op: EditOp,
+    pub value: String,
+    pub expected_version: TargetVersion,
+}
+
+/// What a write left around the edit. Measured, not assumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentApplyEffects {
+    pub focus_changed: bool,
+    /// Whether the app reported its selection after the write.
+    pub selection_known: bool,
+    pub selection_start: u32,
+    pub selection_end: u32,
+}
+
+/// One applied edit, with nothing that shows document text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContentApplied {
+    pub reference: ContentRef,
+    /// The new version, when a fresh read after the write could supply it. The previous version
+    /// is stale from this moment on.
+    pub version: Option<TargetVersion>,
+    pub source: ContentSource,
+    /// Whether the adapter proved the replacement landed, not merely that a write ran.
+    pub verified: bool,
+    /// Whether the write is one undo step. Word exposes no record id; the closed record is the
+    /// evidence a single Ctrl+Z takes the whole edit back.
+    pub undo_record_closed: bool,
+    pub effects: ContentApplyEffects,
+}
+
+/// What one apply found.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ContentApply {
+    Applied(ContentApplied),
+    /// The edit was refused or failed; nothing is claimed as written. A target change is
+    /// reported here, never retried onto new text.
+    NotDone(Issue),
+    NotWorkspace,
+}
+
+/// Writes one edit a read named. The adapter maps the opaque ref to its own offsets, re-reads
+/// the target and compares the version before writing; the tool owns only the request shape and
+/// the receipt wording.
+pub trait ContentWritePort: Send + Sync {
+    fn apply(&self, request: &ContentApplyRequest, cancel: &Cancel) -> ContentApply;
+}
+
 /// One proposal the run holds: the target it was made against, the op and the full value. A
 /// proposal writes nothing; an apply (a later build) consumes it.
 #[derive(Debug, Clone, PartialEq)]
@@ -144,11 +198,28 @@ impl ProposalStore {
         id
     }
 
-    /// The proposal the apply path will consume; proposals expire on lookup.
-    #[allow(dead_code)]
-    fn get(&mut self, id: &str, now: Instant) -> Option<&Proposal> {
+    /// The proposal an apply validates against, read without spending it: a refused write must
+    /// leave it held so the model can fix its request and retry the same id.
+    fn peek(&mut self, id: &str, now: Instant) -> Option<Proposal> {
         self.prune(now);
-        self.entries.iter().find(|proposal| proposal.id == id)
+        self.entries
+            .iter()
+            .find(|proposal| proposal.id == id)
+            .cloned()
+    }
+
+    /// Spend a proposal once its write landed. One spend, so a second apply cannot replay the
+    /// same id.
+    fn take(&mut self, id: &str, now: Instant) -> Option<Proposal> {
+        self.prune(now);
+        let at = self.entries.iter().position(|proposal| proposal.id == id)?;
+        self.entries.remove(at)
+    }
+
+    /// Drop every proposal for a target that has just been written: their versions are stale.
+    fn invalidate(&mut self, reference: &ContentRef) {
+        self.entries
+            .retain(|proposal| &proposal.reference != reference);
     }
 
     fn prune(&mut self, now: Instant) {
@@ -261,19 +332,25 @@ pub fn content_edit_spec() -> AgentToolSpec {
 
 /// The handlers for the three content tools. `workspace.current` and `content.read` answer from
 /// the injected reads; `content.edit(mode=propose)` answers from the same bounded read and holds
-/// the proposal here. An apply is still `Unsupported` until its adapter lands. The edit's own
+/// the proposal here; an apply resolves the version and delegates the write. The edit's own
 /// precondition is checked first, so the model learns the real reason it cannot run.
 pub struct ContentTools {
     workspace: Arc<dyn WorkspaceReadPort>,
     content: Arc<dyn ContentReadPort>,
+    write: Arc<dyn ContentWritePort>,
     proposals: std::sync::Mutex<ProposalStore>,
 }
 
 impl ContentTools {
-    pub fn new(workspace: Arc<dyn WorkspaceReadPort>, content: Arc<dyn ContentReadPort>) -> Self {
+    pub fn new(
+        workspace: Arc<dyn WorkspaceReadPort>,
+        content: Arc<dyn ContentReadPort>,
+        write: Arc<dyn ContentWritePort>,
+    ) -> Self {
         Self {
             workspace,
             content,
+            write,
             proposals: std::sync::Mutex::new(ProposalStore::new()),
         }
     }
@@ -429,12 +506,179 @@ impl ContentTools {
         };
         match request.mode {
             EditMode::Propose => self.propose(call, request, cancel),
-            EditMode::Apply => ToolResult::failed(
+            EditMode::Apply => self.apply(call, request, cancel),
+        }
+    }
+
+    /// Resolve which read the apply is based on, then let the write port re-check the target and
+    /// write it. A proposal is one-shot, but only a write spends it: a refused apply leaves it
+    /// held for a corrected retry, and a successful write also drops every other proposal for
+    /// the same target.
+    fn apply(&self, call: &ToolCall, request: &ContentEditRequest, cancel: &Cancel) -> ToolResult {
+        if request.op == EditOp::Insert && request.value.is_empty() {
+            return ToolResult::failed(
+                call.id.clone(),
+                Issue::new(
+                    IssueKind::Failed,
+                    "the inserted text is empty; nothing would be written",
+                ),
+            );
+        }
+        let now = Instant::now();
+        let resolved = if let Some(id) = request.proposal_id.as_deref() {
+            let proposal = self
+                .proposals
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .peek(id, now);
+            let Some(proposal) = proposal else {
+                return ToolResult::failed(
+                    call.id.clone(),
+                    Issue::new(
+                        IssueKind::Failed,
+                        format!(
+                            "`{id}` is not a held proposal; it may have expired or already been \
+                             applied. Propose again or apply with expected_version"
+                        ),
+                    ),
+                );
+            };
+            if proposal.reference != request.reference
+                || proposal.op != request.op
+                || proposal.value != request.value
+            {
+                return ToolResult::failed(
+                    call.id.clone(),
+                    Issue::new(
+                        IssueKind::Failed,
+                        "the proposal id names a different ref, op or value than this request; \
+                         send the proposal's own ref, op and value, or apply with expected_version",
+                    ),
+                );
+            }
+            if let Some(expected) = &request.expected_version
+                && !expected.matches(&proposal.version)
+            {
+                return ToolResult::failed(
+                    call.id.clone(),
+                    Issue::new(
+                        IssueKind::Failed,
+                        "the expected_version does not match the proposal's read; apply the \
+                         proposal without a different expected_version",
+                    ),
+                );
+            }
+            (
+                proposal.reference,
+                proposal.op,
+                proposal.value,
+                proposal.version,
+                Some(id.to_string()),
+            )
+        } else {
+            // `refusal()` has already guaranteed a well-formed version here.
+            let Some(version) = request.expected_version.clone() else {
+                return ToolResult::failed(
+                    call.id.clone(),
+                    Issue::new(
+                        IssueKind::Failed,
+                        "an apply must name the read it is based on, as expected_version or \
+                         proposal_id",
+                    ),
+                );
+            };
+            (
+                request.reference.clone(),
+                request.op,
+                request.value.clone(),
+                version,
+                None,
+            )
+        };
+        let (reference, op, value, expected_version, proposal_id) = resolved;
+        match self.write.apply(
+            &ContentApplyRequest {
+                reference: reference.clone(),
+                op,
+                value,
+                expected_version,
+            },
+            cancel,
+        ) {
+            ContentApply::Applied(applied) => {
+                // The write landed, so the proposal is spent and the target changed under every
+                // other proposal for it.
+                {
+                    let mut proposals = self
+                        .proposals
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(id) = &proposal_id {
+                        proposals.take(id, now);
+                    }
+                    proposals.invalidate(&reference);
+                }
+                let text = apply_receipt(&applied, op, proposal_id.as_deref());
+                let mut issues = Vec::new();
+                if applied.version.is_none() {
+                    issues.push(Issue::new(
+                        IssueKind::Downgraded,
+                        "the edit was applied, but a fresh version could not be read; read the \
+                         target again before the next edit",
+                    ));
+                }
+                if !applied.verified {
+                    issues.push(Issue::new(
+                        IssueKind::Downgraded,
+                        "the edit was applied, but the replacement could not be read back; read \
+                         the target again before the next edit",
+                    ));
+                }
+                if !applied.undo_record_closed {
+                    issues.push(Issue::new(
+                        IssueKind::Downgraded,
+                        "the edit was applied, but Word did not close its undo record; it may not \
+                         be one undo step",
+                    ));
+                }
+                ToolResult {
+                    id: call.id.clone(),
+                    bundle: ContextBundle {
+                        evidence: vec![Evidence {
+                            handle: EvidenceHandle(format!("edit:{}", applied.reference.0)),
+                            tier: Tier::Text,
+                            content: EvidenceContent::Text(text),
+                            provenance: Provenance {
+                                tool: CONTENT_EDIT.into(),
+                                source: applied
+                                    .version
+                                    .as_ref()
+                                    .map(|version| version.document_id.0.clone()),
+                                at: SystemTime::now(),
+                                method: CaptureMethod::Adapter,
+                                confidence: Confidence::High,
+                            },
+                            trust: Trust::Untrusted,
+                            redaction: Redaction {
+                                status: RedactionStatus::None,
+                            },
+                            cost: Budget::default(),
+                            estimate_tokens: None,
+                        }],
+                        return_tail: None,
+                    },
+                    issues,
+                    cached: false,
+                    // The write happened; the action summary belongs to the tool's own result.
+                    action: None,
+                }
+            }
+            ContentApply::NotDone(issue) => ToolResult::failed(call.id.clone(), issue),
+            ContentApply::NotWorkspace => ToolResult::failed(
                 call.id.clone(),
                 Issue::new(
                     IssueKind::Unsupported,
-                    "`content.edit` in apply mode has no write adapter in this build; a proposal \
-                     changes nothing and is held for a later authorized apply",
+                    "this ask was not captured over a document workspace",
                 ),
             ),
         }
@@ -703,12 +947,80 @@ fn diff_block(original: &str, value: &str) -> (String, bool) {
     (out, truncated)
 }
 
+/// The receipt the model reads after a write: the new ref and version, what was verified, how
+/// the app around it moved, and whether one undo step covers the edit.
+fn apply_receipt(applied: &ContentApplied, op: EditOp, proposal_id: Option<&str>) -> String {
+    let mut text = String::from("schema: tweakie.content-edit/0.1\n");
+    field(&mut text, "mode", EditMode::Apply.as_str());
+    field(&mut text, "op", op.as_str());
+    if let Some(id) = proposal_id {
+        field(&mut text, "proposal.id", id);
+    }
+    field(&mut text, "result", "applied");
+    field(&mut text, "ref", &applied.reference.0);
+    match &applied.version {
+        Some(version) => {
+            field(&mut text, "workspace.id", &version.workspace_id.0);
+            field(&mut text, "document.id", &version.document_id.0);
+            field(&mut text, "anchor", &version.target_anchor.0);
+            field(&mut text, "version.hash", &version.target_hash.0);
+        }
+        None => {
+            field(&mut text, "document.id", "unknown");
+            field(&mut text, "new_version", "unavailable");
+        }
+    }
+    field(&mut text, "source", applied.source.as_str());
+    field(
+        &mut text,
+        "verified",
+        if applied.verified { "yes" } else { "no" },
+    );
+    field(
+        &mut text,
+        "undo.record",
+        if applied.undo_record_closed {
+            "closed"
+        } else {
+            "open"
+        },
+    );
+    field(
+        &mut text,
+        "undo.id",
+        "none (Word groups the edit in one record)",
+    );
+    field(
+        &mut text,
+        "effects.focus",
+        if applied.effects.focus_changed {
+            "changed"
+        } else {
+            "unchanged"
+        },
+    );
+    if applied.effects.selection_known {
+        field(
+            &mut text,
+            "effects.selection",
+            &format!(
+                "{}..{}",
+                applied.effects.selection_start, applied.effects.selection_end
+            ),
+        );
+    } else {
+        field(&mut text, "effects.selection", "unknown");
+    }
+    text
+}
+
 /// The receipt the model reads for a proposal: what it is bound to and what would change.
 fn proposal_receipt(id: &str, node: &ContentNode, op: EditOp, diff: &str) -> String {
     let mut text = String::from("schema: tweakie.content-edit/0.1\n");
     field(&mut text, "proposal.id", id);
     field(&mut text, "mode", EditMode::Propose.as_str());
     field(&mut text, "op", op.as_str());
+    field(&mut text, "workspace.id", &node.version.workspace_id.0);
     field(&mut text, "document.id", &node.version.document_id.0);
     field(&mut text, "ref", &node.reference.0);
     field(&mut text, "anchor", &node.version.target_anchor.0);
@@ -945,6 +1257,34 @@ mod tests {
         }
     }
 
+    struct FakeWrite {
+        answer: ContentApply,
+        seen: Mutex<Option<ContentApplyRequest>>,
+        calls: Mutex<usize>,
+    }
+
+    impl FakeWrite {
+        fn with(answer: ContentApply) -> Arc<Self> {
+            Arc::new(Self {
+                answer,
+                seen: Mutex::new(None),
+                calls: Mutex::new(0),
+            })
+        }
+
+        fn unreachable() -> Arc<Self> {
+            Self::with(ContentApply::NotWorkspace)
+        }
+    }
+
+    impl ContentWritePort for FakeWrite {
+        fn apply(&self, request: &ContentApplyRequest, _: &Cancel) -> ContentApply {
+            *self.seen.lock().unwrap() = Some(request.clone());
+            *self.calls.lock().unwrap() += 1;
+            self.answer.clone()
+        }
+    }
+
     fn content_tools(read: ContentRead) -> ContentTools {
         ContentTools::new(
             Arc::new(FakeWorkspace(WorkspaceRead::NotWorkspace)),
@@ -952,6 +1292,7 @@ mod tests {
                 read,
                 seen: Mutex::new(None),
             }),
+            FakeWrite::unreachable(),
         )
     }
 
@@ -962,6 +1303,7 @@ mod tests {
                 read: ContentRead::NotWorkspace,
                 seen: Mutex::new(None),
             }),
+            FakeWrite::unreachable(),
         )
     }
 
@@ -1198,6 +1540,7 @@ mod tests {
         let tools = ContentTools::new(
             Arc::new(FakeWorkspace(WorkspaceRead::NotWorkspace)),
             port.clone(),
+            FakeWrite::unreachable(),
         );
         tools.call(
             &read_call(Some("word:ref:page:0"), Some("page:42")),
@@ -1317,6 +1660,7 @@ mod tests {
         let tools = ContentTools::new(
             Arc::new(FakeWorkspace(WorkspaceRead::NotWorkspace)),
             port.clone(),
+            FakeWrite::unreachable(),
         );
         (tools, port)
     }
@@ -1493,7 +1837,11 @@ mod tests {
             }),
             seen: Mutex::new(None),
         });
-        let tools = ContentTools::new(Arc::new(FakeWorkspace(WorkspaceRead::NotWorkspace)), port);
+        let tools = ContentTools::new(
+            Arc::new(FakeWorkspace(WorkspaceRead::NotWorkspace)),
+            port,
+            FakeWrite::unreachable(),
+        );
         let result = tools.call(&edit(propose_request("bye")), &Cancel::default());
         assert_eq!(
             result.bundle.evidence[0].redaction.status,
@@ -1554,8 +1902,8 @@ mod tests {
             version.clone(),
             expired_at,
         );
-        assert!(store.get(&expired, now).is_none());
-        assert!(store.get("proposal-unknown", now).is_none());
+        assert!(store.take(&expired, now).is_none());
+        assert!(store.take("proposal-unknown", now).is_none());
 
         let held = store.insert(
             ContentRef("r-2".into()),
@@ -1564,7 +1912,20 @@ mod tests {
             version.clone(),
             now,
         );
-        assert_eq!(store.get(&held, now).map(|p| p.value.as_str()), Some("v"));
+        assert_eq!(store.take(&held, now).map(|p| p.value), Some("v".into()));
+        assert!(
+            store.take(&held, now).is_none(),
+            "a spent proposal cannot be replayed"
+        );
+        let held = store.insert(
+            ContentRef("r-2".into()),
+            EditOp::Replace,
+            "v".into(),
+            version.clone(),
+            now,
+        );
+        store.invalidate(&ContentRef("r-2".into()));
+        assert!(store.take(&held, now).is_none(), "the target was written");
         for _ in 0..=MAX_PROPOSALS {
             store.insert(
                 ContentRef("r-3".into()),
@@ -1575,6 +1936,218 @@ mod tests {
             );
         }
         assert_eq!(store.entries.len(), MAX_PROPOSALS);
-        assert!(store.get(&held, now).is_none(), "the oldest made room");
+    }
+
+    fn write_tools(read: ContentRead, write: Arc<FakeWrite>) -> ContentTools {
+        ContentTools::new(
+            Arc::new(FakeWorkspace(WorkspaceRead::NotWorkspace)),
+            Arc::new(FakeContent {
+                read,
+                seen: Mutex::new(None),
+            }),
+            write,
+        )
+    }
+
+    fn applied(reference: &str, hash: &str) -> ContentApplied {
+        ContentApplied {
+            reference: ContentRef(reference.into()),
+            version: Some(TargetVersion {
+                workspace_id: WorkspaceId("word".into()),
+                document_id: DocumentId("C:/docs/report.docx".into()),
+                target_anchor: TargetAnchor("text_range:120".into()),
+                target_hash: TargetHash(hash.into()),
+            }),
+            source: ContentSource::Com,
+            verified: true,
+            undo_record_closed: true,
+            effects: ContentApplyEffects {
+                focus_changed: false,
+                selection_known: true,
+                selection_start: 125,
+                selection_end: 125,
+            },
+        }
+    }
+
+    #[test]
+    fn an_apply_with_a_version_writes_once_and_returns_the_new_version() {
+        let write = FakeWrite::with(ContentApply::Applied(applied(
+            "word:ref:selection:120",
+            "sha1:new",
+        )));
+        let tools = write_tools(ContentRead::NotWorkspace, write.clone());
+        let mut request = apply_without_version();
+        request.expected_version = Some(node_version());
+        let result = tools.call(&edit(request), &Cancel::default());
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
+        assert_eq!(*write.calls.lock().unwrap(), 1);
+        assert_eq!(
+            *write.seen.lock().unwrap(),
+            Some(ContentApplyRequest {
+                reference: ContentRef("r-1".into()),
+                op: EditOp::Replace,
+                value: "shorter".into(),
+                expected_version: node_version(),
+            })
+        );
+        let text = evidence_text(&result);
+        for expected in [
+            "mode: apply",
+            "op: replace",
+            "result: applied",
+            "ref: word:ref:selection:120",
+            "workspace.id: word",
+            "document.id: C:/docs/report.docx",
+            "anchor: text_range:120",
+            "version.hash: sha1:new",
+            "source: com",
+            "verified: yes",
+            "undo.record: closed",
+            "effects.focus: unchanged",
+            "effects.selection: 125..125",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in {text:?}");
+        }
+    }
+
+    #[test]
+    fn a_proposal_apply_consumes_the_proposal_and_stales_its_siblings() {
+        let write = FakeWrite::with(ContentApply::Applied(applied(
+            "word:ref:selection:120",
+            "sha1:new",
+        )));
+        let tools = write_tools(
+            ContentRead::Nodes(ContentReadResult {
+                nodes: vec![node("hello")],
+                cursor: None,
+                redacted: false,
+                dirty: Some(true),
+            }),
+            write.clone(),
+        );
+        let proposed = tools.call(&edit(propose_request("hello there")), &Cancel::default());
+        assert!(evidence_text(&proposed).contains("proposal.id: proposal-1"));
+        let mut request = propose_request("hello there");
+        request.mode = EditMode::Apply;
+        request.proposal_id = Some("proposal-1".into());
+        let result = tools.call(&edit(request.clone()), &Cancel::default());
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
+        assert_eq!(
+            evidence_text(&result)
+                .matches("proposal.id: proposal-1")
+                .count(),
+            1
+        );
+        let seen = write.seen.lock().unwrap().clone().expect("the write ran");
+        assert_eq!(seen.expected_version, node_version());
+
+        let replay = tools.call(&edit(request), &Cancel::default());
+        assert_eq!(replay.issues[0].kind, IssueKind::Failed);
+        assert!(replay.issues[0].message.contains("not a held proposal"));
+        assert_eq!(
+            *write.calls.lock().unwrap(),
+            1,
+            "a spent id never writes twice"
+        );
+    }
+
+    #[test]
+    fn a_proposal_apply_with_a_different_edit_is_refused_without_writing() {
+        let write = FakeWrite::unreachable();
+        let tools = write_tools(
+            ContentRead::Nodes(ContentReadResult {
+                nodes: vec![node("hello")],
+                cursor: None,
+                redacted: false,
+                dirty: Some(true),
+            }),
+            write.clone(),
+        );
+        tools.call(&edit(propose_request("hello there")), &Cancel::default());
+        let mut request = propose_request("other text");
+        request.mode = EditMode::Apply;
+        request.proposal_id = Some("proposal-1".into());
+        let result = tools.call(&edit(request), &Cancel::default());
+        assert_eq!(result.issues[0].kind, IssueKind::Failed);
+        assert!(result.issues[0].message.contains("different"));
+        assert_eq!(*write.calls.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_refused_proposal_apply_keeps_the_proposal_for_a_retry() {
+        let write = FakeWrite::with(ContentApply::NotDone(Issue::new(
+            IssueKind::Failed,
+            "the target changed since it was read; it was not written",
+        )));
+        let tools = write_tools(
+            ContentRead::Nodes(ContentReadResult {
+                nodes: vec![node("hello")],
+                cursor: None,
+                redacted: false,
+                dirty: Some(true),
+            }),
+            write.clone(),
+        );
+        tools.call(&edit(propose_request("hello there")), &Cancel::default());
+        let mut request = propose_request("hello there");
+        request.mode = EditMode::Apply;
+        request.proposal_id = Some("proposal-1".into());
+        let refused = tools.call(&edit(request.clone()), &Cancel::default());
+        assert!(refused.issues[0].message.contains("was not written"));
+
+        let retry = tools.call(&edit(request), &Cancel::default());
+        assert!(
+            retry.issues[0].message.contains("was not written"),
+            "the held proposal is still the one the write refused: {:?}",
+            retry.issues[0].message
+        );
+        assert_eq!(
+            *write.calls.lock().unwrap(),
+            2,
+            "a retry re-checks the target"
+        );
+    }
+
+    #[test]
+    fn a_not_done_apply_returns_its_issue() {
+        let write = FakeWrite::with(ContentApply::NotDone(Issue::new(
+            IssueKind::Failed,
+            "the target changed since it was read; it was not written",
+        )));
+        let tools = write_tools(ContentRead::NotWorkspace, write);
+        let mut request = apply_without_version();
+        request.expected_version = Some(node_version());
+        let result = tools.call(&edit(request), &Cancel::default());
+        assert!(result.bundle.evidence.is_empty());
+        assert!(result.issues[0].message.contains("was not written"));
+    }
+
+    #[test]
+    fn an_empty_insert_and_an_unverifiable_write_are_reported() {
+        let write = FakeWrite::unreachable();
+        let tools = write_tools(ContentRead::NotWorkspace, write.clone());
+        let mut request = apply_without_version();
+        request.op = EditOp::Insert;
+        request.value = String::new();
+        request.expected_version = Some(node_version());
+        let result = tools.call(&edit(request), &Cancel::default());
+        assert_eq!(result.issues[0].kind, IssueKind::Failed);
+        assert!(result.issues[0].message.contains("empty"));
+        assert_eq!(*write.calls.lock().unwrap(), 0);
+
+        let unverified = FakeWrite::with(ContentApply::Applied(ContentApplied {
+            version: None,
+            verified: false,
+            ..applied("word:ref:selection:120", "sha1:new")
+        }));
+        let tools = write_tools(ContentRead::NotWorkspace, unverified);
+        let mut request = apply_without_version();
+        request.expected_version = Some(node_version());
+        let result = tools.call(&edit(request), &Cancel::default());
+        assert_eq!(result.issues.len(), 2);
+        let text = evidence_text(&result);
+        assert!(text.contains("verified: no"));
+        assert!(text.contains("new_version: unavailable"));
     }
 }

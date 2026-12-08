@@ -9,6 +9,8 @@ struct FakeContentBackend {
     /// The story text that precedes the target, as the real backend's lookback would return it.
     story_before: String,
     text: String,
+    /// The text a simulated write left behind, preferred over `text` once set.
+    applied: Mutex<Option<String>>,
     start: u32,
     /// The target's bounds moving after a read, as a moved selection or a new page does.
     start_shift: AtomicU32,
@@ -28,6 +30,7 @@ impl FakeContentBackend {
             document: Mutex::new(r"C:\docs\Report.docx".into()),
             story_before: String::new(),
             text: text.into(),
+            applied: Mutex::new(None),
             start: 120,
             start_shift: AtomicU32::new(0),
             end_extra: 0,
@@ -45,7 +48,15 @@ impl FakeContentBackend {
     }
 
     fn end(&self) -> u32 {
-        self.start() + self.text.encode_utf16().count() as u32 + self.end_extra
+        self.start() + self.current().encode_utf16().count() as u32 + self.end_extra
+    }
+
+    fn current(&self) -> String {
+        self.applied
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| self.text.clone())
     }
 }
 
@@ -59,16 +70,16 @@ impl WordContentBackend for FakeContentBackend {
     ) -> Result<Option<WordContentSnapshot>, Issue> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         *self.last.lock().unwrap() = Some((target, from));
+        let current = self.current();
         let from = from.unwrap_or(self.start()).clamp(self.start(), self.end());
         let offset = (from - self.start()) as usize;
-        let text: String = self
-            .text
+        let text: String = current
             .chars()
             .skip(offset)
             .take(CHUNK_UNITS as usize)
             .collect();
         let mut before: String = self.story_before.clone();
-        before.extend(self.text.chars().take(offset));
+        before.extend(current.chars().take(offset));
         let count = before.chars().count();
         let before_story_start = count <= LOOKBACK_UNITS as usize;
         if count > LOOKBACK_UNITS as usize {
@@ -886,4 +897,349 @@ fn a_recognized_word_app_reports_the_content_channel_unsupported() {
         .unwrap_err();
     assert_eq!(issue.kind, IssueKind::Unsupported);
     assert!(issue.message.contains("COM on Windows"));
+}
+
+/// Applies the edit to the fake document and reports the receipt the COM backend would report.
+struct FakeEditBackend {
+    content: Arc<FakeContentBackend>,
+    refusal: Option<edit::WordEditReason>,
+    seen: Mutex<Option<edit::WordEdit>>,
+    calls: AtomicUsize,
+}
+
+impl FakeEditBackend {
+    fn for_content(content: &Arc<FakeContentBackend>) -> Arc<Self> {
+        Arc::new(Self {
+            content: Arc::clone(content),
+            refusal: None,
+            seen: Mutex::new(None),
+            calls: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl edit::WordEditBackend for FakeEditBackend {
+    fn apply(
+        &self,
+        edit: edit::WordEdit,
+        _: Option<Instant>,
+        _: &common::Cancel,
+        permit: crate::adapters::live::WritePermit,
+    ) -> Result<edit::WordEditOutcome, Issue> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        *self.seen.lock().unwrap() = Some(edit.clone());
+        if !permit.begin() {
+            return Err(Issue::new(
+                IssueKind::Cancelled,
+                "the caller stopped waiting",
+            ));
+        }
+        if let Some(reason) = self.refusal {
+            return Ok(edit::WordEditOutcome::Refused(edit::WordEditRefusal::new(
+                reason,
+            )));
+        }
+        let end = edit.start + edit.replacement.encode_utf16().count() as u32;
+        // An insert writes an empty span before the slice's text; a replace rewrites the slice.
+        let written = if edit.start == edit.end {
+            format!("{}{}", edit.replacement, self.content.current())
+        } else {
+            edit.replacement.clone()
+        };
+        *self.content.applied.lock().unwrap() = Some(written);
+        Ok(edit::WordEditOutcome::Applied(edit::WordEditReceipt {
+            document_id: edit.document_id.clone(),
+            start: edit.start,
+            end,
+            hash: None,
+            replacement_verified: true,
+            undo_record_closed: true,
+            effects: edit::WordEditEffects {
+                focus_changed: false,
+                selection_known: true,
+                selection_start: end,
+                selection_end: end,
+            },
+        }))
+    }
+
+    fn apply_and_undo(
+        &self,
+        _: edit::WordEdit,
+        _: Option<Instant>,
+        _: &common::Cancel,
+        _: crate::adapters::live::WritePermit,
+    ) -> Result<edit::WordRoundTrip, Issue> {
+        Err(Issue::new(
+            IssueKind::Unsupported,
+            "a content apply never runs the round trip",
+        ))
+    }
+}
+
+fn version_of(slice: &WordContentSlice) -> contracts::TargetVersion {
+    contracts::TargetVersion {
+        workspace_id: contracts::WorkspaceId(super::super::WORD_WORKSPACE_ID.into()),
+        document_id: contracts::DocumentId(slice.document.id.clone()),
+        target_anchor: contracts::TargetAnchor(format!(
+            "{}:{}",
+            slice.target.as_str(),
+            slice.chunk_start
+        )),
+        target_hash: contracts::TargetHash(slice.hash.clone()),
+    }
+}
+
+fn apply_setup(
+    text: &str,
+) -> (
+    WordContentReader,
+    Arc<FakeContentBackend>,
+    edit::WordEditor,
+    Arc<FakeEditBackend>,
+    WordContentSlice,
+    String,
+) {
+    let content = FakeContentBackend::with(text);
+    let reader = WordContentReader::with_backend(content.clone());
+    let slice = slice(&reader, None, None);
+    let reference = word_ref(&slice.document.id, slice.target, slice.chunk_start);
+    let backend = FakeEditBackend::for_content(&content);
+    let editor = edit::WordEditor::with_backend(backend.clone());
+    (reader, content, editor, backend, slice, reference)
+}
+
+#[test]
+fn an_apply_with_a_matching_version_writes_the_slice_and_returns_the_new_version() {
+    let (reader, content, editor, backend, slice, reference) = apply_setup("hello");
+    let request = WordContentEdit {
+        reference: reference.clone(),
+        op: contracts::EditOp::Replace,
+        value: "world".into(),
+        expected: version_of(&slice),
+    };
+    let outcome = reader
+        .apply(
+            &word_context(),
+            &editor,
+            &request,
+            None,
+            &common::Cancel::default(),
+        )
+        .expect("the fake write");
+    let WordContentApply::Applied(applied) = outcome else {
+        panic!("expected an applied edit, got {outcome:?}");
+    };
+    assert!(applied.verified);
+    assert!(applied.undo_record_closed);
+    assert_eq!(applied.document_id, slice.document.id);
+    assert_eq!((applied.chunk_start, applied.chunk_end), (120, 125));
+    let hash = applied.hash.expect("a fresh read after the write");
+    assert_ne!(hash, slice.hash, "the version follows the write");
+    assert_eq!(content.current(), "world");
+    let seen = backend
+        .seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the editor saw");
+    assert_eq!((seen.start, seen.end), (120, 125));
+    assert_eq!(seen.expected_hash, slice.hash);
+    assert!(
+        !seen.require_selection,
+        "a range edit, not a selection edit"
+    );
+    assert!(!seen.continues);
+    assert_eq!(
+        applied.effects,
+        edit::WordEditEffects {
+            focus_changed: false,
+            selection_known: true,
+            selection_start: 125,
+            selection_end: 125,
+        }
+    );
+}
+
+#[test]
+fn a_stale_version_or_anchor_is_not_done_before_any_write() {
+    let (reader, _, editor, backend, slice, reference) = apply_setup("hello");
+    let mut stale = version_of(&slice);
+    stale.target_hash = contracts::TargetHash("sha1:old".into());
+    let outcome = reader
+        .apply(
+            &word_context(),
+            &editor,
+            &WordContentEdit {
+                reference: reference.clone(),
+                op: contracts::EditOp::Replace,
+                value: "world".into(),
+                expected: stale,
+            },
+            None,
+            &common::Cancel::default(),
+        )
+        .expect("a refusal is not an error");
+    assert_eq!(
+        outcome,
+        WordContentApply::NotDone(edit::WordEditReason::TargetChanged)
+    );
+
+    let mut wrong_anchor = version_of(&slice);
+    wrong_anchor.target_anchor = contracts::TargetAnchor("selection:7".into());
+    let outcome = reader
+        .apply(
+            &word_context(),
+            &editor,
+            &WordContentEdit {
+                reference,
+                op: contracts::EditOp::Replace,
+                value: "world".into(),
+                expected: wrong_anchor,
+            },
+            None,
+            &common::Cancel::default(),
+        )
+        .expect("a refusal is not an error");
+    assert_eq!(
+        outcome,
+        WordContentApply::NotDone(edit::WordEditReason::TargetChanged)
+    );
+    assert_eq!(
+        backend.calls.load(Ordering::SeqCst),
+        0,
+        "nothing was written"
+    );
+}
+
+#[test]
+fn a_target_that_moved_between_the_read_and_the_apply_is_not_done_without_a_write() {
+    let (reader, content, editor, backend, slice, reference) = apply_setup("hello");
+    content.start_shift.store(10, Ordering::SeqCst);
+    let outcome = reader
+        .apply(
+            &word_context(),
+            &editor,
+            &WordContentEdit {
+                reference,
+                op: contracts::EditOp::Replace,
+                value: "world".into(),
+                expected: version_of(&slice),
+            },
+            None,
+            &common::Cancel::default(),
+        )
+        .expect("a refusal is not an error");
+    assert_eq!(
+        outcome,
+        WordContentApply::NotDone(edit::WordEditReason::TargetChanged)
+    );
+    assert_eq!(
+        backend.calls.load(Ordering::SeqCst),
+        0,
+        "nothing was written"
+    );
+}
+
+#[test]
+fn a_read_only_slice_and_a_gate_refusal_are_not_done() {
+    let mut content = FakeContentBackend::with("hello");
+    Arc::get_mut(&mut content).unwrap().protected = true;
+    let reader = WordContentReader::with_backend(content.clone());
+    let read_only_slice = slice(&reader, None, None);
+    let reference = word_ref(
+        &read_only_slice.document.id,
+        read_only_slice.target,
+        read_only_slice.chunk_start,
+    );
+    let backend = FakeEditBackend::for_content(&content);
+    let editor = edit::WordEditor::with_backend(backend.clone());
+    let outcome = reader
+        .apply(
+            &word_context(),
+            &editor,
+            &WordContentEdit {
+                reference: reference.clone(),
+                op: contracts::EditOp::Replace,
+                value: "world".into(),
+                expected: version_of(&read_only_slice),
+            },
+            None,
+            &common::Cancel::default(),
+        )
+        .expect("a refusal is not an error");
+    assert_eq!(
+        outcome,
+        WordContentApply::NotDone(edit::WordEditReason::ReadOnly)
+    );
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+
+    let composing_content = FakeContentBackend::with("hello");
+    let composing_reader = WordContentReader::with_backend(composing_content.clone());
+    let composing_slice = slice(&composing_reader, None, None);
+    let composing_reference = word_ref(
+        &composing_slice.document.id,
+        composing_slice.target,
+        composing_slice.chunk_start,
+    );
+    let mut backend = FakeEditBackend::for_content(&composing_content);
+    Arc::get_mut(&mut backend).unwrap().refusal = Some(edit::WordEditReason::ImeComposing);
+    let editor = edit::WordEditor::with_backend(backend);
+    let outcome = composing_reader
+        .apply(
+            &word_context(),
+            &editor,
+            &WordContentEdit {
+                reference: composing_reference,
+                op: contracts::EditOp::Replace,
+                value: "world".into(),
+                expected: version_of(&composing_slice),
+            },
+            None,
+            &common::Cancel::default(),
+        )
+        .expect("a refusal is not an error");
+    assert_eq!(
+        outcome,
+        WordContentApply::NotDone(edit::WordEditReason::ImeComposing)
+    );
+}
+
+#[test]
+fn an_insert_writes_an_empty_span_before_the_slice_text() {
+    let (reader, content, editor, backend, slice, reference) = apply_setup("hello");
+    let request = WordContentEdit {
+        reference,
+        op: contracts::EditOp::Insert,
+        value: "> ".into(),
+        expected: version_of(&slice),
+    };
+    let outcome = reader
+        .apply(
+            &word_context(),
+            &editor,
+            &request,
+            None,
+            &common::Cancel::default(),
+        )
+        .expect("the fake write");
+    let WordContentApply::Applied(applied) = outcome else {
+        panic!("expected an applied insert, got {outcome:?}");
+    };
+    assert!(applied.verified);
+    assert_eq!(applied.chunk_start, 120);
+    assert_eq!(content.current(), "> hello");
+    let hash = applied.hash.expect("a fresh read after the insert");
+    assert_eq!(
+        hash,
+        super::super::selection_hash(&slice.document.id, "> hello", 120, 127, false)
+    );
+    let seen = backend
+        .seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the editor saw");
+    assert_eq!((seen.start, seen.end), (120, 120));
+    assert_eq!(seen.replacement, "> ");
 }

@@ -59,13 +59,24 @@ pub struct WordEdit {
     pub start: u32,
     /// Word's 0-based character position one past the accepted span end.
     pub end: u32,
-    /// The read's [`super::WordSelection::hash`].
+    /// The read's hash for the span `check_start..check_end`.
     pub expected_hash: String,
+    /// The span the gate hashes before writing. It equals `start..end` for a replacement; an
+    /// insert writes an empty span, so it verifies the slice beside it instead of hashing
+    /// nothing and matching after the target moved.
+    pub check_start: u32,
+    pub check_end: u32,
     /// The text that replaces the span, at most [`MAX_SELECTION_CHARS`] characters.
     pub replacement: String,
     /// The read hit its character cap. The hash covers only the visible prefix while `end`
     /// still names the full span, so replacing it would discard text the caller never saw.
     pub truncated: bool,
+    /// Whether the live Word selection must still sit on `start..end`. A selection edit requires
+    /// it; a bounded content slice addresses its target by offsets and does not.
+    pub require_selection: bool,
+    /// Whether the target continues past `end`, mirroring the bounded read's hash convention.
+    /// A selection edit hashes its whole span, so this is false.
+    pub continues: bool,
 }
 
 impl WordEdit {
@@ -76,8 +87,37 @@ impl WordEdit {
             start: selection.start,
             end: selection.end,
             expected_hash: selection.hash.clone(),
+            check_start: selection.start,
+            check_end: selection.end,
             replacement,
             truncated: selection.truncated,
+            require_selection: true,
+            continues: false,
+        }
+    }
+
+    /// The edit for one bounded content slice. `expected_hash` is the hash that read returned
+    /// for the checked span, which starts as `start..end`; `continues` repeats whether the
+    /// target ran past `end` when it did, so a re-read of the same text hashes identically.
+    pub fn for_slice(
+        document_id: String,
+        start: u32,
+        end: u32,
+        expected_hash: String,
+        continues: bool,
+        replacement: String,
+    ) -> Self {
+        Self {
+            document_id,
+            start,
+            end,
+            expected_hash,
+            check_start: start,
+            check_end: end,
+            replacement,
+            truncated: false,
+            require_selection: false,
+            continues,
         }
     }
 }
@@ -93,6 +133,10 @@ pub enum WordEditReason {
     DocumentChanged,
     /// The selection is outside the main body text (a header, footnote or text box).
     NotBodyText,
+    /// The document is protected or read-only, so no edit can land.
+    ReadOnly,
+    /// The target is empty (a bare caret), so there is no slice to edit.
+    EmptyTarget,
     /// The read was cut at its character cap, so the write would replace text it never saw.
     TruncatedSelection,
     /// The text at the accepted span changed since it was read.
@@ -117,6 +161,10 @@ impl WordEditReason {
             Self::NotBodyText => {
                 "the Word selection is not in the document body; only body text can be edited"
             }
+            Self::ReadOnly => {
+                "the Word document or its selection is protected or read-only; nothing was written"
+            }
+            Self::EmptyTarget => "the target is empty; select or read the text to edit first",
             Self::TruncatedSelection => {
                 "the selection was longer than the read cap and was not fully read; it was not \
                  edited"
@@ -195,6 +243,9 @@ pub struct WordUndo {
     pub applied_end: u32,
     pub expected_hash: String,
     pub applied_hash: Option<String>,
+    /// Whether the edit's target continues past `end`, so both hashes repeat the read's
+    /// truncation flag exactly as the apply did.
+    pub continues: bool,
 }
 
 impl WordUndo {
@@ -208,6 +259,7 @@ impl WordUndo {
             applied_end: receipt.end,
             expected_hash: edit.expected_hash.clone(),
             applied_hash: receipt.hash.clone(),
+            continues: edit.continues,
         }
     }
 }
@@ -275,18 +327,29 @@ pub(crate) fn gate(edit: &WordEdit, observed: &EditObservations) -> Option<WordE
     if observed.span_hash != edit.expected_hash {
         return Some(WordEditReason::TargetChanged);
     }
-    if (observed.selection_start, observed.selection_end) != (edit.start, edit.end) {
+    // A range edit from a bounded read addresses its target by offsets; only a selection edit
+    // claims the live selection, so only it is refused when the user moved away.
+    if edit.require_selection
+        && (observed.selection_start, observed.selection_end) != (edit.start, edit.end)
+    {
         return Some(WordEditReason::SelectionMoved);
     }
     None
 }
 
 /// The hash of a span read from Word at `start..end`. The text is cut with the read's own cap, so
-/// a re-read of the same span hashes identically to the read it was accepted from.
+/// a re-read of the same span hashes identically to the read it was accepted from. `continues`
+/// repeats the bounded read's truncation flag for a slice whose target runs past `end`.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn span_hash(document_id: &str, start: u32, end: u32, text: String) -> String {
-    let (text, truncated) = super::bounded_text(text);
-    selection_hash(document_id, &text, start, end, truncated)
+pub(crate) fn span_hash(
+    document_id: &str,
+    start: u32,
+    end: u32,
+    text: String,
+    continues: bool,
+) -> String {
+    let (text, cut) = super::bounded_text(text);
+    selection_hash(document_id, &text, start, end, cut || continues)
 }
 
 /// The platform write behind [`WordEditor`]. A refusal is a normal answer; an [`Issue`] is a COM
@@ -327,7 +390,7 @@ impl WordEditor {
     }
 
     #[cfg(test)]
-    fn with_backend(backend: Arc<dyn WordEditBackend>) -> Self {
+    pub(crate) fn with_backend(backend: Arc<dyn WordEditBackend>) -> Self {
         Self {
             backend,
             busy: Arc::new(AtomicBool::new(false)),
@@ -591,6 +654,33 @@ mod tests {
     }
 
     #[test]
+    fn an_insert_gates_on_the_slice_beside_it() {
+        let selection = selection();
+        let mut insert = WordEdit::for_slice(
+            selection.document.id.clone(),
+            selection.start,
+            selection.start,
+            selection.hash.clone(),
+            false,
+            "Tweakie ".into(),
+        );
+        insert.check_end = selection.end;
+        let unchanged = EditObservations {
+            selection_start: 0,
+            selection_end: 0,
+            ..observations()
+        };
+        assert_eq!(gate(&insert, &unchanged), None);
+        // The slice text changed while the insertion point still exists. An empty-span hash
+        // would match at that offset again; the slice hash does not.
+        let changed = EditObservations {
+            span_hash: "sha1:other".into(),
+            ..unchanged
+        };
+        assert_eq!(gate(&insert, &changed), Some(WordEditReason::TargetChanged));
+    }
+
+    #[test]
     fn a_changed_document_is_reported_before_a_changed_span() {
         let observed = EditObservations {
             document_id: r"C:\Users\example\Other.docx".into(),
@@ -705,8 +795,38 @@ mod tests {
                 applied_end: 132,
                 expected_hash: edit().expected_hash,
                 applied_hash: Some("sha1:applied".into()),
+                continues: false,
             }
         );
+    }
+
+    #[test]
+    fn an_undo_repeats_the_edits_truncation_flag() {
+        let selection = selection();
+        let mut edit = WordEdit::for_slice(
+            selection.document.id.clone(),
+            120,
+            125,
+            selection.hash.clone(),
+            true,
+            "Tweakie".into(),
+        );
+        edit.check_end = 125;
+        let receipt = WordEditReceipt {
+            document_id: edit.document_id.clone(),
+            start: 120,
+            end: 127,
+            hash: None,
+            replacement_verified: true,
+            undo_record_closed: true,
+            effects: WordEditEffects {
+                focus_changed: false,
+                selection_known: false,
+                selection_start: 120,
+                selection_end: 125,
+            },
+        };
+        assert!(WordUndo::for_edit(&edit, &receipt).continues);
     }
 
     #[test]
@@ -1023,11 +1143,23 @@ mod tests {
     fn the_span_hash_matches_the_read_hash_for_the_same_span() {
         let read_hash = selection_hash(r"C:\Users\example\Report.docx", "hello", 120, 125, false);
         assert_eq!(
-            span_hash(r"C:\Users\example\Report.docx", 120, 125, "hello".into()),
+            span_hash(
+                r"C:\Users\example\Report.docx",
+                120,
+                125,
+                "hello".into(),
+                false
+            ),
             read_hash
         );
         assert_ne!(
-            span_hash(r"C:\Users\example\Report.docx", 120, 125, "hello!".into()),
+            span_hash(
+                r"C:\Users\example\Report.docx",
+                120,
+                125,
+                "hello!".into(),
+                false
+            ),
             read_hash
         );
     }
@@ -1036,7 +1168,7 @@ mod tests {
     fn the_span_hash_cuts_a_long_text_like_the_read() {
         let long = "x".repeat(MAX_SELECTION_CHARS + 4);
         assert_eq!(
-            span_hash("Report.docx", 0, long.len() as u32, long),
+            span_hash("Report.docx", 0, long.len() as u32, long, false),
             selection_hash(
                 "Report.docx",
                 &"x".repeat(MAX_SELECTION_CHARS),
@@ -1045,6 +1177,46 @@ mod tests {
                 true
             )
         );
+    }
+
+    #[test]
+    fn a_continuing_slice_hashes_like_the_bounded_read() {
+        // A 1,500-character slice of a longer target carries the read's truncation flag, so the
+        // editor's re-read must hash it the same way or every apply would look changed.
+        let text = "hello".to_string();
+        assert_eq!(
+            span_hash("Report.docx", 120, 125, text.clone(), true),
+            selection_hash("Report.docx", &text, 120, 125, true)
+        );
+        assert_ne!(
+            span_hash("Report.docx", 120, 125, text, true),
+            selection_hash("Report.docx", "hello", 120, 125, false)
+        );
+    }
+
+    #[test]
+    fn a_range_edit_does_not_require_the_live_selection() {
+        let edit = WordEdit::for_slice(
+            r"C:\Users\example\Report.docx".into(),
+            120,
+            125,
+            selection_hash(r"C:\Users\example\Report.docx", "hello", 120, 125, false),
+            false,
+            "Tweakie gate".into(),
+        );
+        assert!(!edit.require_selection);
+        let observed = EditObservations {
+            selection_start: 5,
+            selection_end: 9,
+            ..observations()
+        };
+        assert_eq!(gate(&edit, &observed), None);
+        // The span hash still binds the target.
+        let observed = EditObservations {
+            span_hash: "sha1:changed".into(),
+            ..observations()
+        };
+        assert_eq!(gate(&edit, &observed), Some(WordEditReason::TargetChanged));
     }
 
     #[cfg(not(windows))]
