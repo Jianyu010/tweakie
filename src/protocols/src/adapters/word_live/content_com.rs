@@ -154,7 +154,7 @@ fn paragraph_range(range: &Object) -> Result<Object, Issue> {
 /// The touched paragraph and its neighbours, as one detached range. `Range.Previous`/`Next` with
 /// `wdParagraph` (4) return the neighbouring paragraph, or a collapsed range at the story's edge,
 /// which extends nothing.
-fn paragraph_window(document: &Object, selection: &Object) -> Result<Object, Issue> {
+fn paragraph_window(_document: &Object, selection: &Object) -> Result<Object, Issue> {
     let current = paragraph_range(selection)?;
     let start = current.integer("Start")?;
     let end = current.integer("End")?;
@@ -162,7 +162,10 @@ fn paragraph_window(document: &Object, selection: &Object) -> Result<Object, Iss
     let next = current.call2_object("Next", WDPARAGRAPH, 1)?;
     let lo = u32::try_from(previous.integer("Start")?.min(start)).unwrap_or(0);
     let hi = u32::try_from(next.integer("End")?.max(end)).unwrap_or(0);
-    let window = document.object("Range")?;
+    // Duplicate the touched paragraph so `SetRange` stays in the selection's story: offsets on
+    // `Document.Range` are body-story positions, where a header or footnote selection would
+    // select unrelated body text.
+    let window = current.object("Duplicate")?;
     choose(&window, lo, hi)?;
     Ok(window)
 }

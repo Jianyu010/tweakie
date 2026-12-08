@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use ambient_rt::api::{
-    AnalysisResult, Cancel, GateDecision, Judge, JudgePrompt, Look, LookHost, MAX_RECENT_ACTIONS,
-    PacketObservation, PacketSlice, PacketSource, PollReason, SliceKind, WorkPacket,
-    WorkspaceIdentity, spoken_line,
+    AnalysisResult, Cancel, DEFAULT_INPUT_TOKENS, GateDecision, Judge, JudgePrompt, Look, LookHost,
+    MAX_RECENT_ACTIONS, PacketObservation, PacketSlice, PacketSource, PollReason, SliceKind,
+    WorkPacket, WorkspaceIdentity, reservation_for_limits, spoken_line,
 };
 use contracts::{
     AttentionEvent, AttentionEventKind, Budget, DocumentId, Issue, OutputGrade, TargetAnchor,
@@ -305,13 +305,36 @@ fn front_allowed(state: &App) -> bool {
     front_app(state).is_some_and(|id| state.capture_allows(&id))
 }
 
-/// The frontmost app's id or name, when it is not Tweakie itself.
-fn front_app(state: &App) -> Option<String> {
+/// The frontmost app, when it is not Tweakie itself.
+fn focused_app(state: &App) -> Option<driver::FocusedApp> {
     common::counters::os_query();
     match state.driver.focused_app() {
-        Ok(front) if front.pid != Some(std::process::id()) => front.id.or(front.name),
+        Ok(front) if front.pid != Some(std::process::id()) => Some(front),
         _ => None,
     }
+}
+
+/// The frontmost app's id or name, when it is not Tweakie itself.
+fn front_app(state: &App) -> Option<String> {
+    focused_app(state).and_then(|front| front.id.or(front.name))
+}
+
+/// Whether `front` is `app`, in either the id or the display name. The ring and the live driver
+/// can name the same app differently (an executable path vs a display name, case, separators),
+/// so both sides are compared as their file name without `.exe`.
+fn front_is(front: &driver::FocusedApp, app: &str) -> bool {
+    fn key(value: &str) -> String {
+        let lower = value.trim().to_lowercase();
+        let file = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+        file.strip_suffix(".exe").unwrap_or(file).to_owned()
+    }
+    let wanted = key(app);
+    !wanted.is_empty()
+        && (front
+            .name
+            .as_deref()
+            .is_some_and(|name| key(name) == wanted)
+            || front.id.as_deref().is_some_and(|id| key(id) == wanted))
 }
 
 /// Makes the blocking judge call for `look` on a worker, places the line it returned, and settles
@@ -368,9 +391,17 @@ pub fn spawn_look(
             // call, so nothing is spent. The loop's `allowed` came from a geometry snapshot that
             // can be seconds old; this is the call-time front. It must also still be the app the
             // ring copied, or the live slice would describe a workspace the user has left.
-            let front = front_app(&state);
+            let focused = focused_app(&state);
+            let front = focused
+                .as_ref()
+                .and_then(|front| front.id.clone().or_else(|| front.name.clone()));
             let front_ok = match packet.app.as_deref() {
-                Some(app) => front.as_deref() == Some(app) && state.capture_allows(app),
+                // The ring stores a display name or an executable path; the live focus may hold
+                // the other form. Compare through the shared normal form, as the allowlist does.
+                Some(app) => focused
+                    .as_ref()
+                    .is_some_and(|front| front_is(front, app))
+                    && state.capture_allows(app),
                 None => front.as_deref().is_some_and(|id| state.capture_allows(id)),
             };
             if !capture_unchanged(&state, policy_revision) || !front_ok {
@@ -380,33 +411,20 @@ pub fn spawn_look(
                 lock(&host).abandon(look_at);
                 return;
             }
-            // The packet is built here, after the front re-check, so the slice describes what is
-            // in front now rather than what the ring copied. It is fitted to the default input
-            // budget; a packet that cannot fit is not sent at all.
-            let built = build_packet(&look, &packet);
-            let rendered = built.render_for(output_limit);
-            if rendered.over_budget {
-                eprintln!("tweakie: proactive look skipped: the packet did not fit its budget");
-                lock(&host).abandon(look_at);
-                return;
-            }
-            // Reserve the declared input budget plus the output ceiling before the call. A look
-            // that cannot reserve stays silent: nothing is spent first and accounted after.
+            // Reserve the declared input budget plus the output ceiling before the packet is
+            // built: an hour that cannot afford the look must not read the user's document.
             let proactive_rules = lock(&state.rules).proactive.clone();
             let cap = u64::try_from(proactive_rules.max_tokens_per_hour).unwrap_or(u64::MAX);
+            let needed = reservation_for_limits(DEFAULT_INPUT_TOKENS, output_limit);
             let reserved = {
                 let mut session = lock(&state.session);
-                session.ledger_mut().try_reserve(
-                    SystemTime::now(),
-                    UsageMode::Proactive,
-                    rendered.reservation,
-                    cap,
-                )
+                session
+                    .ledger_mut()
+                    .try_reserve(SystemTime::now(), UsageMode::Proactive, needed, cap)
             };
             let Some(reservation) = reserved else {
                 eprintln!(
-                    "tweakie: proactive look skipped: the hour could not reserve {} tokens",
-                    rendered.reservation
+                    "tweakie: proactive look skipped: the hour could not reserve {needed} tokens"
                 );
                 let mut host = lock(&host);
                 let session = lock(&state.session);
@@ -419,6 +437,20 @@ pub fn spawn_look(
                 host.abandon(look_at);
                 return;
             };
+            // The packet is built here, after the front re-check, so the slice describes what is
+            // in front now rather than what the ring copied. It is fitted to the default input
+            // budget; a packet that cannot fit is not sent at all, and its reservation is
+            // released.
+            let built = build_packet(&look, &packet);
+            let rendered = built.render_for(output_limit);
+            if rendered.over_budget {
+                eprintln!("tweakie: proactive look skipped: the packet did not fit its budget");
+                lock(&state.session)
+                    .ledger_mut()
+                    .release_reservation(reservation);
+                lock(&host).abandon(look_at);
+                return;
+            }
             {
                 let mut host = lock(&host);
                 host.note_packet(
@@ -473,8 +505,17 @@ pub fn spawn_look(
             // selection the user has since changed must not be shown at all, and settle withholds
             // it on the same comparison. Only a line that could be placed needs the read; with no
             // expected version the epoch is the only gate.
+            // The re-read is a live Word read, so it only runs while the capture and the front
+            // still allow it: after a revocation, a lock or a switch away nothing may be read,
+            // and the answer is withheld as moved anyway.
             let current_version = match (&line, look.target_version.is_some()) {
-                (Some(_), true) => current_target_version(&packet),
+                (Some(_), true)
+                    if !look.expired(SystemTime::now())
+                        && capture_unchanged(&state, policy_revision)
+                        && front_allowed(&state) =>
+                {
+                    current_target_version(&packet)
+                }
                 _ => None,
             };
             // Taken after the read, so a focus switch while it ran is caught by the epoch below
@@ -583,6 +624,20 @@ mod tests {
             reservation: None,
             deadline: at(30),
         }
+    }
+
+    #[test]
+    fn the_front_is_recognised_across_id_and_name_forms() {
+        let front = driver::FocusedApp {
+            name: Some("Word".into()),
+            id: Some(r"C:\Program Files\Microsoft Office\WINWORD.EXE".into()),
+            ..driver::FocusedApp::default()
+        };
+        assert!(front_is(&front, "WINWORD.EXE"));
+        assert!(front_is(&front, "winword.exe"));
+        assert!(front_is(&front, "Word"));
+        assert!(!front_is(&front, "notepad.exe"));
+        assert!(!front_is(&front, ""));
     }
 
     #[test]

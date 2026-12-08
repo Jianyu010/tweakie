@@ -71,6 +71,7 @@ pub use crate::work_packet::{
     DEFAULT_INPUT_TOKENS, HARD_INPUT_TOKENS, MAX_NODE_CHARS, MAX_NODES, MAX_OUTPUT_TOKENS,
     MAX_PACKET_SPANS, MAX_RECENT_ACTIONS, MAX_SELECTION_CHARS, PacketSlice, PacketSource,
     RenderedPacket, SliceKind, WorkPacket, WorkspaceIdentity, reservation_for,
+    reservation_for_limits,
 };
 pub use crate::worker_router::{
     TaskExecutor, TaskFailure, TaskId, TaskOutcome, TaskReport, TaskSpec, WorkerConfig,
