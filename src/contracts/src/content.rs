@@ -265,12 +265,38 @@ pub enum EditMode {
     Apply,
 }
 
+impl EditMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Propose => "propose",
+            Self::Apply => "apply",
+        }
+    }
+}
+
 /// What an edit does to the target span.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EditOp {
     Replace,
     Insert,
+}
+
+impl EditOp {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Replace => "replace",
+            Self::Insert => "insert",
+        }
+    }
+
+    /// The node action an edit with this op needs declared.
+    pub const fn action(self) -> ContentAction {
+        match self {
+            Self::Replace => ContentAction::Replace,
+            Self::Insert => ContentAction::Insert,
+        }
+    }
 }
 
 /// One edit request as the model sent it. An apply must name the read it is based on, either as
@@ -538,6 +564,20 @@ mod tests {
                 serde_json::Value::String(source.as_str().into())
             );
         }
+        for mode in [EditMode::Propose, EditMode::Apply] {
+            assert_eq!(
+                serde_json::to_value(mode).unwrap(),
+                serde_json::Value::String(mode.as_str().into())
+            );
+        }
+        for op in [EditOp::Replace, EditOp::Insert] {
+            assert_eq!(
+                serde_json::to_value(op).unwrap(),
+                serde_json::Value::String(op.as_str().into())
+            );
+        }
+        assert_eq!(EditOp::Replace.action(), ContentAction::Replace);
+        assert_eq!(EditOp::Insert.action(), ContentAction::Insert);
     }
 
     #[test]
