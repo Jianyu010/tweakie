@@ -639,6 +639,30 @@ mod tests {
     }
 
     #[test]
+    fn a_node_action_carries_the_stable_id_and_the_snapshot_walk_bounds() {
+        let driver = Arc::new(FakeDriver::ok(None));
+        let engine = QuietNodeEngine::new(driver.clone(), Arc::new(FakeSnapshots(found())), "uia");
+        let request = request(
+            "invoke",
+            serde_json::json!({}),
+            Some(ActionTarget::Node(reference())),
+        );
+        let report = engine.invoke(&request, ActMode::Inline);
+        assert!(matches!(report.outcome, ActionOutcome::Done { .. }));
+
+        // The driver re-locates this stable id in the live tree under the same bounds the
+        // snapshot was read with, so the action walk visits exactly the nodes the read labelled.
+        let calls = driver.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let call = &calls[0];
+        assert_eq!(call.reference, reference());
+        assert_eq!(call.expected_pid, 42);
+        assert_eq!(call.expected_window, Some(driver::WindowId(7)));
+        assert_eq!(call.max_depth, 12);
+        assert_eq!(call.max_nodes, 2_000);
+    }
+
+    #[test]
     fn a_node_target_is_dispatched_and_a_verified_value_sets_text_changed() {
         let engine = QuietNodeEngine::new(
             Arc::new(FakeDriver::ok(Some("hello"))),

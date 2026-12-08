@@ -4,6 +4,7 @@
 //! `cargo run -p probe-cli -- word-gate [--replacement <text>] [--runs <1-15>] [--accept]`
 //! `cargo run -p probe-cli -- workspace-gate [--runs <1-50>]`
 //! `cargo run -p probe-cli -- content-gate [--runs <1-50>]`
+//! `cargo run -p probe-cli -- desktop-ref`
 //!
 //! Captures context through this platform's driver and prints what the model would see,
 //! plus the capture notes. `--ui-tree` also prints the focused window's UI tree;
@@ -27,15 +28,17 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use ambient_rt::api::{DesktopBinding, DesktopTools, ToolDispatchPort};
 use common::Cancel;
 use contracts::{
     ActMode, ActionPolicy, ActionRequest, AttentionEvent, AttentionEventKind, Capabilities,
     CaptureKind, CapturePolicySnapshot, ContextPayload, EvidenceContent, EvidenceHandle, Frame,
     FrameTier, FreezeRequest, FreezeResponse, GetCapabilitiesRequest, ImageConsent, ImageReason,
-    Issue, IssueKind, LeaseId, MediaId, ObservationEvent, ObservationId, ObserveRequest,
-    ObserveResponse, PROTOCOL_VERSION, ScreenMeta, TraceEvent,
+    Issue, IssueKind, LeaseId, MediaId, NodeId, NodeRef, ObservationEvent, ObservationId,
+    ObserveRequest, ObserveResponse, PROTOCOL_VERSION, ScreenMeta, SnapshotId, SnapshotScope,
+    ToolCall, ToolCallId, ToolResult, TraceEvent, TweakieTool,
 };
-use driver::{OsDriver, PauseReason, RunningApp, UiNode, UiTreeRequest};
+use driver::{OsDriver, PauseReason, RunningApp, SnapshotStore, UiNode, UiTreeRequest};
 use guard::api::{
     ActionPolicyPort, AuditPort, AuthorizationScope, DEFAULT_AUTHORIZATION_BUDGET, Guard,
     GuardVerdict, Subject,
@@ -83,6 +86,10 @@ fn main() -> ExitCode {
     if args.peek().is_some_and(|arg| arg == "content-gate") {
         args.next();
         return content_gate(args.collect());
+    }
+    if args.peek().is_some_and(|arg| arg == "desktop-ref") {
+        args.next();
+        return desktop_ref(args.collect());
     }
     let mut screenshot_path = None;
     let mut show_tree = false;
@@ -1493,6 +1500,228 @@ fn media_base_from(env: impl Fn(&str) -> Option<OsString>) -> PathBuf {
     std::env::temp_dir().join("tweakie-probe")
 }
 
+/// The live stale-reference gate: snapshots the window in front, snapshots it again so the first
+/// reference expires, and reads through that old reference; then reads the same reference against
+/// a store with no snapshot. Prints snapshot ids, line counts and the recovery answer only, never
+/// a window title, node name or text.
+fn desktop_ref(args: Vec<String>) -> ExitCode {
+    if let Some(arg) = args.first() {
+        eprintln!("desktop gate: unknown argument {arg:?}");
+        return usage();
+    }
+    let driver = current_driver();
+    let app = match driver.focused_app() {
+        Ok(app) => app,
+        Err(error) => {
+            println!("desktop gate: the driver could not name the app in front: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (Some(app_id), Some(pid)) = (app.id.clone(), app.pid) else {
+        println!("desktop gate: the app in front exposes no stable id and process id");
+        return ExitCode::FAILURE;
+    };
+    // The tools see the same default-deny policy as the app, with only the window in front.
+    driver.set_allowed_apps(vec![app_id.clone()]);
+    let started_at = match driver.process_identity(pid) {
+        Ok(identity) => identity.and_then(|identity| identity.started_at),
+        Err(error) => {
+            println!("desktop gate: the driver could not read the process identity: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let binding = DesktopBinding {
+        app_id: Some(app_id),
+        pid,
+        window: app.window,
+        started_at,
+    };
+    let cancel = Cancel::default();
+    let tools = DesktopTools::new(
+        driver.clone(),
+        driver.capture_policy(),
+        Some(binding.clone()),
+        Arc::new(SnapshotStore::new()),
+    );
+    let Some((first, node)) = take_desktop_snapshot(&tools, &cancel, 1) else {
+        return ExitCode::FAILURE;
+    };
+    let Some((second, _)) = take_desktop_snapshot(&tools, &cancel, 2) else {
+        return ExitCode::FAILURE;
+    };
+    if second == first {
+        println!("desktop gate: the second snapshot reused the first id {first}");
+        return ExitCode::FAILURE;
+    }
+    let reference = NodeRef {
+        snapshot: SnapshotId(first.clone()),
+        node: NodeId(node),
+    };
+    let expired = read_desktop_ref(&tools, &cancel, &reference);
+    let Some(recovered) = recovered_snapshot(&expired) else {
+        println!(
+            "desktop gate: reading through the expired reference did not recover{}",
+            issue_list(&expired)
+        );
+        return ExitCode::FAILURE;
+    };
+    println!(
+        "desktop gate: snapshot {first} expired by {second}; the read re-read the node in \
+         {recovered} ({}; issues {})",
+        if recovered == second {
+            "the current snapshot"
+        } else {
+            "a fresh snapshot"
+        },
+        issue_kinds(&expired)
+    );
+    // The same reference against a store that holds no snapshot takes the other expiry branch.
+    let fresh = DesktopTools::new(
+        driver.clone(),
+        driver.capture_policy(),
+        Some(binding),
+        Arc::new(SnapshotStore::new()),
+    );
+    let absent = read_desktop_ref(&fresh, &cancel, &reference);
+    let Some(recovered) = recovered_snapshot(&absent) else {
+        println!(
+            "desktop gate: reading with no current snapshot did not recover{}",
+            issue_list(&absent)
+        );
+        return ExitCode::FAILURE;
+    };
+    println!(
+        "desktop gate: no current snapshot; the read re-read the node in {recovered} \
+         (issues {})",
+        issue_kinds(&absent)
+    );
+    ExitCode::SUCCESS
+}
+
+fn desktop_call(id: &str, tool: TweakieTool) -> ToolCall {
+    ToolCall {
+        id: ToolCallId(id.into()),
+        tool,
+    }
+}
+
+/// One snapshot and the first node it addresses; `None` after printing why it failed.
+fn take_desktop_snapshot(
+    tools: &DesktopTools,
+    cancel: &Cancel,
+    ordinal: usize,
+) -> Option<(String, String)> {
+    let result = tools.call(
+        &desktop_call(
+            &format!("desktop-snapshot-{ordinal}"),
+            TweakieTool::DesktopSnapshot {
+                scope: SnapshotScope::Foreground,
+            },
+        ),
+        cancel,
+    );
+    let Some(text) = tool_text(&result) else {
+        println!(
+            "desktop gate: snapshot {ordinal} returned no text evidence{}",
+            issue_list(&result)
+        );
+        return None;
+    };
+    let Some(id) = snapshot_id_of(text) else {
+        println!("desktop gate: snapshot {ordinal} has no id line");
+        return None;
+    };
+    let Some(node) = first_addressable_node(text) else {
+        println!(
+            "desktop gate: snapshot {ordinal} addresses no node; use a window with identities"
+        );
+        return None;
+    };
+    println!(
+        "desktop gate: snapshot {ordinal} {id}, {} lines, {} issues",
+        text.lines().count(),
+        result.issues.len()
+    );
+    Some((id, node))
+}
+
+fn read_desktop_ref(tools: &DesktopTools, cancel: &Cancel, reference: &NodeRef) -> ToolResult {
+    tools.call(
+        &desktop_call(
+            "desktop-read",
+            TweakieTool::DesktopRead {
+                reference: reference.clone(),
+            },
+        ),
+        cancel,
+    )
+}
+
+fn tool_text(result: &ToolResult) -> Option<&str> {
+    match &result.bundle.evidence.first()?.content {
+        EvidenceContent::Text(text) => Some(text),
+        _ => None,
+    }
+}
+
+fn snapshot_id_of(text: &str) -> Option<String> {
+    text.lines()
+        .next()?
+        .strip_prefix("snapshot ")?
+        .split_whitespace()
+        .next()
+        .map(str::to_owned)
+}
+
+/// The id of the first line that offers a reference (`[-]` lines offer none).
+fn first_addressable_node(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let (id, _) = line.trim_start().strip_prefix('[')?.split_once(']')?;
+        (id != "-").then(|| id.to_owned())
+    })
+}
+
+/// The snapshot id a recovered read names, or `None` when the result is not that recovery.
+fn recovered_snapshot(result: &ToolResult) -> Option<String> {
+    if recovery_blocked(result.action.is_some(), &result.issues) {
+        return None;
+    }
+    let first = tool_text(result)?.lines().next()?;
+    let rest = first.strip_prefix("snapshot ")?;
+    if !rest.contains("the earlier reference expired; this node was re-read there") {
+        return None;
+    }
+    rest.split_whitespace().next().map(str::to_owned)
+}
+
+/// A downgrade is a successful recovery with a partial tree or capped text, not a refusal; any
+/// other issue, or an action, means the read did not recover.
+fn recovery_blocked(action: bool, issues: &[Issue]) -> bool {
+    action
+        || issues
+            .iter()
+            .any(|issue| issue.kind != IssueKind::Downgraded)
+}
+
+fn issue_list(result: &ToolResult) -> String {
+    if result.issues.is_empty() {
+        return String::new();
+    }
+    format!(": {}", issue_kinds(result))
+}
+
+fn issue_kinds(result: &ToolResult) -> String {
+    if result.issues.is_empty() {
+        return "none".into();
+    }
+    result
+        .issues
+        .iter()
+        .map(|issue| format!("{:?}", issue.kind))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn usage() -> ExitCode {
     eprintln!(
         "usage: probe-cli [--screenshot <out.jpg>] [--ui-tree] [--ui-tree-evidence] \
@@ -1500,7 +1729,8 @@ fn usage() -> ExitCode {
          \x20      probe-cli daemon [--port <port>] [--allow <stable-id>]... [--remember-text]\n\
          \x20      probe-cli word-gate [--replacement <text>] [--runs <1-15>] [--accept]\n\
          \x20      probe-cli workspace-gate [--runs <1-50>]\n\
-         \x20      probe-cli content-gate [--runs <1-50>]"
+         \x20      probe-cli content-gate [--runs <1-50>]\n\
+         \x20      probe-cli desktop-ref"
     );
     ExitCode::from(2)
 }
@@ -1613,6 +1843,32 @@ fn wait(for_: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_downgraded_desktop_recovery_is_not_a_failure() {
+        let downgraded = Issue::new(IssueKind::Downgraded, "the tree was truncated");
+        assert!(!recovery_blocked(false, &[downgraded]));
+        assert!(recovery_blocked(
+            false,
+            &[Issue::new(IssueKind::Expired, "the node is gone")]
+        ));
+        assert!(
+            recovery_blocked(true, &[]),
+            "a dispatched action is never a read recovery"
+        );
+    }
+
+    #[test]
+    fn the_desktop_gate_reads_the_snapshot_id_and_the_first_addressable_line() {
+        let text = "snapshot snap-1\n[-] Pane\n  [uia-rt:2.1] Button \"Save\"\n";
+        assert_eq!(snapshot_id_of(text).as_deref(), Some("snap-1"));
+        assert_eq!(
+            first_addressable_node(text).as_deref(),
+            Some("uia-rt:2.1"),
+            "a `[-]` line offers no reference"
+        );
+        assert_eq!(first_addressable_node("snapshot snap-1\n[-] Pane\n"), None);
+    }
 
     fn parse(args: &[&str], env: &[(&str, &str)]) -> Result<DaemonConfig, String> {
         parse_daemon_config(args.iter().map(|arg| arg.to_string()), |key| {

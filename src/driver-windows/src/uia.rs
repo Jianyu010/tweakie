@@ -1827,6 +1827,14 @@ mod tests {
     }
 
     #[test]
+    fn an_action_walk_stops_before_the_request_times_out() {
+        // The walk reports a truncated search inside the caller's deadline instead of letting
+        // the request expire with no answer.
+        assert!(NODE_ACTION_WALK_BUDGET < NODE_ACTION_TIMEOUT);
+        assert!(NODE_ACTION_WALK_BUDGET >= Duration::from_secs(1));
+    }
+
+    #[test]
     fn joins_non_empty_ranges() {
         assert_eq!(
             join_selection(&["one".into(), " two ".into(), String::new()]).as_deref(),
