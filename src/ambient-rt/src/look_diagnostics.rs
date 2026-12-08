@@ -91,6 +91,18 @@ pub enum BubbleDelivery {
     Expired,
 }
 
+/// The packet built for a due look, in the only terms diagnostics may keep: size, price,
+/// reservation, node count, a hash and whether anything was cut. Never the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PacketObservation {
+    pub chars: u64,
+    pub tokens: u64,
+    pub reserved: u64,
+    pub nodes: u64,
+    pub hash: u64,
+    pub truncated: bool,
+}
+
 /// The judge's answer, with what the call cost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JudgeObservation {
@@ -105,6 +117,8 @@ pub struct JudgeObservation {
 pub enum LookStage {
     /// `LookHost::poll` (or the caller before it) answered.
     Poll(PollReason),
+    /// The packet for a due look was built and reserved.
+    Packet(PacketObservation),
     /// The judge answered a due look.
     Judge(JudgeObservation),
     /// The judge's line was released or withheld.
@@ -151,6 +165,10 @@ pub struct LookCounts {
     pub over_budget: u64,
     /// Pre-poll skips: no judge, recording off, or no ring.
     pub skipped: u64,
+    /// Packet lines: one per look that reached a built, reserved packet.
+    pub packets: u64,
+    /// Packets that had to shorten a body with a marker.
+    pub packet_truncated: u64,
     pub judge_spoke: u64,
     pub judge_silent: u64,
     pub judge_error: u64,
@@ -176,6 +194,15 @@ impl LookDiagnostics {
             at,
             stage: LookStage::Poll(reason),
             budget: Some(budget),
+        });
+    }
+
+    /// Records the packet a due look will send.
+    pub fn record_packet(&mut self, at: SystemTime, packet: PacketObservation) {
+        self.push(LookObservation {
+            at,
+            stage: LookStage::Packet(packet),
+            budget: None,
         });
     }
 
@@ -243,6 +270,12 @@ impl LookDiagnostics {
                         | PollReason::NoInterval => {
                             counts.skipped = counts.skipped.saturating_add(1)
                         }
+                    }
+                }
+                LookStage::Packet(packet) => {
+                    counts.packets = counts.packets.saturating_add(1);
+                    if packet.truncated {
+                        counts.packet_truncated = counts.packet_truncated.saturating_add(1);
                     }
                 }
                 LookStage::Judge(judge) => match judge.answer {
@@ -356,6 +389,35 @@ mod tests {
         assert_eq!(counts.bubble_shown, 1);
         assert_eq!(counts.bubble_suppressed, 2);
         assert_eq!(diagnostics.observations().len(), 18);
+    }
+
+    #[test]
+    fn packet_lines_count_sizes_and_truncation_without_text() {
+        let mut diagnostics = LookDiagnostics::new();
+        diagnostics.record_packet(
+            at(0),
+            PacketObservation {
+                chars: 900,
+                tokens: 700,
+                reserved: 3_548,
+                nodes: 5,
+                hash: 9,
+                truncated: true,
+            },
+        );
+        diagnostics.record_packet(
+            at(1),
+            PacketObservation {
+                chars: 100,
+                tokens: 80,
+                reserved: 3_548,
+                nodes: 2,
+                hash: 3,
+                truncated: false,
+            },
+        );
+        let counts = diagnostics.counts();
+        assert_eq!((counts.packets, counts.packet_truncated), (2, 1));
     }
 
     #[test]

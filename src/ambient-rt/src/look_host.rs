@@ -24,9 +24,9 @@ use rules::ProactiveRules;
 use crate::bubble_gate::{BubbleGate, GateDecision, topic_key};
 use crate::digest::IntervalDigest;
 use crate::judge_schedule::{JudgeSchedule, LookSignals};
-use crate::ledger::Ledger;
+use crate::ledger::{Ledger, Reservation};
 use crate::look_diagnostics::{
-    BubbleDelivery, JudgeAnswer, LookBudget, LookDiagnostics, PollReason,
+    BubbleDelivery, JudgeAnswer, LookBudget, LookDiagnostics, PacketObservation, PollReason,
 };
 
 /// How many spoken lines the judge is told it said. The spec's `said_recently` row (§4.2): the
@@ -125,8 +125,10 @@ pub enum Poll {
     Gated(GateDecision),
     /// The proactive bucket is at its call or token cap for this hour.
     OverBudget,
-    /// One look is due; make the judge call and hand it to [`LookHost::settle`].
-    Due(Look),
+    /// One look is due; make the judge call and hand it to [`LookHost::settle`]. Boxed: a look
+    /// carries its packet's version and reservation, which would otherwise dwarf every other
+    /// variant of the result.
+    Due(Box<Look>),
 }
 
 /// A due look, with everything the judge call and its record need.
@@ -141,6 +143,9 @@ pub struct Look {
     pub epoch: u64,
     /// The target slice's version at poll time, when a bounded read issued one.
     pub target_version: Option<TargetVersion>,
+    /// The ledger reservation the caller took before the call, released at settle. `None` until
+    /// the worker has built the packet and reserved for it.
+    pub reservation: Option<Reservation>,
     /// Past this instant the answer describes a page the user has left.
     pub deadline: SystemTime,
 }
@@ -167,6 +172,9 @@ pub struct Settlement<'a> {
     pub epoch: u64,
     /// The target slice's version at settle time, when the caller could read one.
     pub target_version: Option<TargetVersion>,
+    /// The reservation taken before the call; settling releases it before charging, so only the
+    /// actual usage counts against the hour.
+    pub reservation: Option<Reservation>,
     /// Whether the caller actually placed the bubble on screen. The coordinator or the arbiter
     /// may still decline it (a snoozed cat, a deferral), and a remark the user never saw must not
     /// spend the daily cap, mute its topic or enter the next prompt as something already said.
@@ -259,6 +267,12 @@ impl LookHost {
         }
     }
 
+    /// Records the packet a due look is about to send, for the "what did the last look cost"
+    /// line. Sizes, a hash and the reservation only; the text never reaches the timeline.
+    pub fn note_packet(&mut self, at: SystemTime, packet: PacketObservation) {
+        self.diagnostics.record_packet(at, packet);
+    }
+
     /// Cheap check: pause/exclusion, then the bubble gate, the hourly bucket and the schedule.
     /// The gate is consulted before the schedule so a look that cannot speak does not consume a
     /// call, and the topic is the one the bubble would be deduplicated against. Every path
@@ -346,7 +360,7 @@ impl LookHost {
                     input.target_version.cloned(),
                 );
                 self.in_flight_since = Some(input.now);
-                Poll::Due(look)
+                Poll::Due(Box::new(look))
             }
         }
     }
@@ -366,12 +380,16 @@ impl LookHost {
             at,
             epoch,
             target_version,
+            reservation,
             shown,
         } = settlement;
         // A worker that outlived MAX_IN_FLIGHT may settle after the loop recovered and started
         // a newer look; releasing that look's mark here would allow a third concurrent call.
         if self.in_flight_since == Some(look.at) {
             self.in_flight_since = None;
+        }
+        if let Some(reservation) = reservation {
+            ledger.release_reservation(reservation);
         }
         // The answer describes what the user was looking at when the look was issued. If the
         // packet is past its TTL, a focus switch moved the epoch, or the target slice changed,
@@ -492,8 +510,9 @@ impl LookHost {
 }
 
 /// Whether the target slice moved between the look and its settle. An expected version with no
-/// current one names a workspace that is gone, which is a move too.
-fn target_moved(expected: Option<&TargetVersion>, current: Option<&TargetVersion>) -> bool {
+/// current one names a workspace that is gone, which is a move too. Shared with the UI worker so
+/// its pre-placement check and the settle's withholding rule cannot drift apart.
+pub fn target_moved(expected: Option<&TargetVersion>, current: Option<&TargetVersion>) -> bool {
     match (expected, current) {
         (None, _) => false,
         (Some(expected), Some(current)) => !expected.matches(current),
@@ -582,6 +601,7 @@ fn look_from(
         input_chars: rendered.chars().count() as u64,
         epoch,
         target_version,
+        reservation: None,
         deadline: at + LOOK_PACKET_TTL,
     }
 }
@@ -786,7 +806,7 @@ mod tests {
         );
         let interval = [focus(at(0), "com.apple.Safari", "Docs"), click(at(800))];
         match check(host, ledger, gate, rules, at(900), &interval, &[]) {
-            Poll::Due(look) => look,
+            Poll::Due(look) => *look,
             other => panic!("expected a due look, got {other:?}"),
         }
     }
@@ -813,6 +833,7 @@ mod tests {
                 gate: &mut gate,
                 epoch: look.epoch,
                 target_version: look.target_version.clone(),
+                reservation: None,
                 at: at(901),
                 shown: true,
             },
@@ -832,6 +853,52 @@ mod tests {
         assert_eq!(
             host.said_recently(),
             vec!["you have been on this page a while"]
+        );
+    }
+
+    #[test]
+    fn settling_releases_the_reservation_before_it_charges() {
+        let rules = rules();
+        let mut gate = open_gate(&rules);
+        let mut ledger = Ledger::memory();
+        let mut host = LookHost::new(&rules);
+        let mut look = due_look(&mut host, &ledger, &gate, &rules);
+        let reservation = ledger
+            .try_reserve(at(900), UsageMode::Proactive, 3_500, 20_000)
+            .expect("the hour is empty");
+        look.reservation = Some(reservation);
+        assert_eq!(
+            ledger.reserved_tokens(hour_start(at(900)), UsageMode::Proactive),
+            3_500
+        );
+
+        host.settle(
+            &look,
+            Settlement {
+                result: Ok(Verdict {
+                    speak: false,
+                    line: String::new(),
+                    why: "quiet".into(),
+                }),
+                model: None,
+                latency_ms: 1,
+                ledger: &mut ledger,
+                gate: &mut gate,
+                epoch: look.epoch,
+                target_version: look.target_version.clone(),
+                reservation: look.reservation,
+                at: at(901),
+                shown: true,
+            },
+        );
+        assert_eq!(
+            ledger.reserved_tokens(hour_start(at(901)), UsageMode::Proactive),
+            0,
+            "settle gives the hold back"
+        );
+        assert!(
+            ledger.hour_totals_for(at(901), UsageMode::Proactive).tokens > 0,
+            "and charges only what was actually spent"
         );
     }
 
@@ -857,6 +924,7 @@ mod tests {
                 gate: &mut gate,
                 epoch: first.epoch,
                 target_version: first.target_version.clone(),
+                reservation: None,
                 at: at(901),
                 shown: true,
             },
@@ -865,7 +933,7 @@ mod tests {
         // Fifteen minutes later the topic is out of its ten-minute quiet window.
         let interval = [focus(at(0), "com.apple.Safari", "Docs"), click(at(1_700))];
         let second = match check(&mut host, &ledger, &gate, &rules, at(1_800), &interval, &[]) {
-            Poll::Due(look) => look,
+            Poll::Due(look) => *look,
             other => panic!("expected a second look, got {other:?}"),
         };
         assert_eq!(second.prompt.said_recently, vec!["first remark"]);
@@ -890,6 +958,7 @@ mod tests {
                 gate: &mut gate,
                 epoch: look.epoch,
                 target_version: look.target_version.clone(),
+                reservation: None,
                 at: at(901),
                 shown: false,
             },
@@ -938,6 +1007,7 @@ mod tests {
                 gate: &mut gate,
                 epoch: look.epoch,
                 target_version: look.target_version.clone(),
+                reservation: None,
                 at: at(901),
                 shown: true,
             },
@@ -972,6 +1042,7 @@ mod tests {
                 gate: &mut gate,
                 epoch: look.epoch,
                 target_version: look.target_version.clone(),
+                reservation: None,
                 at: at(901),
                 shown: true,
             },
@@ -1116,6 +1187,7 @@ mod tests {
                 gate: &mut gate,
                 epoch: first.epoch,
                 target_version: first.target_version.clone(),
+                reservation: None,
                 at: at(901),
                 shown: true,
             },
@@ -1308,6 +1380,7 @@ mod tests {
                 gate: &mut gate,
                 epoch: look.epoch,
                 target_version: look.target_version.clone(),
+                reservation: None,
                 at: at(901),
                 shown: true,
             },
@@ -1357,6 +1430,7 @@ mod tests {
                 gate: &mut gate,
                 epoch: look.epoch,
                 target_version: look.target_version.clone(),
+                reservation: None,
                 at: at(901),
                 shown: false,
             },
@@ -1390,6 +1464,7 @@ mod tests {
                 gate: &mut gate,
                 epoch: look.epoch,
                 target_version: look.target_version.clone(),
+                reservation: None,
                 at: at(901),
                 shown: true,
             },
@@ -1420,6 +1495,7 @@ mod tests {
                 gate: &mut gate,
                 epoch: look.epoch,
                 target_version: look.target_version.clone(),
+                reservation: None,
                 at: at(901),
                 shown: true,
             },
@@ -1436,7 +1512,7 @@ mod tests {
         // at 1800, with a click inside the new interval to carry.
         let interval = [click(at(1_700))];
         let look = match check(&mut host, &ledger, &gate, &rules, at(1_800), &interval, &[]) {
-            Poll::Due(look) => look,
+            Poll::Due(look) => *look,
             other => panic!("expected a second due look, got {other:?}"),
         };
         host.settle(
@@ -1449,6 +1525,7 @@ mod tests {
                 gate: &mut gate,
                 epoch: look.epoch,
                 target_version: look.target_version.clone(),
+                reservation: None,
                 at: at(1_801),
                 shown: true,
             },
@@ -1574,6 +1651,7 @@ mod tests {
                 gate: &mut gate,
                 epoch: look.epoch,
                 target_version: look.target_version.clone(),
+                reservation: None,
                 at: at(906),
                 shown: true,
             },
@@ -1668,6 +1746,7 @@ mod tests {
                 epoch: first.epoch,
                 target_version: first.target_version.clone(),
                 at: at(1951),
+                reservation: None,
                 shown: false,
             },
         );
@@ -1725,6 +1804,7 @@ mod tests {
                 gate: &mut gate,
                 epoch: look.epoch,
                 target_version: look.target_version.clone(),
+                reservation: None,
                 at: look.deadline + Duration::from_secs(1),
                 shown: true,
             },
@@ -1772,6 +1852,7 @@ mod tests {
                 gate: &mut gate,
                 epoch: look.epoch + 1,
                 target_version: look.target_version.clone(),
+                reservation: None,
                 at: at(910),
                 shown: true,
             },

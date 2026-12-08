@@ -632,7 +632,7 @@ fn look_and_check(site: LookSite<'_>, state: &mut LookRun) -> Attempt {
             },
         );
         match polled {
-            Poll::Due(look) => break look,
+            Poll::Due(look) => break *look,
             Poll::NotDue | Poll::InFlight | Poll::Idle | Poll::Settling => {
                 if waited.elapsed() >= LOOK_WAIT {
                     return failed(
@@ -764,6 +764,7 @@ fn look_and_check(site: LookSite<'_>, state: &mut LookRun) -> Attempt {
             at: look.at,
             epoch: look.epoch,
             target_version: look.target_version.clone(),
+            reservation: None,
             // The case stands in for the bubble's placement so the decision's line can be
             // checked; the production settle then charges and deduplicates as it would.
             shown: true,

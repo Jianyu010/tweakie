@@ -10,11 +10,20 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use ambient_rt::api::{
-    AnalysisResult, Cancel, GateDecision, Judge, JudgePrompt, Look, LookHost, spoken_line,
+    AnalysisResult, Cancel, DEFAULT_INPUT_TOKENS, GateDecision, Judge, JudgePrompt, Look, LookHost,
+    MAX_RECENT_ACTIONS, PacketObservation, PacketSlice, PacketSource, PollReason, SliceKind,
+    WorkPacket, WorkspaceIdentity, reservation_for_limits, spoken_line,
 };
-use contracts::{Budget, Issue, OutputGrade, Verdict};
+use contracts::{
+    AttentionEvent, AttentionEventKind, Budget, DocumentId, Issue, OutputGrade, TargetAnchor,
+    TargetHash, TargetVersion, UsageMode, Verdict, WorkspaceId,
+};
 use inference::api::{JudgeInput, StructuredAgent, judge as judge_call};
 use model_call::api::AgentProvider;
+use protocols::api::{
+    ReaderApp, ReaderContext, WORD_WORKSPACE_ID, WordContentRead, WordContentReader,
+    WordContentSlice, WordTarget,
+};
 use tauri::{AppHandle, Manager};
 
 use crate::companion::BubbleOrigin;
@@ -88,6 +97,189 @@ struct RunningFlag {
     generation: u64,
 }
 
+/// What the loop observed when the look became due, for the one bounded packet. Identity and
+/// action kinds only: no element text, URL or selection (the live slice supplies content).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PacketInput {
+    pub epoch: u64,
+    pub app: Option<String>,
+    pub title: Option<String>,
+    /// Newest last, at most [`MAX_RECENT_ACTIONS`].
+    pub recent_actions: Vec<String>,
+}
+
+impl PacketInput {
+    pub fn from_ring(events: &[AttentionEvent], epoch: u64) -> Self {
+        let focus = events.iter().rev().find_map(|event| match &event.kind {
+            AttentionEventKind::FocusChanged {
+                app, window_title, ..
+            } => Some((app.clone(), window_title.clone())),
+            _ => None,
+        });
+        let (app, title) = focus.unwrap_or_default();
+        let mut recent: Vec<String> = events
+            .iter()
+            .rev()
+            .filter_map(|event| action_label(&event.kind).map(str::to_owned))
+            .take(MAX_RECENT_ACTIONS)
+            .collect();
+        recent.reverse();
+        Self {
+            epoch,
+            app,
+            title,
+            recent_actions: recent,
+        }
+    }
+}
+
+/// The action kind an event contributes to the packet, in a fixed vocabulary. A click contributes
+/// no element text, a URL change no URL: only the kind travels.
+fn action_label(kind: &AttentionEventKind) -> Option<&'static str> {
+    match kind {
+        AttentionEventKind::FocusChanged { .. } => Some("focus changed"),
+        AttentionEventKind::Click { .. } => Some("click"),
+        AttentionEventKind::Scroll { .. } => Some("scroll"),
+        AttentionEventKind::SelectionChanged => Some("selection changed"),
+        AttentionEventKind::UrlChanged { .. } => Some("url changed"),
+    }
+}
+
+/// The packet for a due look: the interval summary, the identity and the live Word slice (the
+/// selection and the paragraph the caret touches), read now through the bounded reader. A
+/// non-Word front or a failed read contributes no slice: the packet says nothing it did not read.
+pub fn build_packet(look: &Look, input: &PacketInput) -> WorkPacket {
+    let reader = WordContentReader::new();
+    let context = reader_context(input);
+    let cancel = Cancel::default();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let selection = read_slice(
+        &reader,
+        &context,
+        WordTarget::Selection,
+        SliceKind::Selection,
+        deadline,
+        &cancel,
+    );
+    let local_window = read_slice(
+        &reader,
+        &context,
+        WordTarget::ParagraphWindow,
+        SliceKind::Paragraph,
+        deadline,
+        &cancel,
+    );
+    // The selection is what an edit would target, so its version is the packet's; the paragraph's
+    // stands in when the selection is empty.
+    let selection_version = selection.as_ref().map(|(_, version)| version.clone());
+    let window_version = local_window.as_ref().map(|(_, version)| version.clone());
+    let target_version = packet_target_version(&selection_version, &window_version);
+    WorkPacket {
+        epoch: input.epoch,
+        workspace: WorkspaceIdentity {
+            app: input.app.clone(),
+            kind: input.app.as_deref().and_then(workspace_kind),
+            title: input.title.clone(),
+        },
+        target_version,
+        interval: look.prompt.digest.clone(),
+        selection: selection.map(|(slice, _)| slice),
+        local_window: local_window.map(|(slice, _)| slice),
+        recent_actions: input.recent_actions.clone(),
+        said_recently: look.prompt.said_recently.clone(),
+    }
+}
+
+fn workspace_kind(app: &str) -> Option<String> {
+    let id = app.to_ascii_lowercase();
+    (id.contains("winword") || id.contains("microsoft word") || id == "word")
+        .then(|| "word".to_owned())
+}
+
+fn reader_context(input: &PacketInput) -> ReaderContext {
+    ReaderContext {
+        app: input.app.as_ref().map(|id| ReaderApp {
+            id: Some(id.clone()),
+            name: None,
+            pid: None,
+            window_title: input.title.clone(),
+        }),
+        ..ReaderContext::default()
+    }
+}
+
+fn read_slice(
+    reader: &WordContentReader,
+    context: &ReaderContext,
+    target: WordTarget,
+    kind: SliceKind,
+    deadline: Instant,
+    cancel: &Cancel,
+) -> Option<(PacketSlice, TargetVersion)> {
+    match reader.read(context, Some(target), None, None, Some(deadline), cancel) {
+        Ok(WordContentRead::Slice(slice)) => {
+            if slice.text.trim().is_empty() {
+                return None;
+            }
+            let version = version_of(&slice);
+            let mut packet_slice = PacketSlice::new(kind, PacketSource::Com, slice.text);
+            packet_slice.hash = Some(slice.hash);
+            // The reader caps one slice and names the rest through `next`; the packet says so
+            // instead of letting the cut pass as the whole target.
+            packet_slice.truncated = slice.next.is_some();
+            Some((packet_slice, version))
+        }
+        // Empty, no document, not Word or a failed read: the packet carries no slice rather than
+        // inventing one.
+        _ => None,
+    }
+}
+
+fn version_of(slice: &WordContentSlice) -> TargetVersion {
+    TargetVersion {
+        workspace_id: WorkspaceId(WORD_WORKSPACE_ID.into()),
+        document_id: DocumentId(slice.document.id.clone()),
+        target_anchor: TargetAnchor(format!("{}:{}", slice.target.as_str(), slice.chunk_start)),
+        target_hash: TargetHash(slice.hash.clone()),
+    }
+}
+
+/// The version a packet names: the selection's, else the paragraph window's. Build and settle
+/// share this rule, so the settle-time re-read compares against the target the packet used.
+fn packet_target_version(
+    selection: &Option<TargetVersion>,
+    window: &Option<TargetVersion>,
+) -> Option<TargetVersion> {
+    selection.clone().or_else(|| window.clone())
+}
+
+/// The version of the same target `build_packet` chose, for the settle-time check: the
+/// selection's, or the paragraph window's when there is no selection (a bare caret). `None` when
+/// neither can be read: a packet that named a version is then withheld as moved rather than
+/// shown against an unverified target.
+fn current_target_version(input: &PacketInput) -> Option<TargetVersion> {
+    let reader = WordContentReader::new();
+    let context = reader_context(input);
+    let cancel = Cancel::default();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let read = |target: WordTarget| match reader.read(
+        &context,
+        Some(target),
+        None,
+        None,
+        Some(deadline),
+        &cancel,
+    ) {
+        Ok(WordContentRead::Slice(slice)) if !slice.text.trim().is_empty() => {
+            Some(version_of(&slice))
+        }
+        _ => None,
+    };
+    let selection = read(WordTarget::Selection);
+    let window = read(WordTarget::ParagraphWindow);
+    packet_target_version(&selection, &window)
+}
+
 impl Drop for RunningFlag {
     fn drop(&mut self) {
         let _ =
@@ -110,14 +302,39 @@ fn capture_unchanged(state: &App, policy_revision: u64) -> bool {
 /// bubble over a private or unidentified app would speak about what they left. Tweakie's own
 /// windows are never a look target, as the recorder excludes them.
 fn front_allowed(state: &App) -> bool {
+    front_app(state).is_some_and(|id| state.capture_allows(&id))
+}
+
+/// The frontmost app, when it is not Tweakie itself.
+fn focused_app(state: &App) -> Option<driver::FocusedApp> {
     common::counters::os_query();
     match state.driver.focused_app() {
-        Ok(front) if front.pid != Some(std::process::id()) => front
-            .id
-            .or(front.name)
-            .is_some_and(|id| state.capture_allows(&id)),
-        _ => false,
+        Ok(front) if front.pid != Some(std::process::id()) => Some(front),
+        _ => None,
     }
+}
+
+/// The frontmost app's id or name, when it is not Tweakie itself.
+fn front_app(state: &App) -> Option<String> {
+    focused_app(state).and_then(|front| front.id.or(front.name))
+}
+
+/// Whether `front` is `app`, in either the id or the display name. The ring and the live driver
+/// can name the same app differently (an executable path vs a display name, case, separators),
+/// so both sides are compared as their file name without `.exe`.
+fn front_is(front: &driver::FocusedApp, app: &str) -> bool {
+    fn key(value: &str) -> String {
+        let lower = value.trim().to_lowercase();
+        let file = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+        file.strip_suffix(".exe").unwrap_or(file).to_owned()
+    }
+    let wanted = key(app);
+    !wanted.is_empty()
+        && (front
+            .name
+            .as_deref()
+            .is_some_and(|name| key(name) == wanted)
+            || front.id.as_deref().is_some_and(|id| key(id) == wanted))
 }
 
 /// Makes the blocking judge call for `look` on a worker, places the line it returned, and settles
@@ -132,6 +349,7 @@ pub fn spawn_look(
     policy_revision: u64,
     generation: u64,
     running: Arc<AtomicU64>,
+    packet: PacketInput,
 ) {
     let handle = app.clone();
     let flag = Arc::clone(&running);
@@ -146,6 +364,7 @@ pub fn spawn_look(
                 generation,
             };
             let state = handle.state::<App>();
+            let mut look = look;
             // The loop checks this before polling; a Settings change between the two is the only
             // way to get here without one, and then no call was made, so nothing is charged.
             let agent = match lock(&state.judge).clone() {
@@ -159,9 +378,10 @@ pub fn spawn_look(
             // The lane's budget is the decision table's (`[budgets]`), read per call so a rule
             // save applies to the next look.
             let budgets = lock(&state.rules).budgets.clone();
+            let output_limit = budgets.oneshot_model_max_tokens.max(1);
             let budget = Budget {
                 time: Some(Duration::from_secs(budgets.oneshot_model_time_secs.max(1))),
-                tokens: Some(budgets.oneshot_model_max_tokens.max(1)),
+                tokens: Some(output_limit),
                 ..Budget::default()
             };
             let judge = InferenceJudge { agent, budget };
@@ -169,14 +389,102 @@ pub fn spawn_look(
             // another look. A lock, Secure Input, a revocation, a stopped recorder or a switch to
             // an excluded app in that gap means the prompt's interval is gone: skip without a
             // call, so nothing is spent. The loop's `allowed` came from a geometry snapshot that
-            // can be seconds old; this is the call-time front.
-            if !capture_unchanged(&state, policy_revision) || !front_allowed(&state) {
+            // can be seconds old; this is the call-time front. It must also still be the app the
+            // ring copied, or the live slice would describe a workspace the user has left.
+            let focused = focused_app(&state);
+            let front = focused
+                .as_ref()
+                .and_then(|front| front.id.clone().or_else(|| front.name.clone()));
+            let front_ok = match packet.app.as_deref() {
+                // The ring stores a display name or an executable path; the live focus may hold
+                // the other form. Compare through the shared normal form, as the allowlist does.
+                Some(app) => focused
+                    .as_ref()
+                    .is_some_and(|front| front_is(front, app))
+                    && state.capture_allows(app),
+                None => front.as_deref().is_some_and(|id| state.capture_allows(id)),
+            };
+            if !capture_unchanged(&state, policy_revision) || !front_ok {
                 eprintln!(
                     "tweakie: proactive look skipped: capture or front changed before the call"
                 );
                 lock(&host).abandon(look_at);
                 return;
             }
+            // Reserve the declared input budget plus the output ceiling before the packet is
+            // built: an hour that cannot afford the look must not read the user's document.
+            let proactive_rules = lock(&state.rules).proactive.clone();
+            let cap = u64::try_from(proactive_rules.max_tokens_per_hour).unwrap_or(u64::MAX);
+            let needed = reservation_for_limits(DEFAULT_INPUT_TOKENS, output_limit);
+            let reserved = {
+                let mut session = lock(&state.session);
+                session
+                    .ledger_mut()
+                    .try_reserve(SystemTime::now(), UsageMode::Proactive, needed, cap)
+            };
+            let Some(reservation) = reserved else {
+                eprintln!(
+                    "tweakie: proactive look skipped: the hour could not reserve {needed} tokens"
+                );
+                let mut host = lock(&host);
+                let session = lock(&state.session);
+                host.note_skip(
+                    SystemTime::now(),
+                    PollReason::OverBudget,
+                    session.ledger(),
+                    &proactive_rules,
+                );
+                host.abandon(look_at);
+                return;
+            };
+            // The packet is built here, after the front re-check, so the slice describes what is
+            // in front now rather than what the ring copied. It is fitted to the default input
+            // budget; a packet that cannot fit is not sent at all, and its reservation is
+            // released.
+            let built = build_packet(&look, &packet);
+            let rendered = built.render_for(output_limit);
+            if rendered.over_budget {
+                eprintln!("tweakie: proactive look skipped: the packet did not fit its budget");
+                lock(&state.session)
+                    .ledger_mut()
+                    .release_reservation(reservation);
+                lock(&host).abandon(look_at);
+                return;
+            }
+            {
+                let mut host = lock(&host);
+                host.note_packet(
+                    SystemTime::now(),
+                    PacketObservation {
+                        chars: rendered.chars,
+                        tokens: rendered.tokens,
+                        reserved: rendered.reservation,
+                        nodes: u64::try_from(rendered.nodes).unwrap_or(u64::MAX),
+                        hash: rendered.hash,
+                        truncated: rendered.truncated,
+                    },
+                );
+            }
+            // Size, hash and version only; the packet's text never reaches a log.
+            eprintln!(
+                "tweakie: proactive packet: {} chars, ~{} tokens, reserved {}, nodes {}, hash {:016x}, target {:?}",
+                rendered.chars,
+                rendered.tokens,
+                rendered.reservation,
+                rendered.nodes,
+                rendered.hash,
+                built.target_version.as_ref().map(|version| (
+                    version.target_anchor.0.as_str(),
+                    version.target_hash.0.as_str()
+                )),
+            );
+            look.prompt.digest = rendered.text;
+            // The said-recently lines travel in the packet text now; the separate prompt field
+            // is cleared so the model is told once and the usage estimate counts them once.
+            look.prompt.said_recently.clear();
+            look.input_chars = rendered.chars;
+            look.target_version = built.target_version.clone();
+            look.reservation = Some(reservation);
             let started = Instant::now();
             let result = judge.judge(&look.prompt);
             let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -192,9 +500,29 @@ pub fn spawn_look(
             // during placement cannot unsay a bubble that is already on screen, and a line
             // placed just before the packet deadline is not recorded Expired by a later clock
             // read. A packet already past its deadline is not placed at all.
+            let line = result.as_ref().ok().and_then(spoken_line);
+            // The target's version now, read before the placement decision: an answer about a
+            // selection the user has since changed must not be shown at all, and settle withholds
+            // it on the same comparison. Only a line that could be placed needs the read; with no
+            // expected version the epoch is the only gate.
+            // The re-read is a live Word read, so it only runs while the capture and the front
+            // still allow it: after a revocation, a lock or a switch away nothing may be read,
+            // and the answer is withheld as moved anyway.
+            let current_version = match (&line, look.target_version.is_some()) {
+                (Some(_), true)
+                    if !look.expired(SystemTime::now())
+                        && capture_unchanged(&state, policy_revision)
+                        && front_allowed(&state) =>
+                {
+                    current_target_version(&packet)
+                }
+                _ => None,
+            };
+            // Taken after the read, so a focus switch while it ran is caught by the epoch below
+            // rather than crossing the placement check with a stale one.
             let at = SystemTime::now();
             let epoch = lock(&state.companion).attention_epoch();
-            let shown = match result.as_ref().ok().and_then(spoken_line) {
+            let shown = match line {
                 Some(line) => {
                     // A focus switch during the call makes the line about a window the user has
                     // left: settle would withhold it anyway, so it is not placed either.
@@ -209,7 +537,11 @@ pub fn spawn_look(
                             gate.allow(at, &look.topic) == GateDecision::Allow
                         }
                         && !look.expired(at)
-                        && epoch == look.epoch;
+                        && epoch == look.epoch
+                        && !ambient_rt::api::target_moved(
+                            look.target_version.as_ref(),
+                            current_version.as_ref(),
+                        );
                     if may_speak {
                         let scene = lock(&state.companion).active_scene();
                         let mut bubble = AnalysisResult::of(&scene, OutputGrade::Bubble);
@@ -249,9 +581,8 @@ pub fn spawn_look(
                         gate: &mut gate,
                         at,
                         epoch,
-                        // The proactive packet carries no content ref in this build; the version
-                        // gate is the attention epoch.
-                        target_version: None,
+                        target_version: current_version,
+                        reservation: look.reservation,
                         shown,
                     },
                 )
@@ -270,8 +601,130 @@ pub fn spawn_look(
 
 #[cfg(test)]
 mod tests {
+    use std::time::UNIX_EPOCH;
+
     use super::*;
     use inference::api::Inference;
+
+    fn at(secs: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    fn look() -> Look {
+        Look {
+            at: at(0),
+            topic: "topic".into(),
+            prompt: JudgePrompt {
+                digest: "the interval summary".into(),
+                said_recently: Vec::new(),
+            },
+            input_chars: 20,
+            epoch: 3,
+            target_version: None,
+            reservation: None,
+            deadline: at(30),
+        }
+    }
+
+    #[test]
+    fn the_front_is_recognised_across_id_and_name_forms() {
+        let front = driver::FocusedApp {
+            name: Some("Word".into()),
+            id: Some(r"C:\Program Files\Microsoft Office\WINWORD.EXE".into()),
+            ..driver::FocusedApp::default()
+        };
+        assert!(front_is(&front, "WINWORD.EXE"));
+        assert!(front_is(&front, "winword.exe"));
+        assert!(front_is(&front, "Word"));
+        assert!(!front_is(&front, "notepad.exe"));
+        assert!(!front_is(&front, ""));
+    }
+
+    #[test]
+    fn a_packet_input_names_identity_and_action_kinds_but_no_element_text() {
+        let events = vec![
+            AttentionEvent {
+                at: at(0),
+                kind: AttentionEventKind::FocusChanged {
+                    display: Some(1),
+                    display_since: None,
+                    app: Some("WINWORD.EXE".into()),
+                    window_title: Some("Report.docx - Word".into()),
+                },
+            },
+            AttentionEvent {
+                at: at(5),
+                kind: AttentionEventKind::Click {
+                    display: 1,
+                    x: 0.5,
+                    y: 0.5,
+                    element: Some("Delete account button".into()),
+                },
+            },
+            AttentionEvent {
+                at: at(9),
+                kind: AttentionEventKind::Scroll { display: 1 },
+            },
+        ];
+        let input = PacketInput::from_ring(&events, 3);
+        assert_eq!(input.epoch, 3);
+        assert_eq!(input.app.as_deref(), Some("WINWORD.EXE"));
+        assert_eq!(input.title.as_deref(), Some("Report.docx - Word"));
+        assert_eq!(
+            input.recent_actions,
+            vec!["focus changed", "click", "scroll"]
+        );
+        assert!(
+            !input
+                .recent_actions
+                .iter()
+                .any(|action| action.contains("account")),
+            "the clicked element's text never enters the packet"
+        );
+    }
+
+    #[test]
+    fn the_packet_version_prefers_the_selection_and_falls_back_to_the_window() {
+        let selection = TargetVersion {
+            workspace_id: WorkspaceId("word".into()),
+            document_id: DocumentId("doc".into()),
+            target_anchor: TargetAnchor("selection:0".into()),
+            target_hash: TargetHash("sha1:sel".into()),
+        };
+        let window = TargetVersion {
+            target_anchor: TargetAnchor("paragraph:0".into()),
+            target_hash: TargetHash("sha1:win".into()),
+            ..selection.clone()
+        };
+        assert_eq!(
+            packet_target_version(&Some(selection.clone()), &Some(window.clone())),
+            Some(selection.clone())
+        );
+        assert_eq!(
+            packet_target_version(&None, &Some(window.clone())),
+            Some(window),
+            "a bare caret is judged against the paragraph window"
+        );
+        assert_eq!(packet_target_version(&None, &None), None);
+    }
+
+    #[test]
+    fn a_non_word_front_contributes_no_slice_and_no_version() {
+        let input = PacketInput {
+            epoch: 3,
+            app: Some("notepad.exe".into()),
+            title: Some("Untitled - Notepad".into()),
+            recent_actions: vec!["click".into()],
+        };
+        let packet = build_packet(&look(), &input);
+        assert!(packet.selection.is_none());
+        assert!(packet.local_window.is_none());
+        assert!(packet.target_version.is_none());
+        assert_eq!(packet.workspace.kind, None);
+        let rendered = packet.render();
+        assert!(!rendered.over_budget);
+        assert!(rendered.text.contains("the interval summary"));
+    }
 
     #[test]
     fn no_agent_is_a_reported_reason() {

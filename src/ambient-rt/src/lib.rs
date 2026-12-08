@@ -27,5 +27,6 @@ mod session;
 mod tails;
 mod theme_router;
 mod wiring;
+mod work_packet;
 mod worker_router;
 mod working_set;
