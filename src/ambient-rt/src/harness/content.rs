@@ -198,8 +198,18 @@ impl ProposalStore {
         id
     }
 
-    /// The proposal an apply consumes; proposals expire on lookup. One lookup spends it, so a
-    /// second apply cannot replay the same id.
+    /// The proposal an apply validates against, read without spending it: a refused write must
+    /// leave it held so the model can fix its request and retry the same id.
+    fn peek(&mut self, id: &str, now: Instant) -> Option<Proposal> {
+        self.prune(now);
+        self.entries
+            .iter()
+            .find(|proposal| proposal.id == id)
+            .cloned()
+    }
+
+    /// Spend a proposal once its write landed. One spend, so a second apply cannot replay the
+    /// same id.
     fn take(&mut self, id: &str, now: Instant) -> Option<Proposal> {
         self.prune(now);
         let at = self.entries.iter().position(|proposal| proposal.id == id)?;
@@ -501,9 +511,9 @@ impl ContentTools {
     }
 
     /// Resolve which read the apply is based on, then let the write port re-check the target and
-    /// write it. A proposal is one-shot: the lookup spends it, and a successful write also drops
-    /// every other proposal for the same target. Nothing here decides authorization; the port
-    /// asks Guard before it writes.
+    /// write it. A proposal is one-shot, but only a write spends it: a refused apply leaves it
+    /// held for a corrected retry, and a successful write also drops every other proposal for
+    /// the same target.
     fn apply(&self, call: &ToolCall, request: &ContentEditRequest, cancel: &Cancel) -> ToolResult {
         if request.op == EditOp::Insert && request.value.is_empty() {
             return ToolResult::failed(
@@ -520,7 +530,7 @@ impl ContentTools {
                 .proposals
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take(id, now);
+                .peek(id, now);
             let Some(proposal) = proposal else {
                 return ToolResult::failed(
                     call.id.clone(),
@@ -596,11 +606,18 @@ impl ContentTools {
             cancel,
         ) {
             ContentApply::Applied(applied) => {
-                // The target changed under every other proposal for it.
-                self.proposals
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .invalidate(&reference);
+                // The write landed, so the proposal is spent and the target changed under every
+                // other proposal for it.
+                {
+                    let mut proposals = self
+                        .proposals
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(id) = &proposal_id {
+                        proposals.take(id, now);
+                    }
+                    proposals.invalidate(&reference);
+                }
                 let text = apply_receipt(&applied, op, proposal_id.as_deref());
                 let mut issues = Vec::new();
                 if applied.version.is_none() {
@@ -936,6 +953,7 @@ fn apply_receipt(applied: &ContentApplied, op: EditOp, proposal_id: Option<&str>
     field(&mut text, "ref", &applied.reference.0);
     match &applied.version {
         Some(version) => {
+            field(&mut text, "workspace.id", &version.workspace_id.0);
             field(&mut text, "document.id", &version.document_id.0);
             field(&mut text, "anchor", &version.target_anchor.0);
             field(&mut text, "version.hash", &version.target_hash.0);
@@ -995,6 +1013,7 @@ fn proposal_receipt(id: &str, node: &ContentNode, op: EditOp, diff: &str) -> Str
     field(&mut text, "proposal.id", id);
     field(&mut text, "mode", EditMode::Propose.as_str());
     field(&mut text, "op", op.as_str());
+    field(&mut text, "workspace.id", &node.version.workspace_id.0);
     field(&mut text, "document.id", &node.version.document_id.0);
     field(&mut text, "ref", &node.reference.0);
     field(&mut text, "anchor", &node.version.target_anchor.0);
@@ -1971,6 +1990,7 @@ mod tests {
             "op: replace",
             "result: applied",
             "ref: word:ref:selection:120",
+            "workspace.id: word",
             "document.id: C:/docs/report.docx",
             "anchor: text_range:120",
             "version.hash: sha1:new",
@@ -2045,6 +2065,41 @@ mod tests {
         assert_eq!(result.issues[0].kind, IssueKind::Failed);
         assert!(result.issues[0].message.contains("different"));
         assert_eq!(*write.calls.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_refused_proposal_apply_keeps_the_proposal_for_a_retry() {
+        let write = FakeWrite::with(ContentApply::NotDone(Issue::new(
+            IssueKind::Failed,
+            "the target changed since it was read; it was not written",
+        )));
+        let tools = write_tools(
+            ContentRead::Nodes(ContentReadResult {
+                nodes: vec![node("hello")],
+                cursor: None,
+                redacted: false,
+                dirty: Some(true),
+            }),
+            write.clone(),
+        );
+        tools.call(&edit(propose_request("hello there")), &Cancel::default());
+        let mut request = propose_request("hello there");
+        request.mode = EditMode::Apply;
+        request.proposal_id = Some("proposal-1".into());
+        let refused = tools.call(&edit(request.clone()), &Cancel::default());
+        assert!(refused.issues[0].message.contains("was not written"));
+
+        let retry = tools.call(&edit(request), &Cancel::default());
+        assert!(
+            retry.issues[0].message.contains("was not written"),
+            "the held proposal is still the one the write refused: {:?}",
+            retry.issues[0].message
+        );
+        assert_eq!(
+            *write.calls.lock().unwrap(),
+            2,
+            "a retry re-checks the target"
+        );
     }
 
     #[test]

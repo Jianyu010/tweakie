@@ -1122,7 +1122,7 @@ fn a_read_only_slice_and_a_gate_refusal_are_not_done() {
         .expect("a refusal is not an error");
     assert_eq!(
         outcome,
-        WordContentApply::NotDone(edit::WordEditReason::NotBodyText)
+        WordContentApply::NotDone(edit::WordEditReason::ReadOnly)
     );
     assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
 

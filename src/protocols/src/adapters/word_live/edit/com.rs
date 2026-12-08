@@ -319,11 +319,13 @@ mod binding {
         let window = document.object("ActiveWindow")?;
         let (selection_start, selection_end, story) = selection_window(&window)?;
         let composing = ime_composing(&window);
-        let text = read_span(document, edit.start, edit.end)?;
+        // An insert writes an empty span, so it hashes the slice it sits beside; a replacement
+        // hashes exactly what it overwrites.
+        let text = read_span(document, edit.check_start, edit.check_end)?;
         Ok(EditObservations {
             document_id: id.to_owned(),
             story,
-            span_hash: span_hash(id, edit.start, edit.end, text, edit.continues),
+            span_hash: span_hash(id, edit.check_start, edit.check_end, text, edit.continues),
             selection_start,
             selection_end,
             composing,

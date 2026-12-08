@@ -149,6 +149,10 @@ pub struct WordContentSlice {
     /// Whether the target may be edited through this read: the selection is in the body text
     /// and the document is neither protected nor read-only.
     pub editable: bool,
+    /// Why an edit was refused, so an apply can report the real obstacle instead of blaming the
+    /// story. Both are false when `editable` holds.
+    pub protected: bool,
+    pub read_only: bool,
     /// Where the next slice starts, when the target continues.
     pub next: Option<u32>,
 }
@@ -537,6 +541,8 @@ impl WordContentReader {
             super::selection_hash(&document.id, &raw, snapshot.from, chunk_end, next.is_some());
         let editable =
             snapshot.story == edit::BODY_STORY && !snapshot.protected && !snapshot.read_only;
+        let protected = snapshot.protected;
+        let read_only = snapshot.read_only;
         let bounds = (snapshot.start, snapshot.end);
         self.remember(&current_digest, target, snapshot.from, bounds);
         if let Some(next) = next {
@@ -553,6 +559,8 @@ impl WordContentReader {
             redacted,
             hash,
             editable,
+            protected,
+            read_only,
             next,
         }))
     }
@@ -577,11 +585,17 @@ impl WordContentReader {
         let read = self.read(context, None, Some(&edit.reference), None, deadline, cancel)?;
         let slice = match read {
             WordContentRead::Slice(slice) => slice,
-            WordContentRead::Empty | WordContentRead::NoDocument => {
-                return Ok(WordContentApply::NoDocument);
+            // A bare caret is an empty target, not a missing document: the reader opened the
+            // document and found nothing at the ref.
+            WordContentRead::Empty => {
+                return Ok(WordContentApply::NotDone(edit::WordEditReason::EmptyTarget));
             }
+            WordContentRead::NoDocument => return Ok(WordContentApply::NoDocument),
             WordContentRead::NotWord => return Ok(WordContentApply::NotWord),
         };
+        if slice.protected || slice.read_only {
+            return Ok(WordContentApply::NotDone(edit::WordEditReason::ReadOnly));
+        }
         if !slice.editable {
             return Ok(WordContentApply::NotDone(edit::WordEditReason::NotBodyText));
         }
@@ -596,24 +610,14 @@ impl WordContentReader {
                 edit::WordEditReason::TargetChanged,
             ));
         }
-        // A replace writes the slice's span; an insert writes an empty span at its start, so
-        // the same gate proves the surrounding document and the read-then-write window stays
-        // short. The expected hash of an empty span is the read's convention at that position.
+        // A replace writes the slice's span. An insert writes an empty span at its start, but the
+        // gate still hashes the read slice beside it: an empty span hashes the same wherever it
+        // lands, so it cannot prove the target did not move.
         let (start, end, expected_hash) = match edit.op {
             contracts::EditOp::Replace => (slice.chunk_start, slice.chunk_end, slice.hash.clone()),
-            contracts::EditOp::Insert => (
-                slice.chunk_start,
-                slice.chunk_start,
-                edit::span_hash(
-                    &slice.document.id,
-                    slice.chunk_start,
-                    slice.chunk_start,
-                    String::new(),
-                    slice.next.is_some(),
-                ),
-            ),
+            contracts::EditOp::Insert => (slice.chunk_start, slice.chunk_start, slice.hash.clone()),
         };
-        let word_edit = edit::WordEdit::for_slice(
+        let mut word_edit = edit::WordEdit::for_slice(
             slice.document.id.clone(),
             start,
             end,
@@ -621,6 +625,9 @@ impl WordContentReader {
             slice.next.is_some(),
             edit.value.clone(),
         );
+        if edit.op == contracts::EditOp::Insert {
+            word_edit.check_end = slice.chunk_end;
+        }
         let outcome = editor.apply(context, &word_edit, deadline, cancel)?;
         let receipt = match outcome {
             edit::WordEditOutcome::Refused(refusal) => {

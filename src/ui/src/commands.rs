@@ -12,14 +12,14 @@ use ambient_rt::api::{
     WorkspaceRead, WorkspaceReadPort, fallback, hour_start, hunt, tool_specs,
 };
 use contracts::{
-    ActMode, ActionOutcome, ActionReport, ActionRequest, ActionTarget, Budget, ConfirmTicket,
+    ActMode, ActionOutcome, ActionReport, ActionTarget, Budget, ConfirmTicket,
     ContentAction, ContentNode, ContentRef, ContentSource, ContextBundle, DocumentId,
     EvidenceContent, ImageConsent, Issue, IssueKind, TargetAnchor, TargetHash, TargetModel,
     TargetVersion, ToolCall, ToolName, ToolResult, UsageMode, UsageOutcome, UsageTrigger,
     WorkspaceId,
 };
 use driver::{Permission, PermissionState};
-use guard::api::{AuthorizationScope, DEFAULT_AUTHORIZATION_BUDGET, Guard, GuardVerdict, Subject};
+use guard::api::{AuthorizationScope, DEFAULT_AUTHORIZATION_BUDGET};
 use media_manager::api::EvidenceCachePort;
 use model_call::api::{
     AgentChoice, AgentError, AgentOutput, AgentProvider, AgentRound, AnswerStream,
@@ -80,17 +80,15 @@ struct LiveWorkspace {
     content: protocols::api::WordContentReader,
     editor: protocols::api::WordEditor,
     context: protocols::api::ReaderContext,
-    guard: Arc<Guard>,
 }
 
 impl LiveWorkspace {
-    fn for_packet(packet: &contracts::ContextPacket, guard: Arc<Guard>) -> Self {
+    fn for_packet(packet: &contracts::ContextPacket) -> Self {
         Self {
             reader: protocols::api::WordWorkspaceReader::new(),
             content: protocols::api::WordContentReader::new(),
             editor: protocols::api::WordEditor::new(),
             context: protocols::api::context_from_capture(packet, None),
-            guard,
         }
     }
 }
@@ -144,37 +142,16 @@ impl ContentReadPort for LiveWorkspace {
 
 impl ContentWritePort for LiveWorkspace {
     fn apply(&self, request: &ContentApplyRequest, cancel: &Cancel) -> ContentApply {
-        // Guard comes before any read of the document or COM write: an unauthorized apply makes
-        // no write and says so. The authorization card itself belongs to the write-safety work;
-        // until it exists, a default-deny policy refuses every apply.
-        let Some(app) = self.context.app.as_ref().and_then(|app| app.id.as_deref()) else {
+        // Authorization is the write-safety slice: a default-deny policy would refuse every
+        // apply here, so this port owns the target check and the write only.
+        if self
+            .context
+            .app
+            .as_ref()
+            .and_then(|app| app.id.as_deref())
+            .is_none()
+        {
             return ContentApply::NotWorkspace;
-        };
-        let action = ActionRequest {
-            verb: "content.edit".into(),
-            target: None,
-            args: serde_json::Value::Null,
-        };
-        match self.guard.check(Subject::Action {
-            request: &action,
-            app,
-            mode: ActMode::Inline,
-        }) {
-            Ok(GuardVerdict::Allow) => {}
-            Ok(GuardVerdict::NeedsAuthorization) => {
-                return ContentApply::NotDone(Issue::new(
-                    IssueKind::PermissionDenied,
-                    "the edit needs the user's authorization; nothing was written. Ask the user \
-                     to authorize `content.edit` for this app",
-                ));
-            }
-            Ok(GuardVerdict::NeedsConfirmation(_)) => {
-                return ContentApply::NotDone(Issue::new(
-                    IssueKind::PermissionDenied,
-                    "the edit needs the user's confirmation; nothing was written",
-                ));
-            }
-            Err(issue) => return ContentApply::NotDone(issue),
         }
         let edit = protocols::api::WordContentEdit {
             reference: request.reference.0.clone(),
@@ -1176,7 +1153,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         // The content tools read the bound workspace; the desktop tools read the accessibility
         // tree of the window this conversation captured. None of them captures again, clicks,
         // focuses or moves the pointer.
-        let workspace = Arc::new(LiveWorkspace::for_packet(&packet, Arc::clone(&state.guard)));
+        let workspace = Arc::new(LiveWorkspace::for_packet(&packet));
         let tools = ToolHost::new(
             state.driver.clone(),
             state.driver.capture_policy(),

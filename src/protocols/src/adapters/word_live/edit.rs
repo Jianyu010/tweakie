@@ -61,6 +61,11 @@ pub struct WordEdit {
     pub end: u32,
     /// The read's [`super::WordSelection::hash`].
     pub expected_hash: String,
+    /// The span the gate hashes before writing. It equals `start..end` for a replacement; an
+    /// insert writes an empty span, so it verifies the slice beside it instead of hashing
+    /// nothing and matching after the target moved.
+    pub check_start: u32,
+    pub check_end: u32,
     /// The text that replaces the span, at most [`MAX_SELECTION_CHARS`] characters.
     pub replacement: String,
     /// The read hit its character cap. The hash covers only the visible prefix while `end`
@@ -82,6 +87,8 @@ impl WordEdit {
             start: selection.start,
             end: selection.end,
             expected_hash: selection.hash.clone(),
+            check_start: selection.start,
+            check_end: selection.end,
             replacement,
             truncated: selection.truncated,
             require_selection: true,
@@ -105,6 +112,8 @@ impl WordEdit {
             start,
             end,
             expected_hash,
+            check_start: start,
+            check_end: end,
             replacement,
             truncated: false,
             require_selection: false,
@@ -124,6 +133,10 @@ pub enum WordEditReason {
     DocumentChanged,
     /// The selection is outside the main body text (a header, footnote or text box).
     NotBodyText,
+    /// The document is protected or read-only, so no edit can land.
+    ReadOnly,
+    /// The target is empty (a bare caret), so there is no slice to edit.
+    EmptyTarget,
     /// The read was cut at its character cap, so the write would replace text it never saw.
     TruncatedSelection,
     /// The text at the accepted span changed since it was read.
@@ -148,6 +161,10 @@ impl WordEditReason {
             Self::NotBodyText => {
                 "the Word selection is not in the document body; only body text can be edited"
             }
+            Self::ReadOnly => {
+                "the Word document or its selection is protected or read-only; nothing was written"
+            }
+            Self::EmptyTarget => "the target is empty; select or read the text to edit first",
             Self::TruncatedSelection => {
                 "the selection was longer than the read cap and was not fully read; it was not \
                  edited"
