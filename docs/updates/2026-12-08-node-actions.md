@@ -9,9 +9,10 @@
   On Windows only interactive roles are probed — button, text field, link, list, list item, menu,
   menu item, check box, radio button and combo box. Each element is visited once per snapshot and
   probed at most once, inside the tree walk's existing 8 s budget; the deadline is checked before
-  every cross-process pattern query, so a probe that cannot finish reports no set at all rather
-  than a partial one. A node reached without budget keeps an empty set while the tree is marked
-  truncated. Non-interactive roles are not probed and report no actions. Exposing the
+  every cross-process pattern query and before each child `FindAll`, so no provider call outlives
+  the budget. A probe the deadline cuts short reports no set but marks the tree truncated, and a
+  node reached without budget keeps an empty set under the same truncated tree; neither case
+  lets an unprobed node look complete. Non-interactive roles are not probed and report no actions. Exposing the
   ExpandCollapse pattern advertises both `expand` and `collapse`, because the pattern offers both
   directions; which one applies is a later state read's job. Probing only queries patterns — it
   never invokes, focuses, scrolls or writes. RadioButton and ComboBox gain explicit role

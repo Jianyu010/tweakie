@@ -1426,12 +1426,25 @@ impl Walk<'_> {
         *remaining -= 1;
         // One pattern probe per interactive node, inside the shared 8 s budget and only after
         // this node owns budget. A node reached later keeps an empty set (unknown, not
-        // unsupported), and a probe cut off by the deadline reports no partial set.
+        // unsupported). A probe cut off by the deadline is a cut: the walk stops here and the
+        // tree is partial, rather than leaving an unprobed node looking complete.
         if should_probe(node.role, self.deadline) {
-            node.actions = probe_actions(element, self.deadline);
+            match probe_actions(element, self.deadline) {
+                Some(actions) => node.actions = actions,
+                None => {
+                    node.truncated = true;
+                    return node;
+                }
+            }
         }
         if depth >= self.max_depth {
             node.truncated = self.has_visible_children(element, *remaining);
+            return node;
+        }
+        // No provider call past the budget: degrade to a partial tree instead of overrunning
+        // the request timeout.
+        if Instant::now() >= self.deadline {
+            node.truncated = true;
             return node;
         }
         // SAFETY: reads the element's direct children; no state is changed.
@@ -1470,6 +1483,10 @@ impl Walk<'_> {
     /// allowance and the `count > scan` rule are the same as the normal child loop, so the
     /// depth-bound answer does not depend on which side of the bound the node sits (#240 review).
     fn has_visible_children(&self, element: &IUIAutomationElement, remaining: u32) -> bool {
+        // No provider call past the budget; a child left unexamined is a cut.
+        if Instant::now() >= self.deadline {
+            return true;
+        }
         // SAFETY: reads the element's direct children; no state is changed.
         let Ok(children) = (unsafe { element.FindAll(TreeScope_Children, self.condition) }) else {
             return false;
@@ -1609,59 +1626,92 @@ fn should_probe(role: UiRole, deadline: Instant) -> bool {
     role.is_interactive() && Instant::now() < deadline
 }
 
+/// The pattern a probe asks about, in the fixed order `actions_for` builds its set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PatternQuery {
+    Invoke,
+    Value,
+    Toggle,
+    Select,
+    ExpandCollapse,
+    Scroll,
+}
+
 /// Ask one node's provider which semantic patterns it exposes. Only interactive roles reach
 /// here, once per node per walk, inside the walk's own deadline; a query only reads the element
-/// and cannot focus, click or change it.
-fn probe_actions(element: &IUIAutomationElement, deadline: Instant) -> Vec<NodeActionKind> {
+/// and cannot focus, click or change it. `None` means the deadline cut the probe short, so the
+/// caller never mistakes an incomplete answer for the node's full set.
+fn probe_actions(element: &IUIAutomationElement, deadline: Instant) -> Option<Vec<NodeActionKind>> {
+    probe_with(deadline, |pattern| supports_pattern(element, pattern)).map(actions_for)
+}
+
+/// Run the six pattern queries in order, checking the deadline before each cross-process call.
+fn probe_with(
+    deadline: Instant,
+    mut supported: impl FnMut(PatternQuery) -> bool,
+) -> Option<PatternSupport> {
     let mut support = PatternSupport::default();
-    // The walk's deadline is checked before every cross-process query. A probe that cannot
-    // finish in time reports no set at all, so a partial answer never claims a node's full set.
-    // SAFETY: pattern queries read the element; a provider without the pattern returns an error.
     if Instant::now() >= deadline {
-        return Vec::new();
+        return None;
     }
-    support.invoke =
-        unsafe { element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
-            .is_ok();
-    // SAFETY: as above.
+    support.invoke = supported(PatternQuery::Invoke);
     if Instant::now() >= deadline {
-        return Vec::new();
+        return None;
     }
-    support.value =
-        unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
-            .is_ok();
-    // SAFETY: as above.
+    support.value = supported(PatternQuery::Value);
     if Instant::now() >= deadline {
-        return Vec::new();
+        return None;
     }
-    support.toggle =
-        unsafe { element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) }
-            .is_ok();
-    // SAFETY: as above.
+    support.toggle = supported(PatternQuery::Toggle);
     if Instant::now() >= deadline {
-        return Vec::new();
+        return None;
     }
-    support.select = unsafe {
-        element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
-    }
-    .is_ok();
-    // SAFETY: as above.
+    support.select = supported(PatternQuery::Select);
     if Instant::now() >= deadline {
-        return Vec::new();
+        return None;
     }
-    support.expand_collapse = unsafe {
-        element
-            .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
-    }
-    .is_ok();
-    // SAFETY: as above.
+    support.expand_collapse = supported(PatternQuery::ExpandCollapse);
     if Instant::now() >= deadline {
-        return Vec::new();
+        return None;
     }
-    support.scroll =
-        unsafe { element.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) }
-            .is_ok();
-    actions_for(support)
+    support.scroll = supported(PatternQuery::Scroll);
+    Some(support)
+}
+
+/// Whether the element exposes one pattern. A provider without it returns an error for that
+/// pattern only; the query reads state and never invokes, focuses or writes.
+fn supports_pattern(element: &IUIAutomationElement, pattern: PatternQuery) -> bool {
+    // SAFETY: each call reads the element's pattern; no state is changed.
+    match pattern {
+        PatternQuery::Invoke => unsafe {
+            element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+        }
+        .is_ok(),
+        PatternQuery::Value => {
+            unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+                .is_ok()
+        }
+        PatternQuery::Toggle => unsafe {
+            element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+        }
+        .is_ok(),
+        PatternQuery::Select => unsafe {
+            element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                UIA_SelectionItemPatternId,
+            )
+        }
+        .is_ok(),
+        PatternQuery::ExpandCollapse => unsafe {
+            element.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                UIA_ExpandCollapsePatternId,
+            )
+        }
+        .is_ok(),
+        PatternQuery::Scroll => unsafe {
+            element.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+        }
+        .is_ok(),
+    }
 }
 
 /// The element's fallback platform identity when UIA reports no `RuntimeId`: an `AutomationId`
@@ -2228,6 +2278,44 @@ mod tests {
         assert!(
             !should_probe(UiRole::Button, now),
             "a node reached with no budget left is unprobed, not unsupported"
+        );
+    }
+
+    #[test]
+    fn a_probe_with_no_budget_left_queries_nothing_and_reports_a_cut() {
+        let outcome = probe_with(Instant::now(), |_| panic!("no query past the deadline"));
+        assert!(outcome.is_none(), "a cut is not an empty action set");
+    }
+
+    #[test]
+    fn a_probe_that_crosses_the_deadline_reports_a_cut_not_a_partial_set() {
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let mut queries = Vec::new();
+        let outcome = probe_with(deadline, |pattern| {
+            queries.push(pattern);
+            if queries.len() == 1 {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            true
+        });
+        assert!(outcome.is_none(), "a partial answer must not be a set");
+        assert_eq!(queries, vec![PatternQuery::Invoke]);
+    }
+
+    #[test]
+    fn a_probe_inside_its_deadline_returns_the_full_set() {
+        let outcome = probe_with(Instant::now() + Duration::from_secs(1), |_| true);
+        assert_eq!(
+            outcome.map(actions_for),
+            Some(vec![
+                NodeActionKind::Invoke,
+                NodeActionKind::Value,
+                NodeActionKind::Toggle,
+                NodeActionKind::Select,
+                NodeActionKind::Expand,
+                NodeActionKind::Collapse,
+                NodeActionKind::Scroll,
+            ])
         );
     }
 
