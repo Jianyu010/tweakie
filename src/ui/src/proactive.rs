@@ -599,7 +599,20 @@ pub fn spawn_look(
                             BubbleOrigin::Proactive,
                         );
                         if placed {
-                            delivery = Delivered::Bubble;
+                            // The epoch or the capture policy may have moved between the
+                            // decision and the surface taking the bubble. A remark about the
+                            // workspace the user left, or captured under a policy since
+                            // revoked, is removed at once; its text waits in the tray as the
+                            // fallback below would have kept it.
+                            let still_current =
+                                lock(&state.companion).attention_epoch() == look.epoch
+                                    && capture_unchanged(&state, policy_revision);
+                            if still_current {
+                                delivery = Delivered::Bubble;
+                            } else {
+                                lock(&state.companion)
+                                    .discard_bubble(BubbleOrigin::Proactive, &line);
+                            }
                         } else {
                             // The coordinator can still hold a bubble whose window failed to
                             // show. Drop it so a later tick cannot display a remark already

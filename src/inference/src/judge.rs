@@ -192,7 +192,12 @@ fn bounded_draft(draft: &str) -> String {
         }
     }
     let trimmed = flat.trim();
-    if !trimmed.chars().any(|c| !c.is_whitespace()) {
+    // Joiners and other format characters are kept when they shape text but carry no glyph; a
+    // draft made only of them is invisible, and must not become a blank tray entry.
+    if !trimmed
+        .chars()
+        .any(|c| !c.is_whitespace() && !c.is_control() && !is_format(c))
+    {
         return String::new();
     }
     let mut bounded: String = trimmed.chars().take(MAX_DRAFT_CHARS).collect();
@@ -334,6 +339,15 @@ mod tests {
             draft: "\u{200b}\u{202e} \n".into(),
         });
         assert_eq!(invisible.draft, "");
+
+        // Joiners survive normalization inside text, but a draft made only of them is invisible.
+        let joiners = normalize(Verdict {
+            speak: false,
+            line: String::new(),
+            why: "nothing".into(),
+            draft: "\u{200d}\u{200c}".into(),
+        });
+        assert_eq!(joiners.draft, "");
     }
 
     #[test]

@@ -2,7 +2,8 @@
   The judge's verdict gains a third channel: `draft`, a text the user may want to reuse later
   when it is not worth interrupting them now. It is capped at 600 characters and normalized on
   the same pass as the line — carriage returns dropped, at most two consecutive newlines, tabs
-  folded to spaces, control and bidi characters stripped (zero-width joiners kept), trimmed and
+  folded to spaces, control and bidi characters stripped (zero-width joiners kept inside visible
+  text, but a draft made only of them is empty), trimmed and
   cut to the cap with an explicit `…`. A speaking verdict clears its draft and a silent one
   clears its line, so one look asks for one channel: an explicit interruption wins, and the tray
   never receives a copy of text the user is about to see.
@@ -22,10 +23,14 @@
   draft pre-filled through the same fresh-ask path as the hotkey, avatar and bubble Expand — a
   new capture and session payload, not text in a stale conversation. A draft whose workspace
   app is no longer allowed is not opened. Turning the proactive switch off, revoking capture
-  (including an allowlist change), or the draft expiring drops it. A proactive bubble already on
+  (including an allowlist change), or the draft expiring drops it; a revocation also drops an
+  on-screen proactive bubble without handing its text on, so nothing captured under the revoked
+  policy can later be migrated into the tray. A proactive bubble already on
   screen is dismissed and moved to the tray when the attention epoch changes, so a remark about
   the previous workspace is not left on the new one; a bubble already past its TTL is not
-  migrated, and the tick still records its expiry as an ignore.
+  migrated, and the tick still records its expiry as an ignore. A bubble is checked once more
+  after the surface takes it: if the epoch or the capture policy moved between the decision and
+  the placement, it is removed immediately and its text waits in the tray.
   The tray item is refreshed on offer, on consumption and on the one-second expiry sweep.
 
   Cost and accounting are unchanged in shape: the judge call, reservation, release and charge
@@ -39,7 +44,8 @@
   for the channel choice, draft bounds and cleanup, replacement and expiry, one-time consumption,
   settlement outcomes for tray and bubble, the gate that lets the tray through without the
   bubble caps, the epoch migration of an on-screen bubble, an expired bubble that is not
-  migrated, and the deadline clamp, plus the local format, lint, workspace test, layer, i18n and
+  migrated, a revoked bubble that is dropped rather than migrated, an invisible joiner-only
+  draft, and the deadline clamp, plus the local format, lint, workspace test, layer, i18n and
   use-case gates.
   - Closes [#504](https://github.com/Jianyu010/tweakie/issues/504), part of #205. Refs #496,
     #499, #503.

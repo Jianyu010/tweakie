@@ -736,8 +736,10 @@ impl App {
             // the conversation reset.
             self.guard.reset_session();
             commands::clear_action(self);
-            // The tray may hold text captured under the revoked policy; it must not outlive it.
+            // The tray and an on-screen remark may hold text captured under the revoked policy;
+            // neither may outlive it, and a later focus change must not migrate the remark.
             lock(&self.drafts).discard();
+            lock(&self.companion).drop_proactive_bubble();
             sync_draft_item(self);
         }
     }

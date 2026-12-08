@@ -978,6 +978,19 @@ impl CompanionCoordinator {
         self.bubble.take().map(|bubble| bubble.text)
     }
 
+    /// Drops a proactive bubble without handing its text on. A capture-policy change ends the
+    /// workspace it was about: the text must not outlive the revocation, not even in the tray.
+    /// An answer bubble is left alone; it belongs to the open conversation.
+    pub fn drop_proactive_bubble(&mut self) {
+        if self
+            .bubble
+            .as_ref()
+            .is_some_and(|bubble| bubble.origin == BubbleOrigin::Proactive)
+        {
+            self.bubble = None;
+        }
+    }
+
     /// Removes the current bubble when it is exactly this origin and text. A caller whose bubble
     /// surface could not be shown uses this: the coordinator would otherwise keep showing it on
     /// later ticks (after the look settled silent) and expire it as an ignore the user never
@@ -2012,6 +2025,30 @@ mod tests {
         };
         coord.tick(10_000_000, display, (10.0, 10.0), &[], None, None);
         assert_eq!(coord.take_expired_bubble(), Some(BubbleOrigin::Proactive));
+    }
+
+    #[test]
+    fn a_policy_change_drops_a_proactive_bubble_without_keeping_its_text() {
+        let coord = &mut CompanionCoordinator::new();
+        let mut res = AnalysisResult::of("IDE", OutputGrade::Bubble);
+        res.text = Some("Worth a look".into());
+        coord.submit_analysis_as(1_000, res, None, BubbleOrigin::Proactive);
+        coord.drop_proactive_bubble();
+        assert!(!coord.bubble_view(1_100).visible);
+        assert_eq!(
+            coord.take_proactive_bubble(1_100),
+            None,
+            "the revoked remark is not handed to the tray either"
+        );
+
+        let mut answer = AnalysisResult::of("IDE", OutputGrade::Bubble);
+        answer.text = Some("Done".into());
+        coord.submit_analysis_as(2_000, answer, None, BubbleOrigin::Answer);
+        coord.drop_proactive_bubble();
+        assert!(
+            coord.bubble_view(2_100).visible,
+            "an answer bubble belongs to the conversation and stays"
+        );
     }
 
     #[test]
