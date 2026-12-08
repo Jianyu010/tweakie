@@ -487,6 +487,7 @@ mod tests {
             Ok(driver::NodeActionResult {
                 dispatched: true,
                 observed_value: None,
+                state: driver::NodeState::default(),
             })
         }
 

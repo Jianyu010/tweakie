@@ -45,7 +45,9 @@ pub fn desktop_snapshot_spec() -> AgentToolSpec {
                       and one line per element: a line starting with [id] can be read with \
                       desktop.read; (unaddressable) means the node has no usable identity. An \
                       actions= list names the semantic actions the node reports; no list means \
-                      unknown, not unsupported. Read-only: it never screenshots, focuses or \
+                      unknown, not unsupported. selected, unselected, expanded, collapsed, \
+                      toggled= and value= facets show the state the node's platform reports; an \
+                      absent facet is unknown. Read-only: it never screenshots, focuses or \
                       moves the pointer."
             .into(),
         input_schema: serde_json::json!({
@@ -63,11 +65,13 @@ pub fn desktop_snapshot_spec() -> AgentToolSpec {
 pub fn desktop_read_spec() -> AgentToolSpec {
     AgentToolSpec {
         name: DESKTOP_READ.into(),
-        description: "Read one node's role, name, value and bounds from the snapshot that \
-                      produced it. A reference from an earlier snapshot, or no current \
-                      snapshot, is re-read once in a fresh snapshot and the result names its \
-                      id; a node missing from the current snapshot, or an ambiguous one, is \
-                      not re-snapshotted. Read-only."
+        description: "Read one node's role, name, value, bounds and known state (selected, \
+                      expanded, toggled, value) from the snapshot that produced it; a state \
+                      facet the node's platform does not report is omitted, never guessed. A \
+                      reference from an earlier snapshot, or no current snapshot, is re-read \
+                      once in a fresh snapshot and the result names its id; a node missing from \
+                      the current snapshot, or an ambiguous one, is not re-snapshotted. \
+                      Read-only."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",

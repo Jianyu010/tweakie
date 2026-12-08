@@ -20,8 +20,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use driver::{
-    CaretField, CaretRequest, DriverError, NodeAction, NodeActionKind, NodeActionResult, NodeId,
-    NodeRef, Rect, Result, TextCaret, UiNode, UiRole, UiTreeRequest,
+    CaretField, CaretRequest, DriverError, ExpandedState, NodeAction, NodeActionKind,
+    NodeActionResult, NodeId, NodeRef, NodeState, Rect, Result, TextCaret, ToggleState, UiNode,
+    UiRole, UiTreeRequest,
 };
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Com::{
@@ -32,23 +33,27 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCondition, IUIAutomationElement,
-    IUIAutomationElementArray, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
-    IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern, IUIAutomationTextPattern,
-    IUIAutomationTextPattern2, IUIAutomationTextRange, IUIAutomationTogglePattern,
-    IUIAutomationValuePattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
-    TextUnit_Line, TreeScope_Children, TreeScope_Descendants, UIA_ButtonControlTypeId,
-    UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
-    UIA_CustomControlTypeId, UIA_DataGridControlTypeId, UIA_DataItemControlTypeId,
-    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ExpandCollapsePatternId,
-    UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
-    UIA_InvokePatternId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
-    UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
-    UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollPatternId,
-    UIA_SelectionItemPatternId, UIA_SplitButtonControlTypeId, UIA_TabControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId, UIA_TextPattern2Id,
-    UIA_TextPatternId, UIA_TogglePatternId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId,
-    UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+    CUIAutomation8, ExpandCollapseState as UiaExpandCollapseState, ExpandCollapseState_Collapsed,
+    ExpandCollapseState_Expanded, ExpandCollapseState_LeafNode,
+    ExpandCollapseState_PartiallyExpanded, IUIAutomation, IUIAutomation2, IUIAutomationCondition,
+    IUIAutomationElement, IUIAutomationElementArray, IUIAutomationExpandCollapsePattern,
+    IUIAutomationInvokePattern, IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern,
+    IUIAutomationTextPattern, IUIAutomationTextPattern2, IUIAutomationTextRange,
+    IUIAutomationTogglePattern, IUIAutomationValuePattern, TextPatternRangeEndpoint_End,
+    TextPatternRangeEndpoint_Start, TextUnit_Line, ToggleState as UiaToggleState,
+    ToggleState_Indeterminate, ToggleState_Off, ToggleState_On, TreeScope_Children,
+    TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
+    UIA_DataGridControlTypeId, UIA_DataItemControlTypeId, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId,
+    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_ListControlTypeId,
+    UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId,
+    UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_SplitButtonControlTypeId,
+    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId,
+    UIA_TextPattern2Id, UIA_TextPatternId, UIA_TogglePatternId, UIA_ToolBarControlTypeId,
+    UIA_ToolTipControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
+    UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor};
 use windows::core::{BOOL, BSTR, IUnknown, Interface};
@@ -68,6 +73,8 @@ const UI_TREE_WALK_BUDGET: Duration = Duration::from_secs(8);
 /// A quiet action should stay low-latency: locate the node within this budget or refuse.
 const NODE_ACTION_TIMEOUT: Duration = Duration::from_secs(5);
 const NODE_ACTION_WALK_BUDGET: Duration = Duration::from_secs(3);
+/// A target-only state read after an action must not hold the caller; a cut leaves it unknown.
+const NODE_STATE_READ_BUDGET: Duration = Duration::from_secs(1);
 /// The re-read value a set-value action reports back; the caller only compares it.
 const MAX_ACTION_VALUE_CHARS: usize = driver::ACTION_VALUE_READ_CAP;
 /// Hard caps even when a caller asks for more: an accessibility tree can be enormous and every
@@ -1178,9 +1185,11 @@ fn node_action(
                     format!("the node refused the invoke: {error}"),
                 )
             })?;
+            let state = read_node_state(&element, Instant::now() + NODE_STATE_READ_BUDGET);
             Ok(NodeActionResult {
                 dispatched: true,
                 observed_value: None,
+                state,
             })
         }
         NodeAction::SetValue(value) => {
@@ -1205,14 +1214,13 @@ fn node_action(
                     format!("the node refused the value: {error}"),
                 )
             })?;
-            // SAFETY: one bounded re-read of the value; no state is changed. An empty string is a
-            // real observation (the provider cleared the value), so only a failed read is `None`.
-            let observed = unsafe { pattern.CurrentValue() }
-                .ok()
-                .map(|value| bounded_verbatim(&value.to_string(), MAX_ACTION_VALUE_CHARS));
+            // One bounded re-read of the target only. Its value is the observation; a cut or a
+            // failed read leaves `None` (not evidence of failure) and the state unknown.
+            let state = read_node_state(&element, Instant::now() + NODE_STATE_READ_BUDGET);
             Ok(NodeActionResult {
                 dispatched: true,
-                observed_value: observed,
+                observed_value: state.value.clone(),
+                state,
             })
         }
     }
@@ -1425,12 +1433,20 @@ impl Walk<'_> {
         // This node owns one unit of the budget; only a child left unread is a cut.
         *remaining -= 1;
         // One pattern probe per interactive node, inside the shared 8 s budget and only after
-        // this node owns budget. A node reached later keeps an empty set (unknown, not
-        // unsupported). A probe cut off by the deadline is a cut: the walk stops here and the
-        // tree is partial, rather than leaving an unprobed node looking complete.
+        // this node owns budget. A node reached later keeps an empty action set and unknown state
+        // (unknown, not unsupported). A probe cut off by the deadline is a cut: the walk stops
+        // here and the tree is partial, rather than leaving an unprobed node looking complete.
         if should_probe(node.role, self.deadline) {
-            match probe_actions(element, self.deadline) {
-                Some(actions) => node.actions = actions,
+            match probe_node(element, node.role, self.deadline) {
+                Some(probed) => {
+                    node.actions = probed.actions;
+                    node.state = probed.state;
+                    // A text field's value was read once already; reuse it instead of a second
+                    // cross-process read.
+                    if node.role == UiRole::TextField {
+                        node.state.value = node.value.clone();
+                    }
+                }
                 None => {
                     node.truncated = true;
                     return node;
@@ -1575,8 +1591,9 @@ fn node_from(element: &IUIAutomationElement, display: Option<RECT>) -> UiNode {
         id,
         id_is_fallback: false,
         // Probed by the walk for interactive roles only; a node outside that set reports no
-        // actions because it was not probed.
+        // actions and no state because it was not probed.
         actions: Vec::new(),
+        state: NodeState::default(),
         truncated: false,
         children: Vec::new(),
     }
@@ -1621,7 +1638,8 @@ fn actions_for(support: PatternSupport) -> Vec<NodeActionKind> {
 }
 
 /// Whether this node is probed at all: interactive roles only, and only while the walk still has
-/// budget. A skipped node keeps an empty action set, which the caller must read as unknown.
+/// budget. A skipped node keeps an empty action set and unknown state, which the caller must read
+/// as unknown rather than "unsupported" or a default.
 fn should_probe(role: UiRole, deadline: Instant) -> bool {
     role.is_interactive() && Instant::now() < deadline
 }
@@ -1637,81 +1655,202 @@ enum PatternQuery {
     Scroll,
 }
 
-/// Ask one node's provider which semantic patterns it exposes. Only interactive roles reach
-/// here, once per node per walk, inside the walk's own deadline; a query only reads the element
-/// and cannot focus, click or change it. `None` means the deadline cut the probe short, so the
-/// caller never mistakes an incomplete answer for the node's full set.
-fn probe_actions(element: &IUIAutomationElement, deadline: Instant) -> Option<Vec<NodeActionKind>> {
-    probe_with(deadline, |pattern| supports_pattern(element, pattern)).map(actions_for)
+/// What one pattern query found. Only the fields belonging to the queried pattern are filled;
+/// a failed state read stays `None`.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct PatternFacts {
+    present: bool,
+    selected: Option<bool>,
+    expanded: Option<ExpandedState>,
+    toggled: Option<ToggleState>,
+    value: Option<String>,
+}
+
+/// One bounded probe's answer: the action set and any readable state.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Probed {
+    actions: Vec<NodeActionKind>,
+    state: NodeState,
+}
+
+/// Ask one node's provider about its semantic patterns and their state. Only interactive roles
+/// reach here, once per node per walk, inside the walk's own deadline; a query only reads the
+/// element and cannot focus, click or change it. `None` means the deadline cut the probe short,
+/// so the caller never mistakes an incomplete answer for the node's full set.
+fn probe_node(element: &IUIAutomationElement, role: UiRole, deadline: Instant) -> Option<Probed> {
+    probe_with(deadline, |pattern| pattern_facts(element, pattern, role))
 }
 
 /// Run the six pattern queries in order, checking the deadline before each cross-process call.
 fn probe_with(
     deadline: Instant,
-    mut supported: impl FnMut(PatternQuery) -> bool,
-) -> Option<PatternSupport> {
+    mut facts: impl FnMut(PatternQuery) -> PatternFacts,
+) -> Option<Probed> {
     let mut support = PatternSupport::default();
-    if Instant::now() >= deadline {
-        return None;
-    }
-    support.invoke = supported(PatternQuery::Invoke);
-    if Instant::now() >= deadline {
-        return None;
-    }
-    support.value = supported(PatternQuery::Value);
-    if Instant::now() >= deadline {
-        return None;
-    }
-    support.toggle = supported(PatternQuery::Toggle);
-    if Instant::now() >= deadline {
-        return None;
-    }
-    support.select = supported(PatternQuery::Select);
-    if Instant::now() >= deadline {
-        return None;
-    }
-    support.expand_collapse = supported(PatternQuery::ExpandCollapse);
-    if Instant::now() >= deadline {
-        return None;
-    }
-    support.scroll = supported(PatternQuery::Scroll);
-    Some(support)
+    let mut state = NodeState::default();
+    let mut step = |pattern: PatternQuery| {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        Some(facts(pattern))
+    };
+    support.invoke = step(PatternQuery::Invoke)?.present;
+    let found = step(PatternQuery::Value)?;
+    support.value = found.present;
+    state.value = found.value;
+    let found = step(PatternQuery::Toggle)?;
+    support.toggle = found.present;
+    state.toggled = found.toggled;
+    let found = step(PatternQuery::Select)?;
+    support.select = found.present;
+    state.selected = found.selected;
+    let found = step(PatternQuery::ExpandCollapse)?;
+    support.expand_collapse = found.present;
+    state.expanded = found.expanded;
+    support.scroll = step(PatternQuery::Scroll)?.present;
+    Some(Probed {
+        actions: actions_for(support),
+        state,
+    })
 }
 
-/// Whether the element exposes one pattern. A provider without it returns an error for that
-/// pattern only; the query reads state and never invokes, focuses or writes.
-fn supports_pattern(element: &IUIAutomationElement, pattern: PatternQuery) -> bool {
-    // SAFETY: each call reads the element's pattern; no state is changed.
+/// Query one pattern and read the state it carries. A provider without the pattern returns an
+/// error for that pattern only; nothing here invokes, focuses or writes. A text field's value
+/// was already read once by the node reader, so the probe leaves it to the caller to reuse.
+fn pattern_facts(
+    element: &IUIAutomationElement,
+    pattern: PatternQuery,
+    role: UiRole,
+) -> PatternFacts {
     match pattern {
-        PatternQuery::Invoke => unsafe {
-            element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-        }
-        .is_ok(),
-        PatternQuery::Value => {
-            unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
-                .is_ok()
-        }
-        PatternQuery::Toggle => unsafe {
+        // SAFETY: each call reads the element's pattern or its state; no state is changed.
+        PatternQuery::Invoke => PatternFacts {
+            present: unsafe {
+                element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+            }
+            .is_ok(),
+            ..PatternFacts::default()
+        },
+        PatternQuery::Value => match unsafe {
+            element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+        } {
+            Ok(pattern) => PatternFacts {
+                present: true,
+                value: (role != UiRole::TextField)
+                    .then(|| unsafe { pattern.CurrentValue() })
+                    .and_then(|value| value.ok())
+                    .map(|value| bounded_verbatim(&value.to_string(), MAX_ACTION_VALUE_CHARS)),
+                ..PatternFacts::default()
+            },
+            Err(_) => PatternFacts::default(),
+        },
+        PatternQuery::Toggle => match unsafe {
             element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
-        }
-        .is_ok(),
-        PatternQuery::Select => unsafe {
+        } {
+            Ok(pattern) => PatternFacts {
+                present: true,
+                toggled: unsafe { pattern.CurrentToggleState() }
+                    .ok()
+                    .and_then(toggle_state),
+                ..PatternFacts::default()
+            },
+            Err(_) => PatternFacts::default(),
+        },
+        PatternQuery::Select => match unsafe {
             element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
                 UIA_SelectionItemPatternId,
             )
-        }
-        .is_ok(),
-        PatternQuery::ExpandCollapse => unsafe {
+        } {
+            Ok(pattern) => PatternFacts {
+                present: true,
+                selected: unsafe { pattern.CurrentIsSelected() }
+                    .ok()
+                    .map(|selected| selected.as_bool()),
+                ..PatternFacts::default()
+            },
+            Err(_) => PatternFacts::default(),
+        },
+        PatternQuery::ExpandCollapse => match unsafe {
             element.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
                 UIA_ExpandCollapsePatternId,
             )
-        }
-        .is_ok(),
-        PatternQuery::Scroll => unsafe {
-            element.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
-        }
-        .is_ok(),
+        } {
+            Ok(pattern) => PatternFacts {
+                present: true,
+                expanded: unsafe { pattern.CurrentExpandCollapseState() }
+                    .ok()
+                    .and_then(expand_state),
+                ..PatternFacts::default()
+            },
+            Err(_) => PatternFacts::default(),
+        },
+        PatternQuery::Scroll => PatternFacts {
+            present: unsafe {
+                element.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+            }
+            .is_ok(),
+            ..PatternFacts::default()
+        },
     }
+}
+
+/// Map UI Automation's expansion state; an id outside the known set is unknown.
+fn expand_state(state: UiaExpandCollapseState) -> Option<ExpandedState> {
+    match state.0 {
+        id if id == ExpandCollapseState_Expanded.0 => Some(ExpandedState::Expanded),
+        id if id == ExpandCollapseState_Collapsed.0 => Some(ExpandedState::Collapsed),
+        id if id == ExpandCollapseState_PartiallyExpanded.0 => {
+            Some(ExpandedState::PartiallyExpanded)
+        }
+        id if id == ExpandCollapseState_LeafNode.0 => Some(ExpandedState::Leaf),
+        _ => None,
+    }
+}
+
+/// Map UI Automation's toggle state; an id outside the known set is unknown.
+fn toggle_state(state: UiaToggleState) -> Option<ToggleState> {
+    match state.0 {
+        id if id == ToggleState_On.0 => Some(ToggleState::On),
+        id if id == ToggleState_Off.0 => Some(ToggleState::Off),
+        id if id == ToggleState_Indeterminate.0 => Some(ToggleState::Indeterminate),
+        _ => None,
+    }
+}
+
+/// Re-read one node's state after an action. Only the target element is queried, under its own
+/// short deadline; a cut leaves the unread fields unknown and records only that fact.
+fn read_node_state(element: &IUIAutomationElement, deadline: Instant) -> NodeState {
+    let mut state = NodeState::default();
+    let step = |pattern: PatternQuery| {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        Some(pattern_facts(element, pattern, UiRole::Unknown))
+    };
+    let Some(facts) = step(PatternQuery::Select) else {
+        return cut_state(state);
+    };
+    state.selected = facts.selected;
+    let Some(facts) = step(PatternQuery::ExpandCollapse) else {
+        return cut_state(state);
+    };
+    state.expanded = facts.expanded;
+    let Some(facts) = step(PatternQuery::Toggle) else {
+        return cut_state(state);
+    };
+    state.toggled = facts.toggled;
+    let Some(facts) = step(PatternQuery::Value) else {
+        return cut_state(state);
+    };
+    state.value = facts.value;
+    state
+}
+
+/// Record a state read cut by its deadline and return what it read. Unread fields stay unknown;
+/// no text or value reaches the log.
+fn cut_state(state: NodeState) -> NodeState {
+    eprintln!("tweakie: node state read stopped at its deadline; unread state is unknown");
+    state
 }
 
 /// The element's fallback platform identity when UIA reports no `RuntimeId`: an `AutomationId`
@@ -2296,18 +2435,28 @@ mod tests {
             if queries.len() == 1 {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            true
+            PatternFacts {
+                present: true,
+                ..PatternFacts::default()
+            }
         });
         assert!(outcome.is_none(), "a partial answer must not be a set");
         assert_eq!(queries, vec![PatternQuery::Invoke]);
     }
 
     #[test]
-    fn a_probe_inside_its_deadline_returns_the_full_set() {
-        let outcome = probe_with(Instant::now() + Duration::from_secs(1), |_| true);
+    fn a_probe_inside_its_deadline_returns_the_full_set_and_its_state() {
+        let outcome = probe_with(Instant::now() + Duration::from_secs(1), |_| PatternFacts {
+            present: true,
+            selected: Some(true),
+            expanded: Some(ExpandedState::Collapsed),
+            toggled: Some(ToggleState::On),
+            value: Some("v".into()),
+        });
+        let probed = outcome.expect("a probe inside its deadline");
         assert_eq!(
-            outcome.map(actions_for),
-            Some(vec![
+            probed.actions,
+            vec![
                 NodeActionKind::Invoke,
                 NodeActionKind::Value,
                 NodeActionKind::Toggle,
@@ -2315,8 +2464,62 @@ mod tests {
                 NodeActionKind::Expand,
                 NodeActionKind::Collapse,
                 NodeActionKind::Scroll,
-            ])
+            ]
         );
+        assert_eq!(
+            probed.state,
+            NodeState {
+                selected: Some(true),
+                expanded: Some(ExpandedState::Collapsed),
+                toggled: Some(ToggleState::On),
+                value: Some("v".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_fresh_node_state_is_unknown_not_a_default() {
+        let state = NodeState::default();
+        assert_eq!(state.selected, None);
+        assert_eq!(state.expanded, None);
+        assert_eq!(state.toggled, None);
+        assert_eq!(state.value, None, "an empty value is unknown, not a read");
+    }
+
+    #[test]
+    fn uia_state_values_map_and_an_unknown_id_stays_unknown() {
+        assert_eq!(
+            expand_state(UiaExpandCollapseState(ExpandCollapseState_Expanded.0)),
+            Some(ExpandedState::Expanded)
+        );
+        assert_eq!(
+            expand_state(UiaExpandCollapseState(ExpandCollapseState_Collapsed.0)),
+            Some(ExpandedState::Collapsed)
+        );
+        assert_eq!(
+            expand_state(UiaExpandCollapseState(
+                ExpandCollapseState_PartiallyExpanded.0
+            )),
+            Some(ExpandedState::PartiallyExpanded)
+        );
+        assert_eq!(
+            expand_state(UiaExpandCollapseState(ExpandCollapseState_LeafNode.0)),
+            Some(ExpandedState::Leaf)
+        );
+        assert_eq!(expand_state(UiaExpandCollapseState(99)), None);
+        assert_eq!(
+            toggle_state(UiaToggleState(ToggleState_On.0)),
+            Some(ToggleState::On)
+        );
+        assert_eq!(
+            toggle_state(UiaToggleState(ToggleState_Off.0)),
+            Some(ToggleState::Off)
+        );
+        assert_eq!(
+            toggle_state(UiaToggleState(ToggleState_Indeterminate.0)),
+            Some(ToggleState::Indeterminate)
+        );
+        assert_eq!(toggle_state(UiaToggleState(99)), None);
     }
 
     #[test]
@@ -2326,6 +2529,7 @@ mod tests {
         assert_eq!(children_to_scan(0, 3), 0);
         assert_eq!(children_to_scan(-1, 3), 0);
         assert!(UI_TREE_WALK_BUDGET < UI_TREE_TIMEOUT);
+        assert!(NODE_STATE_READ_BUDGET < NODE_ACTION_TIMEOUT);
     }
 
     fn count_nodes(node: &UiNode) -> usize {

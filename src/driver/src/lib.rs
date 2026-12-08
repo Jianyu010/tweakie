@@ -833,6 +833,9 @@ pub struct UiNode {
     /// for interactive roles, once per snapshot, within the tree-read budget. Empty means
     /// unknown or unprobed, never "unsupported".
     pub actions: Vec<NodeActionKind>,
+    /// The state the same patterns report. Read only for interactive roles, once per snapshot,
+    /// within the tree-read budget; an absent field is unknown.
+    pub state: NodeState,
     /// The walk stopped at a depth, node or time bound before this element's subtree was
     /// complete. An untruncated tree has this `false` on every node.
     pub truncated: bool,
@@ -955,6 +958,63 @@ impl NodeActionKind {
     }
 }
 
+/// The state a node's accessibility patterns report. Every field is `None` when the provider
+/// does not expose the corresponding pattern, the read failed, or the deadline cut it short:
+/// unknown is never reported as a default value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeState {
+    /// SelectionItem pattern: whether the node is selected.
+    pub selected: Option<bool>,
+    /// ExpandCollapse pattern: the node's expansion state.
+    pub expanded: Option<ExpandedState>,
+    /// Toggle pattern: the node's toggle state.
+    pub toggled: Option<ToggleState>,
+    /// Value pattern: the node's value, capped at [`ACTION_VALUE_READ_CAP`] characters. A text
+    /// field's value is also carried in [`UiNode::value`], which is what snapshots render.
+    pub value: Option<String>,
+}
+
+/// The expansion state an ExpandCollapse pattern reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpandedState {
+    Expanded,
+    Collapsed,
+    PartiallyExpanded,
+    /// The node has no children to expand.
+    Leaf,
+}
+
+impl ExpandedState {
+    /// The short code used in snapshot lines and diagnostics.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Expanded => "expanded",
+            Self::Collapsed => "collapsed",
+            Self::PartiallyExpanded => "partially-expanded",
+            Self::Leaf => "leaf",
+        }
+    }
+}
+
+/// The toggle state a Toggle pattern reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToggleState {
+    On,
+    Off,
+    Indeterminate,
+}
+
+impl ToggleState {
+    /// The short code used in snapshot lines and diagnostics.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+            Self::Indeterminate => "indeterminate",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
     pub x: f64,
@@ -1018,11 +1078,15 @@ pub struct NodeActionRequest {
 
 /// What the platform accepted and observed. `dispatched` means the OS accepted the call;
 /// `observed_value` is a bounded re-read of the node's value afterwards, when the pattern
-/// exposes one. An absent observation is not evidence of failure.
+/// exposes one; `state` is the target node's own re-read state. An absent observation is not
+/// evidence of failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeActionResult {
     pub dispatched: bool,
     pub observed_value: Option<String>,
+    /// The target node's state after the action. Only the target is re-read, never the tree;
+    /// a deadline or provider failure leaves fields unknown.
+    pub state: NodeState,
 }
 
 /// The most characters a driver reads back after a `set-value`. The observation is verbatim up

@@ -99,6 +99,10 @@ fn main() -> ExitCode {
         args.next();
         return node_actions(args.collect());
     }
+    if args.peek().is_some_and(|arg| arg == "node-state") {
+        args.next();
+        return node_state(args.collect());
+    }
     let mut screenshot_path = None;
     let mut show_tree = false;
     let mut show_evidence = false;
@@ -1613,38 +1617,8 @@ fn node_actions(args: Vec<String>) -> ExitCode {
         eprintln!("node actions gate: unknown argument {arg:?}");
         return usage();
     }
-    let driver = current_driver();
-    let app = match driver.focused_app() {
-        Ok(app) => app,
-        Err(error) => {
-            println!("node actions gate: the driver could not name the app in front: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let (Some(app_id), Some(pid)) = (app.id.clone(), app.pid) else {
-        println!("node actions gate: the app in front exposes no stable id and process id");
+    let Some(root) = foreground_tree("node actions gate") else {
         return ExitCode::FAILURE;
-    };
-    driver.set_allowed_apps(vec![app_id]);
-    let started_at = match driver.process_identity(pid) {
-        Ok(identity) => identity.and_then(|identity| identity.started_at),
-        Err(error) => {
-            println!("node actions gate: the driver could not read the process identity: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let request = UiTreeRequest {
-        expected_pid: Some(pid),
-        expected_window: app.window,
-        expected_started_at: started_at,
-        ..UiTreeRequest::default()
-    };
-    let root = match driver.ui_tree(&request) {
-        Ok(root) => root,
-        Err(error) => {
-            println!("node actions gate: the tree read failed: {error}");
-            return ExitCode::FAILURE;
-        }
     };
     let mut stats: BTreeMap<String, [usize; 8]> = BTreeMap::new();
     let mut totals = ActionTotals::default();
@@ -1731,6 +1705,125 @@ fn action_index(action: NodeActionKind) -> usize {
         NodeActionKind::Expand => 4,
         NodeActionKind::Collapse => 5,
         NodeActionKind::Scroll => 6,
+    }
+}
+
+/// The live node-state gate: snapshots the window in front and prints, per interactive role,
+/// how many nodes report each state facet. Counts only — never a name, value or window title.
+fn node_state(args: Vec<String>) -> ExitCode {
+    if let Some(arg) = args.first() {
+        eprintln!("node state gate: unknown argument {arg:?}");
+        return usage();
+    }
+    let Some(root) = foreground_tree("node state gate") else {
+        return ExitCode::FAILURE;
+    };
+    let mut stats: BTreeMap<String, [usize; 5]> = BTreeMap::new();
+    let mut totals = StateTotals::default();
+    count_states(&root, &mut stats, &mut totals);
+    println!(
+        "node state gate: {} nodes, truncated {}, {} interactive, {} report state",
+        totals.nodes,
+        if totals.truncated { "yes" } else { "no" },
+        totals.interactive,
+        totals.with_state
+    );
+    for (role, counts) in &stats {
+        let mut line = format!("node state gate: {role} {} nodes", counts[0]);
+        for (index, code) in ["selected", "expanded", "toggled", "value"]
+            .iter()
+            .enumerate()
+        {
+            let count = counts[index + 1];
+            if count > 0 {
+                line.push_str(&format!(", {code} {count}"));
+            }
+        }
+        println!("{line}");
+    }
+    if totals.misreported > 0 {
+        println!(
+            "node state gate: {} non-interactive nodes report state; they must report none",
+            totals.misreported
+        );
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+#[derive(Default)]
+struct StateTotals {
+    nodes: usize,
+    interactive: usize,
+    with_state: usize,
+    misreported: usize,
+    truncated: bool,
+}
+
+fn count_states(node: &UiNode, stats: &mut BTreeMap<String, [usize; 5]>, totals: &mut StateTotals) {
+    totals.nodes += 1;
+    totals.truncated |= node.truncated;
+    let facets = [
+        node.state.selected.is_some(),
+        node.state.expanded.is_some(),
+        node.state.toggled.is_some(),
+        node.state.value.is_some(),
+    ];
+    if node.role.is_interactive() {
+        totals.interactive += 1;
+        if facets.iter().any(|known| *known) {
+            totals.with_state += 1;
+        }
+        let counts = stats.entry(format!("{:?}", node.role)).or_insert([0; 5]);
+        counts[0] += 1;
+        for (index, known) in facets.iter().enumerate() {
+            if *known {
+                counts[index + 1] += 1;
+            }
+        }
+    } else if facets.iter().any(|known| *known) {
+        totals.misreported += 1;
+    }
+    for child in &node.children {
+        count_states(child, stats, totals);
+    }
+}
+
+/// The foreground app's accessibility tree, with that app allowed for this read. Prints the
+/// reason and returns `None` when the binding or the read fails.
+fn foreground_tree(gate: &str) -> Option<UiNode> {
+    let driver = current_driver();
+    let app = match driver.focused_app() {
+        Ok(app) => app,
+        Err(error) => {
+            println!("{gate}: the driver could not name the app in front: {error}");
+            return None;
+        }
+    };
+    let (Some(app_id), Some(pid)) = (app.id.clone(), app.pid) else {
+        println!("{gate}: the app in front exposes no stable id and process id");
+        return None;
+    };
+    driver.set_allowed_apps(vec![app_id]);
+    let started_at = match driver.process_identity(pid) {
+        Ok(identity) => identity.and_then(|identity| identity.started_at),
+        Err(error) => {
+            println!("{gate}: the driver could not read the process identity: {error}");
+            return None;
+        }
+    };
+    let request = UiTreeRequest {
+        expected_pid: Some(pid),
+        expected_window: app.window,
+        expected_started_at: started_at,
+        ..UiTreeRequest::default()
+    };
+    match driver.ui_tree(&request) {
+        Ok(root) => Some(root),
+        Err(error) => {
+            println!("{gate}: the tree read failed: {error}");
+            None
+        }
     }
 }
 
@@ -1867,7 +1960,8 @@ fn usage() -> ExitCode {
          \x20      probe-cli workspace-gate [--runs <1-50>]\n\
          \x20      probe-cli content-gate [--runs <1-50>]\n\
          \x20      probe-cli desktop-ref\n\
-         \x20      probe-cli node-actions"
+         \x20      probe-cli node-actions\n\
+         \x20      probe-cli node-state"
     );
     ExitCode::from(2)
 }
@@ -2010,6 +2104,53 @@ mod tests {
             "a non-interactive node must not report actions"
         );
         assert_eq!(stats["Button"], [1, 1, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn the_node_state_gate_counts_only_interactive_roles() {
+        let mut root = UiNode {
+            role: driver::UiRole::Window,
+            ..UiNode::default()
+        };
+        root.children = vec![
+            UiNode {
+                role: driver::UiRole::CheckBox,
+                state: driver::NodeState {
+                    selected: Some(true),
+                    toggled: Some(driver::ToggleState::On),
+                    ..driver::NodeState::default()
+                },
+                ..UiNode::default()
+            },
+            UiNode {
+                role: driver::UiRole::Button,
+                state: driver::NodeState {
+                    expanded: Some(driver::ExpandedState::Collapsed),
+                    ..driver::NodeState::default()
+                },
+                ..UiNode::default()
+            },
+            UiNode {
+                role: driver::UiRole::StaticText,
+                state: driver::NodeState {
+                    value: Some("held".into()),
+                    ..driver::NodeState::default()
+                },
+                ..UiNode::default()
+            },
+        ];
+        let mut stats = BTreeMap::new();
+        let mut totals = StateTotals::default();
+        count_states(&root, &mut stats, &mut totals);
+        assert_eq!(totals.nodes, 4);
+        assert_eq!(totals.interactive, 2);
+        assert_eq!(totals.with_state, 2);
+        assert_eq!(
+            totals.misreported, 1,
+            "a non-interactive node must not report state"
+        );
+        assert_eq!(stats["CheckBox"], [1, 1, 0, 1, 0]);
+        assert_eq!(stats["Button"], [1, 0, 1, 0, 0]);
     }
 
     #[test]
