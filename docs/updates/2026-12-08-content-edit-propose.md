@@ -6,8 +6,8 @@
   takes no write path and offers no action, so answering a proposal never produces an
   authorization card and spends no write budget.
 
-  The proposal binds the ref, the op, the full new value and the target version the read
-  returned. A node that does not declare the op is refused, an insert with an empty value and a
+  The proposal binds the ref the read resolved, the op, the full new value and the target
+  version the read returned, so the stored binding, its version and the receipt name one slice. A node that does not declare the op is refused, an insert with an empty value and a
   replacement identical to the target are refused, and a caller-supplied `expected_version` is
   checked against the fresh read — a stale one is refused with a note to read again and propose
   again. `EditOp` gains `as_str` and `action`, and `EditMode` gains `as_str`, so the receipt

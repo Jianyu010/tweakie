@@ -588,7 +588,9 @@ impl ContentTools {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(
-                request.reference.clone(),
+                // The read may resolve the request ref to a child or canonical node; the stored
+                // binding must name the same slice as the version and the receipt.
+                node.reference.clone(),
                 request.op,
                 request.value.clone(),
                 node.version.clone(),
@@ -1349,6 +1351,24 @@ mod tests {
                 cursor: None,
             })
         );
+    }
+
+    #[test]
+    fn a_proposal_binds_the_ref_the_read_resolved() {
+        let mut resolved = node("hello world");
+        resolved.reference = ContentRef("word:ref:canonical:120".into());
+        let tools = content_tools(ContentRead::Nodes(ContentReadResult {
+            nodes: vec![resolved],
+            cursor: None,
+            redacted: false,
+            dirty: None,
+        }));
+        let result = tools.call(&edit(propose_request("hello there")), &Cancel::default());
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
+        assert!(evidence_text(&result).contains("ref: word:ref:canonical:120"));
+        let store = tools.proposals.lock().unwrap();
+        let held = store.entries.front().expect("one proposal");
+        assert_eq!(held.reference.0, "word:ref:canonical:120");
     }
 
     #[test]
