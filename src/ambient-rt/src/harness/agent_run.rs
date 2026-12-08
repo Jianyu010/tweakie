@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use contracts::{
-    Budget, ContextBundle, Issue, IssueKind, ModelMode, TargetModel, ToolCall, ToolResult,
-    TweakieTool,
+    Budget, ContextBundle, EditMode, Issue, IssueKind, ModelMode, TargetModel, ToolCall,
+    ToolResult, TweakieTool,
 };
 use media_manager::api::ConversationTurn;
 use model_call::api::{
@@ -25,10 +25,42 @@ use model_call::api::{
 pub const FINAL_ROUND_NOTICE: &str =
     "The tool budget is spent. Answer with what you have; do not call tools.";
 
-/// The closing round after the run's one action (P6): the effect may be waiting for the user's
-/// confirmation, so the model answers rather than chaining another action.
-pub const ACTION_NOTICE: &str = "One action is done for this run. Answer with what you have; do \
-                                 not call tools.";
+/// The closing round after the run's one write (P6, #502): the effect may still be waiting for
+/// the user, so the model answers rather than chaining another write.
+pub const ACTION_NOTICE: &str = "The run's one write is spent or waiting for the user. Answer \
+                                 with what you have; do not call tools.";
+
+/// Does this call write outside the conversation? `desktop.act` and `content.edit(mode=apply)`
+/// share the run's one-write budget (#502); reads, proposals and drafts do not.
+fn is_write_tool(tool: &TweakieTool) -> bool {
+    match tool {
+        TweakieTool::DesktopAct { .. } => true,
+        TweakieTool::ContentEdit { request } => request.mode == EditMode::Apply,
+        _ => false,
+    }
+}
+
+/// Whether a write call's result means the run's one write is spent or waiting: an applied
+/// action, one awaiting the user, an applied content edit (its evidence is written only on
+/// success), or an apply waiting on the authorization card. A pure refusal leaves it unspent,
+/// so the model can correct the request and retry within the run instead of the run closing as
+/// if something had been written.
+fn write_completed(tool: &TweakieTool, result: &ToolResult) -> bool {
+    match tool {
+        TweakieTool::DesktopAct { .. } => result.action.as_ref().is_some_and(|summary| {
+            summary.dispatched || summary.needs_confirmation || summary.needs_authorization
+        }),
+        // Applied edits carry evidence; one waiting for the panel is marked in the summary.
+        TweakieTool::ContentEdit { .. } => {
+            result
+                .action
+                .as_ref()
+                .is_some_and(|summary| summary.needs_authorization)
+                || !result.bundle.evidence.is_empty()
+        }
+        _ => false,
+    }
+}
 
 /// Where the run is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,9 +166,11 @@ pub struct AgentRun {
     repeat_run: u32,
     tools_closed: bool,
     final_sent: bool,
-    /// The run's one action has been asked for (P6). A second `act` is refused and the tools
-    /// close when it completes.
-    act_used: bool,
+    /// The run's one write — `desktop.act` or `content.edit(mode=apply)` — is spent or waiting
+    /// for the user (#502). Set when a write completes, not when it is asked for: a refused
+    /// write spends nothing. A second write is refused and the tools close when it completes;
+    /// `propose` reads and stays free.
+    write_used: bool,
 }
 
 impl AgentRun {
@@ -170,7 +204,7 @@ impl AgentRun {
             repeat_run: 0,
             tools_closed: false,
             final_sent: false,
-            act_used: false,
+            write_used: false,
         };
         let mut steps = Vec::new();
         if mode != ModelMode::AgentLoop {
@@ -231,7 +265,7 @@ impl AgentRun {
                 self.tools.clone()
             }),
             notice: self.tools_closed.then(|| {
-                if self.act_used {
+                if self.write_used {
                     ACTION_NOTICE.to_owned()
                 } else {
                     FINAL_ROUND_NOTICE.to_owned()
@@ -312,13 +346,13 @@ impl AgentRun {
             self.state = RunState::Failed;
             return vec![RunStep::Failed(issue)];
         }
-        // The run's one action is already spent (P6): a second `act` is answered with this note
-        // rather than run. The first act also closes the tools when it completes, so this is the
-        // clearer answer for a call that raced the closing round.
-        if self.act_used && matches!(call.tool, TweakieTool::DesktopAct { .. }) {
+        // The run's one write is already spent (#502): a second write is answered with this note
+        // rather than run. The first write also closes the tools when it completes, so this is
+        // the clearer answer for a call that raced the closing round.
+        if self.write_used && is_write_tool(&call.tool) {
             return vec![RunStep::Issue(Issue::new(
                 IssueKind::Unsupported,
-                "one action per run; this act is not run",
+                "one write per run; this call is not run",
             ))];
         }
         if self.tools_closed || self.tools.is_empty() {
@@ -350,9 +384,6 @@ impl AgentRun {
             return self.finalize(FinalizeReason::WallLimit);
         }
         self.tool_calls_used += 1;
-        if matches!(call.tool, TweakieTool::DesktopAct { .. }) {
-            self.act_used = true;
-        }
         self.pending_call = Some(call.clone());
         self.state = RunState::AwaitingTool;
         vec![RunStep::ToolCall(call)]
@@ -410,13 +441,15 @@ impl AgentRun {
             return vec![RunStep::Failed(issue)];
         }
         self.pending_call = None;
-        let acted = matches!(call.tool, TweakieTool::DesktopAct { .. });
+        // A refused write spends nothing: the model gets another round to correct it.
+        let write_done = is_write_tool(&call.tool) && write_completed(&call.tool, &result);
         self.messages.push(AgentMessage::AssistantToolCall(call));
         self.messages.push(AgentMessage::ToolResult(result));
         self.state = RunState::AwaitingModel;
-        // One action per run (P6): once it is done — or waiting for the user's confirmation —
-        // the model answers instead of chaining another action.
-        if acted {
+        // One write per run (#502): once it is done — or waiting for the user — the model
+        // answers instead of chaining another write.
+        if write_done {
+            self.write_used = true;
             return self.finalize(FinalizeReason::ActionUsed);
         }
         if elapsed >= self.limits.max_wall {
@@ -465,7 +498,12 @@ impl AgentRun {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use contracts::ToolCallId;
+    use contracts::{
+        ActionEffects, ActionSummary, CaptureMethod, Confidence, ContentEditRequest, ContentRef,
+        DocumentId, EditOp, Evidence, EvidenceContent, EvidenceHandle, Provenance, Redaction,
+        RedactionStatus, TargetAnchor, TargetHash, TargetVersion, Tier, ToolCallId, Trust,
+        WorkspaceId,
+    };
 
     fn tool_specs() -> Vec<AgentToolSpec> {
         vec![crate::harness::desktop::desktop_snapshot_spec()]
@@ -995,6 +1033,185 @@ mod tests {
         let [RunStep::Issue(issue)] = steps.as_slice() else {
             panic!("expected a note: {steps:?}");
         };
-        assert!(issue.message.contains("one action per run"));
+        assert!(issue.message.contains("one write per run"));
+    }
+
+    fn edit_call(id: &str, mode: EditMode) -> ToolCall {
+        ToolCall {
+            id: ToolCallId(id.into()),
+            tool: TweakieTool::ContentEdit {
+                request: ContentEditRequest {
+                    reference: ContentRef("r-1".into()),
+                    op: EditOp::Replace,
+                    value: "new".into(),
+                    mode,
+                    expected_version: Some(TargetVersion {
+                        workspace_id: WorkspaceId("word".into()),
+                        document_id: DocumentId("d-1".into()),
+                        target_anchor: TargetAnchor("word:0".into()),
+                        target_hash: TargetHash("h-1".into()),
+                    }),
+                    proposal_id: None,
+                },
+            },
+        }
+    }
+
+    /// An applied edit: the receipt is its one evidence item.
+    fn edit_result(call: &ToolCall) -> ToolResult {
+        ToolResult {
+            id: call.id.clone(),
+            bundle: ContextBundle {
+                evidence: vec![Evidence {
+                    handle: EvidenceHandle("edit:r-1".into()),
+                    tier: Tier::Text,
+                    content: EvidenceContent::Text("applied".into()),
+                    provenance: Provenance {
+                        tool: "content.edit".into(),
+                        source: Some("d-1".into()),
+                        at: std::time::SystemTime::now(),
+                        method: CaptureMethod::Adapter,
+                        confidence: Confidence::High,
+                    },
+                    trust: Trust::Untrusted,
+                    redaction: Redaction {
+                        status: RedactionStatus::None,
+                    },
+                    cost: Budget::default(),
+                    estimate_tokens: None,
+                }],
+                return_tail: None,
+            },
+            issues: Vec::new(),
+            cached: false,
+            action: None,
+        }
+    }
+
+    fn refused_edit_result(call: &ToolCall) -> ToolResult {
+        ToolResult::failed(
+            call.id.clone(),
+            Issue::new(IssueKind::Failed, "the target changed; nothing was written"),
+        )
+    }
+
+    /// An apply waiting for the panel's authorization: no evidence, a summary that says so.
+    fn authorization_pending_edit_result(call: &ToolCall) -> ToolResult {
+        let mut result = ToolResult::failed(
+            call.id.clone(),
+            Issue::new(
+                IssueKind::PermissionDenied,
+                "the edit needs the user's authorization",
+            ),
+        );
+        result.action = Some(ActionSummary {
+            verb: "content.edit".into(),
+            rung: None,
+            dispatched: false,
+            verified: false,
+            effects: ActionEffects::default(),
+            needs_confirmation: false,
+            needs_authorization: true,
+        });
+        result
+    }
+
+    #[test]
+    fn an_apply_closes_the_tools_like_an_act() {
+        let mut run = looping();
+        run.take_round();
+        let call = edit_call("edit-1", EditMode::Apply);
+        let steps = run.observe(AgentOutput::ToolCall(call.clone()), Duration::ZERO);
+        assert!(matches!(steps.as_slice(), [RunStep::ToolCall(_)]));
+        let steps = run.complete_tool(edit_result(&call), Duration::ZERO);
+        assert_eq!(
+            steps,
+            vec![RunStep::Finalize {
+                reason: FinalizeReason::ActionUsed
+            }]
+        );
+    }
+
+    #[test]
+    fn a_refused_apply_keeps_the_run_open_for_a_retry() {
+        let mut run = looping();
+        run.take_round();
+        let call = edit_call("edit-1", EditMode::Apply);
+        run.observe(AgentOutput::ToolCall(call.clone()), Duration::ZERO);
+        assert!(
+            run.complete_tool(refused_edit_result(&call), Duration::ZERO)
+                .is_empty(),
+            "a refusal does not close the tools"
+        );
+        // The same proposal id can be retried in this run.
+        let retry = edit_call("edit-2", EditMode::Apply);
+        let steps = run.observe(AgentOutput::ToolCall(retry.clone()), Duration::ZERO);
+        assert!(
+            matches!(steps.as_slice(), [RunStep::ToolCall(_)]),
+            "{steps:?}"
+        );
+        let steps = run.complete_tool(edit_result(&retry), Duration::ZERO);
+        assert_eq!(
+            steps,
+            vec![RunStep::Finalize {
+                reason: FinalizeReason::ActionUsed
+            }]
+        );
+    }
+
+    #[test]
+    fn an_authorization_pending_apply_spends_the_write() {
+        let mut run = looping();
+        run.take_round();
+        let call = edit_call("edit-1", EditMode::Apply);
+        run.observe(AgentOutput::ToolCall(call.clone()), Duration::ZERO);
+        let steps = run.complete_tool(authorization_pending_edit_result(&call), Duration::ZERO);
+        assert_eq!(
+            steps,
+            vec![RunStep::Finalize {
+                reason: FinalizeReason::ActionUsed
+            }],
+            "a write waiting for the panel closes the run instead of allowing a second apply"
+        );
+        let another = edit_call("edit-2", EditMode::Apply);
+        let steps = run.observe(AgentOutput::ToolCall(another), Duration::ZERO);
+        assert!(
+            !steps
+                .iter()
+                .any(|step| matches!(step, RunStep::ToolCall(_))),
+            "a spent write cannot dispatch another: {steps:?}"
+        );
+    }
+
+    #[test]
+    fn a_proposal_is_free_and_does_not_spend_the_write() {
+        let mut run = looping();
+        run.take_round();
+        let propose = edit_call("propose-1", EditMode::Propose);
+        run.observe(AgentOutput::ToolCall(propose.clone()), Duration::ZERO);
+        assert!(
+            run.complete_tool(edit_result(&propose), Duration::ZERO)
+                .is_empty()
+        );
+        let call = act_call("act-1");
+        let steps = run.observe(AgentOutput::ToolCall(call), Duration::ZERO);
+        assert!(
+            matches!(steps.as_slice(), [RunStep::ToolCall(_)]),
+            "the act still runs: {steps:?}"
+        );
+    }
+
+    #[test]
+    fn an_apply_after_an_act_is_refused() {
+        let mut run = looping();
+        run.take_round();
+        let call = act_call("act-1");
+        run.observe(AgentOutput::ToolCall(call.clone()), Duration::ZERO);
+        run.complete_tool(action_result(&call), Duration::ZERO);
+        let steps = run.tool_call(edit_call("edit-1", EditMode::Apply), Duration::ZERO);
+        let [RunStep::Issue(issue)] = steps.as_slice() else {
+            panic!("expected a note: {steps:?}");
+        };
+        assert!(issue.message.contains("one write per run"));
     }
 }

@@ -247,6 +247,7 @@
   "panel.action.always-refused": "这个操作每次都需要确认，不能选择“始终”。请选择“本会话”来确认并授权这一次。",
   "panel.action.verb-invoke": "按一下",
   "panel.action.verb-set-value": "设置值",
+  "panel.action.verb-content-edit": "编辑文档",
   "panel.action.done-verified": "已通过 {rung} 完成——已观察到更改。",
   "panel.action.done-unverified": "已通过 {rung} 完成——已发送，但未观察到更改。",
   "panel.action.not-done": "未执行（{kind}）：{message}",

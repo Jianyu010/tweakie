@@ -3,9 +3,9 @@
 //! This is the one write path beside [`super::WordSelectionReader`]: an accepted replacement is
 //! applied to the exact span a read hashed. The gate is checked twice — once before the undo
 //! record starts and again after it starts — and the write
-//! is refused, never half-applied, when the document changed, the span text changed, the Word
-//! selection moved, the selection left the body story, or the user is composing with an input
-//! method. A refusal is an outcome, not an error: the caller falls back to a read and a
+//! is refused, never half-applied, when the document changed, the span text changed, a
+//! selection edit's selection moved or left the body story, or the user is composing with an
+//! input method. A refusal is an outcome, not an error: the caller falls back to a read and a
 //! suggestion.
 //!
 //! The edit targets body text at the read selection's offsets. A selection in a header, footnote
@@ -311,14 +311,18 @@ pub(crate) struct EditObservations {
 
 /// The first reason `edit` must not be applied, or `None` to apply. Composing is checked before
 /// the hash because a composition string is not committed text yet: the hash can still match
-/// while the user is mid-word. The document identity comes first, then the story: a header
-/// selection's offsets can hash the same characters while addressing a different range.
+/// while the user is mid-word. The document identity comes first, then the story for a
+/// selection edit: a header selection's offsets can hash the same characters while addressing a
+/// different range.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn gate(edit: &WordEdit, observed: &EditObservations) -> Option<WordEditReason> {
     if observed.document_id != edit.document_id {
         return Some(WordEditReason::DocumentChanged);
     }
-    if observed.story != BODY_STORY {
+    // A selection edit is addressed by the selection itself, so a selection outside the body
+    // story would write elsewhere; a range edit addresses body offsets through
+    // `Document.Range`, where the live selection's story is irrelevant.
+    if edit.require_selection && observed.story != BODY_STORY {
         return Some(WordEditReason::NotBodyText);
     }
     if observed.composing {
@@ -700,6 +704,28 @@ mod tests {
             ..observations()
         };
         assert_eq!(gate(&edit(), &observed), Some(WordEditReason::NotBodyText));
+    }
+
+    #[test]
+    fn a_range_edit_is_not_refused_by_the_live_selections_story() {
+        let selection = selection();
+        let mut range = WordEdit::for_slice(
+            selection.document.id.clone(),
+            120,
+            125,
+            selection.hash.clone(),
+            false,
+            "Tweakie".into(),
+        );
+        range.check_end = 125;
+        let observed = EditObservations {
+            story: 6,
+            span_hash: range.expected_hash.clone(),
+            selection_start: 0,
+            selection_end: 0,
+            ..observations()
+        };
+        assert_eq!(gate(&range, &observed), None);
     }
 
     #[test]
