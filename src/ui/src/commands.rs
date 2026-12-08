@@ -5,11 +5,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
     ActionOffer, ActionOutcomeView, ActionView, AgentRun, AgentSessionPort, BubbleOutcome, Cancel,
-    CancelReason, Consent, ContentApplied, ContentApply, ContentApplyEffects, ContentApplyRequest,
-    ContentRead, ContentReadPort, ContentReadRequest, ContentReadResult, ContentWritePort,
-    ContextEngine, GrantBudgetView, HuntInput, Lane, ModelMode, ModelRouter, PanelState, RunLimits,
-    RunState, RunStep, Session, ToolDispatchPort, ToolHost, ToolPolicyPort, UsageTotals,
-    WorkspaceRead, WorkspaceReadPort, fallback, hour_start, hunt, tool_specs,
+    CancelReason, Consent, ContentApply, ContentApplyRequest, ContentRead, ContentReadPort,
+    ContentReadRequest, ContentReadResult, ContentWritePort, ContextEngine, GrantBudgetView,
+    HuntInput, Lane, ModelMode, ModelRouter, PanelState, RunLimits, RunState, RunStep, Session,
+    ToolDispatchPort, ToolHost, ToolPolicyPort, UsageTotals, WorkspaceRead, WorkspaceReadPort,
+    fallback, hour_start, hunt, tool_specs,
 };
 use contracts::{
     ActMode, ActionOutcome, ActionReport, ActionTarget, Budget, ConfirmTicket, ContentAction,
@@ -71,13 +71,13 @@ impl AgentSessionPort for ProviderAgentPort {
 /// it inside the engine registry, so a granted verb is still required for it to run.
 struct ToolCatalog;
 
-/// The ask's live workspace metadata, bounded content reads and the one write path: the Word
-/// document in the app this conversation captured. All three use the same bounded STA workers as
-/// the other live Word reads; a non-Word capture answers `NotWorkspace` without a COM call.
+/// The ask's live workspace metadata and bounded content reads: the Word document in the app
+/// this conversation captured. Both use the same bounded STA workers as the other live Word
+/// reads; a non-Word capture answers `NotWorkspace` without a COM call. The write port stays
+/// closed in this build (see [`ClosedWrite`]).
 struct LiveWorkspace {
     reader: protocols::api::WordWorkspaceReader,
     content: protocols::api::WordContentReader,
-    editor: protocols::api::WordEditor,
     context: protocols::api::ReaderContext,
 }
 
@@ -86,7 +86,6 @@ impl LiveWorkspace {
         Self {
             reader: protocols::api::WordWorkspaceReader::new(),
             content: protocols::api::WordContentReader::new(),
-            editor: protocols::api::WordEditor::new(),
             context: protocols::api::context_from_capture(packet, None),
         }
     }
@@ -139,74 +138,18 @@ impl ContentReadPort for LiveWorkspace {
     }
 }
 
-impl ContentWritePort for LiveWorkspace {
-    fn apply(&self, request: &ContentApplyRequest, cancel: &Cancel) -> ContentApply {
-        // Authorization is the write-safety slice: a default-deny policy would refuse every
-        // apply here, so this port owns the target check and the write only.
-        if self
-            .context
-            .app
-            .as_ref()
-            .and_then(|app| app.id.as_deref())
-            .is_none()
-        {
-            return ContentApply::NotWorkspace;
-        }
-        let edit = protocols::api::WordContentEdit {
-            reference: request.reference.0.clone(),
-            op: request.op,
-            value: request.value.clone(),
-            expected: request.expected_version.clone(),
-        };
-        match self
-            .content
-            .apply(&self.context, &self.editor, &edit, None, cancel)
-        {
-            Ok(protocols::api::WordContentApply::Applied(applied)) => {
-                let version = applied.hash.map(|hash| TargetVersion {
-                    workspace_id: WorkspaceId(protocols::api::WORD_WORKSPACE_ID.into()),
-                    document_id: DocumentId(applied.document_id.clone()),
-                    target_anchor: TargetAnchor(format!(
-                        "{}:{}",
-                        applied.target.as_str(),
-                        applied.chunk_start
-                    )),
-                    target_hash: TargetHash(hash),
-                });
-                ContentApply::Applied(ContentApplied {
-                    reference: ContentRef(protocols::api::word_ref(
-                        &applied.document_id,
-                        applied.target,
-                        applied.chunk_start,
-                    )),
-                    version,
-                    source: ContentSource::Com,
-                    verified: applied.verified,
-                    undo_record_closed: applied.undo_record_closed,
-                    effects: ContentApplyEffects {
-                        focus_changed: applied.effects.focus_changed,
-                        selection_known: applied.effects.selection_known,
-                        selection_start: applied.effects.selection_start,
-                        selection_end: applied.effects.selection_end,
-                    },
-                })
-            }
-            Ok(protocols::api::WordContentApply::NotDone(reason)) => {
-                ContentApply::NotDone(Issue::new(
-                    IssueKind::Failed,
-                    format!("{}; the edit was not applied", reason.message()),
-                ))
-            }
-            Ok(protocols::api::WordContentApply::NotWord) => ContentApply::NotDone(Issue::new(
-                IssueKind::Unsupported,
-                "the focused app is not Word; nothing was written",
-            )),
-            Ok(protocols::api::WordContentApply::NoDocument) => ContentApply::NotDone(Issue::new(
-                IssueKind::Unsupported,
-                "Word has no open document; nothing was written",
-            )),
-            Err(issue) => ContentApply::NotDone(issue),
-        }
+/// The write port the shipping tool host gets in this build. The Word write mechanism is
+/// implemented and tested, but opening it live needs the write-safety gate: the authorization
+/// card, the foreground/idle check and the one-write-per-run budget. Until that slice lands, the
+/// shipped host cannot write a document at all.
+struct ClosedWrite;
+
+impl ContentWritePort for ClosedWrite {
+    fn apply(&self, _: &ContentApplyRequest, _: &Cancel) -> ContentApply {
+        ContentApply::NotDone(Issue::new(
+            IssueKind::Unsupported,
+            "content writes open with the write-safety gate; nothing was written",
+        ))
     }
 }
 
@@ -1158,8 +1101,8 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             state.driver.capture_policy(),
             lock(&state.session).desktop_binding().cloned(),
             workspace.clone(),
-            workspace.clone(),
             workspace,
+            Arc::new(ClosedWrite),
             Arc::clone(&state.guard),
         );
         let policy = ToolCatalog;
@@ -4444,5 +4387,30 @@ mod tests {
             text.len() as f64 / 1024.0,
             read.bundle.evidence.len()
         );
+    }
+
+    #[test]
+    fn the_shipped_write_port_refuses_every_apply() {
+        let outcome = ClosedWrite.apply(
+            &ContentApplyRequest {
+                reference: ContentRef("word:ref:selection:0".into()),
+                op: contracts::EditOp::Replace,
+                value: "text".into(),
+                expected_version: TargetVersion {
+                    workspace_id: WorkspaceId(protocols::api::WORD_WORKSPACE_ID.into()),
+                    document_id: DocumentId("C:/docs/report.docx".into()),
+                    target_anchor: TargetAnchor("selection:0".into()),
+                    target_hash: TargetHash("sha1:x".into()),
+                },
+            },
+            &Cancel::default(),
+        );
+        match outcome {
+            ContentApply::NotDone(issue) => {
+                assert_eq!(issue.kind, IssueKind::Unsupported);
+                assert!(issue.message.contains("write-safety gate"));
+            }
+            other => panic!("the closed port wrote nothing: {other:?}"),
+        }
     }
 }

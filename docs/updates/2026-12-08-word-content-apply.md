@@ -32,7 +32,11 @@
 
   Authorization is not decided here: asking Guard without the authorization card would
   default-deny every apply, so the gate, the card and the per-run write budget belong to the
-  write-safety slice. This port checks the target and writes, and nothing more.
+  write-safety slice. The live write port therefore ships closed: the tool host gets a port that
+  refuses every apply as unsupported, and the write-safety slice opens it with the authorization
+  card, the foreground/idle check and the one-write-per-run budget. The bounded write itself is
+  exercised through the reader and editor tests, so no shipped path writes a document before
+  that gate exists.
 
   Acceptance is pinned by unit tests for the apply receipt, proposal consumption and replay,
   mismatched proposal edits, a stale version and anchor, read-only and gate refusals, an insert
