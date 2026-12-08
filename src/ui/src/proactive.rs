@@ -658,7 +658,8 @@ pub fn spawn_look(
                     // A draft is only about the workspace it was written for: a switch or a
                     // changed target before delivery makes it stale, and it is dropped rather
                     // than kept. It is kept only while the capture policy that allowed the look
-                    // still holds; the check and the offer share `policy_change`.
+                    // and the proactive switch are still as the decision saw them; the check and
+                    // the offer share `policy_change`.
                     let draft = result
                         .as_ref()
                         .ok()
@@ -668,6 +669,7 @@ pub fn spawn_look(
                         let _change = lock(&state.policy_change);
                         capture_unchanged_locked(&state, policy_revision)
                             && !look.expired(at)
+                            && lock(&state.gate).delivery_allowed()
                             && epoch == look.epoch
                             && !moved
                             && lock(&state.drafts).offer(
