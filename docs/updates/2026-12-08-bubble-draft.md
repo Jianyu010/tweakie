@@ -35,5 +35,5 @@
   settlement outcomes for tray and bubble, the gate that lets the tray through without the
   bubble caps, the epoch migration of an on-screen bubble, and the deadline clamp, plus the local
   format, lint, workspace test, layer, i18n and use-case gates.
-  - Refs [#504](https://github.com/Jianyu010/tweakie/issues/504), part of #205, Refs #496, #499,
-    #503.
+  - Closes [#504](https://github.com/Jianyu010/tweakie/issues/504), part of #205. Refs #496,
+    #499, #503.
