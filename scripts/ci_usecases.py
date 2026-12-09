@@ -559,7 +559,10 @@ def check_live_inputs(where: str, c: Case, setup: dict) -> list[str]:
     """A live step needs the binding and snapshot fixtures, and both fixtures must parse."""
     out: list[str] = []
     steps = c.data.get("steps", [])
-    live = any(
+    # The run routes every act of a binding case through the live ladder, so the binding itself
+    # marks a case as live, exactly as the loader does.
+    binding = isinstance(setup.get("binding"), str) and bool(setup["binding"].strip())
+    live = binding or any(
         isinstance(step, dict)
         and (
             "snapshot" in step
@@ -569,10 +572,25 @@ def check_live_inputs(where: str, c: Case, setup: dict) -> list[str]:
         for step in steps
     )
     if live:
-        if not isinstance(setup.get("binding"), str) or not setup["binding"].strip():
+        if not binding:
             out.append(f"{where}: a live step needs `setup.binding`, the stable app it acts in")
         if not isinstance(setup.get("snapshot"), str) or not setup["snapshot"].strip():
             out.append(f"{where}: a live step needs `setup.snapshot`, its control fixture")
+    if binding:
+        # In a live case `act.snapshot` names a label an earlier `snapshot` step recorded.
+        labels: set[str] = set()
+        for i, step in enumerate(steps, 1):
+            if not isinstance(step, dict):
+                continue
+            if set(step) == {"snapshot"} and isinstance(step["snapshot"], str):
+                labels.add(step["snapshot"])
+            act = step.get("act")
+            if isinstance(act, dict) and isinstance(act.get("snapshot"), str):
+                if act["snapshot"] not in labels:
+                    out.append(
+                        f"{where}: step {i} `act.snapshot` `{act['snapshot']}` is not an "
+                        f"earlier `snapshot` label"
+                    )
     policy = setup.get("policy")
     if isinstance(policy, str) and policy.strip():
         try:
@@ -585,8 +603,9 @@ def check_live_inputs(where: str, c: Case, setup: dict) -> list[str]:
     snapshot = setup.get("snapshot")
     if isinstance(snapshot, str) and snapshot.strip():
         try:
-            data = tomllib.loads((c.path / snapshot).read_text())
-        except (OSError, tomllib.TOMLDecodeError) as error:
+            # UTF-16 or another non-UTF-8 encoding is a fixture error, not a gate crash.
+            data = tomllib.loads((c.path / snapshot).read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, tomllib.TOMLDecodeError) as error:
             out.append(f"{where}: `setup.snapshot` fixture `{snapshot}` does not parse: {error}")
         else:
             controls = data.get("control", [])

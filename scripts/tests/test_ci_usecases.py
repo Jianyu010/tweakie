@@ -356,3 +356,67 @@ def test_eval_manifest_paths_must_stay_inside_the_fixture(tmp_path):
         manifest["raw"]["screenshot"] = name
         root = eval_tree(tmp_path / f"case{i}", manifest)
         assert any("must stay inside the fixture directory" in p for p in problems(root)), name
+
+
+LIVE_CASE = """
+id = "live"
+title = "A live case"
+tier = "weekly"
+status = "probation"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["any"]
+budget_minutes = 2
+
+[setup]
+recent_activity = false
+allow = ["powershell.exe"]
+policy = "../../fixtures/policy.json"
+binding = "powershell.exe"
+snapshot = "../../fixtures/controls.toml"
+
+[[steps]]
+snapshot = "first"
+
+[[steps]]
+act = { snapshot = "first", node = "toggle", verb = "toggle", expect_issue = "expired" }
+"""
+
+CONTROLS = """
+[[control]]
+alias = "toggle"
+role = "CheckBox"
+name = "Fixture toggle"
+actions = ["toggle"]
+toggled = "off"
+"""
+
+
+def live_tree(tmp: Path, text: str = LIVE_CASE) -> Path:
+    # A nightly filler keeps the demo scenario above its floor.
+    root = tree(tmp, ("live", text), ("filler", case(id="filler")))
+    fixtures = root / "demo" / "fixtures"
+    (fixtures / "policy.json").write_text("{}", encoding="utf-8")
+    (fixtures / "controls.toml").write_text(CONTROLS, encoding="utf-8")
+    return root
+
+
+def test_a_live_case_needs_its_binding_and_snapshot_fixtures(tmp_path):
+    assert problems(live_tree(tmp_path)) == []
+    missing = LIVE_CASE.replace('binding = "powershell.exe"\n', "")
+    found = problems(live_tree(tmp_path / "no-binding", missing))
+    assert any("a live step needs `setup.binding`" in p for p in found)
+
+
+def test_a_live_act_names_an_earlier_snapshot_label(tmp_path):
+    text = LIVE_CASE.replace('snapshot = "first", node', 'snapshot = "missing", node')
+    found = problems(live_tree(tmp_path, text))
+    assert any("`act.snapshot` `missing` is not an earlier `snapshot` label" in p for p in found)
+
+
+def test_a_non_utf8_snapshot_fixture_is_reported_not_crashed(tmp_path):
+    root = live_tree(tmp_path)
+    controls = root / "demo" / "fixtures" / "controls.toml"
+    controls.write_bytes('[[control]]\nalias = "toggle"'.encode("utf-16"))
+    found = problems(root)
+    assert any("`setup.snapshot` fixture" in p and "does not parse" in p for p in found)

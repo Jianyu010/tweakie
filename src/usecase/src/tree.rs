@@ -582,10 +582,13 @@ fn shape(file: &CaseFile) -> Result<(), String> {
             ));
         }
     }
-    let live = file.steps.iter().any(|step| {
-        matches!(step, Step::Snapshot(_) | Step::Read { .. })
-            || matches!(step, Step::Act { snapshot: None, .. })
-    });
+    // The run routes every act of a binding case through the live ladder, so the loader treats
+    // the binding itself as the live marker and requires the same fixtures the run needs.
+    let live = file.setup.binding.is_some()
+        || file.steps.iter().any(|step| {
+            matches!(step, Step::Snapshot(_) | Step::Read { .. })
+                || matches!(step, Step::Act { snapshot: None, .. })
+        });
     if live {
         if file
             .setup
@@ -597,6 +600,28 @@ fn shape(file: &CaseFile) -> Result<(), String> {
         }
         if file.setup.snapshot.is_none() {
             return Err("a live step needs `setup.snapshot`, its control fixture".into());
+        }
+    }
+    if file.setup.binding.is_some() {
+        // In a live case `act.snapshot` names a label, never a literal id; it must be one an
+        // earlier `snapshot` step recorded.
+        let mut earlier = std::collections::BTreeSet::new();
+        for (i, step) in file.steps.iter().enumerate() {
+            match step {
+                Step::Snapshot(label) => {
+                    earlier.insert(label.as_str());
+                }
+                Step::Act {
+                    snapshot: Some(label),
+                    ..
+                } if !earlier.contains(label.as_str()) => {
+                    return Err(format!(
+                        "step {}: `act.snapshot` `{label}` is not an earlier `snapshot` label",
+                        i + 1
+                    ));
+                }
+                _ => {}
+            }
         }
     }
     if !looks.is_empty() {
@@ -1035,6 +1060,11 @@ mod tests {
         );
         let error = shape(&with(&format!("{setup}{step}{step}"))).unwrap_err();
         assert!(error.contains("is repeated"), "{error}");
+        let error = shape(&with(&format!(
+            "{setup}[[steps]]\nact = {{ snapshot = \"missing\", node = \"toggle\", verb = \"toggle\", expect_issue = \"expired\" }}\n"
+        )))
+        .unwrap_err();
+        assert!(error.contains("not an earlier `snapshot` label"), "{error}");
     }
 
     #[test]

@@ -305,8 +305,8 @@ impl Live {
         Ok(())
     }
 
-    /// A reference into the tree a labelled snapshot read. A fixture alias resolves to the node
-    /// id captured in that tree; any other node string is taken as a literal id.
+    /// A reference into the tree a labelled snapshot read. The node must be a fixture alias
+    /// resolved in that tree; a literal id belongs to the non-live refusal path only.
     fn reference(&self, snapshot: &str, node: &str) -> Result<NodeRef, String> {
         let id = self
             .labels
@@ -319,14 +319,7 @@ impl Live {
     }
 
     fn node_id(&self, snapshot: &str, node: &str) -> Result<NodeId, String> {
-        if let Some(id) = self
-            .nodes
-            .get(snapshot)
-            .and_then(|aliases| aliases.get(node))
-        {
-            return Ok(id.clone());
-        }
-        Ok(NodeId(node.to_owned()))
+        fixture_alias(&self.nodes, snapshot, node)
     }
 
     fn require_clean(&self, result: &ToolResult, what: &str) -> Result<(), String> {
@@ -339,6 +332,20 @@ impl Live {
         }
         Ok(())
     }
+}
+
+/// The node id an alias was resolved to in `snapshot`. A live step has no literal ids: an alias
+/// that the snapshot step did not record fails here instead of passing as an anonymous id.
+fn fixture_alias(
+    nodes: &BTreeMap<String, BTreeMap<String, NodeId>>,
+    snapshot: &str,
+    node: &str,
+) -> Result<NodeId, String> {
+    nodes
+        .get(snapshot)
+        .and_then(|aliases| aliases.get(node))
+        .cloned()
+        .ok_or_else(|| format!("`{node}` is not a fixture alias in snapshot `{snapshot}`"))
 }
 
 /// The one error node a control's identity resolves to, held to the actions and state the
@@ -564,5 +571,21 @@ mod tests {
         node.id_is_fallback = true;
         let error = resolve_control(&node, &control("toggle")).unwrap_err();
         assert!(error.contains("fallback identity"), "{error}");
+    }
+
+    #[test]
+    fn a_live_step_resolves_only_a_recorded_alias() {
+        let mut aliases = BTreeMap::new();
+        aliases.insert("toggle".to_owned(), NodeId("uia-rt:1".into()));
+        let mut nodes = BTreeMap::new();
+        nodes.insert("one".to_owned(), aliases);
+        assert_eq!(
+            fixture_alias(&nodes, "one", "toggle").unwrap().0,
+            "uia-rt:1"
+        );
+        let error = fixture_alias(&nodes, "one", "toggel").unwrap_err();
+        assert!(error.contains("not a fixture alias"), "{error}");
+        let error = fixture_alias(&nodes, "two", "toggle").unwrap_err();
+        assert!(error.contains("not a fixture alias"), "{error}");
     }
 }
