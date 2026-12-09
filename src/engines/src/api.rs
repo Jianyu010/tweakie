@@ -5,10 +5,13 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use contracts::{
-    ActMode, ActionEffects, ActionOutcome, ActionReceipt, ActionReport, ActionRequest,
-    ActionTarget, ConfirmTicket, Issue, IssueKind, TraceEvent,
+    ActMode, ActionEffects, ActionObservation, ActionOutcome, ActionReceipt, ActionReport,
+    ActionRequest, ActionTarget, ConfirmTicket, Issue, IssueKind, TraceEvent,
 };
-use driver::{NodeAction, NodeActionRequest, NodeResolution, OsDriver, SnapshotResolver};
+use driver::{
+    ExpandedState, NodeAction, NodeActionRequest, NodeResolution, NodeState, OsDriver,
+    SnapshotResolver,
+};
 use guard::api::{AuthorizationScope, Guard, GuardVerdict, Subject};
 
 /// An engine the Tweaker can act through: one rung of its ladder.
@@ -22,8 +25,9 @@ pub trait ActionEngine: Send + Sync {
 /// accessibility patterns (UI Automation on Windows, AX on macOS). A verb it does not handle stays
 /// `Unsupported` so the ladder can fall through; otherwise it resolves the reference, so an expired
 /// or ambiguous one is refused instead of mapped by position, and it never focuses, clicks, types
-/// or writes the clipboard. A `set-value` is verified by one bounded re-read; `invoke` reports no
-/// independent observation.
+/// or writes the clipboard. Verification is the verb's postcondition over the target-only
+/// observation the driver returned: a `set-value` needs the re-read value below the cap,
+/// `invoke` has no generic postcondition and is never verified.
 pub struct QuietNodeEngine {
     driver: Arc<dyn OsDriver>,
     snapshots: Arc<dyn SnapshotResolver>,
@@ -50,6 +54,38 @@ impl QuietNodeEngine {
     fn is_capped_read(value: &str, observed: &str) -> bool {
         let cap = driver::ACTION_VALUE_READ_CAP;
         value.chars().count() >= cap && observed == value.chars().take(cap).collect::<String>()
+    }
+
+    /// The verb's postcondition over what the driver observed. `None` means the verb has no
+    /// generic postcondition (`invoke`) or the observation could not decide one; only
+    /// `Some(true)` verifies. A toggle flip needs both sides known, and a value at the read cap
+    /// proves nothing, so neither is guessed.
+    fn postcondition(
+        request: &ActionRequest,
+        before: Option<&NodeState>,
+        after: &NodeState,
+        observed_value: Option<&str>,
+    ) -> Option<bool> {
+        match request.verb.as_str() {
+            "invoke" => None,
+            "set-value" => {
+                let requested = request.args.get("value").and_then(|value| value.as_str())?;
+                let observed = observed_value?;
+                Some(
+                    observed == requested
+                        && observed.chars().count() < driver::ACTION_VALUE_READ_CAP,
+                )
+            }
+            "toggle" => Some(before?.toggled? != after.toggled?),
+            "select" => after.selected,
+            "expand" => after
+                .expanded
+                .map(|state| state != ExpandedState::Collapsed),
+            "collapse" => after
+                .expanded
+                .map(|state| state == ExpandedState::Collapsed),
+            _ => None,
+        }
     }
 
     /// The action a verb names, or the note saying this rung does not handle it.
@@ -90,6 +126,7 @@ impl ActionEngine for QuietNodeEngine {
                 target: request.target.clone(),
                 dispatched: false,
                 verified: false,
+                observation: ActionObservation::default(),
                 effects: ActionEffects::default(),
                 issues: Vec::new(),
             },
@@ -122,6 +159,9 @@ impl ActionEngine for QuietNodeEngine {
                 ));
             }
         };
+        // The snapshot's state for the target is the "before" a flip compares against; it was
+        // already read under the capture, so this adds no provider call.
+        let before = snapshot.node(&node).map(|node| node.state.clone());
         let Some(window) = snapshot.window else {
             return not_done(Issue::new(
                 IssueKind::Expired,
@@ -142,14 +182,19 @@ impl ActionEngine for QuietNodeEngine {
         match self.driver.act_on_node(&node_request) {
             Err(error) => not_done(error.issue()),
             Ok(result) => {
-                let verified = match (&action, &result.observed_value) {
-                    // An observation that reaches the read cap may be the prefix of a longer
-                    // stored value, so it proves nothing even when it equals the request.
-                    (NodeAction::SetValue(value), Some(observed)) => {
-                        observed == value
-                            && observed.chars().count() < driver::ACTION_VALUE_READ_CAP
-                    }
-                    _ => false,
+                let postcondition = Self::postcondition(
+                    request,
+                    before.as_ref(),
+                    &result.state,
+                    result.observed_value.as_deref(),
+                );
+                let verified = postcondition == Some(true);
+                let observation = ActionObservation {
+                    target_present: result.observation.target_present,
+                    window_exists: result.observation.window_exists,
+                    focused: result.observation.focused,
+                    value_now: result.observed_value.clone(),
+                    postcondition,
                 };
                 let mut effects = ActionEffects::default();
                 if verified {
@@ -178,6 +223,7 @@ impl ActionEngine for QuietNodeEngine {
                         target: request.target.clone(),
                         dispatched: result.dispatched,
                         verified,
+                        observation,
                         effects,
                         issues,
                     },
@@ -384,6 +430,7 @@ fn receipt(request: &ActionRequest, mode: ActMode, rung: &str) -> ActionReceipt 
         target: request.target.clone(),
         dispatched: false,
         verified: false,
+        observation: ActionObservation::default(),
         effects: ActionEffects::default(),
         issues: Vec::new(),
     }
@@ -397,9 +444,9 @@ fn not_done(request: &ActionRequest, mode: ActMode, issue: Issue) -> ActionRepor
 }
 
 /// The audit line for one action. It carries only the decision: app, verb, mode, rung,
-/// dispatched/verified and the issue kind (or the changed effects). The target, the arguments
-/// and any screen content never enter it, and control characters are flattened so a crafted
-/// verb cannot forge a line.
+/// dispatched/verified, the postcondition's verdict and the issue kind (or the changed effects).
+/// The target, the arguments, the observed value and any screen content never enter it, and
+/// control characters are flattened so a crafted verb cannot forge a line.
 fn audit_event(
     request: &ActionRequest,
     app: &str,
@@ -415,7 +462,12 @@ fn audit_event(
         Some(report) => {
             let outcome = match &report.outcome {
                 ActionOutcome::Done { rung, verified } => format!(
-                    "done via {rung}, dispatched, verified: {verified}{}",
+                    "done via {rung}, dispatched, verified: {verified}, postcondition: {}{}",
+                    match report.receipt.observation.postcondition {
+                        Some(true) => "true",
+                        Some(false) => "false",
+                        None => "unknown",
+                    },
                     changed_effects(&report.receipt.effects)
                 ),
                 ActionOutcome::NeedsConfirmation(_) => "needs confirmation".to_string(),
@@ -463,7 +515,9 @@ mod tests {
     use std::sync::Mutex;
 
     use contracts::{ActionOutcome, ActionRequest, ActionTarget, NodeId, NodeRef, SnapshotId};
-    use driver::{DriverError, Expiry, NodeActionResult, NodeResolution, Platform, UiSnapshot};
+    use driver::{
+        DriverError, Expiry, NodeActionResult, NodeResolution, Platform, ToggleState, UiSnapshot,
+    };
 
     use super::*;
 
@@ -480,6 +534,11 @@ mod tests {
                     dispatched: true,
                     observed_value: observed.map(str::to_string),
                     state: Default::default(),
+                    observation: driver::NodeObservation {
+                        target_present: Some(true),
+                        window_exists: Some(true),
+                        focused: Some(false),
+                    },
                 }),
             }
         }
@@ -491,6 +550,11 @@ mod tests {
                     dispatched: true,
                     observed_value: Some(value),
                     state: Default::default(),
+                    observation: driver::NodeObservation {
+                        target_present: Some(true),
+                        window_exists: Some(true),
+                        focused: Some(false),
+                    },
                 }),
             }
         }
@@ -688,6 +752,15 @@ mod tests {
         assert!(report.receipt.verified);
         assert!(report.receipt.effects.text_changed);
         assert!(!report.receipt.effects.focus_changed);
+        // The receipt keeps what was observed; the summary (asserted in contracts) never does.
+        assert_eq!(
+            report.receipt.observation.value_now.as_deref(),
+            Some("hello")
+        );
+        assert_eq!(report.receipt.observation.postcondition, Some(true));
+        assert_eq!(report.receipt.observation.target_present, Some(true));
+        assert_eq!(report.receipt.observation.window_exists, Some(true));
+        assert_eq!(report.receipt.observation.focused, Some(false));
     }
 
     #[test]
@@ -713,6 +786,140 @@ mod tests {
         assert!(report.receipt.dispatched);
         assert!(!report.receipt.verified);
         assert_eq!(report.receipt.effects, ActionEffects::default());
+        // An invoke has no generic postcondition, but the observation it did make is kept.
+        assert_eq!(report.receipt.observation.postcondition, None);
+        assert_eq!(report.receipt.observation.target_present, Some(true));
+        assert_eq!(report.receipt.observation.value_now, None);
+    }
+
+    #[test]
+    fn each_verb_has_its_own_postcondition_and_unknown_stays_undecided() {
+        fn state(
+            toggled: Option<ToggleState>,
+            selected: Option<bool>,
+            expanded: Option<ExpandedState>,
+        ) -> NodeState {
+            NodeState {
+                toggled,
+                selected,
+                expanded,
+                value: None,
+            }
+        }
+        fn post(
+            verb: &str,
+            before: Option<&NodeState>,
+            after: &NodeState,
+            observed: Option<&str>,
+        ) -> Option<bool> {
+            let request = request(verb, serde_json::json!({}), None);
+            QuietNodeEngine::postcondition(&request, before, after, observed)
+        }
+        let on = NodeState {
+            toggled: Some(ToggleState::On),
+            ..NodeState::default()
+        };
+        let off = NodeState {
+            toggled: Some(ToggleState::Off),
+            ..NodeState::default()
+        };
+        assert_eq!(post("invoke", None, &NodeState::default(), None), None);
+        assert_eq!(
+            post(
+                "toggle",
+                Some(&on),
+                &state(Some(ToggleState::Off), None, None),
+                None
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            post(
+                "toggle",
+                Some(&on),
+                &state(Some(ToggleState::On), None, None),
+                None
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            post(
+                "toggle",
+                None,
+                &state(Some(ToggleState::Off), None, None),
+                None
+            ),
+            None,
+            "a flip with no before state is undecided"
+        );
+        assert_eq!(
+            post("select", None, &state(None, Some(true), None), None),
+            Some(true)
+        );
+        assert_eq!(
+            post("select", None, &state(None, Some(false), None), None),
+            Some(false)
+        );
+        assert_eq!(post("select", None, &NodeState::default(), None), None);
+        assert_eq!(
+            post(
+                "expand",
+                None,
+                &state(None, None, Some(ExpandedState::Expanded)),
+                None
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            post(
+                "expand",
+                None,
+                &state(None, None, Some(ExpandedState::PartiallyExpanded)),
+                None
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            post(
+                "expand",
+                None,
+                &state(None, None, Some(ExpandedState::Collapsed)),
+                None
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            post(
+                "collapse",
+                None,
+                &state(None, None, Some(ExpandedState::Collapsed)),
+                None
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            post(
+                "collapse",
+                None,
+                &state(None, None, Some(ExpandedState::Expanded)),
+                None
+            ),
+            Some(false)
+        );
+        let set = |value: &str| request("set-value", serde_json::json!({ "value": value }), None);
+        let post_set = |request: &ActionRequest, observed: Option<&str>| {
+            QuietNodeEngine::postcondition(request, None, &NodeState::default(), observed)
+        };
+        assert_eq!(post_set(&set("hello"), Some("hello")), Some(true));
+        assert_eq!(post_set(&set("hello"), Some("other")), Some(false));
+        assert_eq!(post_set(&set("hello"), None), None, "unread is undecided");
+        let capped = "a".repeat(driver::ACTION_VALUE_READ_CAP);
+        assert_eq!(
+            post_set(&set(&capped), Some(capped.as_str())),
+            Some(false),
+            "a read at the cap may be a prefix, so it never verifies"
+        );
+        assert_eq!(post("unknown-verb", None, &off, None), None);
     }
 
     #[test]
@@ -1065,6 +1272,7 @@ mod tests {
                     target: request.target.clone(),
                     dispatched: true,
                     verified: true,
+                    observation: ActionObservation::default(),
                     effects: ActionEffects::default(),
                     issues: Vec::new(),
                 },

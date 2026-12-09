@@ -174,6 +174,7 @@ impl ActTools {
                     target: request.target.clone(),
                     dispatched: false,
                     verified: false,
+                    observation: contracts::ActionObservation::default(),
                     effects: ActionEffects::default(),
                     issues: Vec::new(),
                 },
@@ -488,6 +489,7 @@ mod tests {
                 dispatched: true,
                 observed_value: None,
                 state: driver::NodeState::default(),
+                observation: driver::NodeObservation::default(),
             })
         }
 

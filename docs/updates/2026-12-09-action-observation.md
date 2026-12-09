@@ -1,0 +1,27 @@
+- 2026-12-09 — **An action reports what it observed, and verifies only what that proves (#516)**.
+  An action receipt now carries an observation of the target: whether the target was still
+  present after the action, whether the bound window still existed, whether the target held
+  keyboard focus, the target's value after the action, and the verb's postcondition. An
+  observation is UI- and audit-only; the model-facing summary keeps `dispatched`, `verified` and
+  the effects and never carries the observation, the value or the verb's arguments.
+
+  Verification is the verb's postcondition over that observation: `toggle` requires the toggle
+  state to change against the state in the snapshot the action was resolved from, `select`
+  requires the node to be selected, `expand` requires an expansion state other than collapsed,
+  `collapse` requires collapsed, and `set-value` requires the re-read value to equal the written
+  value below the 2 048-character read cap. `invoke` has no generic postcondition and is never
+  verified. A re-read at the cap may be a prefix of a longer value, so it stays unverified with
+  the existing note. An observation that fails or runs out of time leaves its facets unknown,
+  which can only leave the action unverified; it is never upgraded to success, the action is not
+  retried because its observation failed, and `dispatched` stays separate from `verified`.
+
+  After dispatch the driver observes the target only: the window check is local, one provider
+  read answers presence and focus, and `set-value` reuses its value pattern for the value read.
+  There is no whole-tree re-read, no screenshot and no focus change, and no text or value
+  reaches a log. Unit tests cover every verb's condition, the cap boundary, an undecided
+  observation and the receipt/summary split; the local format, lint, workspace test, layer, i18n
+  and use-case gates pass. A Windows live run against a real window reports, for a button,
+  `target_present=true`, `window_exists=true`, no postcondition and `verified=false`; for a text
+  field, `set-value` reports the same presence and window facts with a matching bounded
+  `value_now` and `verified=true`.
+  - Closes [#516](https://github.com/Jianyu010/tweakie/issues/516), part of #425, #210.

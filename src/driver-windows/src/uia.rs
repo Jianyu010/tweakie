@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use driver::{
     CaretField, CaretRequest, DriverError, ExpandedState, NodeAction, NodeActionKind,
-    NodeActionResult, NodeId, NodeRef, NodeState, Rect, Result, TextCaret, ToggleState, UiNode,
-    UiRole, UiTreeRequest,
+    NodeActionResult, NodeId, NodeObservation, NodeRef, NodeState, Rect, Result, TextCaret,
+    ToggleState, UiNode, UiRole, UiTreeRequest,
 };
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Com::{
@@ -55,7 +55,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_ToolTipControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
     UIA_WindowControlTypeId,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor};
+use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, IsWindow};
 use windows::core::{BOOL, BSTR, IUnknown, Interface};
 
 use crate::browser::{self, Candidate};
@@ -1183,12 +1183,13 @@ fn node_action(
                     format!("the node refused the invoke: {error}"),
                 )
             })?;
-            // Nothing after an invoke is read: the caller has no facet to consume yet, and the
-            // action is already applied, so no provider call should follow it unbudgeted.
+            // An invoke has no generic state postcondition, so only presence, window and focus
+            // are observed after it; the action is already applied, so this stays one call.
             Ok(NodeActionResult {
                 dispatched: true,
                 observed_value: None,
                 state: NodeState::default(),
+                observation: observe_target(&element, window),
             })
         }
         NodeAction::SetValue(value) => {
@@ -1213,7 +1214,7 @@ fn node_action(
                     format!("the node refused the value: {error}"),
                 )
             })?;
-            // One re-read of the target's value only — the facet this action consumes. The read
+            // One re-read of the target's value — the facet this action consumes. The read
             // shares the value pattern already held, so no pattern is looked up again; a failed
             // read leaves `None` (not evidence of failure) and the state's other facets unknown.
             let observed = unsafe { pattern.CurrentValue() }
@@ -1227,8 +1228,30 @@ fn node_action(
                 dispatched: true,
                 observed_value: observed,
                 state,
+                observation: observe_target(&element, window),
             })
         }
+    }
+}
+
+/// Observe the target after dispatch without walking the tree again. The window check is local;
+/// one provider read answers presence and focus, and a failed read stays unknown rather than
+/// claiming the target vanished.
+fn observe_target(element: &IUIAutomationElement, window: HWND) -> NodeObservation {
+    // SAFETY: a local window query; no state is changed.
+    if !unsafe { IsWindow(Some(window)) }.as_bool() {
+        return NodeObservation {
+            target_present: Some(false),
+            window_exists: Some(false),
+            focused: None,
+        };
+    }
+    // SAFETY: reads the element's focus property; no state is changed.
+    let focus = unsafe { element.CurrentHasKeyboardFocus() }.ok();
+    NodeObservation {
+        target_present: focus.map(|_| true),
+        window_exists: Some(true),
+        focused: focus.map(|focused| focused.as_bool()),
     }
 }
 

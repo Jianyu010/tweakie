@@ -116,6 +116,28 @@ pub struct ActionEffects {
     pub text_changed: bool,
 }
 
+/// What a verifier observed about the target after an action ran. It is UI and audit evidence
+/// only: the model-facing [`ActionSummary`] never carries it. A facet the observation could not
+/// decide stays `None`, and an unknown facet never verifies anything.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActionObservation {
+    /// The target was still present when it was re-read. `None` when the re-read failed or ran
+    /// out of budget, which is not evidence that the node disappeared.
+    pub target_present: Option<bool>,
+    /// The bound window still existed when the observation ran.
+    pub window_exists: Option<bool>,
+    /// The target held keyboard focus after the action; `None` when unread.
+    pub focused: Option<bool>,
+    /// The target's value after the action, bounded by the driver's read cap. `None` is unknown,
+    /// never an empty value.
+    pub value_now: Option<String>,
+    /// The verb's postcondition as the observation decided it. `None` when the verb has no
+    /// generic postcondition (`invoke`) or the observation could not decide it; only `Some(true)`
+    /// verifies the action.
+    pub postcondition: Option<bool>,
+}
+
 /// What one engine call did, as the UI shows it. `dispatched` and `verified` stay separate: an
 /// accepted call whose effect was not observed is dispatched but not verified, never "done".
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -128,6 +150,9 @@ pub struct ActionReceipt {
     pub dispatched: bool,
     /// A verifier observed the intended effect, not merely "no error".
     pub verified: bool,
+    /// The target facts the verifier observed, for the UI and the audit trail.
+    #[serde(default)]
+    pub observation: ActionObservation,
     #[serde(default)]
     pub effects: ActionEffects,
     #[serde(default)]
@@ -250,6 +275,7 @@ mod tests {
                 target: None,
                 dispatched: false,
                 verified: false,
+                observation: ActionObservation::default(),
                 effects: ActionEffects::default(),
                 issues: Vec::new(),
             },
@@ -309,6 +335,11 @@ mod tests {
                 target: request.target.clone(),
                 dispatched: false,
                 verified: false,
+                observation: ActionObservation {
+                    target_present: Some(true),
+                    value_now: Some("a secret page body".into()),
+                    ..ActionObservation::default()
+                },
                 effects: ActionEffects::default(),
                 issues: Vec::new(),
             },
@@ -322,6 +353,8 @@ mod tests {
         assert!(!json.contains("t-secret"), "{json}");
         assert!(!json.contains("secret page body"), "{json}");
         assert!(!json.contains("0.5"), "{json}");
+        assert!(!json.contains("observation"), "{json}");
+        assert!(!json.contains("postcondition"), "{json}");
     }
 
     #[test]
@@ -332,6 +365,13 @@ mod tests {
             target: None,
             dispatched: true,
             verified: false,
+            observation: ActionObservation {
+                target_present: Some(true),
+                window_exists: Some(true),
+                focused: Some(false),
+                value_now: Some("a secret page body".into()),
+                postcondition: Some(false),
+            },
             effects: ActionEffects::default(),
             issues: Vec::new(),
         };
