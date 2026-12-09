@@ -2143,6 +2143,127 @@ mod tests {
         assert!(host.said_recently().is_empty());
     }
 
+    /// Acceptance for the interval trigger: 30 focus switches inside a ten-minute stretch, with
+    /// an interval longer than the stretch, spend no call and never reach the due state that
+    /// starts the worker (the only place a body is read or a packet built). Only the interval's
+    /// own expiry spends one.
+    #[test]
+    fn focus_switches_inside_the_interval_spend_no_call_and_start_no_worker() {
+        let rules = ProactiveRules {
+            look_every_secs: 1_800,
+            ..rules()
+        };
+        let mut gate = open_gate(&rules);
+        let mut ledger = Ledger::memory();
+        let mut host = LookHost::new(&rules);
+        let mut events = vec![focus(at(0), "com.apple.Safari", "Docs")];
+        assert_eq!(
+            check(&mut host, &ledger, &gate, &rules, at(0), &events, &[]),
+            Poll::NotDue,
+            "the first check only starts the interval"
+        );
+
+        for i in 1..=30u64 {
+            let now = at(i * 20);
+            events.push(focus(now, "com.apple.Safari", "Docs"));
+            assert_eq!(
+                check(&mut host, &ledger, &gate, &rules, now, &events, &[]),
+                Poll::NotDue,
+                "switch {i} does not bring the look forward"
+            );
+            assert_eq!(
+                last_stage(&host),
+                &LookStage::Poll(PollReason::NotDue(NotDueReason::IntervalNotElapsed))
+            );
+        }
+
+        // The interval expires after the stretch: exactly one look, and the switches it waited
+        // out are not mistaken for an empty update.
+        let due = match check(&mut host, &ledger, &gate, &rules, at(1_800), &events, &[]) {
+            Poll::Due(look) => look,
+            other => panic!("expected the interval's look, got {other:?}"),
+        };
+        host.settle(
+            &due,
+            Settlement {
+                result: Ok(Verdict {
+                    speak: false,
+                    line: String::new(),
+                    draft: String::new(),
+                    why: "test".into(),
+                }),
+                model: None,
+                latency_ms: 5,
+                ledger: &mut ledger,
+                gate: &mut gate,
+                epoch: due.epoch,
+                target_version: due.target_version.clone(),
+                reservation: None,
+                at: at(1_801),
+                delivery: Delivered::None,
+            },
+        );
+    }
+
+    /// Acceptance for single-flight: ticks inside a look are skipped, queue nothing and do not
+    /// advance the interval, and the first tick after settle follows the original schedule.
+    #[test]
+    fn in_flight_ticks_do_not_queue_or_advance_the_interval() {
+        let rules = rules();
+        let mut gate = open_gate(&rules);
+        let mut ledger = Ledger::memory();
+        let mut host = LookHost::new(&rules);
+        let look = due_look(&mut host, &ledger, &gate, &rules);
+        let interval = [focus(at(0), "com.apple.Safari", "Docs"), click(at(800))];
+
+        // Within the packet's 30 s lifetime, so this is a normal settle, not the expired path.
+        for tick in [905, 910, 915, 920] {
+            assert_eq!(
+                check(&mut host, &ledger, &gate, &rules, at(tick), &interval, &[]),
+                Poll::InFlight,
+                "a tick inside the look is skipped, not queued"
+            );
+        }
+        assert_eq!(last_stage(&host), &LookStage::Poll(PollReason::Busy));
+
+        host.settle(
+            &look,
+            Settlement {
+                result: Ok(Verdict {
+                    speak: false,
+                    line: String::new(),
+                    draft: String::new(),
+                    why: "test".into(),
+                }),
+                model: None,
+                latency_ms: 5,
+                ledger: &mut ledger,
+                gate: &mut gate,
+                epoch: look.epoch,
+                target_version: look.target_version.clone(),
+                reservation: None,
+                at: at(925),
+                delivery: Delivered::None,
+            },
+        );
+
+        // The in-flight ticks did not move the interval's start: it still runs from the 900 s
+        // look, so the tick just before the plan is early and the one at the plan is due.
+        let later = [
+            focus(at(0), "com.apple.Safari", "Docs"),
+            click(at(800)),
+            click(at(1_790)),
+        ];
+        assert_eq!(
+            check(&mut host, &ledger, &gate, &rules, at(1_799), &later, &[]),
+            Poll::NotDue
+        );
+        assert!(matches!(
+            check(&mut host, &ledger, &gate, &rules, at(1_800), &later, &[]),
+            Poll::Due(_)
+        ));
+    }
+
     #[test]
     fn a_changed_or_missing_target_is_a_move() {
         let version = |hash: &str| TargetVersion {
