@@ -53,7 +53,9 @@ EVAL_FAMILIES = {"context-quality"}
 PLATFORMS = {"macos", "windows"}
 BACKENDS = {"any", "claude-code", "anthropic-api", "openai-compatible"}
 DIFFERS_BY = {"wording", "state", "route"}
-STEPS = {"open", "front", "wait", "act", "look", "ask"}
+STEPS = {"open", "front", "wait", "act", "look", "ask", "snapshot", "read"}
+# The outcomes a live act step's receipt may be held to (#520).
+ACT_OUTCOMES = {"verified", "dispatched", "unverified", "needs-authorization"}
 # What a `look` step must end in: a structured verdict (either decision), a spoken bubble, or
 # silence. Only `verdict` is deterministic against a real model.
 LOOK_EXPECT = {"verdict", "spoken", "silent"}
@@ -366,11 +368,20 @@ def check_case(c: Case) -> list[str]:
     ):
         out.append(f"{where}: `budget_minutes` must be in (0, {MAX_BUDGET_MINUTES}]")
     setup = d.get("setup", {})
-    if not isinstance(setup, dict) or set(setup) - {"recent_activity", "allow"}:
-        out.append(f"{where}: `setup` takes only `recent_activity` and `allow`")
+    setup_keys = {"recent_activity", "allow", "policy", "binding", "snapshot"}
+    if not isinstance(setup, dict) or set(setup) - setup_keys:
+        out.append(f"{where}: `setup` takes only {sorted(setup_keys)}")
     if isinstance(setup, dict):
         if "allow" in setup and not nested_ok(setup["allow"], "strs"):
             out.append(f"{where}: `setup.allow` must be a list of stable app id strings")
+        for key in ("policy", "binding", "snapshot"):
+            value = setup.get(key)
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                out.append(f"{where}: `setup.{key}` must be a non-blank string")
+        for key in ("policy", "snapshot"):
+            value = setup.get(key)
+            if isinstance(value, str) and value.strip() and not (c.path / value).is_file():
+                out.append(f"{where}: `setup.{key}` fixture `{value}` does not exist")
         if c.runnable:
             allow = setup.get("allow")
             if (
@@ -379,18 +390,28 @@ def check_case(c: Case) -> list[str]:
                 or not all(isinstance(v, str) and v.strip() for v in allow)
             ):
                 out.append(f"{where}: a runnable case needs non-blank `setup.allow` stable app ids")
+            out += check_live_inputs(where, c, setup)
     for f in d.get("fixtures", []):
         if not (c.path / f).is_file():
             out.append(f"{where}: fixture `{f}` does not exist")
     out += check_steps(where, c)
     expect = d.get("expect", {})
     out += [f"{where}: unknown expectation `expect.{k}`" for k in expect if k not in EXPECT]
-    has_look = any("look" in step for step in d.get("steps", []))
-    if c.runnable and not expect and not d.get("judge") and not has_look:
+    steps = d.get("steps", [])
+    has_look = any("look" in step for step in steps)
+    has_ask = any("ask" in step for step in steps)
+    checks = any(
+        isinstance(step, dict) and any(k in step for k in ("snapshot", "read", "act"))
+        for step in steps
+    )
+    if c.runnable and not expect and not d.get("judge") and not has_look and not checks:
         out.append(f"{where}: a runnable case needs `expect`, `judge` or a `look` step")
     if has_look and (expect or d.get("judge") is not None):
         # The look path never evaluates these, so accepting them would hide an unchecked claim.
         out.append(f"{where}: a `look` case takes no `[expect]` or `[judge]`; its `look` step decides")
+    if checks and not has_look and not has_ask and (expect or d.get("judge") is not None):
+        # A checks case decides itself; a declared expectation would never be evaluated.
+        out.append(f"{where}: a checks case takes no `[expect]` or `[judge]`; its steps decide")
     judge = d.get("judge")
     if judge is not None:
         out += keys(f"{where} [judge]", judge, {"required_facts": True, "forbidden_claims": False, "min_score": True})
@@ -436,23 +457,49 @@ def check_steps(where: str, c: Case) -> list[str]:
         ):
             out.append(f"{where}: step {i} `wait` takes seconds in (0, 30]")
         elif kind == "act":
-            required = ("snapshot", "node", "verb", "expect_issue")
+            allowed = {"snapshot", "node", "verb", "value", "expect_issue", "expect_contains", "expect"}
             if (
                 not isinstance(value, dict)
-                or set(value) - {*required, "value"}
+                or set(value) - allowed
                 or not all(
                     isinstance(value.get(k), str) and value.get(k).strip()
-                    for k in required
+                    for k in ("node", "verb")
                 )
-                or ("value" in value and not isinstance(value["value"], str))
+                or any(
+                    not isinstance(value[k], str)
+                    for k in ("snapshot", "value", "expect_issue", "expect_contains", "expect")
+                    if k in value
+                )
+                or ("expect" not in value and "expect_issue" not in value)
+                or ("expect_contains" in value and "expect_issue" not in value)
             ):
                 out.append(
-                    f"{where}: step {i} `act` needs `snapshot`, `node`, `verb` and "
-                    f"`expect_issue` strings, and an optional `value` string"
+                    f"{where}: step {i} `act` needs `node` and `verb`, an optional `snapshot`, "
+                    f"`value` and `expect_contains`, and `expect` or `expect_issue`"
                 )
-            elif value["expect_issue"] not in ISSUE_KINDS:
+            else:
+                if "expect_issue" in value and value["expect_issue"] not in ISSUE_KINDS:
+                    out.append(
+                        f"{where}: step {i} `expect_issue` must be one of {sorted(ISSUE_KINDS)}"
+                    )
+                if "expect" in value and value["expect"] not in ACT_OUTCOMES:
+                    out.append(
+                        f"{where}: step {i} `act.expect` must be one of {sorted(ACT_OUTCOMES)}"
+                    )
+        elif kind == "snapshot" and (not isinstance(value, str) or not value.strip()):
+            out.append(f"{where}: step {i} `snapshot` takes a label")
+        elif kind == "read":
+            if (
+                not isinstance(value, dict)
+                or set(value) != {"snapshot", "node", "expect"}
+                or not all(isinstance(v, str) and v.strip() for v in value.values())
+            ):
                 out.append(
-                    f"{where}: step {i} `expect_issue` must be one of {sorted(ISSUE_KINDS)}"
+                    f"{where}: step {i} `read` needs `snapshot`, `node` and `expect` strings"
+                )
+            elif value["expect"] != "recovered" and value["expect"] not in ISSUE_KINDS:
+                out.append(
+                    f"{where}: step {i} `read.expect` must be `recovered` or an issue kind"
                 )
         elif kind == "look":
             if (
@@ -491,6 +538,7 @@ def check_steps(where: str, c: Case) -> list[str]:
             out.append(f"{where}: step {i} `ask` takes the question")
     asks = [i for i, s in enumerate(steps) if "ask" in s]
     looks = [i for i, s in enumerate(steps) if "look" in s]
+    checks = [i for i, s in enumerate(steps) if any(k in s for k in ("snapshot", "read", "act"))]
     if looks:
         if asks:
             out.append(f"{where}: a case takes either `ask` or `look`, never both")
@@ -498,8 +546,74 @@ def check_steps(where: str, c: Case) -> list[str]:
             out.append(f"{where}: a runnable case has exactly one `look`, as its last step")
         elif not c.data.get("setup", {}).get("recent_activity"):
             out.append(f"{where}: a `look` case needs `setup.recent_activity = true`")
+    elif not asks:
+        # A case of deterministic checks decides itself; without one, an answer is required.
+        if not checks:
+            out.append(f"{where}: a runnable case has exactly one `ask`, as its last step")
     elif asks != [len(steps) - 1]:
         out.append(f"{where}: a runnable case has exactly one `ask`, as its last step")
+    return out
+
+
+def check_live_inputs(where: str, c: Case, setup: dict) -> list[str]:
+    """A live step needs the binding and snapshot fixtures, and both fixtures must parse."""
+    out: list[str] = []
+    steps = c.data.get("steps", [])
+    live = any(
+        isinstance(step, dict)
+        and (
+            "snapshot" in step
+            or "read" in step
+            or ("act" in step and isinstance(step["act"], dict) and "snapshot" not in step["act"])
+        )
+        for step in steps
+    )
+    if live:
+        if not isinstance(setup.get("binding"), str) or not setup["binding"].strip():
+            out.append(f"{where}: a live step needs `setup.binding`, the stable app it acts in")
+        if not isinstance(setup.get("snapshot"), str) or not setup["snapshot"].strip():
+            out.append(f"{where}: a live step needs `setup.snapshot`, its control fixture")
+    policy = setup.get("policy")
+    if isinstance(policy, str) and policy.strip():
+        try:
+            data = json.loads((c.path / policy).read_text())
+        except (OSError, ValueError) as error:
+            out.append(f"{where}: `setup.policy` fixture `{policy}` does not parse: {error}")
+        else:
+            if not isinstance(data, dict):
+                out.append(f"{where}: `setup.policy` fixture `{policy}` must be a JSON object")
+    snapshot = setup.get("snapshot")
+    if isinstance(snapshot, str) and snapshot.strip():
+        try:
+            data = tomllib.loads((c.path / snapshot).read_text())
+        except (OSError, tomllib.TOMLDecodeError) as error:
+            out.append(f"{where}: `setup.snapshot` fixture `{snapshot}` does not parse: {error}")
+        else:
+            controls = data.get("control", [])
+            aliases: set[str] = set()
+            for control in controls if isinstance(controls, list) else []:
+                if (
+                    not isinstance(control, dict)
+                    or not all(
+                        isinstance(control.get(k), str) and control[k].strip()
+                        for k in ("alias", "role")
+                    )
+                    or (
+                        not (isinstance(control.get("name"), str) and control["name"].strip())
+                        and not isinstance(control.get("index"), int)
+                    )
+                ):
+                    out.append(
+                        f"{where}: `setup.snapshot` fixture `{snapshot}` needs alias, role and "
+                        f"a name or an index"
+                    )
+                    break
+                if control["alias"] in aliases:
+                    out.append(
+                        f"{where}: `setup.snapshot` fixture `{snapshot}` repeats alias "
+                        f"`{control['alias']}`"
+                    )
+                aliases.add(control["alias"])
     return out
 
 

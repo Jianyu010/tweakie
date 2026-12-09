@@ -1,0 +1,33 @@
+id = "live-node-capabilities"
+title = "A live tree reports the actions and state each fixture control advertises"
+tier = "weekly"
+status = "probation"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["any"]
+repeats = 1
+budget_minutes = 2
+notes = """
+Live on the committed WinForms fixture app; there is no nightly Windows desktop, so this runs
+when a person selects it on Windows. The snapshot step resolves every control in the fixture
+by platform role and name and fails if one is missing, ambiguous, unaddressable, does not
+advertise the expected semantic action, or does not report the expected state facet. The tab
+items expose no stable identity through this provider, so the fixture covers the checkbox,
+radio, tree, field and button only.
+"""
+
+[setup]
+recent_activity = false
+allow = ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"]
+policy = "../../fixtures/policy-granted.json"
+binding = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+snapshot = "../../fixtures/windows-controls.toml"
+
+[[steps]]
+open = { app = "powershell.exe", file = "../../fixtures/windows-controls.ps1" }
+
+[[steps]]
+wait = 2.0
+
+[[steps]]
+snapshot = "controls"

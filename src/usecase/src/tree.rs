@@ -81,6 +81,157 @@ pub struct Setup {
     /// Stable ids the case explicitly allows into model-bound capture (#177 F2).
     #[serde(default)]
     pub allow: Vec<String>,
+    /// A policy fixture copied into the run's own guard directory, so grants, budgets and the
+    /// e-stop are reproducible without reading or writing the user's policy.
+    #[serde(default)]
+    pub policy: Option<String>,
+    /// The stable app id every live action must be bound to. The run takes the process, window
+    /// and creation stamp from the driver; another app in front is a binding failure.
+    #[serde(default)]
+    pub binding: Option<String>,
+    /// The controls a snapshot step must resolve in the live tree, with the actions and state
+    /// each one must advertise (#520).
+    #[serde(default)]
+    pub snapshot: Option<String>,
+}
+
+/// One control of a committed fixture app. `role` is the platform role name the tree reports
+/// (`CheckBox`, `Tree`, …). A named control resolves by role and name; a control whose provider
+/// exposes no name (`index`) resolves by its position among the nodes of that role.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixtureControl {
+    pub alias: String,
+    pub role: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub index: Option<usize>,
+    /// Semantic action codes the node must advertise (`toggle`, `select`, …).
+    #[serde(default)]
+    pub actions: Vec<String>,
+    /// State facets the node must report, as their short codes (`on`, `expanded`, …).
+    #[serde(default)]
+    pub toggled: Option<String>,
+    #[serde(default)]
+    pub selected: Option<String>,
+    #[serde(default)]
+    pub expanded: Option<String>,
+}
+
+/// The snapshot fixture a live case names: the stable identities of its fixture app's controls.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotFixture {
+    #[serde(default)]
+    pub control: Vec<FixtureControl>,
+}
+
+/// The state a fixture control declares, in the short codes the driver reports.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FixtureState {
+    Toggled(driver::ToggleState),
+    Selected(bool),
+    Expanded(driver::ExpandedState),
+}
+
+impl SnapshotFixture {
+    /// Reads and validates a snapshot fixture. Every alias is unique and every action and state
+    /// code is one the driver understands, so a typo fails the tree load, not a live run.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let fixture: Self =
+            toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut seen = std::collections::BTreeSet::new();
+        for control in &fixture.control {
+            if control.alias.trim().is_empty() {
+                return Err(format!("{}: a control has a blank `alias`", path.display()));
+            }
+            if control.role.trim().is_empty() {
+                return Err(format!(
+                    "{}: control `{}` has a blank `role`",
+                    path.display(),
+                    control.alias
+                ));
+            }
+            if control
+                .name
+                .as_deref()
+                .is_some_and(|name| name.trim().is_empty())
+                || (control.name.is_none() && control.index.is_none())
+            {
+                return Err(format!(
+                    "{}: control `{}` needs a non-blank `name` or an `index`",
+                    path.display(),
+                    control.alias
+                ));
+            }
+            if !seen.insert(control.alias.clone()) {
+                return Err(format!(
+                    "{}: control alias `{}` is repeated",
+                    path.display(),
+                    control.alias
+                ));
+            }
+            for action in &control.actions {
+                if ![
+                    "invoke", "value", "toggle", "select", "expand", "collapse", "scroll",
+                ]
+                .contains(&action.as_str())
+                {
+                    return Err(format!(
+                        "{}: control `{}` names unknown action `{action}`",
+                        path.display(),
+                        control.alias
+                    ));
+                }
+            }
+            control
+                .expected_state()
+                .map_err(|e| format!("{}: control `{}`: {e}", path.display(), control.alias))?;
+        }
+        Ok(fixture)
+    }
+}
+
+impl FixtureControl {
+    /// The state facets the fixture declares, in the driver's own enum types.
+    pub fn expected_state(&self) -> Result<Vec<FixtureState>, String> {
+        let mut expected = Vec::new();
+        if let Some(code) = &self.toggled {
+            expected.push(FixtureState::Toggled(match code.as_str() {
+                "on" => driver::ToggleState::On,
+                "off" => driver::ToggleState::Off,
+                "indeterminate" => driver::ToggleState::Indeterminate,
+                other => {
+                    return Err(format!(
+                        "`toggled` {other:?} is not on, off or indeterminate"
+                    ));
+                }
+            }));
+        }
+        if let Some(code) = &self.selected {
+            expected.push(FixtureState::Selected(match code.as_str() {
+                "selected" => true,
+                "unselected" => false,
+                other => {
+                    return Err(format!(
+                        "`selected` {other:?} is not selected or unselected"
+                    ));
+                }
+            }));
+        }
+        if let Some(code) = &self.expanded {
+            expected.push(FixtureState::Expanded(match code.as_str() {
+                "expanded" => driver::ExpandedState::Expanded,
+                "collapsed" => driver::ExpandedState::Collapsed,
+                "partially-expanded" => driver::ExpandedState::PartiallyExpanded,
+                "leaf" => driver::ExpandedState::Leaf,
+                other => return Err(format!("`expanded` {other:?} is not a known state")),
+            }));
+        }
+        Ok(expected)
+    }
 }
 
 /// One step; exactly one key each (spec §5.1).
@@ -93,17 +244,40 @@ pub enum Step {
     },
     Front(String),
     Wait(f64),
-    /// One `act` through the same dispatcher, Guard and engine ladder the model's tool call
-    /// takes (P6, #470). The target is a snapshot reference, so a case names a reference the
-    /// run's store cannot resolve and proves the refusal on every machine, without a test app.
-    Act {
+    /// One accessibility-tree read of the bound window, labelled for later steps (#520). Every
+    /// control the case's snapshot fixture names must resolve to exactly one node that
+    /// advertises the actions and state the fixture declares.
+    Snapshot(String),
+    /// One bounded `desktop.read` through a reference from an earlier snapshot label. `expect`
+    /// is `recovered` (the read took one fresh snapshot and returned only the node's detail), or
+    /// the issue kind a refusal must carry.
+    Read {
         snapshot: String,
+        node: String,
+        expect: String,
+    },
+    /// One `act` through the same dispatcher, Guard and engine ladder the model's tool call
+    /// takes (P6, #470). A literal `snapshot`/`node` pair names a reference the run's store cannot
+    /// resolve, which proves the refusal on any machine without a test app. A live case names a
+    /// snapshot label and a fixture control alias instead; `expect` then names the outcome the
+    /// receipt must show.
+    Act {
+        #[serde(default)]
+        snapshot: Option<String>,
         node: String,
         verb: String,
         #[serde(default)]
         value: Option<String>,
         /// The issue kind the tool result must carry, as kebab-case (`"expired"`).
-        expect_issue: String,
+        #[serde(default)]
+        expect_issue: Option<String>,
+        /// A substring the refusal's issue message must contain (e.g. the e-stop's own name).
+        #[serde(default)]
+        expect_contains: Option<String>,
+        /// The successful outcome the receipt must show: `verified`, `dispatched`,
+        /// `unverified` or `needs-authorization`.
+        #[serde(default)]
+        expect: Option<String>,
     },
     /// One proactive look through the same host, schedule and gate the app runs (#480). The
     /// recorder must be on (`setup.recent_activity`), and the step must be last: it replaces
@@ -190,6 +364,16 @@ impl Case {
             _ => None,
         }
     }
+
+    /// Whether the case decides itself through deterministic checks instead of an answer.
+    pub fn checks(&self) -> bool {
+        self.file.steps.iter().any(|step| {
+            matches!(
+                step,
+                Step::Snapshot(_) | Step::Read { .. } | Step::Act { .. }
+            )
+        })
+    }
 }
 
 /// Every case under `root`, in path order.
@@ -226,6 +410,8 @@ pub fn load(root: &Path) -> Result<Vec<Case>, String> {
             if runnable {
                 numbers(&file).map_err(|e| format!("{}: {e}", case_path.display()))?;
                 shape(&file).map_err(|e| format!("{}: {e}", case_path.display()))?;
+                live_inputs(&case_dir, &file)
+                    .map_err(|e| format!("{}: {e}", case_path.display()))?;
             }
             let hash = case_hash(&case_dir, &case_text, &scen_text, &file, runnable)?;
             cases.push(Case {
@@ -265,20 +451,77 @@ fn numbers(file: &CaseFile) -> Result<(), String> {
         {
             return Err(format!("step {}: `wait` must be in (0, 30] seconds", i + 1));
         }
-        if let Step::Act { expect_issue, .. } = step
-            && serde_json::from_value::<contracts::IssueKind>(serde_json::Value::String(
-                expect_issue.clone(),
-            ))
-            .is_err()
-        {
-            return Err(format!(
-                "step {}: `expect_issue` is not an issue kind",
-                i + 1
-            ));
+        match step {
+            Step::Act {
+                expect_issue,
+                expect,
+                expect_contains,
+                ..
+            } => {
+                if expect_contains.is_some() && expect_issue.is_none() {
+                    return Err(format!(
+                        "step {}: `act.expect_contains` needs an `expect_issue` refusal",
+                        i + 1
+                    ));
+                }
+                if expect_issue.is_none() && expect.is_none() {
+                    return Err(format!(
+                        "step {}: `act` needs `expect` or `expect_issue`",
+                        i + 1
+                    ));
+                }
+                if let Some(kind) = expect_issue
+                    && serde_json::from_value::<contracts::IssueKind>(serde_json::Value::String(
+                        kind.clone(),
+                    ))
+                    .is_err()
+                {
+                    return Err(format!(
+                        "step {}: `expect_issue` is not an issue kind",
+                        i + 1
+                    ));
+                }
+                if let Some(outcome) = expect
+                    && !ACT_OUTCOMES.contains(&outcome.as_str())
+                {
+                    return Err(format!(
+                        "step {}: `act.expect` must be one of {ACT_OUTCOMES:?}",
+                        i + 1
+                    ));
+                }
+            }
+            Step::Read { expect, .. } => {
+                if expect != "recovered"
+                    && serde_json::from_value::<contracts::IssueKind>(serde_json::Value::String(
+                        expect.clone(),
+                    ))
+                    .is_err()
+                {
+                    return Err(format!(
+                        "step {}: `read.expect` must be `recovered` or an issue kind",
+                        i + 1
+                    ));
+                }
+            }
+            Step::Snapshot(label) if label.trim().is_empty() => {
+                return Err(format!(
+                    "step {}: `snapshot` label must not be blank",
+                    i + 1
+                ));
+            }
+            _ => {}
         }
     }
     Ok(())
 }
+
+/// The outcomes an `act` step's receipt may be held to.
+pub const ACT_OUTCOMES: [&str; 4] = [
+    "verified",
+    "dispatched",
+    "unverified",
+    "needs-authorization",
+];
 
 /// The step shape a runnable case must have, independent of the numbers: exactly one decision
 /// step, and it is the last. A proactive case's `look` replaces `ask`; it needs the recorder,
@@ -328,6 +571,34 @@ fn shape(file: &CaseFile) -> Result<(), String> {
         .map(|(i, _)| i)
         .collect();
     let last = file.steps.len().checked_sub(1);
+    let mut labels = std::collections::BTreeSet::new();
+    for (i, step) in file.steps.iter().enumerate() {
+        if let Step::Snapshot(label) = step
+            && !labels.insert(label)
+        {
+            return Err(format!(
+                "step {}: snapshot label `{label}` is repeated",
+                i + 1
+            ));
+        }
+    }
+    let live = file.steps.iter().any(|step| {
+        matches!(step, Step::Snapshot(_) | Step::Read { .. })
+            || matches!(step, Step::Act { snapshot: None, .. })
+    });
+    if live {
+        if file
+            .setup
+            .binding
+            .as_deref()
+            .is_none_or(|app| app.trim().is_empty())
+        {
+            return Err("a live step needs `setup.binding`, the stable app it acts in".into());
+        }
+        if file.setup.snapshot.is_none() {
+            return Err("a live step needs `setup.snapshot`, its control fixture".into());
+        }
+    }
     if !looks.is_empty() {
         if !asks.is_empty() {
             return Err("a case takes either `ask` or `look`, never both".into());
@@ -345,8 +616,37 @@ fn shape(file: &CaseFile) -> Result<(), String> {
                 "a `look` case takes no `[expect]` or `[judge]`; its `look` step decides".into(),
             );
         }
+    } else if asks.is_empty() {
+        // A case of deterministic checks ends when its last step passes; there is no answer to
+        // judge, so a declared `[expect]` or `[judge]` would never be evaluated.
+        if !file.steps.iter().any(|step| {
+            matches!(
+                step,
+                Step::Snapshot(_) | Step::Read { .. } | Step::Act { .. }
+            )
+        }) {
+            return Err("a case has exactly one `ask`, as its last step".into());
+        }
+        if file.expect != Expect::default() || file.judge.is_some() {
+            return Err("a checks case takes no `[expect]` or `[judge]`; its steps decide".into());
+        }
     } else if asks.len() != 1 || Some(asks[0]) != last {
         return Err("a case has exactly one `ask`, as its last step".into());
+    }
+    Ok(())
+}
+
+/// The policy and control fixtures a live case names must parse before a run starts, so a bad
+/// fixture fails the tree load instead of a half-run attempt.
+fn live_inputs(dir: &Path, file: &CaseFile) -> Result<(), String> {
+    if let Some(policy) = &file.setup.policy {
+        let path = dir.join(policy);
+        let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        serde_json::from_str::<contracts::ActionPolicy>(&text)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    if let Some(snapshot) = &file.setup.snapshot {
+        SnapshotFixture::load(&dir.join(snapshot))?;
     }
     Ok(())
 }
@@ -374,6 +674,8 @@ fn case_hash(
     strict: bool,
 ) -> Result<String, String> {
     let mut named: Vec<&str> = file.fixtures.iter().map(String::as_str).collect();
+    named.extend(file.setup.policy.as_deref());
+    named.extend(file.setup.snapshot.as_deref());
     named.extend(file.steps.iter().filter_map(|s| match s {
         Step::Open { file, .. } => Some(file.as_str()),
         _ => None,
@@ -454,8 +756,8 @@ mod tests {
         }
         for case in cases.iter().filter(|c| c.runnable()) {
             assert!(
-                case.question().is_some() || case.look().is_some(),
-                "{} ends with an ask or a look",
+                case.question().is_some() || case.look().is_some() || case.checks(),
+                "{} ends with an ask, a look or its own checks",
                 case.id()
             );
             assert_eq!(case.hash.len(), 64);
@@ -683,15 +985,154 @@ mod tests {
                 Step::Wait(2.5),
                 Step::Front("Finder".into()),
                 Step::Act {
-                    snapshot: "s".into(),
+                    snapshot: Some("s".into()),
                     node: "n".into(),
                     verb: "invoke".into(),
                     value: None,
-                    expect_issue: "expired".into(),
+                    expect_issue: Some("expired".into()),
+                    expect_contains: None,
+                    expect: None,
                 },
                 Step::Ask("what?".into()),
             ]
         );
         assert_eq!(case.repeats, 3);
+    }
+
+    #[test]
+    fn a_checks_case_needs_live_inputs_and_deterministic_steps() {
+        let base = r#"
+            id = "x"
+            title = "x"
+            tier = "weekly"
+            status = "probation"
+            differs_by = "state"
+            platforms = ["windows"]
+            backends = ["any"]
+            budget_minutes = 1
+            [setup]
+            recent_activity = false
+            allow = ["powershell.exe"]
+        "#;
+        let with = |extra: &str| -> CaseFile { toml::from_str(&format!("{base}{extra}")).unwrap() };
+        let step = "[[steps]]\nsnapshot = \"first\"\n";
+        let error = shape(&with(step)).unwrap_err();
+        assert!(error.contains("setup.binding"), "{error}");
+        let error = shape(&with(&format!("binding = \"powershell.exe\"\n{step}"))).unwrap_err();
+        assert!(error.contains("setup.snapshot"), "{error}");
+        let setup = "binding = \"powershell.exe\"\nsnapshot = \"controls.toml\"\n";
+        assert!(shape(&with(&format!("{setup}{step}"))).is_ok());
+        assert!(
+            shape(&with(&format!("{setup}{step}[[steps]]\nask = \"why?\"\n"))).is_ok(),
+            "checks may precede an ask"
+        );
+        assert!(
+            shape(&with(&format!(
+                "{setup}{step}[expect]\nfront_app = \"PowerShell\"\n"
+            )))
+            .is_err(),
+            "a checks case evaluates no [expect]"
+        );
+        let error = shape(&with(&format!("{setup}{step}{step}"))).unwrap_err();
+        assert!(error.contains("is repeated"), "{error}");
+    }
+
+    #[test]
+    fn an_act_needs_one_expected_outcome() {
+        let base = r#"
+            id = "x"
+            title = "x"
+            tier = "weekly"
+            status = "probation"
+            differs_by = "state"
+            platforms = ["windows"]
+            backends = ["any"]
+            budget_minutes = 1
+            [setup]
+            "#;
+        let with = |step: &str| -> CaseFile {
+            toml::from_str(&format!("{base}[[steps]]\n{step}")).unwrap()
+        };
+        let bare = with(r#"act = { snapshot = "s", node = "n", verb = "toggle" }"#);
+        let error = numbers(&bare).unwrap_err();
+        assert!(
+            error.contains("needs `expect` or `expect_issue`"),
+            "{error}"
+        );
+        let outcome = with(r#"act = { node = "n", verb = "toggle", expect = "verified" }"#);
+        assert!(numbers(&outcome).is_ok());
+        let unknown = with(r#"act = { node = "n", verb = "toggle", expect = "maybe" }"#);
+        let error = numbers(&unknown).unwrap_err();
+        assert!(error.contains("act.expect"), "{error}");
+        let contains = with(
+            r#"act = { node = "n", verb = "toggle", expect_issue = "permission-denied", expect_contains = "e-stop" }"#,
+        );
+        assert!(numbers(&contains).is_ok());
+        let orphan = with(r#"act = { node = "n", verb = "toggle", expect_contains = "e-stop" }"#);
+        let error = numbers(&orphan).unwrap_err();
+        assert!(error.contains("needs an `expect_issue`"), "{error}");
+    }
+
+    #[test]
+    fn a_snapshot_fixture_rejects_bad_codes_and_repeated_aliases() {
+        let dir = std::env::temp_dir().join(format!("tweakie-fixture-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, text: &str| -> PathBuf {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let good = write(
+            "good.toml",
+            r#"
+            [[control]]
+            alias = "toggle"
+            role = "CheckBox"
+            name = "Fixture toggle"
+            actions = ["toggle"]
+            toggled = "off"
+            "#,
+        );
+        assert!(SnapshotFixture::load(&good).is_ok());
+        let repeated = write(
+            "repeated.toml",
+            r#"
+            [[control]]
+            alias = "a"
+            role = "CheckBox"
+            name = "One"
+            [[control]]
+            alias = "a"
+            role = "CheckBox"
+            name = "Two"
+            "#,
+        );
+        let error = SnapshotFixture::load(&repeated).unwrap_err();
+        assert!(error.contains("is repeated"), "{error}");
+        let action = write(
+            "action.toml",
+            r#"
+            [[control]]
+            alias = "a"
+            role = "CheckBox"
+            name = "One"
+            actions = ["press"]
+            "#,
+        );
+        let error = SnapshotFixture::load(&action).unwrap_err();
+        assert!(error.contains("unknown action"), "{error}");
+        let state = write(
+            "state.toml",
+            r#"
+            [[control]]
+            alias = "a"
+            role = "CheckBox"
+            name = "One"
+            toggled = "yes"
+            "#,
+        );
+        let error = SnapshotFixture::load(&state).unwrap_err();
+        assert!(error.contains("`toggled`"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

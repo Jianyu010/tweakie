@@ -11,6 +11,7 @@
 mod eval;
 mod expect;
 mod judge;
+mod live;
 mod report;
 mod run;
 mod tree;
@@ -621,8 +622,21 @@ mod windows_host {
                     .arg(format!("--user-data-dir={}", dir.display()));
                 profile = Some(dir);
             }
+            // A committed `.ps1` fixture is a small WinForms app; run it with the policy the
+            // runner needs regardless of the machine's default, in an STA thread WinForms
+            // requires. Any other document is handed to the app as before.
+            let script = file
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("ps1"))
+                && stem == "powershell";
+            if script {
+                command
+                    .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Sta", "-File"])
+                    .arg(file);
+            } else {
+                command.arg(file);
+            }
             let mut child = match command
-                .arg(file)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
