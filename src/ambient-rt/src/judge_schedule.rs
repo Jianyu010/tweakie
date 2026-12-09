@@ -806,6 +806,56 @@ mod tests {
         );
     }
 
+    /// Acceptance: switches inside one interval neither spend a look nor get lost. Thirty
+    /// switches across ten minutes are carried by the interval that finally expires.
+    #[test]
+    fn a_long_interval_carries_every_switch_it_waited_out() {
+        let mut schedule = JudgeSchedule::new(&rules(3_600, 6));
+        let mut events = vec![focus_at(0, "Safari", "Paper")];
+        assert_eq!(
+            schedule.check(
+                at(0),
+                LookSignals {
+                    events: &events,
+                    body_hash: Some(7),
+                }
+            ),
+            Err(NotDueReason::FirstCheck)
+        );
+        for i in 1..=30u64 {
+            events.push(focus_at(i * 20, "Safari", "Paper"));
+            assert_eq!(
+                schedule.check(
+                    at(i * 20),
+                    LookSignals {
+                        events: &events,
+                        body_hash: Some(7),
+                    }
+                ),
+                Err(NotDueReason::IntervalNotElapsed),
+                "switch {i} is not a trigger"
+            );
+        }
+        let digest = schedule
+            .due(
+                at(3_600),
+                LookSignals {
+                    events: &events,
+                    body_hash: Some(7),
+                },
+            )
+            .expect("the interval expires");
+        assert_eq!(
+            digest
+                .events
+                .iter()
+                .filter(|event| event.at > at(0))
+                .count(),
+            30,
+            "every switch is carried, not dropped as an empty update"
+        );
+    }
+
     #[test]
     fn zero_calls_per_hour_never_fires() {
         let mut schedule = JudgeSchedule::new(&rules(900, 0));
