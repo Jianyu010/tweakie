@@ -296,12 +296,17 @@ impl Uia {
         // The outcome above is final; the observation is best-effort and its failure cannot
         // change `dispatched`. A value write receives its re-read value from here, so a missed
         // observation leaves it unknown and the write unverified rather than failing it.
-        if let Ok(observation) = observation_rx.recv_timeout(NODE_OBSERVATION_TIMEOUT) {
-            if let Some(value) = &observation.value {
-                result.observed_value = Some(value.clone());
-                result.state.value = Some(value.clone());
+        match observation_rx.recv_timeout(NODE_OBSERVATION_TIMEOUT) {
+            Ok(observation) => {
+                if let Some(value) = &observation.value {
+                    result.observed_value = Some(value.clone());
+                    result.state.value = Some(value.clone());
+                }
+                result.observation = observation;
             }
-            result.observation = observation;
+            // A wedged observation must not hold the shared worker: abandon it like a missed
+            // reply, so the next request gets a fresh worker while this one drains.
+            Err(_) => self.reset(),
         }
         Ok(result)
     }

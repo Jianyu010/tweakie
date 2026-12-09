@@ -23,7 +23,9 @@
   read answers presence and focus, and `set-value` reads its value through the value pattern.
   The action's result is reported to the caller before the observation runs, and the observation
   gets its own short wait, so a slow or wedged read can only lose facets — it can never turn an
-  applied action into an error or change `dispatched`. There is no whole-tree re-read, no
+  applied action into an error or change `dispatched`; a missed observation abandons the shared
+  worker the same way a missed reply does, so a wedged read cannot block later snapshots or
+  actions. There is no whole-tree re-read, no
   screenshot and no focus change, and no text or value reaches a log. Unit tests cover every
   verb's condition, the cap boundary, an undecided
   observation and the receipt/summary split; the local format, lint, workspace test, layer, i18n
