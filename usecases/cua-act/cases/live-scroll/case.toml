@@ -1,0 +1,42 @@
+id = "live-scroll"
+title = "A list scrolls through its accessibility pattern and renews the snapshot"
+tier = "weekly"
+status = "probation"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["any"]
+repeats = 1
+budget_minutes = 2
+notes = """
+Live on the committed WinForms fixture app; there is no nightly Windows desktop, so this runs
+when a person selects it on Windows. The list has more items than fit, so its snapshot actions
+include `scroll`. A `scroll` moves it one page down through ScrollPattern, reports dispatched,
+expires the old reference and installs exactly one new snapshot whose id the result names; a
+read of the old reference then recovers in that newer tree; a scroll on the button, which does
+not advertise the action, is refused as unsupported before anything runs.
+"""
+
+[setup]
+recent_activity = false
+allow = ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"]
+policy = "../../fixtures/policy-granted.json"
+binding = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+snapshot = "../../fixtures/windows-scroll-controls.toml"
+
+[[steps]]
+open = { app = "powershell.exe", file = "../../fixtures/windows-scroll-controls.ps1" }
+
+[[steps]]
+wait = 2.0
+
+[[steps]]
+snapshot = "controls"
+
+[[steps]]
+act = { node = "list", verb = "scroll", direction = "down", expect = "renewed" }
+
+[[steps]]
+read = { snapshot = "controls", node = "list", expect = "recovered" }
+
+[[steps]]
+act = { node = "button", verb = "scroll", direction = "down", expect_issue = "unsupported" }

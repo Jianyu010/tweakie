@@ -998,6 +998,7 @@ mod tests {
                 effects: contracts::ActionEffects::default(),
                 needs_confirmation: false,
                 needs_authorization: false,
+                snapshot: None,
             }),
         }
     }
@@ -1112,6 +1113,7 @@ mod tests {
             effects: ActionEffects::default(),
             needs_confirmation: false,
             needs_authorization: true,
+            snapshot: None,
         });
         result
     }

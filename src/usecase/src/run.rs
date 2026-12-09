@@ -17,7 +17,9 @@ use contracts::{
     ActionRequest, ActionTarget, AttentionClip, Budget, ContextBundle, ContextPacket, Issue,
     IssueKind, NodeId, NodeRef, SnapshotId, ToolCall, ToolCallId, TweakieTool, Verdict,
 };
-use driver::{Exclusion, OsDriver, PauseReason, SnapshotResolver, SnapshotStore};
+use driver::{
+    Exclusion, OsDriver, PauseReason, SnapshotPublisher, SnapshotResolver, SnapshotStore,
+};
 use engines::api::{Engines, QuietNodeEngine, quiet_rung};
 use guard::api::{AuditLog, Guard, PolicyStore};
 use inference::api::{JudgeInput, StructuredAgent, judge as judge_call};
@@ -553,6 +555,7 @@ fn steps(
                 node,
                 verb,
                 value,
+                direction,
                 expect_issue,
                 expect_contains,
                 expect,
@@ -564,6 +567,7 @@ fn steps(
                             node,
                             verb,
                             value.as_deref(),
+                            direction.as_deref(),
                             expect_issue.as_deref(),
                             expect_contains.as_deref(),
                             expect.as_deref(),
@@ -922,7 +926,9 @@ fn act_tools(driver: &Arc<dyn OsDriver>, workdir: &Path) -> ActTools {
         Arc::new(policy),
         Arc::new(AuditLog::open(guard_dir.join("audit.jsonl"))),
     ));
-    let snapshots: Arc<dyn SnapshotResolver> = Arc::new(SnapshotStore::new());
+    let store = Arc::new(SnapshotStore::new());
+    let snapshots: Arc<dyn SnapshotResolver> = Arc::clone(&store) as Arc<dyn SnapshotResolver>;
+    let publisher: Arc<dyn SnapshotPublisher> = Arc::clone(&store) as Arc<dyn SnapshotPublisher>;
     let engines = Arc::new(Engines::new(
         guard,
         vec![Box::new(QuietNodeEngine::new(
@@ -932,7 +938,7 @@ fn act_tools(driver: &Arc<dyn OsDriver>, workdir: &Path) -> ActTools {
         ))],
     ));
     let gate = ActionGate::new(Arc::clone(driver), driver.capture_policy(), None);
-    ActTools::new(engines, gate, snapshots, Arc::new(Mutex::new(None)))
+    ActTools::new(engines, gate, publisher, Arc::new(Mutex::new(None)))
 }
 
 /// One `act` through the dispatcher, held to the issue kind the case names (spec §5.1). The

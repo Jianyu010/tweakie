@@ -669,9 +669,11 @@ pub fn act_on_node(
         }
         // The semantic state verbs are not implemented on this platform yet. Reporting
         // Unsupported keeps the interface identical and lets the ladder fall through.
-        NodeAction::Toggle | NodeAction::Select | NodeAction::Expand | NodeAction::Collapse => {
-            Err(DriverError::unsupported("act_on_node", Platform::MacOs))
-        }
+        NodeAction::Toggle
+        | NodeAction::Select
+        | NodeAction::Expand
+        | NodeAction::Collapse
+        | NodeAction::Scroll(_) => Err(DriverError::unsupported("act_on_node", Platform::MacOs)),
     }
 }
 

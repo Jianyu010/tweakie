@@ -41,7 +41,8 @@ mod snapshot;
 
 pub use focus::{Change, FocusEvents, Observed};
 pub use snapshot::{
-    Expiry, NodeResolution, SnapshotResolver, SnapshotStore, SnapshotTarget, UiSnapshot,
+    Expiry, NodeResolution, SnapshotPublisher, SnapshotResolver, SnapshotStore, SnapshotTarget,
+    UiSnapshot,
 };
 
 pub type Result<T> = std::result::Result<T, DriverError>;
@@ -958,7 +959,7 @@ impl NodeActionKind {
     }
 
     /// The `desktop.act` verb this capability answers, when one does. `Value` answers
-    /// `set-value`; `Scroll` has no verb in this version.
+    /// `set-value`.
     pub fn verb(self) -> Option<contracts::NodeVerb> {
         match self {
             Self::Invoke => Some(contracts::NodeVerb::Invoke),
@@ -967,7 +968,7 @@ impl NodeActionKind {
             Self::Select => Some(contracts::NodeVerb::Select),
             Self::Expand => Some(contracts::NodeVerb::Expand),
             Self::Collapse => Some(contracts::NodeVerb::Collapse),
-            Self::Scroll => None,
+            Self::Scroll => Some(contracts::NodeVerb::Scroll),
         }
     }
 }
@@ -1081,6 +1082,39 @@ pub enum NodeAction {
     Expand,
     /// Collapse the node (UI Automation ExpandCollapsePattern).
     Collapse,
+    /// Move the container's viewport one bounded page in a direction (UI Automation
+    /// ScrollPattern). The amount is the platform's large increment; arbitrary pixel scrolling is
+    /// not part of this action.
+    Scroll(ScrollDirection),
+}
+
+/// The direction a scroll moves a container's viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScrollDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl ScrollDirection {
+    /// The four directions, in the order the action's schema lists them.
+    pub const ALL: [Self; 4] = [Self::Up, Self::Down, Self::Left, Self::Right];
+
+    /// The direction's model-facing name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Up => "up",
+            Self::Down => "down",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    /// The direction `name` names, or `None` when it names none of them.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|known| known.as_str() == name)
+    }
 }
 
 /// One quiet action on a node of the current snapshot. The expected process and window are the
@@ -1406,9 +1440,17 @@ mod tests {
         );
         assert_eq!(
             NodeActionKind::Scroll.verb(),
-            None,
-            "scroll has no act verb in this version"
+            Some(contracts::NodeVerb::Scroll)
         );
+    }
+
+    #[test]
+    fn every_scroll_direction_round_trips_its_name() {
+        for direction in ScrollDirection::ALL {
+            assert_eq!(ScrollDirection::parse(direction.as_str()), Some(direction));
+        }
+        assert_eq!(ScrollDirection::parse("diagonal"), None);
+        assert_eq!(ScrollDirection::parse(""), None);
     }
 
     #[test]

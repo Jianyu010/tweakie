@@ -18,7 +18,10 @@ use contracts::{
     ActionRequest, ActionTarget, EvidenceContent, Issue, IssueKind, NodeId, NodeRef, SnapshotScope,
     ToolCall, ToolCallId, ToolResult, TweakieTool,
 };
-use driver::{ExpandedState, OsDriver, SnapshotResolver, SnapshotStore, ToggleState};
+use driver::{
+    ExpandedState, NodeResolution, OsDriver, SnapshotPublisher, SnapshotResolver, SnapshotStore,
+    ToggleState,
+};
 use engines::api::{Engines, QuietNodeEngine, quiet_rung};
 use guard::api::{AuditLog, Guard, PolicyStore};
 
@@ -102,6 +105,8 @@ impl Live {
         ));
         let store = Arc::new(SnapshotStore::new());
         let resolver: Arc<dyn SnapshotResolver> = Arc::clone(&store) as Arc<dyn SnapshotResolver>;
+        let publisher: Arc<dyn SnapshotPublisher> =
+            Arc::clone(&store) as Arc<dyn SnapshotPublisher>;
         let engines = Arc::new(Engines::new(
             guard,
             vec![Box::new(QuietNodeEngine::new(
@@ -121,7 +126,7 @@ impl Live {
             Some(binding),
             Arc::clone(&store),
         );
-        let act = ActTools::new(engines, gate, resolver, Arc::new(Mutex::new(None)));
+        let act = ActTools::new(engines, gate, publisher, Arc::new(Mutex::new(None)));
         let fixture = case
             .file
             .setup
@@ -222,6 +227,7 @@ impl Live {
         node: &str,
         verb: &str,
         value: Option<&str>,
+        direction: Option<&str>,
         expect_issue: Option<&str>,
         expect_contains: Option<&str>,
         expect: Option<&str>,
@@ -248,13 +254,18 @@ impl Live {
                 }
             }
         };
+        let stale = reference.clone();
+        let mut args = serde_json::Map::new();
+        if let Some(value) = value {
+            args.insert("value".into(), value.into());
+        }
+        if let Some(direction) = direction {
+            args.insert("direction".into(), direction.into());
+        }
         let request = ActionRequest {
             verb: verb.to_owned(),
             target: Some(ActionTarget::Node(reference)),
-            args: match value {
-                Some(value) => serde_json::json!({ "value": value }),
-                None => serde_json::json!({}),
-            },
+            args: serde_json::Value::Object(args),
         };
         let call = ToolCall {
             id: ToolCallId(format!("live-act-{verb}")),
@@ -306,6 +317,24 @@ impl Live {
             "dispatched" => dispatched,
             "unverified" => dispatched && !summary.verified,
             "needs-authorization" => summary.needs_authorization && !dispatched,
+            // A scroll expired the old tree and installed exactly one new snapshot. The case
+            // holds the result to the id it names and to the old reference no longer resolving.
+            "renewed" => {
+                let Some(id) = &summary.snapshot else {
+                    return Err("the act renewed no snapshot".into());
+                };
+                let current = self
+                    .store
+                    .current()
+                    .ok_or("the act left no current snapshot")?;
+                if current.id != *id {
+                    return Err("the act's snapshot id is not the stored one".into());
+                }
+                if !matches!(self.store.resolve(&stale), NodeResolution::Expired(_)) {
+                    return Err("the old reference still resolves after the scroll".into());
+                }
+                dispatched
+            }
             other => return Err(format!("unknown act outcome `{other}`")),
         };
         if !met {

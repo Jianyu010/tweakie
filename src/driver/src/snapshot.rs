@@ -125,6 +125,30 @@ impl SnapshotStore {
     }
 }
 
+/// The write side of the one current snapshot. A read tool installs a snapshot; a scroll expires
+/// the old references first and then installs the one renewal, so a failed re-read cannot leave
+/// an unusable tree resolvable.
+pub trait SnapshotPublisher: SnapshotResolver {
+    /// Make `snapshot` the only resolvable read; any earlier snapshot expires.
+    fn replace(&self, snapshot: UiSnapshot);
+
+    /// Expire every reference without installing a read.
+    fn expire(&self);
+}
+
+impl SnapshotPublisher for SnapshotStore {
+    fn replace(&self, snapshot: UiSnapshot) {
+        SnapshotStore::replace(self, snapshot);
+    }
+
+    fn expire(&self) {
+        *self
+            .current
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+    }
+}
+
 impl SnapshotResolver for SnapshotStore {
     fn resolve(&self, reference: &NodeRef) -> NodeResolution {
         let Some(snapshot) = self.current() else {
@@ -267,5 +291,17 @@ mod tests {
             resolver.resolve(&reference("s-1", "n-1")),
             NodeResolution::Expired(Expiry::NoSnapshot)
         ));
+    }
+
+    #[test]
+    fn expire_leaves_no_reference_resolvable() {
+        let store = SnapshotStore::new();
+        store.replace(snapshot("s-1"));
+        SnapshotPublisher::expire(&store);
+        assert!(store.current().is_none());
+        assert_eq!(
+            store.resolve(&reference("s-1", "uia-rt:1.0")),
+            NodeResolution::Expired(Expiry::NoSnapshot)
+        );
     }
 }
