@@ -18,6 +18,8 @@ const UI = SettingsUI;
  * @typedef {{ apps: AllowedApp[], staleApps: string[] }} AllowedAppsState
  * @typedef {{ id: string, label: string, windows: number | null }} RunningApp
  * @typedef {{ id: string, label: string, windows: number | null, running: boolean }} AppAccessRow
+ * @typedef {{ perSession: number, perHour: number }} GrantBudget
+ * @typedef {{ app: string, verbs: string[], mode: string, budget: GrantBudget | null }} GrantView
  * @typedef {{ language: string, activeLanguage: string, systemLanguage: string,
  *   agent: string, agents: Choice[], provider: string | null,
  *   baseUrl: string | null, model: string | null, supportsImages: boolean,
@@ -29,7 +31,8 @@ const UI = SettingsUI;
  *   platform: string, rulesNote: string | null, appAccessNote: string | null,
  *   proactive: ProactiveSettings,
  *   proactiveConsent: string, looksActive: boolean, looksReason: string | null,
- *   usageRules: UsageRules, rulesChangedOnDisk: boolean }} SettingsState
+ *   usageRules: UsageRules, rulesChangedOnDisk: boolean, grants: GrantView[],
+ *   grantsNote: string | null }} SettingsState
  * @typedef {{ enabled: boolean, lookEverySecs: number, bodyChars: number,
  *   dialogueBodyChars: number, textSpanChars: number, textSpanKeep: number,
  *   textSpanSettleSecs: number, digestSpanChars: number, digestSpansPerCall: number,
@@ -400,6 +403,10 @@ async function refresh() {
     staleApps = s.staleApps;
     renderAllowedApps();
   }
+  renderGrants(s.grants ?? []);
+  const grantsNote = s.grantsNote ?? "";
+  $("grants-note").hidden = grantsNote === "";
+  $("grants-note").textContent = grantsNote;
   // The screen-access prompt is macOS's; other platforms don't ask.
   const mac = s.platform === "macOS";
   $("record-mac").hidden = !mac;
@@ -672,6 +679,112 @@ async function saveAppAccess(app, allow) {
   } finally {
     savingAllowedApps = false;
     renderAllowedApps();
+  }
+}
+
+/* ---- Standing action grants ----------------------------------------------- */
+
+/** @param {GrantView} grant */
+function grantDetail(grant) {
+  const parts = [
+    tf(t("settings.access.grants.verbs", "Verbs: {verbs}"), { verbs: grant.verbs.join(", ") }),
+    grant.mode === "background"
+      ? t("settings.access.grants.mode-background", "Background")
+      : t("settings.access.grants.mode-inline", "Inline"),
+  ];
+  if (grant.budget) {
+    parts.push(
+      tf(t("settings.access.grants.budget", "{session} per conversation · {hour} per hour"), {
+        session: grant.budget.perSession,
+        hour: grant.budget.perHour,
+      }),
+    );
+  }
+  return parts.join(" · ");
+}
+
+/** @param {GrantView[]} grants */
+function renderGrants(grants) {
+  const list = $("grants");
+  if (grants.length === 0) {
+    list.replaceChildren(
+      Object.assign(document.createElement("div"), {
+        className: "row status",
+        textContent: t(
+          "settings.access.grants.empty",
+          'No standing action grants. One appears here after you allow an app "always".',
+        ),
+      }),
+    );
+    return;
+  }
+  list.replaceChildren(
+    ...grants.map((grant) => {
+      const row = document.createElement("div");
+      row.className = "row";
+      const text = document.createElement("span");
+      text.className = "row-text";
+      text.append(
+        Object.assign(document.createElement("span"), {
+          className: "row-title",
+          textContent: grant.app,
+        }),
+      );
+      text.append(
+        Object.assign(document.createElement("span"), {
+          className: "row-desc",
+          textContent: grantDetail(grant),
+        }),
+      );
+      const button = document.createElement("button");
+      button.className = "btn ghost";
+      button.textContent = t("settings.access.grants.revoke", "Revoke");
+      button.setAttribute(
+        "aria-label",
+        tf(t("settings.access.grants.revoke-label", "Revoke the actions allowed for {app}"), {
+          app: grant.app,
+        }),
+      );
+      button.onclick = () => revokeGrant(grant, button);
+      row.append(text, button);
+      return row;
+    }),
+  );
+}
+
+/** @param {GrantView} grant @param {HTMLButtonElement} button */
+async function revokeGrant(grant, button) {
+  button.disabled = true;
+  const note = $("grant-note");
+  UI.status(note, "", "muted");
+  try {
+    /** @type {GrantView[]} */
+    const next = await invoke("revoke_action_grant", {
+      app: grant.app,
+      verbs: grant.verbs,
+      mode: grant.mode,
+    });
+    renderGrants(next);
+    UI.status(
+      note,
+      tf(
+        t(
+          "settings.access.grants.revoked",
+          "Revoked {verbs} for {app}. The next such action will ask again.",
+        ),
+        { verbs: grant.verbs.join(", "), app: grant.app },
+      ),
+      "muted",
+    );
+  } catch (e) {
+    button.disabled = false;
+    UI.status(
+      note,
+      tf(t("settings.access.grants.failed", "Could not revoke the grant: {error}"), {
+        error: String(e),
+      }),
+      "warn",
+    );
   }
 }
 
@@ -1846,6 +1959,7 @@ $("relaunch-btn").onclick = () => {
 };
 
 $("app-refresh").onclick = () => loadRunningApps();
+$("grants-refresh").onclick = () => refresh();
 
 $("connection-test").onclick = async () => {
   testButton.disabled = true;

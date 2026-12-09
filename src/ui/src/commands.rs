@@ -12,11 +12,11 @@ use ambient_rt::api::{
     UsageTotals, WorkspaceRead, WorkspaceReadPort, fallback, hour_start, hunt, tool_specs,
 };
 use contracts::{
-    ActMode, ActionOutcome, ActionReport, ActionRequest, ActionTarget, Budget, ConfirmTicket,
-    ContentAction, ContentNode, ContentRef, ContentSource, ContextBundle, DocumentId,
-    EvidenceContent, ImageConsent, Issue, IssueKind, TargetAnchor, TargetHash, TargetModel,
-    TargetVersion, ToolCall, ToolName, ToolResult, UsageMode, UsageOutcome, UsageTrigger,
-    WorkspaceId,
+    ActMode, ActionOutcome, ActionPolicy, ActionReport, ActionRequest, ActionTarget, Budget,
+    ConfirmTicket, ContentAction, ContentNode, ContentRef, ContentSource, ContextBundle,
+    DocumentId, EvidenceContent, ImageConsent, Issue, IssueKind, TargetAnchor, TargetHash,
+    TargetModel, TargetVersion, ToolCall, ToolName, ToolResult, UsageMode, UsageOutcome,
+    UsageTrigger, WorkspaceId,
 };
 use driver::{Permission, PermissionState};
 use guard::api::{AuthorizationScope, DEFAULT_AUTHORIZATION_BUDGET, Guard, GuardVerdict, Subject};
@@ -1018,6 +1018,26 @@ pub fn set_action_estop(app: AppHandle, stopped: bool) -> Result<(), String> {
     set_actions_stopped(&app, stopped)
 }
 
+/// Revokes one standing grant from Settings. Serialized with the allowlist edits and the final
+/// provider send, so an action cannot start on a grant this call is withdrawing. Returns the
+/// fresh list so the page renders what the store now holds, not what it asked to remove.
+#[tauri::command(async)]
+pub fn revoke_action_grant(
+    handle: AppHandle,
+    state: State<'_, App>,
+    app: String,
+    verbs: Vec<String>,
+    mode: ActMode,
+) -> Result<Vec<GrantView>, String> {
+    let _change = lock(&state.policy_change);
+    state
+        .guard
+        .revoke_grant(&app, &verbs, mode)
+        .map_err(|issue| issue.message)?;
+    emit_panel(&handle);
+    Ok(grant_views(&state.guard.policy()))
+}
+
 /// The panel's Dismiss: the offered action never runs. The card records that the user said no
 /// until the next ask.
 #[tauri::command]
@@ -2012,6 +2032,45 @@ fn proactive_switch_refusal(recording: bool, can_record: bool) -> Option<String>
     })
 }
 
+/// One standing grant as Settings shows it. Display only: the gate re-reads the policy on every
+/// action, so the list never becomes a second source of truth.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantView {
+    app: String,
+    verbs: Vec<String>,
+    mode: ActMode,
+    /// The allowance the gate applies: the grant's own, or the policy's for a hand-written
+    /// grant that carries none.
+    budget: GrantBudget,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantBudget {
+    per_session: u32,
+    per_hour: u32,
+}
+
+fn grant_views(policy: &ActionPolicy) -> Vec<GrantView> {
+    policy
+        .grants
+        .iter()
+        .map(|grant| {
+            let budget = grant.budget.unwrap_or(policy.budget);
+            GrantView {
+                app: grant.app.clone(),
+                verbs: grant.verbs.clone(),
+                mode: grant.mode.unwrap_or_default(),
+                budget: GrantBudget {
+                    per_session: budget.per_session,
+                    per_hour: budget.per_hour,
+                },
+            }
+        })
+        .collect()
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsState {
@@ -2079,6 +2138,11 @@ pub struct SettingsState {
     /// True when `rules.toml` on disk differs from the version this app loaded or wrote, so the
     /// page can offer Reload after a hand edit instead of silently using the stale table.
     rules_changed_on_disk: bool,
+    /// The standing action grants, read from the live policy.
+    grants: Vec<GrantView>,
+    /// Why the policy now in force is the fail-closed default, so the list can say the file it
+    /// reads is unreadable instead of showing an empty grant set as if it were the whole story.
+    grants_note: Option<String>,
 }
 
 const PERMISSIONS: [(&str, Permission); 3] = [
@@ -2186,6 +2250,8 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
         rules_note: lock(&state.rules_note).clone(),
         app_access_note: lock(&state.app_access_note).clone(),
         rules_changed_on_disk: rules_changed_on_disk(&state),
+        grants: grant_views(&state.guard.policy()),
+        grants_note: state.guard.policy_note(),
         proactive_consent,
         looks_active,
         looks_reason,
@@ -4400,6 +4466,8 @@ mod tests {
             proactive: ProactiveView::of(&rules::ProactiveRules::default()),
             usage_rules: UsageRuleView::of(&rules::UsageRules::default()),
             rules_changed_on_disk: false,
+            grants: Vec::new(),
+            grants_note: None,
         };
         let json = serde_json::to_value(state).unwrap();
         assert_eq!(json["language"], "system");
@@ -4800,5 +4868,40 @@ mod tests {
             text.len() as f64 / 1024.0,
             read.bundle.evidence.len()
         );
+    }
+
+    #[test]
+    fn standing_grants_serialize_for_the_settings_list() {
+        let policy = ActionPolicy {
+            grants: vec![
+                contracts::ActionGrant {
+                    app: "com.example.editor".into(),
+                    verbs: vec!["invoke".into(), "set-value".into()],
+                    mode: None,
+                    budget: Some(contracts::ActionBudget {
+                        per_session: 3,
+                        per_hour: 15,
+                    }),
+                },
+                contracts::ActionGrant {
+                    app: "com.example.background".into(),
+                    verbs: vec!["click".into()],
+                    mode: Some(ActMode::Background),
+                    budget: None,
+                },
+            ],
+            ..ActionPolicy::default()
+        };
+        let json = serde_json::to_value(grant_views(&policy)).unwrap();
+        assert_eq!(json[0]["app"], "com.example.editor");
+        assert_eq!(json[0]["verbs"][1], "set-value");
+        // A hand-written grant without a mode is the inline grant it means.
+        assert_eq!(json[0]["mode"], "inline");
+        assert_eq!(json[0]["budget"]["perSession"], 3);
+        assert_eq!(json[0]["budget"]["perHour"], 15);
+        assert_eq!(json[1]["mode"], "background");
+        // A hand-written grant without its own budget shows the policy-wide allowance.
+        assert_eq!(json[1]["budget"]["perSession"], 0);
+        assert_eq!(json[1]["budget"]["perHour"], 0);
     }
 }

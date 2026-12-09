@@ -3773,6 +3773,7 @@ fn main() {
             commands::dismiss_action,
             commands::authorize_action,
             commands::set_action_estop,
+            commands::revoke_action_grant,
             commands::close_panel,
             commands::new_conversation,
             commands::set_mode,

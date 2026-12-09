@@ -519,6 +519,20 @@
           <div id="allowed-app-note" class="status" aria-live="polite"></div>
         </section>
 
+        <section class="card" id="action-grants">
+          <div class="card-head">
+            <h2 data-i18n="settings.access.grants.title">Standing action grants</h2>
+            <span class="spacer"></span>
+            <button id="grants-refresh" class="btn ghost" data-i18n="settings.access.app-refresh.refresh">Refresh</button>
+          </div>
+          <div class="card-note">
+            <span data-i18n="settings.access.grants.note">These apps may act without asking, within the verbs and budget shown. Revoking one makes the next such action ask again.</span>
+          </div>
+          <div id="grants-note" class="callout warn" role="status" hidden></div>
+          <div id="grants" class="list"></div>
+          <div id="grant-note" class="status" role="status" aria-live="polite"></div>
+        </section>
+
       </section>
 
       <section class="page" id="page-activity" hidden>

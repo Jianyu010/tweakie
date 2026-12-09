@@ -78,7 +78,8 @@ pub enum Subject<'a> {
     },
 }
 
-/// The local policy Guard reads, and the one write it needs: persisting the e-stop.
+/// The local policy Guard reads, and the writes it needs: the e-stop, standing grants, and their
+/// revocation.
 pub trait ActionPolicyPort: Send + Sync {
     fn policy(&self) -> ActionPolicy;
 
@@ -94,6 +95,16 @@ pub trait ActionPolicyPort: Send + Sync {
         Err(Issue::new(
             IssueKind::Unsupported,
             "this action policy source cannot store grants",
+        ))
+    }
+
+    /// Removes `verbs` from the standing grant for `app` in `mode`, and removes the grant when no
+    /// verb is left. The write must take effect for the next [`Self::policy`] call; a source that
+    /// cannot edit grants returns an issue.
+    fn revoke_grant(&self, _app: &str, _verbs: &[String], _mode: ActMode) -> Result<(), Issue> {
+        Err(Issue::new(
+            IssueKind::Unsupported,
+            "this action policy source cannot revoke grants",
         ))
     }
 
@@ -294,6 +305,44 @@ impl Guard {
         Ok(grant)
     }
 
+    /// Withdraws `verbs` from the standing grant for `app` in `mode`. The policy write happens
+    /// under the book lock so it cannot interleave with a check: the next action sees the grant
+    /// gone, its outstanding confirmation dies with it, and a session grant for the same verbs is
+    /// dropped too. Executed actions are not touched. The e-stop state is independent.
+    pub fn revoke_grant(&self, app: &str, verbs: &[String], mode: ActMode) -> Result<(), Issue> {
+        if app.trim().is_empty()
+            || verbs.is_empty()
+            || verbs.iter().any(|verb| verb.trim().is_empty())
+        {
+            return Err(Issue::new(
+                IssueKind::PermissionDenied,
+                "the revoke names an empty app or verb",
+            ));
+        }
+        let mut book = self.book();
+        self.audit_event(&format!(
+            "the user revoked `{}` for `{app}` in {} mode",
+            verbs.join("`, `"),
+            grants::mode_name(mode),
+        ))?;
+        if let Err(issue) = self.policy.revoke_grant(app, verbs, mode) {
+            // The grant is still in force; say so, so the audit does not read as a revocation.
+            let _ = self.audit_event("the standing grant was not revoked");
+            return Err(issue);
+        }
+        book.tickets.clear_grant(app, mode, verbs);
+        book.session_grants.retain_mut(|existing| {
+            if existing.app != app || grants::granted_mode(existing) != mode {
+                return true;
+            }
+            existing
+                .verbs
+                .retain(|verb| !verbs.iter().any(|revoked| revoked == verb));
+            !existing.verbs.is_empty()
+        });
+        Ok(())
+    }
+
     /// May `subject` run now? `Allow` spends one action; `NeedsConfirmation` issues a ticket and
     /// spends nothing until the confirmed retry; `NeedsAuthorization` spends nothing and asks the
     /// user to grant the app and verb first.
@@ -457,9 +506,13 @@ impl Guard {
         book.usage.check(&budget, grant.as_ref())?;
         if policy.irreversible.iter().any(|verb| verb == &request.verb) {
             book.tickets.prune(ticket_now);
-            let ticket = book
-                .tickets
-                .issue(ticket_fingerprint(app, mode, request), ticket_now);
+            let ticket = book.tickets.issue(
+                ticket_fingerprint(app, mode, request),
+                app,
+                mode,
+                &request.verb,
+                ticket_now,
+            );
             return Ok(GuardVerdict::NeedsConfirmation(ticket));
         }
         book.usage.spend(grant.as_ref());
@@ -643,6 +696,23 @@ mod tests {
             }
             let mut policy = self.policy.lock().unwrap();
             policy.grants.push(grant.clone());
+            Ok(())
+        }
+
+        fn revoke_grant(&self, app: &str, verbs: &[String], mode: ActMode) -> Result<(), Issue> {
+            if self.fail_persist.load(Ordering::SeqCst) {
+                return Err(Issue::new(IssueKind::Failed, "policy could not be written"));
+            }
+            let mut policy = self.policy.lock().unwrap();
+            policy.grants.retain_mut(|grant| {
+                if grant.app != app || grants::granted_mode(grant) != mode {
+                    return true;
+                }
+                grant
+                    .verbs
+                    .retain(|verb| !verbs.iter().any(|revoked| revoked == verb));
+                !grant.verbs.is_empty()
+            });
             Ok(())
         }
     }
@@ -1522,6 +1592,93 @@ mod tests {
             .unwrap_err();
         assert_eq!(issue.kind, IssueKind::PermissionDenied);
         assert!(issue.message.contains("withdrawn"));
+    }
+
+    #[test]
+    fn a_revoke_withdraws_the_standing_grant_its_session_copy_and_its_ticket() {
+        let (guard, policy_port, audit) = guard(policy(&["click", "delete"], budget(5, 5)));
+        // A "this conversation" grant for the same app+mode exists beside the standing one.
+        guard
+            .authorize(
+                "com.apple.TextEdit",
+                "click",
+                ActMode::Inline,
+                AuthorizationScope::Session,
+            )
+            .unwrap();
+        let click = click_request();
+        let delete = delete_request("note");
+        let GuardVerdict::NeedsConfirmation(ticket) = guard
+            .check_at(action(&delete, ActMode::Inline), t0())
+            .unwrap()
+        else {
+            panic!("an irreversible verb must need confirmation");
+        };
+
+        guard
+            .revoke_grant(
+                "com.apple.TextEdit",
+                &["click".into(), "delete".into()],
+                ActMode::Inline,
+            )
+            .unwrap();
+
+        // The standing grant is gone from the store, and so is the session copy, so the next
+        // action asks again instead of running on either.
+        assert!(policy_port.policy.lock().unwrap().grants.is_empty());
+        assert_eq!(
+            guard
+                .check_at(action(&click, ActMode::Inline), t0())
+                .unwrap(),
+            GuardVerdict::NeedsAuthorization
+        );
+        // The confirmation for the revoked grant cannot run.
+        let issue = guard
+            .check_confirmed_at(action(&delete, ActMode::Inline), &ticket, t0())
+            .unwrap_err();
+        assert_eq!(issue.kind, IssueKind::PermissionDenied);
+        assert!(issue.message.contains("withdrawn"));
+        // Revoking one mode leaves the other, and an already-absent grant is a no-op.
+        guard
+            .revoke_grant("com.apple.TextEdit", &["click".into()], ActMode::Background)
+            .unwrap();
+        guard
+            .revoke_grant("com.apple.TextEdit", &["click".into()], ActMode::Inline)
+            .unwrap();
+        assert!(
+            audit
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event.message.contains("the user revoked"))
+        );
+    }
+
+    #[test]
+    fn a_revoke_that_cannot_be_stored_is_refused_and_says_so_in_the_audit() {
+        let (guard, policy_port, audit) = guard(policy(&["click"], budget(5, 5)));
+        policy_port.fail_persist.store(true, Ordering::SeqCst);
+        let issue = guard
+            .revoke_grant("com.apple.TextEdit", &["click".into()], ActMode::Inline)
+            .unwrap_err();
+        assert_eq!(issue.kind, IssueKind::Failed);
+        // The grant is still in force and the audit does not claim otherwise.
+        assert!(
+            policy_port
+                .policy()
+                .grants
+                .iter()
+                .any(|grant| grant.verbs == ["click"])
+        );
+        assert!(
+            audit
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event.message.contains("not revoked"))
+        );
     }
 
     #[test]
