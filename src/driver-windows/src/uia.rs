@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use driver::{
     CaretField, CaretRequest, DriverError, ExpandedState, NodeAction, NodeActionKind,
     NodeActionResult, NodeId, NodeObservation, NodeRef, NodeState, Rect, Result, ScrollDirection,
-    TextCaret, ToggleState, UiNode, UiRole, UiTreeRequest,
+    TextCaret, ToggleState, UiNode, UiRole, UiTreeRequest, snapshot_name,
 };
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Com::{
@@ -49,12 +49,12 @@ use windows::Win32::UI::Accessibility::{
     UIA_EditControlTypeId, UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId,
     UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_ListControlTypeId,
     UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
-    UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PaneControlTypeId,
-    UIA_RadioButtonControlTypeId, UIA_ScrollItemPatternId, UIA_ScrollPatternId,
-    UIA_SelectionItemPatternId, UIA_SplitButtonControlTypeId, UIA_TabControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId, UIA_TextPattern2Id,
-    UIA_TextPatternId, UIA_TogglePatternId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId,
-    UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId,
+    UIA_ScrollItemPatternId, UIA_ScrollPatternId, UIA_SelectionItemPatternId,
+    UIA_SplitButtonControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TableControlTypeId, UIA_TextControlTypeId, UIA_TextPattern2Id, UIA_TextPatternId,
+    UIA_TogglePatternId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
+    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, IsWindow};
 use windows::core::{BOOL, BSTR, IUnknown, Interface};
@@ -75,7 +75,6 @@ const UI_TREE_WALK_BUDGET: Duration = Duration::from_secs(8);
 const NODE_ACTION_TIMEOUT: Duration = Duration::from_secs(5);
 const NODE_ACTION_WALK_BUDGET: Duration = Duration::from_secs(3);
 /// The most same-named elements a `scroll-to` search reads from one provider result.
-const MAX_SCROLL_TARGET_SCAN: usize = 256;
 /// How long the caller waits for the best-effort observation after the action result is in. A
 /// missed observation leaves its facets unknown; it never affects the action's outcome.
 const NODE_OBSERVATION_TIMEOUT: Duration = Duration::from_millis(500);
@@ -1494,83 +1493,67 @@ fn scroll_one_page(pattern: &IUIAutomationScrollPattern, direction: ScrollDirect
     })
 }
 
-/// The one descendant of `container` whose accessible name is `name` and whose role matches
-/// `role` when one is given. The search includes nodes outside the viewport, which the snapshot
-/// walk skips; two or more matches are refused rather than picked by position.
+/// The one descendant of `container` whose name the snapshot renders as `name` and whose role
+/// matches `role` when one is given. The search includes nodes outside the viewport, which the
+/// snapshot walk skips. Both the live name and the request are compared through [`snapshot_name`],
+/// so a request copied from the snapshot matches even when the live name is padded or over the
+/// display cap, and duplicates are decided on that one rule. The walk is bounded by the
+/// node-action budget, so a provider cannot make the search overrun the request timeout; a cut
+/// walk returns what it has, leaving the caller's one-page fallback.
 fn named_descendant(
     automation: &IUIAutomation,
     container: &IUIAutomationElement,
     name: &str,
     role: Option<&str>,
 ) -> Result<Option<IUIAutomationElement>> {
-    // SAFETY: builds a property condition on a live client.
-    let condition =
-        unsafe { automation.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(name)) }
-            .map_err(|error| {
-                os(
-                    "act_on_node",
-                    format!("could not build the name condition: {error}"),
-                )
-            })?;
-    let exact = scan_descendants(container, &condition, role, |_| true)?;
-    if !exact.is_empty() {
-        return unique(exact, name);
-    }
-    // The snapshot trims and caps every name before the model sees it, so a live name that
-    // differs only by surrounding whitespace or truncation fails the exact condition. Compare
-    // the normalized names in one bounded scan before concluding the target is absent.
-    // SAFETY: builds a condition on a live client.
-    let all = unsafe { automation.CreateTrueCondition() }.map_err(|error| {
+    // SAFETY: builds the control-view condition on a live client, as the snapshot walk does.
+    let condition = unsafe { automation.ControlViewCondition() }.map_err(|error| {
         os(
             "act_on_node",
-            format!("could not build the search condition: {error}"),
+            format!("could not build the control view: {error}"),
         )
     })?;
-    let normalized = scan_descendants(container, &all, role, |element| {
-        name_matches_snapshot(&property(unsafe { element.CurrentName() }), name)
-    })?;
-    unique(normalized, name)
-}
-
-/// Whether a live accessible name is the one the snapshot rendered: the snapshot trims and caps
-/// every name, so the comparison normalizes it the same way.
-fn name_matches_snapshot(live: &str, name: &str) -> bool {
-    bounded(live, MAX_NODE_NAME_CHARS) == name
-}
-
-/// The matching elements under `container` in `condition` order. The role and the extra name test
-/// both have to hold. At most two are returned, since the caller only distinguishes none, one
-/// and several.
-fn scan_descendants(
-    container: &IUIAutomationElement,
-    condition: &IUIAutomationCondition,
-    role: Option<&str>,
-    matches_name: impl Fn(&IUIAutomationElement) -> bool,
-) -> Result<Vec<IUIAutomationElement>> {
-    // SAFETY: one provider search within the container's subtree; no state is changed.
-    let found =
-        unsafe { container.FindAll(TreeScope_Descendants, condition) }.map_err(|error| {
-            os(
-                "act_on_node",
-                format!("could not search the container: {error}"),
-            )
-        })?;
-    let count = unsafe { found.Length() }.unwrap_or(0) as usize;
-    // A name is normally unique under one container; the cap only bounds a provider that returns
-    // a runaway list, and the match count below stops at two anyway.
+    let requested = snapshot_name(name);
+    let deadline = Instant::now() + NODE_ACTION_WALK_BUDGET;
     let mut matches = Vec::new();
-    for index in 0..count.min(MAX_SCROLL_TARGET_SCAN) {
-        let Ok(element) = (unsafe { found.GetElement(index as i32) }) else {
-            continue;
-        };
-        if role.is_none_or(|role| role_matches(&element, role)) && matches_name(&element) {
-            matches.push(element);
+    let mut pending = direct_children(container, &condition);
+    let mut visited = 0usize;
+    while let Some(element) = pending.pop() {
+        if visited >= MAX_TREE_NODES as usize || Instant::now() >= deadline {
+            break;
+        }
+        visited += 1;
+        let live = property(unsafe { element.CurrentName() });
+        if role.is_none_or(|role| role_matches(&element, role)) && snapshot_name(&live) == requested
+        {
+            matches.push(element.clone());
             if matches.len() > 1 {
                 break;
             }
         }
+        pending.extend(direct_children(&element, &condition));
     }
-    Ok(matches)
+    unique(matches, name)
+}
+
+/// The element's direct children in the control view, reversed so a stack pops them in order.
+fn direct_children(
+    element: &IUIAutomationElement,
+    condition: &IUIAutomationCondition,
+) -> Vec<IUIAutomationElement> {
+    // SAFETY: reads the element's direct children; no state is changed.
+    let Ok(found) = (unsafe { element.FindAll(TreeScope_Children, condition) }) else {
+        return Vec::new();
+    };
+    let count = unsafe { found.Length() }.unwrap_or(0);
+    let mut children = Vec::new();
+    for index in 0..count {
+        if let Ok(child) = unsafe { found.GetElement(index) } {
+            children.push(child);
+        }
+    }
+    children.reverse();
+    children
 }
 
 fn unique(
@@ -2753,18 +2736,6 @@ mod tests {
         );
         assert_eq!(non_empty(String::new()), None);
         assert_eq!(non_empty("x".to_string()), Some("x".to_string()));
-    }
-
-    #[test]
-    fn a_scroll_to_name_compares_the_same_normalized_form_as_the_snapshot() {
-        assert!(name_matches_snapshot(
-            "  Fixture target  ",
-            "Fixture target"
-        ));
-        let long = "中".repeat(MAX_NODE_NAME_CHARS + 50);
-        let rendered: String = long.chars().take(MAX_NODE_NAME_CHARS).collect();
-        assert!(name_matches_snapshot(&long, &rendered));
-        assert!(!name_matches_snapshot("Fixture other", "Fixture target"));
     }
 
     #[test]

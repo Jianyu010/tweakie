@@ -1099,8 +1099,9 @@ pub enum NodeAction {
     /// Bring a named node of this container into view. Windows asks the node's scroll-item
     /// pattern first; when the node has none, or the container's subtree does not hold it, the
     /// container's own scroll pattern moves one page in `direction`. The name is matched inside
-    /// the container's accessible subtree, including nodes outside the viewport; `role` narrows
-    /// the match to a node the snapshot text would print with that role.
+    /// the container's accessible subtree, including nodes outside the viewport, through
+    /// [`snapshot_name`] on both sides; `role` narrows the match to a node the snapshot text
+    /// would print with that role.
     ScrollTo {
         name: String,
         role: Option<String>,
@@ -1134,6 +1135,22 @@ impl ScrollDirection {
     /// The direction `name` names, or `None` when it names none of them.
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|known| known.as_str() == name)
+    }
+}
+
+/// The name cap the snapshot text renders: a provider name past this reaches the model as a
+/// clipped prefix, so the scroll-to verbs compare names through [`snapshot_name`].
+pub const SNAPSHOT_NAME_CHARS: usize = 160;
+
+/// The form of a provider name the snapshot text renders: trimmed and clipped to
+/// [`SNAPSHOT_NAME_CHARS`]. The scroll-to verbs compare both the live name and the request
+/// through this form, so a request copied from the snapshot matches the node that produced it
+/// even when the live name carries surrounding whitespace or exceeds the display cap.
+pub fn snapshot_name(name: &str) -> &str {
+    let trimmed = name.trim();
+    match trimmed.char_indices().nth(SNAPSHOT_NAME_CHARS) {
+        Some((end, _)) => &trimmed[..end],
+        None => trimmed,
     }
 }
 
@@ -1418,6 +1435,17 @@ impl OsDriver for UnsupportedDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_snapshot_name_is_trimmed_and_clipped_to_the_rendered_cap() {
+        assert_eq!(snapshot_name("  Fixture target  "), "Fixture target");
+        let long = "中".repeat(SNAPSHOT_NAME_CHARS + 50);
+        let clipped = snapshot_name(&long);
+        assert_eq!(clipped.chars().count(), SNAPSHOT_NAME_CHARS);
+        // A request copied from the clipped snapshot line, marker included, compares through the
+        // same form and still matches the live name's clipped prefix.
+        assert_eq!(snapshot_name(&format!("{long}…")), snapshot_name(&long));
+    }
 
     #[test]
     fn hotkey_display() {

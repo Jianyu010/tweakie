@@ -20,7 +20,7 @@ use contracts::{
 };
 use driver::{
     ExpandedState, NodeResolution, OsDriver, SnapshotPublisher, SnapshotResolver, SnapshotStore,
-    ToggleState,
+    ToggleState, snapshot_name,
 };
 use engines::api::{Engines, QuietNodeEngine, quiet_rung};
 use guard::api::{AuditLog, Guard, PolicyStore};
@@ -591,7 +591,8 @@ fn node_with_id<'a>(
 }
 
 /// Every descendant of `container` named `name` whose role matches `role` when one is given,
-/// stopping at two: the caller only distinguishes none, one and several. The container itself is
+/// stopping at two: the caller only distinguishes none, one and several. Names are compared in
+/// the form the snapshot renders, the same rule the driver searches by. The container itself is
 /// not a candidate, matching the driver's descendant search.
 fn descendants_named<'a>(
     container: &'a driver::UiNode,
@@ -600,26 +601,30 @@ fn descendants_named<'a>(
 ) -> Vec<&'a driver::UiNode> {
     fn walk<'a>(
         node: &'a driver::UiNode,
-        name: &str,
+        requested: &str,
         role: Option<&str>,
         found: &mut Vec<&'a driver::UiNode>,
     ) {
         if found.len() > 1 {
             return;
         }
-        let named = node.name.as_deref() == Some(name);
+        let named = node
+            .name
+            .as_deref()
+            .is_some_and(|name| snapshot_name(name) == requested);
         let role_matches = role
             .is_none_or(|role| format!("{:?}", node.role) == role || node.platform_role == role);
         if named && role_matches {
             found.push(node);
         }
         for child in &node.children {
-            walk(child, name, role, found);
+            walk(child, requested, role, found);
         }
     }
+    let requested = snapshot_name(name);
     let mut found = Vec::new();
     for child in &container.children {
-        walk(child, name, role, &mut found);
+        walk(child, requested, role, &mut found);
     }
     found
 }

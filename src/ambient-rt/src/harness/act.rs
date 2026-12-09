@@ -15,7 +15,7 @@ use contracts::{
     ActionSummary, ActionTarget, ContextBundle, DESKTOP_ACT, EvidenceHandle, Issue, IssueKind,
     NodeId, NodeVerb, SideEffect, SnapshotId, ToolCall, ToolResult, TweakieTool,
 };
-use driver::{NodeResolution, SnapshotPublisher, UiSnapshot, UiTreeRequest};
+use driver::{NodeResolution, SnapshotPublisher, UiSnapshot, UiTreeRequest, snapshot_name};
 use engines::api::Engines;
 use model_call::api::AgentToolSpec;
 
@@ -26,7 +26,7 @@ use crate::harness::tool_dispatch::ToolDispatchPort;
 pub fn desktop_act_spec() -> AgentToolSpec {
     AgentToolSpec {
         name: DESKTOP_ACT.into(),
-        description: "Act on the window this ask captured, through the quiet accessibility engine. One action per run. Name a verb and a node from the current desktop.snapshot: `invoke` presses it, `set-value` writes a string value, `toggle` flips its check state, `select` selects it, `expand`/`collapse` change a tab or tree node's expansion, `scroll` moves a container's view one page up, down, left or right, and `scroll-to` brings a named node of a container into view, using the node's scroll-item pattern when it has one and otherwise one page of the container's own scroll. Every verb uses accessibility patterns: none moves the pointer, types, pastes or writes the clipboard, and a focus change is reported only if it was observed. The node must advertise the verb in its snapshot actions, or the scrolling capability for `scroll-to`; otherwise the call is refused before anything runs. A scroll or scroll-to changes the tree: every earlier node reference expires and the result names the one new snapshot id. An action outside the user's grants asks the user to authorize it in the panel; an irreversible one asks for the user's confirmation. You never choose the engine and never confirm your own action."
+        description: "Act on the window this ask captured, through the quiet accessibility engine. One action per run. Name a verb and a node from the current desktop.snapshot: `invoke` presses it, `set-value` writes a string value, `toggle` flips its check state, `select` selects it, `expand`/`collapse` change a tab or tree node's expansion, `scroll` moves a container's view one page up, down, left or right, and `scroll-to` brings a named node of a container into view, using the node's scroll-item pattern when it has one and otherwise one page of the container's own scroll; the name is matched as the snapshot prints it. Every verb uses accessibility patterns: none moves the pointer, types, pastes or writes the clipboard, and a focus change is reported only if it was observed. The node must advertise the verb in its snapshot actions, or the scrolling capability for `scroll-to`; otherwise the call is refused before anything runs. A scroll or scroll-to changes the tree: every earlier node reference expires and the result names the one new snapshot id. An action outside the user's grants asks the user to authorize it in the panel; an irreversible one asks for the user's confirmation. You never choose the engine and never confirm your own action."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
@@ -282,7 +282,8 @@ fn node_with_id<'a>(root: &'a driver::UiNode, id: &NodeId) -> Option<&'a driver:
 }
 
 /// Every descendant of `container` named `name` whose role matches `role` when one is given,
-/// stopping at two: the caller only distinguishes none, one and several. The container itself is
+/// stopping at two: the caller only distinguishes none, one and several. Names are compared in
+/// the form the snapshot renders, the same rule the driver searches by. The container itself is
 /// not a candidate, matching the driver's descendant search.
 fn descendants_named<'a>(
     container: &'a driver::UiNode,
@@ -291,26 +292,30 @@ fn descendants_named<'a>(
 ) -> Vec<&'a driver::UiNode> {
     fn walk<'a>(
         node: &'a driver::UiNode,
-        name: &str,
+        requested: &str,
         role: Option<&str>,
         found: &mut Vec<&'a driver::UiNode>,
     ) {
         if found.len() > 1 {
             return;
         }
-        let named = node.name.as_deref() == Some(name);
+        let named = node
+            .name
+            .as_deref()
+            .is_some_and(|name| snapshot_name(name) == requested);
         let role_matches = role
             .is_none_or(|role| format!("{:?}", node.role) == role || node.platform_role == role);
         if named && role_matches {
             found.push(node);
         }
         for child in &node.children {
-            walk(child, name, role, found);
+            walk(child, requested, role, found);
         }
     }
+    let requested = snapshot_name(name);
     let mut found = Vec::new();
     for child in &container.children {
-        walk(child, name, role, &mut found);
+        walk(child, requested, role, &mut found);
     }
     found
 }
@@ -1361,6 +1366,24 @@ mod tests {
         request.args = serde_json::json!({
             "name": " Fixture target ",
             "role": " ListItem ",
+            "direction": "down",
+        });
+        let result = tools.call(&act_call(request), &Cancel::default());
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
+        assert!(result.action.unwrap().verified);
+    }
+
+    #[test]
+    fn a_scroll_to_verifies_a_target_named_by_the_snapshot_prefix() {
+        let (tools, control, _) =
+            tools_with_state(policy(&["scroll-to"], &[]), found(), Some(binding()));
+        let live = format!("{} tail", "中".repeat(driver::SNAPSHOT_NAME_CHARS + 40));
+        let shown: String = live.chars().take(driver::SNAPSHOT_NAME_CHARS).collect();
+        *control.tree.lock().unwrap() =
+            tree_with_container(vec![named_list_item(&live, Some("uia-rt:2.15"))]);
+        let mut request = scroll_to_request();
+        request.args = serde_json::json!({
+            "name": shown,
             "direction": "down",
         });
         let result = tools.call(&act_call(request), &Cancel::default());

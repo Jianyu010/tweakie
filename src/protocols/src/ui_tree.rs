@@ -19,8 +19,9 @@ use driver::{DriverError, NodeActionKind, OsDriver, UiNode, UiRole, UiTreeReques
 /// only keeps one huge tree from producing an unbounded string.
 pub(crate) const MAX_TEXT_CHARS: usize = 20_000;
 
-/// Per-name and per-value caps: a provider-supplied string never fills the block on its own.
-const MAX_NAME_CHARS: usize = 160;
+/// Per-name and per-value caps: a provider-supplied string never fills the block on its own. The
+/// name cap is shared with the scroll-to verbs, which match names in the same rendered form.
+const MAX_NAME_CHARS: usize = driver::SNAPSHOT_NAME_CHARS;
 const MAX_VALUE_CHARS: usize = 320;
 /// An identity is echoed for `desktop.read`; a provider-supplied automation id is capped too.
 const MAX_ID_CHARS: usize = 160;
