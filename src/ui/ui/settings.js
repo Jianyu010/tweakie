@@ -403,10 +403,15 @@ async function refresh() {
     staleApps = s.staleApps;
     renderAllowedApps();
   }
-  renderGrants(s.grants ?? [], Boolean(s.grantsNote));
-  const grantsNote = s.grantsNote ?? "";
-  $("grants-note").hidden = grantsNote === "";
-  $("grants-note").textContent = grantsNote;
+  if (revokeInFlight) {
+    // A state read that began before the revoke's policy write must not repaint the older list.
+    grantsRefreshSkipped = true;
+  } else {
+    renderGrants(s.grants ?? [], Boolean(s.grantsNote));
+    const grantsNote = s.grantsNote ?? "";
+    $("grants-note").hidden = grantsNote === "";
+    $("grants-note").textContent = grantsNote;
+  }
   // The screen-access prompt is macOS's; other platforms don't ask.
   const mac = s.platform === "macOS";
   $("record-mac").hidden = !mac;
@@ -764,11 +769,14 @@ function setGrantsBusy(busy) {
     .forEach((button) => {
       button.disabled = busy;
     });
+  $("grants-refresh").disabled = busy;
 }
 
 /** One revoke at a time: two overlapping responses can arrive out of order, and the older one
  * would repaint a list that still contains a grant the other request removed. */
 let revokeInFlight = false;
+/** A refresh that landed mid-revoke; it is re-run once the store write has settled. */
+let grantsRefreshSkipped = false;
 
 /** @param {GrantView} grant */
 async function revokeGrant(grant) {
@@ -808,6 +816,11 @@ async function revokeGrant(grant) {
     revokeInFlight = false;
     // A successful render rebuilt the rows; after a failure the old ones must re-enable.
     setGrantsBusy(false);
+    // A refresh skipped during the flight now reads the store the revoke left behind.
+    if (grantsRefreshSkipped) {
+      grantsRefreshSkipped = false;
+      void refresh();
+    }
   }
 }
 
