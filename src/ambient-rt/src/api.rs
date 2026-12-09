@@ -44,12 +44,17 @@ pub use crate::ledger::{
 };
 pub use crate::look_diagnostics::{
     BubbleDelivery, JudgeAnswer, JudgeObservation, LookBudget, LookCounts, LookDiagnostics,
-    LookObservation, LookStage, MAX_ENTRIES, PacketObservation, PollReason, RETAIN,
+    LookObservation, LookStage, MAX_ENTRIES, PacketObservation, PollReason, RETAIN, tally,
 };
 pub use crate::look_host::{
     Delivered, Judge, JudgePrompt, Look, LookHost, LookInput, LookOutcome, MAX_IN_FLIGHT, MIN_IDLE,
     Poll, SAID_RECENTLY, SYSTEM_TOKENS, Settlement, current_body_hash, focus_started_at,
     look_topic, spoken_line, target_moved,
+};
+pub use crate::loop_eval::{
+    CardEvent, CardKind, CardOutcome, LoopEvent, LoopMetrics, LoopOp, LoopSummary, OpEvent,
+    OpOutcome, OpStats, decode as decode_loop, encode as encode_loop, render as render_loop,
+    summary as summarize_loop,
 };
 pub use crate::media_port::media_port;
 pub use crate::model_router::{
@@ -60,6 +65,10 @@ pub use crate::presentation::{
     AnalysisResult, ArbiterOutput, HighlightRequest, PresentationArbiter,
 };
 pub use crate::probe_client::{fetch_into, fetch_media};
+pub use crate::replay::{
+    CheckOutcome, LookCheck, LookReplay, SilenceLayer, WhyNow, decode_timeline, encode_timeline,
+    render as render_replay,
+};
 pub use crate::session::{
     ActionOutcomeView, ActionView, GrantBudgetView, PanelState, Session, TurnView, UsageSummary,
 };
@@ -73,7 +82,7 @@ pub use crate::work_packet::{
     DEFAULT_INPUT_TOKENS, HARD_INPUT_TOKENS, MAX_NODE_CHARS, MAX_NODES, MAX_OUTPUT_TOKENS,
     MAX_PACKET_SPANS, MAX_RECENT_ACTIONS, MAX_SELECTION_CHARS, PacketSlice, PacketSource,
     RenderedPacket, SliceKind, WorkPacket, WorkspaceIdentity, reservation_for,
-    reservation_for_limits,
+    reservation_for_limits, workspace_kind,
 };
 pub use crate::worker_router::{
     TaskExecutor, TaskFailure, TaskId, TaskOutcome, TaskReport, TaskSpec, WorkerConfig,

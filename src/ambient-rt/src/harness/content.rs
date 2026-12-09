@@ -26,6 +26,7 @@ use contracts::{
 use model_call::api::AgentToolSpec;
 
 use crate::harness::tool_dispatch::ToolDispatchPort;
+use crate::loop_eval::{LoopMetrics, LoopOp, OpOutcome};
 
 pub use contracts::{CONTENT_EDIT, CONTENT_READ, WORKSPACE_CURRENT};
 
@@ -364,6 +365,9 @@ pub struct ContentTools {
     /// The UI-only side channel: the apply waiting for the user's authorization. One run may
     /// write once, so at most one offer is recorded.
     offer: Arc<std::sync::Mutex<Option<ContentOffer>>>,
+    /// The evaluation timeline, when the app records one. Metadata only; recording never changes
+    /// the call's answer.
+    metrics: Option<Arc<std::sync::Mutex<LoopMetrics>>>,
 }
 
 impl ContentTools {
@@ -378,7 +382,26 @@ impl ContentTools {
             write,
             proposals: std::sync::Mutex::new(ProposalStore::new()),
             offer: Arc::new(std::sync::Mutex::new(None)),
+            metrics: None,
         }
+    }
+
+    /// Records this run's content operations into `metrics` for the evaluation. The calls'
+    /// answers are unaffected.
+    pub fn with_metrics(mut self, metrics: Arc<std::sync::Mutex<LoopMetrics>>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
+    fn record(&self, op: LoopOp, outcome: OpOutcome, started: Instant, undo: Option<bool>) {
+        let Some(metrics) = &self.metrics else {
+            return;
+        };
+        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        metrics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .record_op(SystemTime::now(), op, outcome, latency_ms, undo);
     }
 
     /// Takes the write waiting for the panel, if any. Only the UI calls this.
@@ -422,6 +445,13 @@ impl ContentTools {
     }
 
     fn read(&self, call: &ToolCall, cancel: &Cancel) -> ToolResult {
+        let started = Instant::now();
+        let result = self.read_inner(call, cancel);
+        self.record(LoopOp::Read, outcome_of(&result), started, None);
+        result
+    }
+
+    fn read_inner(&self, call: &ToolCall, cancel: &Cancel) -> ToolResult {
         let TweakieTool::ContentRead {
             workspace,
             target,
@@ -549,6 +579,23 @@ impl ContentTools {
     /// held for a corrected retry, and a successful write also drops every other proposal for
     /// the same target.
     fn apply(&self, call: &ToolCall, request: &ContentEditRequest, cancel: &Cancel) -> ToolResult {
+        let started = Instant::now();
+        // Pin the arm that answered: validation returns before the write and stays Failed.
+        let pinned: std::cell::Cell<(OpOutcome, Option<bool>)> =
+            std::cell::Cell::new((OpOutcome::Failed, None));
+        let result = self.apply_inner(call, request, cancel, &pinned);
+        let (outcome, undo) = pinned.get();
+        self.record(LoopOp::Apply, outcome, started, undo);
+        result
+    }
+
+    fn apply_inner(
+        &self,
+        call: &ToolCall,
+        request: &ContentEditRequest,
+        cancel: &Cancel,
+        pinned: &std::cell::Cell<(OpOutcome, Option<bool>)>,
+    ) -> ToolResult {
         if request.op == EditOp::Insert && request.value.is_empty() {
             return ToolResult::failed(
                 call.id.clone(),
@@ -638,6 +685,7 @@ impl ContentTools {
         };
         match self.write.apply(&apply_request, cancel) {
             ContentApply::Applied(applied) => {
+                pinned.set((OpOutcome::Ok, Some(applied.undo_record_closed)));
                 // The write landed, so the proposal is spent and the target changed under every
                 // other proposal for it.
                 {
@@ -706,6 +754,7 @@ impl ContentTools {
                 }
             }
             ContentApply::NeedsAuthorization { app } => {
+                pinned.set((OpOutcome::NeedsAuthorization, None));
                 // The panel answers this one; the model is told the write is waiting rather
                 // than retrying it. The resolved request is what the click runs.
                 *self
@@ -738,20 +787,38 @@ impl ContentTools {
                 });
                 result
             }
-            ContentApply::NotDone(issue) => ToolResult::failed(call.id.clone(), issue),
-            ContentApply::NotWorkspace => ToolResult::failed(
-                call.id.clone(),
-                Issue::new(
-                    IssueKind::Unsupported,
-                    "this ask was not captured over a document workspace",
-                ),
-            ),
+            ContentApply::NotDone(issue) => {
+                pinned.set((OpOutcome::NotDone, None));
+                ToolResult::failed(call.id.clone(), issue)
+            }
+            ContentApply::NotWorkspace => {
+                pinned.set((OpOutcome::Unsupported, None));
+                ToolResult::failed(
+                    call.id.clone(),
+                    Issue::new(
+                        IssueKind::Unsupported,
+                        "this ask was not captured over a document workspace",
+                    ),
+                )
+            }
         }
     }
 
     /// Build a proposal from a fresh bounded read of the target. The read checks the ref was one
     /// `content.read` returned, so a made-up or foreign ref never produces a diff.
     fn propose(
+        &self,
+        call: &ToolCall,
+        request: &ContentEditRequest,
+        cancel: &Cancel,
+    ) -> ToolResult {
+        let started = Instant::now();
+        let result = self.propose_inner(call, request, cancel);
+        self.record(LoopOp::Propose, outcome_of(&result), started, None);
+        result
+    }
+
+    fn propose_inner(
         &self,
         call: &ToolCall,
         request: &ContentEditRequest,
@@ -1097,6 +1164,28 @@ fn proposal_receipt(id: &str, node: &ContentNode, op: EditOp, diff: &str) -> Str
     text
 }
 
+/// The outcome line for a result that either answers or fails as a whole. A downgrade is still a
+/// success: the call produced its answer and told the model what was cut.
+fn outcome_of(result: &ToolResult) -> OpOutcome {
+    if result
+        .action
+        .as_ref()
+        .is_some_and(|action| action.needs_authorization)
+    {
+        return OpOutcome::NeedsAuthorization;
+    }
+    let mut outcome = OpOutcome::Ok;
+    for issue in &result.issues {
+        match issue.kind {
+            IssueKind::Downgraded => {}
+            IssueKind::Unsupported => return OpOutcome::Unsupported,
+            IssueKind::PermissionDenied => return OpOutcome::NeedsAuthorization,
+            _ => outcome = OpOutcome::Failed,
+        }
+    }
+    outcome
+}
+
 impl ToolDispatchPort for ContentTools {
     fn call(&self, call: &ToolCall, cancel: &Cancel) -> ToolResult {
         if cancel.is_cancelled() {
@@ -1111,6 +1200,15 @@ impl ToolDispatchPort for ContentTools {
         if let TweakieTool::ContentEdit { request } = &call.tool
             && let Some(refusal) = request.refusal()
         {
+            self.record(
+                match request.mode {
+                    EditMode::Propose => LoopOp::Propose,
+                    EditMode::Apply => LoopOp::Apply,
+                },
+                OpOutcome::Failed,
+                Instant::now(),
+                None,
+            );
             return ToolResult::failed(
                 call.id.clone(),
                 Issue::new(IssueKind::Failed, refusal.message()),
@@ -2186,6 +2284,39 @@ mod tests {
         let result = tools.call(&edit(request), &Cancel::default());
         assert!(result.bundle.evidence.is_empty());
         assert!(result.issues[0].message.contains("was not written"));
+    }
+
+    #[test]
+    fn content_calls_record_metadata_only_outcomes() {
+        let metrics = Arc::new(Mutex::new(LoopMetrics::new()));
+        let write = FakeWrite::with(ContentApply::Applied(applied("r-1", "sha1:new")));
+        let tools = write_tools(
+            ContentRead::Nodes(ContentReadResult {
+                nodes: vec![node("hello")],
+                cursor: None,
+                redacted: false,
+                dirty: Some(true),
+            }),
+            write,
+        )
+        .with_metrics(metrics.clone());
+
+        tools.call(
+            &read_call(Some("word:ref:selection:120"), None),
+            &Cancel::default(),
+        );
+        tools.call(&edit(propose_request("hello there")), &Cancel::default());
+        let mut request = propose_request("hello there");
+        request.mode = EditMode::Apply;
+        request.proposal_id = Some("proposal-1".into());
+        tools.call(&edit(request), &Cancel::default());
+
+        let summary = metrics.lock().unwrap().summary();
+        assert_eq!((summary.read.tries, summary.read.ok), (1, 1));
+        assert_eq!((summary.propose.tries, summary.propose.ok), (1, 1));
+        assert_eq!((summary.apply.tries, summary.apply.ok), (1, 1));
+        // The applied line carried whether Word closed its one undo record.
+        assert_eq!(summary.undo_coverage(), Some(1.0));
     }
 
     #[test]

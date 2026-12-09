@@ -5,11 +5,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
     ActionOffer, ActionOutcomeView, ActionView, AgentRun, AgentSessionPort, BubbleOutcome, Cancel,
-    CancelReason, Consent, ContentApplied, ContentApply, ContentApplyEffects, ContentApplyRequest,
-    ContentOffer, ContentRead, ContentReadPort, ContentReadRequest, ContentReadResult,
-    ContentWritePort, ContextEngine, GrantBudgetView, HuntInput, Lane, ModelMode, ModelRouter,
-    PanelState, RunLimits, RunState, RunStep, Session, ToolDispatchPort, ToolHost, ToolPolicyPort,
-    UsageTotals, WorkspaceRead, WorkspaceReadPort, fallback, hour_start, hunt, tool_specs,
+    CancelReason, CardKind, CardOutcome, Consent, ContentApplied, ContentApply,
+    ContentApplyEffects, ContentApplyRequest, ContentOffer, ContentRead, ContentReadPort,
+    ContentReadRequest, ContentReadResult, ContentWritePort, ContextEngine, GrantBudgetView,
+    HuntInput, Lane, LookObservation, ModelMode, ModelRouter, PanelState, RunLimits, RunState,
+    RunStep, Session, ToolDispatchPort, ToolHost, ToolPolicyPort, UsageTotals, WorkspaceRead,
+    WorkspaceReadPort, encode_loop, encode_timeline, fallback, hour_start, hunt, tool_specs,
 };
 use contracts::{
     ActMode, ActionOutcome, ActionPolicy, ActionReport, ActionRequest, ActionTarget, Budget,
@@ -802,6 +803,7 @@ pub fn authorize_action(app: AppHandle, state: State<'_, App>, scope: String) {
                     needs_authorization: false,
                     ..action_view_of(&pending.offer)
                 });
+                record_card(&state, CardKind::Action, scope_card(scope));
                 (PendingCard::Action(pending), action.epoch)
             }
             PendingCard::Content(pending) => {
@@ -811,6 +813,7 @@ pub fn authorize_action(app: AppHandle, state: State<'_, App>, scope: String) {
                     needs_authorization: false,
                     ..content_view(&pending.offer)
                 });
+                record_card(&state, CardKind::Content, scope_card(scope));
                 (PendingCard::Content(pending), action.epoch)
             }
         }
@@ -1059,6 +1062,33 @@ pub fn revoke_action_grant(
     })
 }
 
+/// Exports the retained proactive look timeline as one JSON object per line, for the offline
+/// replay. Metadata only, and reading it changes nothing in the loop.
+#[tauri::command]
+pub fn export_look_timeline(state: State<'_, App>) -> Result<String, String> {
+    let observations: Vec<LookObservation> = state
+        .look_host
+        .get()
+        .map(|host| {
+            lock(host)
+                .diagnostics()
+                .observations()
+                .iter()
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    encode_timeline(&observations)
+}
+
+/// Exports the retained Word-loop timeline as one JSON object per line, for the offline
+/// evaluation. Counts, kinds, latencies and outcomes; no document text.
+#[tauri::command]
+pub fn export_loop_metrics(state: State<'_, App>) -> Result<String, String> {
+    let events: Vec<_> = lock(&state.loop_metrics).events().iter().cloned().collect();
+    encode_loop(&events)
+}
+
 /// The panel's Dismiss: the offered action never runs. The card records that the user said no
 /// until the next ask.
 #[tauri::command]
@@ -1071,6 +1101,16 @@ pub fn dismiss_action(app: AppHandle, state: State<'_, App>) {
         PendingCard::Action(action) => action_view_of(&action.offer),
         PendingCard::Content(content) => content_view(&content.offer),
     };
+    // A confirmation card's Dismiss is the irreversible verb's own answer, not authorization
+    // friction, so only an authorization card is counted as declined.
+    let declined = match &pending {
+        PendingCard::Action(action) => matches!(
+            &action.offer.report.outcome,
+            ActionOutcome::NeedsAuthorization
+        )
+        .then_some(CardKind::Action),
+        PendingCard::Content(_) => Some(CardKind::Content),
+    };
     action.last = Some(ActionView {
         outcome: Some(ActionOutcomeView::Dismissed),
         ticket: None,
@@ -1078,6 +1118,9 @@ pub fn dismiss_action(app: AppHandle, state: State<'_, App>) {
         ..card
     });
     drop(action);
+    if let Some(kind) = declined {
+        record_card(&state, kind, CardOutcome::Declined);
+    }
     emit_panel(&app);
 }
 
@@ -1444,7 +1487,8 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             workspace.clone(),
             workspace,
             Arc::clone(&state.guard),
-        );
+        )
+        .with_metrics(Arc::clone(&state.loop_metrics));
         let policy = ToolCatalog;
         let started = std::time::Instant::now();
         let port = ProviderAgentPort {
@@ -1506,6 +1550,12 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                             if owns {
                                 let mut action = lock(&state.action);
                                 if action.epoch == action_epoch {
+                                    // Only an authorization card is authorization friction; a
+                                    // confirmation card is the irreversible verb's own step.
+                                    let authorization = matches!(
+                                        &offer.report.outcome,
+                                        ActionOutcome::NeedsAuthorization
+                                    );
                                     match &offer.report.outcome {
                                         ActionOutcome::NeedsConfirmation(_)
                                         | ActionOutcome::NeedsAuthorization => {
@@ -1521,6 +1571,13 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                                                 },
                                             )));
                                             action.last = None;
+                                            if authorization {
+                                                record_card(
+                                                    &state,
+                                                    CardKind::Action,
+                                                    CardOutcome::Offered,
+                                                );
+                                            }
                                         }
                                         _ => {
                                             action.pending = None;
@@ -1545,6 +1602,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                                             generation: state.guard.session_generation(),
                                         })));
                                     action.last = None;
+                                    record_card(&state, CardKind::Content, CardOutcome::Offered);
                                 }
                             }
                         }
@@ -2151,6 +2209,19 @@ fn grant_views(policy: &ActionPolicy) -> Vec<GrantView> {
             }
         })
         .collect()
+}
+
+/// Records one authorization card line for the evaluation. Offer and answer are recorded where
+/// the card is drawn and answered, so the timeline follows what the user actually saw.
+fn record_card(state: &App, kind: CardKind, outcome: CardOutcome) {
+    lock(&state.loop_metrics).record_card(SystemTime::now(), kind, outcome);
+}
+
+fn scope_card(scope: AuthorizationScope) -> CardOutcome {
+    match scope {
+        AuthorizationScope::Session => CardOutcome::Session,
+        AuthorizationScope::Always => CardOutcome::Always,
+    }
 }
 
 #[derive(Serialize)]

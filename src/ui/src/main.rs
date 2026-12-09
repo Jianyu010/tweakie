@@ -22,9 +22,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ambient_rt::api::{
     ActionGate, ActionOffer, ActionView, AnalysisResult, BubbleOutcome, Cancel, Consent,
     ContentOffer, ContentWritePort, DesktopBinding, DraftLane, DraftSource, GateDecision,
-    InteractionKind, Ledger, LookHost, LookInput, LookSignals, MAX_IN_FLIGHT, ModelCallOrigin,
-    ModelMode, ModelRouter, PanelState, Poll, PollReason, PostTail, Session, Tails, WindowFrame,
-    current_body_hash, focus_started_at, system_proxy,
+    InteractionKind, Ledger, LookHost, LookInput, LookSignals, LoopMetrics, MAX_IN_FLIGHT,
+    ModelCallOrigin, ModelMode, ModelRouter, PanelState, Poll, PollReason, PostTail, Session,
+    Tails, WindowFrame, current_body_hash, focus_started_at, system_proxy,
 };
 use contracts::{AttentionTail, ModelRouteKind, OutputGrade, ScreenRect};
 use driver::{DisplayId, DriverError, HotKey, HotKeyId, InputEvent, Key, Modifiers, OsDriver};
@@ -271,6 +271,11 @@ pub struct App {
     /// The Probe's stable-page sampler (#384). It reads the foreground page into the text ring;
     /// dropping this handle stops it.
     _text_sampler: TextSamplerHandle,
+    /// The proactive look's schedule and its retained diagnostics. Set once during setup, before
+    /// the companion thread starts, so Settings can export the same timeline the loop records.
+    pub look_host: OnceLock<Arc<Mutex<LookHost>>>,
+    /// The Word loop's metadata timeline: content operations and authorization cards.
+    pub loop_metrics: Arc<Mutex<LoopMetrics>>,
 }
 
 /// One walk leg, interpolated in physical pixels between its endpoints; `from`/`to` are the
@@ -2601,9 +2606,9 @@ fn start_companion_loop(app: AppHandle) {
         // The proactive look's schedule, and the flag that keeps one judge call in flight. The
         // rules are re-read at every check; a save restarts the interval clock, while the lines
         // the judge already said stay.
-        let look_host = Arc::new(Mutex::new(LookHost::new(
-            &lock(&app.state::<App>().rules).proactive,
-        )));
+        let Some(look_host) = app.state::<App>().look_host.get().cloned() else {
+            return;
+        };
         // The flag holds the running look's generation (0 = none), so a worker that outlived the
         // in-flight window cannot release the slot of the look that replaced it.
         let look_running = Arc::new(AtomicU64::new(0));
@@ -3774,6 +3779,8 @@ fn main() {
             commands::authorize_action,
             commands::set_action_estop,
             commands::revoke_action_grant,
+            commands::export_look_timeline,
+            commands::export_loop_metrics,
             commands::close_panel,
             commands::new_conversation,
             commands::set_mode,
@@ -3991,6 +3998,8 @@ fn main() {
                 displayed_avatar: Mutex::new(displayed_avatar),
                 displayed_monitor: Mutex::new(None),
                 _text_sampler: text_sampler,
+                look_host: OnceLock::new(),
+                loop_metrics: Arc::new(Mutex::new(LoopMetrics::new())),
             });
 
             let handle = app.handle();
@@ -4023,6 +4032,10 @@ fn main() {
             avatar_window(handle)?;
             bubble_window(handle)?;
             highlight_window(handle)?;
+            // The one proactive schedule and diagnostics ring: the companion thread polls through
+            // it and Settings exports it, so both read the same retained day.
+            let look_host = Arc::new(Mutex::new(LookHost::new(&lock(&state.rules).proactive)));
+            let _ = state.look_host.set(look_host);
             start_companion_loop(handle.clone());
 
             // Step 1 of the experience: connect an agent.

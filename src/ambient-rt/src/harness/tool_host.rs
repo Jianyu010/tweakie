@@ -19,6 +19,7 @@ use crate::harness::content::{
 };
 use crate::harness::desktop::{ActionGate, DesktopBinding, DesktopTools};
 use crate::harness::tool_dispatch::ToolDispatchPort;
+use crate::loop_eval::LoopMetrics;
 
 /// Every handler one run can reach, behind one [`ToolDispatchPort`].
 pub struct ToolHost {
@@ -67,6 +68,12 @@ impl ToolHost {
             gate,
             content_write,
         }
+    }
+
+    /// Records this host's content operations into `metrics` for the evaluation.
+    pub fn with_metrics(mut self, metrics: Arc<Mutex<LoopMetrics>>) -> Self {
+        self.content = self.content.with_metrics(metrics);
+        self
     }
 
     /// The engine ladder of this run, so the panel can run a confirmed ticket through the same

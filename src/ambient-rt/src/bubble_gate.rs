@@ -23,6 +23,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, SystemTime};
 
 use rules::ProactiveRules;
+use serde::{Deserialize, Serialize};
 
 /// Bubbles the ignore rate looks at, newest last.
 pub const IGNORE_WINDOW: usize = 10;
@@ -57,7 +58,7 @@ pub enum BubbleOutcome {
 }
 
 /// Why a candidate bubble is allowed or silenced.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GateDecision {
     Allow,
     /// The proactive path is off, by its switch or by a declined first-run answer.

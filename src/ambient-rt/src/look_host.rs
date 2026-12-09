@@ -266,7 +266,7 @@ impl LookHost {
         rules: &ProactiveRules,
     ) {
         self.diagnostics
-            .record_poll(now, reason, budget_state(ledger, now, rules));
+            .record_poll(now, reason, budget_state(ledger, now, rules), None);
     }
 
     /// The look will never settle (the worker skipped before making its call, or could not
@@ -291,14 +291,23 @@ impl LookHost {
     /// records its reason in the diagnostics timeline.
     pub fn poll(&mut self, ledger: &Ledger, gate: &BubbleGate, input: LookInput<'_>) -> Poll {
         let budget = budget_state(ledger, input.now, input.rules);
+        let workspace = workspace_of(input.signals.events);
         if input.paused {
-            self.diagnostics
-                .record_poll(input.now, PollReason::Paused, budget);
+            self.diagnostics.record_poll(
+                input.now,
+                PollReason::Paused,
+                budget,
+                workspace.as_deref(),
+            );
             return Poll::Paused;
         }
         if !input.allowed {
-            self.diagnostics
-                .record_poll(input.now, PollReason::Excluded, budget);
+            self.diagnostics.record_poll(
+                input.now,
+                PollReason::Excluded,
+                budget,
+                workspace.as_deref(),
+            );
             return Poll::Excluded;
         }
         if let Some(since) = self.in_flight_since {
@@ -311,22 +320,26 @@ impl LookHost {
                 .duration_since(since)
                 .is_ok_and(|age| age >= MAX_IN_FLIGHT);
             if !timed_out {
-                self.diagnostics
-                    .record_poll(input.now, PollReason::Busy, budget);
+                self.diagnostics.record_poll(
+                    input.now,
+                    PollReason::Busy,
+                    budget,
+                    workspace.as_deref(),
+                );
                 return Poll::InFlight;
             }
             self.in_flight_since = None;
         }
         if input.explicit_busy {
             self.diagnostics
-                .record_poll(input.now, PollReason::Busy, budget);
+                .record_poll(input.now, PollReason::Busy, budget, workspace.as_deref());
             return Poll::ExplicitBusy;
         }
         // The user must have stopped acting, and the workspace must have settled: a look is
         // about what they were looking at, not what they were leaving.
         if input.idle.is_some_and(|idle| idle < MIN_IDLE) {
             self.diagnostics
-                .record_poll(input.now, PollReason::Idle, budget);
+                .record_poll(input.now, PollReason::Idle, budget, workspace.as_deref());
             return Poll::Idle;
         }
         if input.focus_since.is_some_and(|focus| {
@@ -335,34 +348,54 @@ impl LookHost {
                 .duration_since(focus)
                 .is_ok_and(|age| age < WORKSPACE_SETTLE)
         }) {
-            self.diagnostics
-                .record_poll(input.now, PollReason::Settling, budget);
+            self.diagnostics.record_poll(
+                input.now,
+                PollReason::Settling,
+                budget,
+                workspace.as_deref(),
+            );
             return Poll::Settling;
         }
         let topic = look_topic(input.signals.events);
         match gate.allow(input.now, &topic) {
             GateDecision::Allow => {}
             decision => {
-                self.diagnostics
-                    .record_poll(input.now, PollReason::Gated(decision), budget);
+                self.diagnostics.record_poll(
+                    input.now,
+                    PollReason::Gated(decision),
+                    budget,
+                    workspace.as_deref(),
+                );
                 return Poll::Gated(decision);
             }
         }
         if !within_rules_budget(ledger, input.now, input.rules) {
-            self.diagnostics
-                .record_poll(input.now, PollReason::OverBudget, budget);
+            self.diagnostics.record_poll(
+                input.now,
+                PollReason::OverBudget,
+                budget,
+                workspace.as_deref(),
+            );
             return Poll::OverBudget;
         }
         match self.schedule.check(input.now, input.signals) {
             Err(reason) => {
-                self.diagnostics
-                    .record_poll(input.now, PollReason::NotDue(reason), budget);
+                self.diagnostics.record_poll(
+                    input.now,
+                    PollReason::NotDue(reason),
+                    budget,
+                    workspace.as_deref(),
+                );
                 Poll::NotDue
             }
             Ok(digest) => {
                 let interval = digest.digest(input.ring_since, input.spans);
-                self.diagnostics
-                    .record_poll(input.now, PollReason::Due, budget);
+                self.diagnostics.record_poll(
+                    input.now,
+                    PollReason::Due,
+                    budget,
+                    workspace.as_deref(),
+                );
                 let look = look_from(
                     input.now,
                     interval,
@@ -553,6 +586,17 @@ pub fn target_moved(expected: Option<&TargetVersion>, current: Option<&TargetVer
         (Some(expected), Some(current)) => !expected.matches(current),
         (Some(_), None) => true,
     }
+}
+
+/// The workspace kind of the ring's newest focus event, for the timeline only. The app id
+/// itself is not kept: the mapping returns a bounded label ("word") or nothing.
+fn workspace_of(events: &[AttentionEvent]) -> Option<String> {
+    for event in events.iter().rev() {
+        if let AttentionEventKind::FocusChanged { app, .. } = &event.kind {
+            return app.as_deref().and_then(crate::work_packet::workspace_kind);
+        }
+    }
+    None
 }
 
 /// The topic a look would speak about: the newest focus change's app and title. With none in

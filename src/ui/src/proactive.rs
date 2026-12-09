@@ -13,7 +13,7 @@ use ambient_rt::api::{
     AnalysisResult, Cancel, DEFAULT_INPUT_TOKENS, Delivered, DraftSource, GateDecision, Judge,
     JudgePrompt, Look, LookHost, MAX_RECENT_ACTIONS, MIN_IDLE, PacketObservation, PacketSlice,
     PacketSource, PollReason, Route, SliceKind, WorkPacket, WorkspaceIdentity,
-    reservation_for_limits, route, spoken_line,
+    reservation_for_limits, route, spoken_line, workspace_kind,
 };
 use contracts::{
     AttentionEvent, AttentionEventKind, Budget, DocumentId, Issue, OutputGrade, TargetAnchor,
@@ -189,12 +189,6 @@ pub fn build_packet(look: &Look, input: &PacketInput) -> WorkPacket {
         recent_actions: input.recent_actions.clone(),
         said_recently: look.prompt.said_recently.clone(),
     }
-}
-
-fn workspace_kind(app: &str) -> Option<String> {
-    let id = app.to_ascii_lowercase();
-    (id.contains("winword") || id.contains("microsoft word") || id == "word")
-        .then(|| "word".to_owned())
 }
 
 fn reader_context(input: &PacketInput) -> ReaderContext {

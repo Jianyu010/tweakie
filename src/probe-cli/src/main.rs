@@ -6,6 +6,8 @@
 //! `cargo run -p probe-cli -- content-gate [--runs <1-50>]`
 //! `cargo run -p probe-cli -- desktop-ref`
 //! `cargo run -p probe-cli -- node-actions`
+//! `cargo run -p probe-cli -- look-replay <timeline.jsonl>`
+//! `cargo run -p probe-cli -- loop-summary <events.jsonl>`
 //!
 //! Captures context through this platform's driver and prints what the model would see,
 //! plus the capture notes. `--ui-tree` also prints the focused window's UI tree;
@@ -30,7 +32,10 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use ambient_rt::api::{DesktopBinding, DesktopTools, ToolDispatchPort};
+use ambient_rt::api::{
+    DesktopBinding, DesktopTools, LookReplay, ToolDispatchPort, decode_loop, decode_timeline,
+    render_loop, render_replay, summarize_loop,
+};
 use common::Cancel;
 use contracts::{
     ActMode, ActionPolicy, ActionRequest, AttentionEvent, AttentionEventKind, Capabilities,
@@ -102,6 +107,14 @@ fn main() -> ExitCode {
     if args.peek().is_some_and(|arg| arg == "node-state") {
         args.next();
         return node_state(args.collect());
+    }
+    if args.peek().is_some_and(|arg| arg == "look-replay") {
+        args.next();
+        return look_replay(args.collect());
+    }
+    if args.peek().is_some_and(|arg| arg == "loop-summary") {
+        args.next();
+        return loop_summary(args.collect());
     }
     let mut screenshot_path = None;
     let mut show_tree = false;
@@ -1951,6 +1964,61 @@ fn issue_kinds(result: &ToolResult) -> String {
         .join(", ")
 }
 
+/// Replays a saved look timeline: every silence names its layer, every bubble says why it spoke
+/// then. The file is metadata only, so the replay needs no capture, model or network.
+fn look_replay(args: Vec<String>) -> ExitCode {
+    let Some(path) = args.first() else {
+        return usage();
+    };
+    if args.len() > 1 {
+        return usage();
+    }
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("probe-cli: could not read {path}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let observations = match decode_timeline(&text) {
+        Ok(observations) => observations,
+        Err(error) => {
+            eprintln!("probe-cli: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    print!("{}", render_replay(&LookReplay::new(&observations)));
+    ExitCode::SUCCESS
+}
+
+/// Summarizes a saved Word-loop timeline: rates, conflicts, undo coverage, latencies and the
+/// authorization cards. Metadata only, like the file it reads.
+fn loop_summary(args: Vec<String>) -> ExitCode {
+    let Some(path) = args.first() else {
+        return usage();
+    };
+    if args.len() > 1 {
+        return usage();
+    }
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("probe-cli: could not read {path}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let events = match decode_loop(&text) {
+        Ok(events) => events,
+        Err(error) => {
+            eprintln!("probe-cli: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("loop eval: {} retained lines", events.len());
+    print!("{}", render_loop(&summarize_loop(&events)));
+    ExitCode::SUCCESS
+}
+
 fn usage() -> ExitCode {
     eprintln!(
         "usage: probe-cli [--screenshot <out.jpg>] [--ui-tree] [--ui-tree-evidence] \
@@ -1961,7 +2029,9 @@ fn usage() -> ExitCode {
          \x20      probe-cli content-gate [--runs <1-50>]\n\
          \x20      probe-cli desktop-ref\n\
          \x20      probe-cli node-actions\n\
-         \x20      probe-cli node-state"
+         \x20      probe-cli node-state\n\
+         \x20      probe-cli look-replay <timeline.jsonl>\n\
+         \x20      probe-cli loop-summary <events.jsonl>"
     );
     ExitCode::from(2)
 }

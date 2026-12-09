@@ -829,6 +829,29 @@
             <button id="proactive-save" class="btn primary" type="button" data-save data-i18n="settings.proactive.proactive-save.save">Save</button>
           </div>
         </section>
+
+        <section class="card">
+          <div class="card-head"><h2 data-i18n="settings.proactive.eval.title">Offline evaluation</h2></div>
+          <div class="card-note" data-i18n="settings.proactive.eval.note">
+            Download the retained metadata for the offline replay and the Word-loop summary. Times,
+            kinds, reasons and counts only — never text, titles or URLs.
+          </div>
+          <div class="row">
+            <span class="row-text">
+              <span class="row-title" data-i18n="settings.proactive.eval.looks-title">Look timeline</span>
+              <span class="row-desc" data-i18n="settings.proactive.eval.looks-desc">The last day of look checks: why each one was quiet or spoke, and why it spoke then.</span>
+            </span>
+            <button id="eval-looks" class="btn ghost" type="button" data-i18n="settings.proactive.eval.looks-button">Download</button>
+          </div>
+          <div class="row">
+            <span class="row-text">
+              <span class="row-title" data-i18n="settings.proactive.eval.loop-title">Word loop</span>
+              <span class="row-desc" data-i18n="settings.proactive.eval.loop-desc">Read, propose and apply outcomes with latencies, conflicts, undo coverage and authorization cards.</span>
+            </span>
+            <button id="eval-loop" class="btn ghost" type="button" data-i18n="settings.proactive.eval.loop-button">Download</button>
+          </div>
+          <div id="eval-status" class="status" role="status" aria-live="polite"></div>
+        </section>
       </section>
 
       <section class="page" id="page-shortcut" hidden>

@@ -16,6 +16,8 @@
 use std::collections::VecDeque;
 use std::time::{Duration, SystemTime};
 
+use serde::{Deserialize, Serialize};
+
 use crate::bubble_gate::GateDecision;
 use crate::judge_schedule::NotDueReason;
 
@@ -26,7 +28,7 @@ pub const RETAIN: Duration = Duration::from_secs(24 * 60 * 60);
 pub const MAX_ENTRIES: usize = 20_000;
 
 /// The proactive hour's budget when a poll ran: what it spent and what the rules allow.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LookBudget {
     pub calls: u64,
     pub tokens: u64,
@@ -39,7 +41,7 @@ pub struct LookBudget {
 /// `Due` is the only variant that leads to a judge call. The others name the first gate that
 /// answered, including the checks the caller makes before `LookHost::poll` (switch, consent,
 /// judge readiness, recorder state) so "silent" is never just an absence of records.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PollReason {
     /// The schedule produced an interval.
     Due,
@@ -68,7 +70,7 @@ pub enum PollReason {
 }
 
 /// What the judge answered for a due look.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JudgeAnswer {
     /// The verdict asked to speak and carried a non-empty line.
     Spoke,
@@ -81,7 +83,7 @@ pub enum JudgeAnswer {
 }
 
 /// What happened to the text the judge returned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BubbleDelivery {
     /// The surface placed the bubble and the gate still allowed its topic.
     Shown,
@@ -98,7 +100,7 @@ pub enum BubbleDelivery {
 
 /// The packet built for a due look, in the only terms diagnostics may keep: size, price,
 /// reservation, node count, a hash and whether anything was cut. Never the text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PacketObservation {
     pub chars: u64,
     pub tokens: u64,
@@ -109,7 +111,7 @@ pub struct PacketObservation {
 }
 
 /// The judge's answer, with what the call cost.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JudgeObservation {
     pub answer: JudgeAnswer,
     pub latency_ms: u64,
@@ -118,7 +120,7 @@ pub struct JudgeObservation {
 }
 
 /// One layer's answer for one moment.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LookStage {
     /// `LookHost::poll` (or the caller before it) answered.
     Poll(PollReason),
@@ -131,10 +133,13 @@ pub enum LookStage {
 }
 
 /// One line in the retained timeline.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LookObservation {
     pub at: SystemTime,
     pub stage: LookStage,
+    /// The workspace kind the check was about, on poll lines: a bounded label such as "word",
+    /// never the app identity or the title. `None` when the ring carried no focus event.
+    pub workspace: Option<String>,
     /// The proactive hour's budget, on poll lines. Judge and bubble lines follow the poll that
     /// produced them; keeping the budget there avoids re-reading the ledger under a second lock.
     pub budget: Option<LookBudget>,
@@ -197,11 +202,19 @@ impl LookDiagnostics {
         Self::default()
     }
 
-    /// Records a poll line. `budget` is the proactive hour's state at `at`.
-    pub fn record_poll(&mut self, at: SystemTime, reason: PollReason, budget: LookBudget) {
+    /// Records a poll line. `budget` is the proactive hour's state at `at`; `workspace` is the
+    /// bounded kind label of the check's target, when one is known.
+    pub fn record_poll(
+        &mut self,
+        at: SystemTime,
+        reason: PollReason,
+        budget: LookBudget,
+        workspace: Option<&str>,
+    ) {
         self.push(LookObservation {
             at,
             stage: LookStage::Poll(reason),
+            workspace: workspace.map(str::to_owned),
             budget: Some(budget),
         });
     }
@@ -211,6 +224,7 @@ impl LookDiagnostics {
         self.push(LookObservation {
             at,
             stage: LookStage::Packet(packet),
+            workspace: None,
             budget: None,
         });
     }
@@ -230,6 +244,7 @@ impl LookDiagnostics {
                 latency_ms,
                 tokens,
             }),
+            workspace: None,
             budget: None,
         });
     }
@@ -239,6 +254,7 @@ impl LookDiagnostics {
         self.push(LookObservation {
             at,
             stage: LookStage::Bubble(outcome),
+            workspace: None,
             budget: None,
         });
     }
@@ -257,58 +273,7 @@ impl LookDiagnostics {
     /// Counts over the retained lines. Retention is applied when a line is recorded, so a reader
     /// that outlives the one-day window without a new write sees the lines as of that last write.
     pub fn counts(&self) -> LookCounts {
-        let mut counts = LookCounts::default();
-        for observation in &self.observations {
-            match &observation.stage {
-                LookStage::Poll(reason) => {
-                    counts.polls = counts.polls.saturating_add(1);
-                    match reason {
-                        PollReason::Due => counts.due = counts.due.saturating_add(1),
-                        PollReason::NotDue(_) => counts.not_due = counts.not_due.saturating_add(1),
-                        PollReason::Paused => counts.paused = counts.paused.saturating_add(1),
-                        PollReason::Excluded => counts.excluded = counts.excluded.saturating_add(1),
-                        PollReason::Busy => counts.busy = counts.busy.saturating_add(1),
-                        PollReason::Idle => counts.idle = counts.idle.saturating_add(1),
-                        PollReason::Settling => counts.settling = counts.settling.saturating_add(1),
-                        PollReason::Gated(_) => counts.gated = counts.gated.saturating_add(1),
-                        PollReason::OverBudget => {
-                            counts.over_budget = counts.over_budget.saturating_add(1)
-                        }
-                        PollReason::JudgeUnavailable
-                        | PollReason::RecordingOff
-                        | PollReason::NoInterval => {
-                            counts.skipped = counts.skipped.saturating_add(1)
-                        }
-                    }
-                }
-                LookStage::Packet(packet) => {
-                    counts.packets = counts.packets.saturating_add(1);
-                    if packet.truncated {
-                        counts.packet_truncated = counts.packet_truncated.saturating_add(1);
-                    }
-                }
-                LookStage::Judge(judge) => match judge.answer {
-                    JudgeAnswer::Spoke => counts.judge_spoke = counts.judge_spoke.saturating_add(1),
-                    JudgeAnswer::Drafted => {
-                        counts.judge_drafted = counts.judge_drafted.saturating_add(1)
-                    }
-                    JudgeAnswer::Silent => {
-                        counts.judge_silent = counts.judge_silent.saturating_add(1)
-                    }
-                    JudgeAnswer::Error => counts.judge_error = counts.judge_error.saturating_add(1),
-                },
-                LookStage::Bubble(BubbleDelivery::Shown) => {
-                    counts.bubble_shown = counts.bubble_shown.saturating_add(1)
-                }
-                LookStage::Bubble(BubbleDelivery::Tray) => {
-                    counts.draft_tray = counts.draft_tray.saturating_add(1)
-                }
-                LookStage::Bubble(
-                    BubbleDelivery::Unplaced | BubbleDelivery::Gated | BubbleDelivery::Expired,
-                ) => counts.bubble_suppressed = counts.bubble_suppressed.saturating_add(1),
-            }
-        }
-        counts
+        tally(&self.observations)
     }
 
     /// Drops every retained line. The app's "clear diagnostics" action; counts empty with it.
@@ -335,6 +300,58 @@ impl LookDiagnostics {
     }
 }
 
+/// The four layers' counts over any observation sequence, such as a decoded day.
+pub fn tally<'a>(observations: impl IntoIterator<Item = &'a LookObservation>) -> LookCounts {
+    let mut counts = LookCounts::default();
+    for observation in observations {
+        match &observation.stage {
+            LookStage::Poll(reason) => {
+                counts.polls = counts.polls.saturating_add(1);
+                match reason {
+                    PollReason::Due => counts.due = counts.due.saturating_add(1),
+                    PollReason::NotDue(_) => counts.not_due = counts.not_due.saturating_add(1),
+                    PollReason::Paused => counts.paused = counts.paused.saturating_add(1),
+                    PollReason::Excluded => counts.excluded = counts.excluded.saturating_add(1),
+                    PollReason::Busy => counts.busy = counts.busy.saturating_add(1),
+                    PollReason::Idle => counts.idle = counts.idle.saturating_add(1),
+                    PollReason::Settling => counts.settling = counts.settling.saturating_add(1),
+                    PollReason::Gated(_) => counts.gated = counts.gated.saturating_add(1),
+                    PollReason::OverBudget => {
+                        counts.over_budget = counts.over_budget.saturating_add(1)
+                    }
+                    PollReason::JudgeUnavailable
+                    | PollReason::RecordingOff
+                    | PollReason::NoInterval => counts.skipped = counts.skipped.saturating_add(1),
+                }
+            }
+            LookStage::Packet(packet) => {
+                counts.packets = counts.packets.saturating_add(1);
+                if packet.truncated {
+                    counts.packet_truncated = counts.packet_truncated.saturating_add(1);
+                }
+            }
+            LookStage::Judge(judge) => match judge.answer {
+                JudgeAnswer::Spoke => counts.judge_spoke = counts.judge_spoke.saturating_add(1),
+                JudgeAnswer::Drafted => {
+                    counts.judge_drafted = counts.judge_drafted.saturating_add(1)
+                }
+                JudgeAnswer::Silent => counts.judge_silent = counts.judge_silent.saturating_add(1),
+                JudgeAnswer::Error => counts.judge_error = counts.judge_error.saturating_add(1),
+            },
+            LookStage::Bubble(BubbleDelivery::Shown) => {
+                counts.bubble_shown = counts.bubble_shown.saturating_add(1)
+            }
+            LookStage::Bubble(BubbleDelivery::Tray) => {
+                counts.draft_tray = counts.draft_tray.saturating_add(1)
+            }
+            LookStage::Bubble(
+                BubbleDelivery::Unplaced | BubbleDelivery::Gated | BubbleDelivery::Expired,
+            ) => counts.bubble_suppressed = counts.bubble_suppressed.saturating_add(1),
+        }
+    }
+    counts
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, UNIX_EPOCH};
@@ -357,13 +374,14 @@ mod tests {
     #[test]
     fn each_layer_is_counted() {
         let mut diagnostics = LookDiagnostics::new();
-        diagnostics.record_poll(at(0), PollReason::Due, budget());
+        diagnostics.record_poll(at(0), PollReason::Due, budget(), None);
         diagnostics.record_judge(at(0), JudgeAnswer::Spoke, 1_500, 1_700);
         diagnostics.record_bubble(at(0), BubbleDelivery::Shown);
         diagnostics.record_poll(
             at(5),
             PollReason::NotDue(NotDueReason::EmptyUpdate),
             budget(),
+            None,
         );
         diagnostics.record_poll(
             at(10),
@@ -371,17 +389,18 @@ mod tests {
                 remaining: Duration::from_secs(60),
             }),
             budget(),
+            None,
         );
-        diagnostics.record_poll(at(15), PollReason::OverBudget, budget());
-        diagnostics.record_poll(at(20), PollReason::Paused, budget());
-        diagnostics.record_poll(at(25), PollReason::Excluded, budget());
-        diagnostics.record_poll(at(27), PollReason::Busy, budget());
-        diagnostics.record_poll(at(28), PollReason::Idle, budget());
-        diagnostics.record_poll(at(29), PollReason::Settling, budget());
-        diagnostics.record_poll(at(30), PollReason::JudgeUnavailable, budget());
+        diagnostics.record_poll(at(15), PollReason::OverBudget, budget(), None);
+        diagnostics.record_poll(at(20), PollReason::Paused, budget(), None);
+        diagnostics.record_poll(at(25), PollReason::Excluded, budget(), None);
+        diagnostics.record_poll(at(27), PollReason::Busy, budget(), None);
+        diagnostics.record_poll(at(28), PollReason::Idle, budget(), None);
+        diagnostics.record_poll(at(29), PollReason::Settling, budget(), None);
+        diagnostics.record_poll(at(30), PollReason::JudgeUnavailable, budget(), None);
         diagnostics.record_judge(at(35), JudgeAnswer::Silent, 800, 1_600);
         diagnostics.record_judge(at(40), JudgeAnswer::Error, 12, 0);
-        diagnostics.record_poll(at(45), PollReason::Due, budget());
+        diagnostics.record_poll(at(45), PollReason::Due, budget(), None);
         diagnostics.record_judge(at(45), JudgeAnswer::Spoke, 700, 1_500);
         diagnostics.record_bubble(at(45), BubbleDelivery::Unplaced);
         diagnostics.record_bubble(at(50), BubbleDelivery::Expired);
@@ -454,11 +473,11 @@ mod tests {
     #[test]
     fn the_timeline_keeps_one_day_and_drops_older_lines() {
         let mut diagnostics = LookDiagnostics::new();
-        diagnostics.record_poll(at(0), PollReason::Due, budget());
-        diagnostics.record_poll(at(23 * 3_600), PollReason::Due, budget());
+        diagnostics.record_poll(at(0), PollReason::Due, budget(), None);
+        diagnostics.record_poll(at(23 * 3_600), PollReason::Due, budget(), None);
         assert_eq!(diagnostics.observations().len(), 2);
 
-        diagnostics.record_poll(at(24 * 3_600), PollReason::Due, budget());
+        diagnostics.record_poll(at(24 * 3_600), PollReason::Due, budget(), None);
         assert_eq!(
             diagnostics.observations().len(),
             2,
@@ -471,8 +490,8 @@ mod tests {
     #[test]
     fn a_backward_clock_keeps_the_ring() {
         let mut diagnostics = LookDiagnostics::new();
-        diagnostics.record_poll(at(10_000), PollReason::Due, budget());
-        diagnostics.record_poll(at(9_000), PollReason::Due, budget());
+        diagnostics.record_poll(at(10_000), PollReason::Due, budget(), None);
+        diagnostics.record_poll(at(9_000), PollReason::Due, budget(), None);
         assert_eq!(diagnostics.observations().len(), 2);
         assert_eq!(diagnostics.counts().due, 2);
     }
@@ -481,7 +500,12 @@ mod tests {
     fn the_entry_bound_keeps_the_newest_lines() {
         let mut diagnostics = LookDiagnostics::new();
         for index in 0..(MAX_ENTRIES + 5) {
-            diagnostics.record_poll(at(u64::try_from(index).unwrap()), PollReason::Due, budget());
+            diagnostics.record_poll(
+                at(u64::try_from(index).unwrap()),
+                PollReason::Due,
+                budget(),
+                None,
+            );
         }
         assert_eq!(diagnostics.observations().len(), MAX_ENTRIES);
         assert_eq!(diagnostics.counts().due, MAX_ENTRIES as u64);
@@ -490,7 +514,7 @@ mod tests {
     #[test]
     fn clear_empties_the_timeline_and_its_counts() {
         let mut diagnostics = LookDiagnostics::new();
-        diagnostics.record_poll(at(0), PollReason::Due, budget());
+        diagnostics.record_poll(at(0), PollReason::Due, budget(), None);
         diagnostics.record_bubble(at(0), BubbleDelivery::Shown);
         diagnostics.clear();
         assert!(diagnostics.observations().is_empty());
@@ -501,8 +525,8 @@ mod tests {
     #[test]
     fn a_due_line_is_recognizable() {
         let mut diagnostics = LookDiagnostics::new();
-        diagnostics.record_poll(at(0), PollReason::Due, budget());
-        diagnostics.record_poll(at(1), PollReason::Paused, budget());
+        diagnostics.record_poll(at(0), PollReason::Due, budget(), None);
+        diagnostics.record_poll(at(1), PollReason::Paused, budget(), None);
         assert!(diagnostics.observations()[0].is_due());
         assert!(!diagnostics.observations()[1].is_due());
     }

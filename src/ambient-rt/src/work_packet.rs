@@ -144,6 +144,15 @@ pub struct WorkspaceIdentity {
     pub title: Option<String>,
 }
 
+/// The workspace kind for an app id: a bounded label ("word"), or none for an app the v1
+/// workspace does not recognize. The app identity itself is not kept by callers that only need
+/// the kind, such as the look timeline.
+pub fn workspace_kind(app: &str) -> Option<String> {
+    let id = app.to_ascii_lowercase();
+    (id.contains("winword") || id.contains("microsoft word") || id == "word")
+        .then(|| "word".to_owned())
+}
+
 /// Everything one look may carry. The said-recently lines travel in this packet and reach the
 /// judge through the rendered digest; the caller clears the separate prompt field so they are
 /// stated once.
