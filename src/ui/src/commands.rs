@@ -2074,7 +2074,7 @@ pub struct GrantBudget {
 }
 
 /// Whether revoking `app` + `verbs` + `mode` withdraws the grant behind an offered action. An
-/// empty verb list is the whole grant.
+/// empty verb list covers no action verb, so it withdraws no offered action.
 fn revoke_covers(
     app: &str,
     mode: ActMode,
@@ -2085,7 +2085,7 @@ fn revoke_covers(
 ) -> bool {
     app == revoked_app
         && mode == revoked_mode
-        && (revoked_verbs.is_empty() || revoked_verbs.iter().any(|revoked| revoked == verb))
+        && revoked_verbs.iter().any(|revoked| revoked == verb)
 }
 
 fn grant_views(policy: &ActionPolicy) -> Vec<GrantView> {

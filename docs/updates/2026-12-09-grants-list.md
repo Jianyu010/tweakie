@@ -15,9 +15,10 @@
   confirmation card for the withdrawn grant is dropped with its ticket, so the panel never offers
   a Confirm that cannot run. Revoking a verb the grant does not cover, or repeating a revoke, is
   a no-op, and a missing policy file is not created; a no-op does not pin the store's memo, so a
-  concurrent hand edit is still seen on the next read. An empty verb set withdraws the whole
-  grant, which is how a hand-written grant with no usable verb is removed; a grant with no app is
-  not listed because it can never cover an action. Executed actions are not rolled back, and the
+  concurrent hand edit is still seen on the next read. A row with no usable verb (a hand-written
+  grant whose verbs are all blank) withdraws that grant alone and touches neither another grant
+  for the same app and mode nor any confirmation, since it never covered an action; a grant with
+  no app is not listed because it can never cover an action either. Executed actions are not rolled back, and the
   e-stop state is untouched. The command returns the fresh list, so the page renders what the
   store holds rather than assuming the removal. Listing and revoking dispatch no actions and do
   not take focus.

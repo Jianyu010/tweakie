@@ -309,7 +309,8 @@ impl ActionPolicyPort for PolicyStore {
     }
 
     /// Removes `verbs` from the standing grant for `app` in `mode`, dropping the grant when no
-    /// verb is left; an empty `verbs` removes the whole grant. A missing file or a grant that is
+    /// verb is left; an empty `verbs` removes the matching grants that have no usable verb. A
+    /// missing file or a grant that is
     /// already gone is an idempotent success: the user asked for the permission to be absent, and
     /// it is. A no-op leaves the memo alone, so the next `policy()` re-checks the file instead of
     /// pinning content read before a hand edit.
@@ -346,8 +347,13 @@ impl ActionPolicyPort for PolicyStore {
                 continue;
             }
             if verbs.is_empty() {
-                emptied.push(index);
-                changed = true;
+                // The row that offers this has no usable verb, so withdraw only the grants that
+                // likewise cover nothing; a grant with a real verb for the same app and mode was
+                // not what the user selected and stays.
+                if existing.verbs.iter().all(|verb| verb.trim().is_empty()) {
+                    emptied.push(index);
+                    changed = true;
+                }
                 continue;
             }
             let before = existing.verbs.len();
@@ -782,13 +788,31 @@ mod tests {
             .unwrap();
         assert_eq!(store.policy(), granted());
 
-        // A hand-written grant with a blank verb grants nothing from that verb, but it can still
-        // be withdrawn whole: an empty verb list removes the grant.
+        // A hand-written grant with only a blank verb can still be withdrawn: an empty verb list
+        // removes it, without touching the usable grant for the same app and mode.
         let mut hand = granted();
-        hand.grants[0].verbs = vec!["click".into(), String::new()];
+        hand.grants = vec![
+            ActionGrant {
+                app: "com.apple.TextEdit".into(),
+                verbs: vec!["click".into()],
+                mode: Some(ActMode::Inline),
+                budget: None,
+            },
+            ActionGrant {
+                app: "com.apple.TextEdit".into(),
+                verbs: vec![String::new()],
+                mode: Some(ActMode::Inline),
+                budget: None,
+            },
+        ];
         PolicyStore::write(&path, &hand).unwrap();
         store
             .revoke_grant("com.apple.TextEdit", &[], ActMode::Inline)
+            .unwrap();
+        assert_eq!(store.policy().grants.len(), 1);
+        assert_eq!(store.policy().grants[0].verbs, ["click"]);
+        store
+            .revoke_grant("com.apple.TextEdit", &["click".into()], ActMode::Inline)
             .unwrap();
         assert!(store.policy().grants.is_empty());
         let (reopened, note) = PolicyStore::open(path.clone());

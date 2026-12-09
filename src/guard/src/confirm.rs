@@ -52,14 +52,17 @@ impl TicketBook {
         self.pending.clear();
     }
 
-    /// Cancels the confirmations issued under the grant for `app` in `mode` covering `verbs`;
-    /// an empty `verbs` cancels every confirmation for that app and mode. A confirmation for
-    /// another grant keeps waiting.
+    /// Cancels the confirmations issued under the grant for `app` in `mode` covering `verbs`.
+    /// An empty `verbs` covers no action verb and cancels nothing; a confirmation for another
+    /// grant keeps waiting.
     pub(crate) fn clear_grant(&mut self, app: &str, mode: ActMode, verbs: &[String]) {
+        if verbs.is_empty() {
+            return;
+        }
         self.pending.retain(|_, pending| {
             !(pending.app == app
                 && pending.mode == mode
-                && (verbs.is_empty() || verbs.iter().any(|verb| verb == &pending.verb)))
+                && verbs.iter().any(|verb| verb == &pending.verb))
         });
     }
 
@@ -259,7 +262,7 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_verb_list_cancels_every_confirmation_for_the_grant() {
+    fn an_empty_verb_list_cancels_nothing() {
         let mut book = TicketBook::default();
         let now = Instant::now();
         for (verb, app) in [("click", "app-a"), ("delete", "app-a"), ("click", "app-b")] {
@@ -267,8 +270,9 @@ mod tests {
             let print = ticket_fingerprint(app, ActMode::Inline, &request);
             book.issue(print, app, ActMode::Inline, verb, now);
         }
+        // A grant with no usable verb covers no action, so it owns none of these tickets.
         book.clear_grant("app-a", ActMode::Inline, &[]);
-        assert_eq!(book.pending.len(), 1);
+        assert_eq!(book.pending.len(), 3);
     }
 
     #[test]

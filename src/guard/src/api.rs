@@ -99,9 +99,10 @@ pub trait ActionPolicyPort: Send + Sync {
     }
 
     /// Removes `verbs` from the standing grant for `app` in `mode`, and removes the grant when no
-    /// verb is left. An empty `verbs` removes the whole grant, so a hand-written grant with no
-    /// usable verb can still be withdrawn. The write must take effect for the next
-    /// [`Self::policy`] call; a source that cannot edit grants returns an issue.
+    /// verb is left. An empty `verbs` removes the matching grant that has no usable verb, so a
+    /// hand-written grant with no usable verb can still be withdrawn without touching another
+    /// grant for the same app and mode. The write must take effect for the next [`Self::policy`]
+    /// call; a source that cannot edit grants returns an issue.
     fn revoke_grant(&self, _app: &str, _verbs: &[String], _mode: ActMode) -> Result<(), Issue> {
         Err(Issue::new(
             IssueKind::Unsupported,
@@ -307,7 +308,7 @@ impl Guard {
     }
 
     /// Withdraws `verbs` from the standing grant for `app` in `mode`; an empty `verbs` withdraws
-    /// the whole grant. The policy write happens
+    /// the grant that has no usable verb. The policy write happens
     /// under the book lock so it cannot interleave with a check: the next action sees the grant
     /// gone, its outstanding confirmation dies with it, and a session grant for the same verbs is
     /// dropped too. Executed actions are not touched. The e-stop state is independent.
@@ -339,7 +340,9 @@ impl Guard {
                 return true;
             }
             if verbs.is_empty() {
-                return false;
+                // A grant with no usable verb covers no action, so no session copy of it can
+                // exist; another grant for the same app and mode is not this row's to drop.
+                return true;
             }
             existing
                 .verbs
@@ -715,7 +718,7 @@ mod tests {
                     return true;
                 }
                 if verbs.is_empty() {
-                    return false;
+                    return !grant.verbs.iter().all(|verb| verb.trim().is_empty());
                 }
                 grant
                     .verbs
@@ -1665,12 +1668,22 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_verb_list_revokes_the_whole_grant() {
-        let (guard, policy_port, _) = guard(policy(&["click"], budget(5, 5)));
+    fn an_empty_verb_list_removes_only_a_grant_with_no_usable_verb() {
+        let mut stored = policy(&["click"], budget(5, 5));
+        stored.grants.push(contracts::ActionGrant {
+            app: "com.apple.TextEdit".into(),
+            verbs: vec![String::new()],
+            mode: None,
+            budget: None,
+        });
+        let (guard, policy_port, _) = guard(stored);
         guard
             .revoke_grant("com.apple.TextEdit", &[], ActMode::Inline)
             .unwrap();
-        assert!(policy_port.policy().grants.is_empty());
+        // The usable grant for the same app and mode is not what the user selected.
+        let left = policy_port.policy();
+        assert_eq!(left.grants.len(), 1);
+        assert_eq!(left.grants[0].verbs, ["click"]);
         // A blank app is still not a grant to withdraw.
         let issue = guard.revoke_grant("  ", &[], ActMode::Inline).unwrap_err();
         assert_eq!(issue.kind, IssueKind::PermissionDenied);
