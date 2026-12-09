@@ -1512,29 +1512,71 @@ fn named_descendant(
                     format!("could not build the name condition: {error}"),
                 )
             })?;
+    let exact = scan_descendants(container, &condition, role, |_| true)?;
+    if !exact.is_empty() {
+        return unique(exact, name);
+    }
+    // The snapshot trims and caps every name before the model sees it, so a live name that
+    // differs only by surrounding whitespace or truncation fails the exact condition. Compare
+    // the normalized names in one bounded scan before concluding the target is absent.
+    // SAFETY: builds a condition on a live client.
+    let all = unsafe { automation.CreateTrueCondition() }.map_err(|error| {
+        os(
+            "act_on_node",
+            format!("could not build the search condition: {error}"),
+        )
+    })?;
+    let normalized = scan_descendants(container, &all, role, |element| {
+        name_matches_snapshot(&property(unsafe { element.CurrentName() }), name)
+    })?;
+    unique(normalized, name)
+}
+
+/// Whether a live accessible name is the one the snapshot rendered: the snapshot trims and caps
+/// every name, so the comparison normalizes it the same way.
+fn name_matches_snapshot(live: &str, name: &str) -> bool {
+    bounded(live, MAX_NODE_NAME_CHARS) == name
+}
+
+/// The matching elements under `container` in `condition` order. The role and the extra name test
+/// both have to hold. At most two are returned, since the caller only distinguishes none, one
+/// and several.
+fn scan_descendants(
+    container: &IUIAutomationElement,
+    condition: &IUIAutomationCondition,
+    role: Option<&str>,
+    matches_name: impl Fn(&IUIAutomationElement) -> bool,
+) -> Result<Vec<IUIAutomationElement>> {
     // SAFETY: one provider search within the container's subtree; no state is changed.
     let found =
-        unsafe { container.FindAll(TreeScope_Descendants, &condition) }.map_err(|error| {
+        unsafe { container.FindAll(TreeScope_Descendants, condition) }.map_err(|error| {
             os(
                 "act_on_node",
                 format!("could not search the container: {error}"),
             )
         })?;
     let count = unsafe { found.Length() }.unwrap_or(0) as usize;
-    // A name is normally unique under one container; the cap only bounds a provider that
-    // returns a runaway list, and the match count below stops at two anyway.
+    // A name is normally unique under one container; the cap only bounds a provider that returns
+    // a runaway list, and the match count below stops at two anyway.
     let mut matches = Vec::new();
     for index in 0..count.min(MAX_SCROLL_TARGET_SCAN) {
         let Ok(element) = (unsafe { found.GetElement(index as i32) }) else {
             continue;
         };
-        if role.is_none_or(|role| role_matches(&element, role)) {
+        if role.is_none_or(|role| role_matches(&element, role)) && matches_name(&element) {
             matches.push(element);
             if matches.len() > 1 {
                 break;
             }
         }
     }
+    Ok(matches)
+}
+
+fn unique(
+    mut matches: Vec<IUIAutomationElement>,
+    name: &str,
+) -> Result<Option<IUIAutomationElement>> {
     match matches.len() {
         0 => Ok(None),
         1 => Ok(matches.pop()),
@@ -2711,6 +2753,18 @@ mod tests {
         );
         assert_eq!(non_empty(String::new()), None);
         assert_eq!(non_empty("x".to_string()), Some("x".to_string()));
+    }
+
+    #[test]
+    fn a_scroll_to_name_compares_the_same_normalized_form_as_the_snapshot() {
+        assert!(name_matches_snapshot(
+            "  Fixture target  ",
+            "Fixture target"
+        ));
+        let long = "中".repeat(MAX_NODE_NAME_CHARS + 50);
+        let rendered: String = long.chars().take(MAX_NODE_NAME_CHARS).collect();
+        assert!(name_matches_snapshot(&long, &rendered));
+        assert!(!name_matches_snapshot("Fixture other", "Fixture target"));
     }
 
     #[test]
