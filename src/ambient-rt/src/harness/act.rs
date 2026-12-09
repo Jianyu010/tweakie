@@ -95,8 +95,8 @@ struct Renewed {
     source: Option<String>,
     text: String,
     truncated: bool,
-    /// The tree as read, so a scroll-to can look for its target in it.
-    root: driver::UiNode,
+    /// The tree as read, kept only for a scroll-to, which looks for its target in it.
+    root: Option<driver::UiNode>,
 }
 
 /// The store and capture gates a scroll renewal needs. The panel's confirmed and authorized
@@ -111,8 +111,9 @@ pub struct ScrollRenewal {
 impl ScrollRenewal {
     /// A scroll changes the tree under every reference. The old read expires at once, then
     /// exactly one new read is installed; a failed read leaves the references expired instead of
-    /// keeping the old tree resolvable. One bounded local read, no retry.
-    fn renew(&self) -> Result<Renewed, Issue> {
+    /// keeping the old tree resolvable. One bounded local read, no retry. The tree is copied out
+    /// only when `keep_tree` is set: a scroll-to matches against it, a plain scroll does not.
+    fn renew(&self, keep_tree: bool) -> Result<Renewed, Issue> {
         self.snapshots.expire();
         // The action passed the gate before it ran, but this read happens after it; re-run the
         // same capture gates `desktop.read`'s refresh does, so an allowance revoked, a pause
@@ -140,7 +141,7 @@ impl ScrollRenewal {
         let (tree_text, text_truncated) = protocols::api::render_snapshot_tree(&root);
         let truncated = text_truncated || any_truncated(&root);
         let source = root.name.clone();
-        let found_in = root.clone();
+        let found_in = keep_tree.then(|| root.clone());
         self.snapshots.replace(UiSnapshot {
             id: id.clone(),
             window: binding.window,
@@ -173,14 +174,14 @@ impl ScrollRenewal {
     /// `Downgraded` note on the completed action, never a failure. Any other outcome is left
     /// untouched. A scroll-to's target is then looked up in the renewed tree.
     pub fn renew_report(&self, request: &ActionRequest, report: &mut ActionReport) {
-        let scrolls = matches!(
-            NodeVerb::parse(&request.verb),
-            Some(NodeVerb::Scroll | NodeVerb::ScrollTo)
-        );
-        if !(report.receipt.dispatched && scrolls) {
+        let verb = NodeVerb::parse(&request.verb);
+        let scroll_to = verb == Some(NodeVerb::ScrollTo);
+        if !(report.receipt.dispatched
+            && matches!(verb, Some(NodeVerb::Scroll | NodeVerb::ScrollTo)))
+        {
             return;
         }
-        match self.renew() {
+        match self.renew(scroll_to) {
             Ok(renewed) => apply_scroll_to_match(request, report, &renewed),
             Err(issue) => report.receipt.issues.push(Issue::new(
                 IssueKind::Downgraded,
@@ -201,13 +202,24 @@ fn apply_scroll_to_match(request: &ActionRequest, report: &mut ActionReport, ren
     if NodeVerb::parse(&request.verb) != Some(NodeVerb::ScrollTo) {
         return;
     }
+    // The engine trimmed the same arguments before building the driver action; match against the
+    // same values, or a padded request would verify against a name the driver never searched.
     let name = request
         .args
         .get("name")
         .and_then(|name| name.as_str())
+        .map(str::trim)
         .unwrap_or_default();
-    let role = request.args.get("role").and_then(|role| role.as_str());
-    let matches = named_nodes(&renewed.root, name, role);
+    let role = request
+        .args
+        .get("role")
+        .and_then(|role| role.as_str())
+        .map(str::trim)
+        .filter(|role| !role.is_empty());
+    let Some(root) = renewed.root.as_ref() else {
+        return;
+    };
+    let matches = named_nodes(root, name, role);
     match matches.as_slice() {
         [node] => {
             report.receipt.verified = true;
@@ -398,8 +410,8 @@ impl ActTools {
         }
     }
 
-    fn renew_after_scroll(&self) -> Result<Renewed, Issue> {
-        self.scroll_renewal().renew()
+    fn renew_after_scroll(&self, keep_tree: bool) -> Result<Renewed, Issue> {
+        self.scroll_renewal().renew(keep_tree)
     }
 }
 
@@ -532,14 +544,31 @@ impl ToolDispatchPort for ActTools {
         let mut report = self.engines.invoke(request, &app, ActMode::Inline);
         // Only a dispatched scroll or scroll-to can move the tree. A failed renewal is a note on
         // a completed action, never a failure: the old references are already expired.
-        let scrolls = matches!(
-            NodeVerb::parse(&request.verb),
-            Some(NodeVerb::Scroll | NodeVerb::ScrollTo)
-        );
-        let renewed = if report.receipt.dispatched && scrolls {
-            match self.renew_after_scroll() {
+        let verb = NodeVerb::parse(&request.verb);
+        let scroll_to = verb == Some(NodeVerb::ScrollTo);
+        let renewed = if report.receipt.dispatched
+            && matches!(verb, Some(NodeVerb::Scroll | NodeVerb::ScrollTo))
+        {
+            match self.renew_after_scroll(scroll_to) {
                 Ok(renewed) => {
                     apply_scroll_to_match(request, &mut report, &renewed);
+                    // The result audit was written at dispatch, before this read; one follow-up
+                    // line carries the verdict the renewed snapshot decided.
+                    if scroll_to
+                        && report.receipt.verified
+                        && let Err(issue) =
+                            self.engines
+                                .record_verification(request, &app, ActMode::Inline)
+                    {
+                        report.receipt.issues.push(Issue::new(
+                            IssueKind::Failed,
+                            format!(
+                                "the action ran and was verified but its verification audit \
+                                 line could not be written: {}",
+                                issue.message
+                            ),
+                        ));
+                    }
                     Some(renewed)
                 }
                 Err(issue) => {
@@ -1280,6 +1309,23 @@ mod tests {
             ActionOutcome::Done { verified: true, .. }
         ));
         assert_eq!(offer.report.receipt.observation.postcondition, Some(true));
+    }
+
+    #[test]
+    fn a_scroll_to_verifies_the_padded_name_the_engine_trimmed() {
+        let (tools, control, _) =
+            tools_with_state(policy(&["scroll-to"], &[]), found(), Some(binding()));
+        *control.tree.lock().unwrap() =
+            tree_with(vec![named_list_item("Fixture target", Some("uia-rt:2.15"))]);
+        let mut request = scroll_to_request();
+        request.args = serde_json::json!({
+            "name": " Fixture target ",
+            "role": " ListItem ",
+            "direction": "down",
+        });
+        let result = tools.call(&act_call(request), &Cancel::default());
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
+        assert!(result.action.unwrap().verified);
     }
 
     #[test]

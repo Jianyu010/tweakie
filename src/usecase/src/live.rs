@@ -338,7 +338,13 @@ impl Live {
             // renewed tree and stably addressable there, so a later step can name it.
             "in-view" => {
                 self.renewed_snapshot(summary, &stale)?;
-                let name = name.ok_or("the in-view act has no target name")?;
+                // The engine trims both arguments before the driver searches; compare the same
+                // normalized values here.
+                let name = name
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .ok_or("the in-view act has no target name")?;
+                let role = role.map(str::trim).filter(|role| !role.is_empty());
                 let current = self
                     .store
                     .current()
