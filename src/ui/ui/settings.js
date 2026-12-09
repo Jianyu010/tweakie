@@ -799,13 +799,21 @@ async function revokeGrant(grant) {
       // A repeat, or a row whose verbs the store no longer holds: do not claim a revocation.
       UI.status(
         note,
-        tf(
-          t(
-            "settings.access.grants.unchanged",
-            "{app} had no stored grant for {verbs}; the list is up to date.",
-          ),
-          { verbs: grant.verbs.join(", ") || "—", app: grant.app },
-        ),
+        next.warning
+          ? tf(
+              t(
+                "settings.access.grants.unchanged-unaudited",
+                "{app} had no stored grant for {verbs}; the list is up to date, but the audit line could not be written: {error}.",
+              ),
+              { verbs: grant.verbs.join(", ") || "—", app: grant.app, error: next.warning },
+            )
+          : tf(
+              t(
+                "settings.access.grants.unchanged",
+                "{app} had no stored grant for {verbs}; the list is up to date.",
+              ),
+              { verbs: grant.verbs.join(", ") || "—", app: grant.app },
+            ),
         next.warning ? "warn" : "muted",
       );
     } else {
