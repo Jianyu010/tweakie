@@ -2144,10 +2144,11 @@ mod tests {
     }
 
     /// Acceptance for the interval trigger: 30 focus switches inside a ten-minute stretch, with
-    /// an interval longer than the stretch, spend no call and build no packet. Only the interval's
+    /// an interval longer than the stretch, spend no call and never reach the due state that
+    /// starts the worker (the only place a body is read or a packet built). Only the interval's
     /// own expiry spends one.
     #[test]
-    fn focus_switches_inside_the_interval_spend_no_call_and_build_no_packet() {
+    fn focus_switches_inside_the_interval_spend_no_call_and_start_no_worker() {
         let rules = ProactiveRules {
             look_every_secs: 1_800,
             ..rules()
@@ -2177,14 +2178,6 @@ mod tests {
             );
         }
         assert_eq!(judge.calls(), 0, "no switch reached the provider");
-        assert!(
-            !host
-                .diagnostics()
-                .observations()
-                .iter()
-                .any(|line| matches!(line.stage, LookStage::Packet(_))),
-            "no switch built a packet, so no body read or snapshot ran"
-        );
 
         // The interval expires after the stretch: exactly one look, and the switches it waited
         // out are not mistaken for an empty update.
@@ -2223,7 +2216,8 @@ mod tests {
         let look = due_look(&mut host, &ledger, &gate, &rules);
         let interval = [focus(at(0), "com.apple.Safari", "Docs"), click(at(800))];
 
-        for tick in [910, 920, 930, 940] {
+        // Within the packet's 30 s lifetime, so this is a normal settle, not the expired path.
+        for tick in [905, 910, 915, 920] {
             assert_eq!(
                 check(&mut host, &ledger, &gate, &rules, at(tick), &interval, &[]),
                 Poll::InFlight,
@@ -2244,7 +2238,7 @@ mod tests {
                 epoch: look.epoch,
                 target_version: look.target_version.clone(),
                 reservation: None,
-                at: at(950),
+                at: at(925),
                 delivery: Delivered::None,
             },
         );

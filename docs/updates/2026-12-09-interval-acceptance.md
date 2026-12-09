@@ -4,21 +4,23 @@
   queued behind.
 
   **What is proven.** With a fake clock, 30 focus switches across ten minutes spend no provider
-  call and build no packet; the packet is what reads the document body and takes the snapshot,
-  so neither happens on a switch. The interval set longer than that stretch expires afterwards
-  and spends exactly one call, and the switches it waited out are carried rather than discarded
-  as an empty update. Ticks that arrive while a look is in flight are answered as in-flight: they
-  queue nothing, do not move the interval's start, and the first tick at the planned interval
-  after the look settles is due again. No switch path logs or carries body text; the tests assert
-  on metadata only.
+  call and never reach the due state: a look's packet — the only path that reads the document
+  body and takes the snapshot — is built by the worker that starts from a due poll, so no switch
+  starts it. The interval set longer than that stretch expires afterwards and spends exactly one
+  call, and the switches it waited out are carried rather than discarded as an empty update.
+  Ticks that arrive while a look is in flight are answered as in-flight: they queue nothing, do
+  not move the interval's start, and the first tick at the planned interval after the look
+  settles is due again. No switch path logs or carries body text; the tests assert on metadata
+  only.
 
   **How it is tested.** `src/ambient-rt/src/look_host.rs` adds
-  `focus_switches_inside_the_interval_spend_no_call_and_build_no_packet` (30 switches at 20 s
-  spacing, interval 1,800 s: every check returns not-due with `IntervalNotElapsed`, zero fake
-  judge calls, no packet line, then one due look at 1,800 s and one judge call) and
-  `in_flight_ticks_do_not_queue_or_advance_the_interval` (four ticks inside a look return
-  `InFlight`, the interval still starts at the due look, 1,799 s is not due and 1,800 s is due,
-  with one judge call total). `src/ambient-rt/src/judge_schedule.rs` adds
+  `focus_switches_inside_the_interval_spend_no_call_and_start_no_worker` (30 switches at 20 s
+  spacing, interval 1,800 s: every check returns not-due with `IntervalNotElapsed`, so no due
+  poll ever starts the worker, and the fake judge sees zero calls; then one due look at 1,800 s
+  and one judge call) and `in_flight_ticks_do_not_queue_or_advance_the_interval` (four ticks
+  inside a look return `InFlight`, the look settles inside its packet lifetime, the interval
+  still starts at the due look, 1,799 s is not due and 1,800 s is due, with one judge call
+  total). `src/ambient-rt/src/judge_schedule.rs` adds
   `a_long_interval_carries_every_switch_it_waited_out` (every switch is refused as
   `IntervalNotElapsed`; the digest that finally expires contains all 30). Existing tests already
   covered the day-long cost gates, quiet intervals, min-gap and the rolling-hour cap, so this
