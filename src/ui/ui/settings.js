@@ -750,16 +750,31 @@ function renderGrants(grants, unavailable) {
           app: grant.app,
         }),
       );
-      button.onclick = () => revokeGrant(grant, button);
+      button.onclick = () => revokeGrant(grant);
       row.append(text, button);
       return row;
     }),
   );
 }
 
-/** @param {GrantView} grant @param {HTMLButtonElement} button */
-async function revokeGrant(grant, button) {
-  button.disabled = true;
+/** @param {boolean} busy */
+function setGrantsBusy(busy) {
+  $("grants")
+    .querySelectorAll("button")
+    .forEach((button) => {
+      button.disabled = busy;
+    });
+}
+
+/** One revoke at a time: two overlapping responses can arrive out of order, and the older one
+ * would repaint a list that still contains a grant the other request removed. */
+let revokeInFlight = false;
+
+/** @param {GrantView} grant */
+async function revokeGrant(grant) {
+  if (revokeInFlight) return;
+  revokeInFlight = true;
+  setGrantsBusy(true);
   const note = $("grant-note");
   UI.status(note, "", "muted");
   try {
@@ -782,7 +797,6 @@ async function revokeGrant(grant, button) {
       "muted",
     );
   } catch (e) {
-    button.disabled = false;
     UI.status(
       note,
       tf(t("settings.access.grants.failed", "Could not revoke the grant: {error}"), {
@@ -790,6 +804,10 @@ async function revokeGrant(grant, button) {
       }),
       "warn",
     );
+  } finally {
+    revokeInFlight = false;
+    // A successful render rebuilt the rows; after a failure the old ones must re-enable.
+    setGrantsBusy(false);
   }
 }
 
