@@ -1078,7 +1078,7 @@ pub struct NodeActionRequest {
 
 /// What the driver observed about the target after a quiet action. A facet is `None` when the
 /// read failed or ran out of budget: unknown is not absent, and never a default.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NodeObservation {
     /// The target was still present. `Some(false)` only when the bound window is known gone.
     pub target_present: Option<bool>,
@@ -1086,6 +1086,9 @@ pub struct NodeObservation {
     pub window_exists: Option<bool>,
     /// The target held keyboard focus after the action.
     pub focused: Option<bool>,
+    /// The target's value after the action, bounded by [`ACTION_VALUE_READ_CAP`]. Read only for
+    /// a value write; `None` is unknown, never an empty value.
+    pub value: Option<String>,
 }
 
 /// What the platform accepted and observed. `dispatched` means the OS accepted the call;

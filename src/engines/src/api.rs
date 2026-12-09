@@ -543,6 +543,7 @@ mod tests {
                         target_present: Some(true),
                         window_exists: Some(true),
                         focused: Some(false),
+                        value: None,
                     },
                 }),
             }
@@ -559,6 +560,7 @@ mod tests {
                         target_present: Some(true),
                         window_exists: Some(true),
                         focused: Some(false),
+                        value: None,
                     },
                 }),
             }

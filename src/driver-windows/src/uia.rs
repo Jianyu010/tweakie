@@ -294,8 +294,13 @@ impl Uia {
             }
         };
         // The outcome above is final; the observation is best-effort and its failure cannot
-        // change `dispatched` or the state the action already reported.
+        // change `dispatched`. A value write receives its re-read value from here, so a missed
+        // observation leaves it unknown and the write unverified rather than failing it.
         if let Ok(observation) = observation_rx.recv_timeout(NODE_OBSERVATION_TIMEOUT) {
+            if let Some(value) = &observation.value {
+                result.observed_value = Some(value.clone());
+                result.state.value = Some(value.clone());
+            }
             result.observation = observation;
         }
         Ok(result)
@@ -504,6 +509,7 @@ fn serve(automation: &IUIAutomation, request: Request) {
             .unwrap_or_else(|_| Err(os("act_on_node", "UI Automation panicked".into())));
             match acted {
                 Ok(acted) => {
+                    let reads_value = matches!(action, NodeAction::SetValue(_));
                     let Acted {
                         result,
                         element,
@@ -511,9 +517,10 @@ fn serve(automation: &IUIAutomation, request: Request) {
                     } = acted;
                     let _ = reply.send(Ok(result));
                     // Everything above is settled; a slow observation loses only facets.
-                    let observation =
-                        catch_unwind(AssertUnwindSafe(|| observe_target(&element, window)))
-                            .unwrap_or_default();
+                    let observation = catch_unwind(AssertUnwindSafe(|| {
+                        observe_target(&element, window, reads_value)
+                    }))
+                    .unwrap_or_default();
                     let _ = observation_reply.send(observation);
                 }
                 Err(error) => {
@@ -1266,21 +1273,13 @@ fn node_action(
                     format!("the node refused the value: {error}"),
                 )
             })?;
-            // One re-read of the target's value — the facet this action consumes. The read
-            // shares the value pattern already held, so no pattern is looked up again; a failed
-            // read leaves `None` (not evidence of failure) and the state's other facets unknown.
-            let observed = unsafe { pattern.CurrentValue() }
-                .ok()
-                .map(|value| bounded_verbatim(&value.to_string(), MAX_ACTION_VALUE_CHARS));
-            let state = NodeState {
-                value: observed.clone(),
-                ..NodeState::default()
-            };
+            // The value re-read is deferred to the observation, after this result is reported:
+            // a slow read must not turn an applied write into a timeout.
             Ok(Acted {
                 result: NodeActionResult {
                     dispatched: true,
-                    observed_value: observed,
-                    state,
+                    observed_value: None,
+                    state: NodeState::default(),
                     observation: NodeObservation::default(),
                 },
                 element,
@@ -1300,23 +1299,39 @@ struct Acted {
 
 /// Observe the target after its action result is already on its way to the caller. The window
 /// check is local; one provider read answers presence and focus, and a failed read stays unknown
-/// rather than claiming the target vanished. Running this after the reply means a slow or wedged
-/// read can only lose facets; it cannot turn an applied action into a timeout.
-fn observe_target(element: &IUIAutomationElement, window: HWND) -> NodeObservation {
+/// rather than claiming the target vanished. A value write also re-reads the value here, after
+/// the reply, so a slow read can only lose facets; it cannot turn an applied action into a
+/// timeout.
+fn observe_target(
+    element: &IUIAutomationElement,
+    window: HWND,
+    read_value: bool,
+) -> NodeObservation {
     // SAFETY: a local window query; no state is changed.
     if !unsafe { IsWindow(Some(window)) }.as_bool() {
         return NodeObservation {
             target_present: Some(false),
             window_exists: Some(false),
             focused: None,
+            value: None,
         };
     }
     // SAFETY: reads the element's focus property; no state is changed.
     let focus = unsafe { element.CurrentHasKeyboardFocus() }.ok();
+    let value = read_value
+        .then(|| {
+            // SAFETY: pattern lookup and value read on a live element; no state is changed.
+            unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+                .ok()
+                .and_then(|pattern| unsafe { pattern.CurrentValue() }.ok())
+                .map(|value| bounded_verbatim(&value.to_string(), MAX_ACTION_VALUE_CHARS))
+        })
+        .flatten();
     NodeObservation {
         target_present: focus.map(|_| true),
         window_exists: Some(true),
         focused: focus.map(|focused| focused.as_bool()),
+        value,
     }
 }
 

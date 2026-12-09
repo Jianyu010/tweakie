@@ -20,7 +20,7 @@
   `dispatched` stays separate from `verified`.
 
   After dispatch the driver observes the target only: the window check is local, one provider
-  read answers presence and focus, and `set-value` reuses its value pattern for the value read.
+  read answers presence and focus, and `set-value` reads its value through the value pattern.
   The action's result is reported to the caller before the observation runs, and the observation
   gets its own short wait, so a slow or wedged read can only lose facets — it can never turn an
   applied action into an error or change `dispatched`. There is no whole-tree re-read, no
