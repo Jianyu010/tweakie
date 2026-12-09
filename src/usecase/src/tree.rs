@@ -470,6 +470,12 @@ fn numbers(file: &CaseFile) -> Result<(), String> {
                         i + 1
                     ));
                 }
+                if expect_issue.is_some() && expect.is_some() {
+                    return Err(format!(
+                        "step {}: `act` takes `expect` or `expect_issue`, never both",
+                        i + 1
+                    ));
+                }
                 if let Some(kind) = expect_issue
                     && serde_json::from_value::<contracts::IssueKind>(serde_json::Value::String(
                         kind.clone(),
@@ -1138,6 +1144,11 @@ mod tests {
         let orphan = with(r#"act = { node = "n", verb = "toggle", expect_contains = "e-stop" }"#);
         let error = numbers(&orphan).unwrap_err();
         assert!(error.contains("needs an `expect_issue`"), "{error}");
+        let both = with(
+            r#"act = { snapshot = "s", node = "n", verb = "toggle", expect = "verified", expect_issue = "expired" }"#,
+        );
+        let error = numbers(&both).unwrap_err();
+        assert!(error.contains("never both"), "{error}");
     }
 
     #[test]

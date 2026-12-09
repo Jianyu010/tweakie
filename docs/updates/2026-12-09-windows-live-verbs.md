@@ -29,7 +29,7 @@
 
   **Live evidence (Windows 11, 2026-12-09).** Each case was run with
   `usecase run --case cua-act/<case> --no-agent` after `cargo build -p usecase`; each printed a
-  per-case `PASS`; the eight cases:
+  per-case `PASS`; the nine cases:
 
   - `live-read-recover` — a reference from a superseded snapshot recovers with one bounded
     re-read and a note that the earlier reference expired.
@@ -41,6 +41,9 @@
     `verified=true`.
   - `live-expand-collapse-tree` — collapse and expand each dispatch and verify the observed
     expansion state.
+  - `live-act-after-recovery` — after a second snapshot expires the first, a recovering read
+    re-reads the node, and a following act with no snapshot label resolves the fixture alias in
+    that recovered tree, toggles the checkbox and verifies the observed flip.
   - `live-refusals` — an expired reference is refused as `Expired` and a verb the node does not
     advertise as `Unsupported`; neither dispatches.
   - `live-no-grant` — a default-deny policy asks for authorization and nothing dispatches.

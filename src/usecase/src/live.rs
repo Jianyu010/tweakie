@@ -233,10 +233,18 @@ impl Live {
                     .store
                     .current()
                     .ok_or("an act without a snapshot label needs a current snapshot")?;
-                let node = self.node_id(current.id.0.as_str(), node)?;
+                let node_id = match self
+                    .nodes
+                    .get(current.id.0.as_str())
+                    .and_then(|aliases| aliases.get(node))
+                {
+                    Some(id) => id.clone(),
+                    // The current tree may be one a recovering read produced.
+                    None => resolve_identity(&current.root, &self.fixture, node)?,
+                };
                 NodeRef {
                     snapshot: current.id.clone(),
-                    node,
+                    node: node_id,
                 }
             }
         };
@@ -353,9 +361,12 @@ fn fixture_alias(
         .ok_or_else(|| format!("`{node}` is not a fixture alias in snapshot `{snapshot}`"))
 }
 
-/// The one error node a control's identity resolves to, held to the actions and state the
-/// fixture declares. A missing, ambiguous or unaddressable control fails the snapshot step.
-fn resolve_control(root: &driver::UiNode, control: &FixtureControl) -> Result<NodeId, String> {
+/// The one node a fixture control names in `root`, by role and name or by its position among
+/// the role's nodes. A missing, ambiguous or unaddressable control fails here.
+fn select_node<'a>(
+    root: &'a driver::UiNode,
+    control: &FixtureControl,
+) -> Result<(NodeId, &'a driver::UiNode), String> {
     let mut matches = Vec::new();
     collect_matches(root, control, &mut matches);
     let node = match (control.index, matches.as_slice()) {
@@ -397,6 +408,13 @@ fn resolve_control(root: &driver::UiNode, control: &FixtureControl) -> Result<No
             control.alias
         ));
     }
+    Ok((id.clone(), node))
+}
+
+/// The one error node a control's identity resolves to, held to the actions and state the
+/// fixture declares. A missing, ambiguous or unaddressable control fails the snapshot step.
+fn resolve_control(root: &driver::UiNode, control: &FixtureControl) -> Result<NodeId, String> {
+    let (id, node) = select_node(root, control)?;
     for action in &control.actions {
         if !node
             .actions
@@ -428,7 +446,23 @@ fn resolve_control(root: &driver::UiNode, control: &FixtureControl) -> Result<No
             ));
         }
     }
-    Ok(id.clone())
+    Ok(id)
+}
+
+/// The node id a fixture alias names in `root`, without the state assertions a snapshot step
+/// applies. A recovering read replaces the tree, so a later bare act resolves there instead of
+/// failing on a map only snapshot steps fill.
+fn resolve_identity(
+    root: &driver::UiNode,
+    fixture: &SnapshotFixture,
+    alias: &str,
+) -> Result<NodeId, String> {
+    let control = fixture
+        .control
+        .iter()
+        .find(|control| control.alias == alias)
+        .ok_or_else(|| format!("`{alias}` is not a fixture control"))?;
+    select_node(root, control).map(|(id, _)| id)
 }
 
 fn collect_matches<'a>(
@@ -576,6 +610,20 @@ mod tests {
         node.id_is_fallback = true;
         let error = resolve_control(&node, &control("toggle")).unwrap_err();
         assert!(error.contains("fallback identity"), "{error}");
+    }
+
+    #[test]
+    fn a_recovered_tree_resolves_a_fixture_alias_by_identity() {
+        let tree = checkbox("Fixture toggle", vec![NodeActionKind::Toggle]);
+        let fixture = SnapshotFixture {
+            control: vec![control("toggle")],
+        };
+        assert_eq!(
+            resolve_identity(&tree, &fixture, "toggle").unwrap().0,
+            "uia-rt:Fixture toggle"
+        );
+        let error = resolve_identity(&tree, &fixture, "other").unwrap_err();
+        assert!(error.contains("is not a fixture control"), "{error}");
     }
 
     #[test]

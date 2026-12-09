@@ -56,6 +56,16 @@ DIFFERS_BY = {"wording", "state", "route"}
 STEPS = {"open", "front", "wait", "act", "look", "ask", "snapshot", "read"}
 # The outcomes a live act step's receipt may be held to (#520).
 ACT_OUTCOMES = {"verified", "dispatched", "unverified", "needs-authorization"}
+# The keys and codes `FixtureControl` accepts (src/usecase/src/tree.rs).
+FIXTURE_KEYS = {"alias", "role", "name", "index", "actions", "toggled", "selected", "expanded"}
+FIXTURE_ACTIONS = {"invoke", "value", "toggle", "select", "expand", "collapse", "scroll"}
+FIXTURE_STATES = {
+    "toggled": {"on", "off", "indeterminate"},
+    "selected": {"selected", "unselected"},
+    "expanded": {"expanded", "collapsed", "partially-expanded", "leaf"},
+}
+# The modes a grant may name (contracts::ActMode).
+POLICY_MODES = {"inline", "background"}
 # What a `look` step must end in: a structured verdict (either decision), a spoken bubble, or
 # silence. Only `verdict` is deterministic against a real model.
 LOOK_EXPECT = {"verdict", "spoken", "silent"}
@@ -471,11 +481,12 @@ def check_steps(where: str, c: Case) -> list[str]:
                     if k in value
                 )
                 or ("expect" not in value and "expect_issue" not in value)
+                or ("expect" in value and "expect_issue" in value)
                 or ("expect_contains" in value and "expect_issue" not in value)
             ):
                 out.append(
                     f"{where}: step {i} `act` needs `node` and `verb`, an optional `snapshot`, "
-                    f"`value` and `expect_contains`, and `expect` or `expect_issue`"
+                    f"`value` and `expect_contains`, and exactly one of `expect` or `expect_issue`"
                 )
             else:
                 if "expect_issue" in value and value["expect_issue"] not in ISSUE_KINDS:
@@ -555,6 +566,60 @@ def check_steps(where: str, c: Case) -> list[str]:
     return out
 
 
+def budget_problems(where: str, name: str, budget: object) -> list[str]:
+    """The field types `contracts::ActionBudget` deserializes."""
+    if not isinstance(budget, dict):
+        return [f"{where}: `setup.policy` fixture `{name}` `budget` must be an object"]
+    out: list[str] = []
+    for key in ("per_session", "per_hour"):
+        value = budget.get(key)
+        if value is not None and (
+            not isinstance(value, int) or isinstance(value, bool) or value < 0
+        ):
+            out.append(
+                f"{where}: `setup.policy` fixture `{name}` `budget.{key}` must be a "
+                f"non-negative integer"
+            )
+    return out
+
+
+def check_policy_shape(where: str, name: str, data: dict) -> list[str]:
+    """The field types `contracts::ActionPolicy` deserializes; unknown keys are allowed."""
+    out: list[str] = []
+    grants = data.get("grants", [])
+    if not isinstance(grants, list):
+        out.append(f"{where}: `setup.policy` fixture `{name}` `grants` must be a list")
+    else:
+        for i, grant in enumerate(grants, 1):
+            if not isinstance(grant, dict) or not isinstance(grant.get("app"), str):
+                out.append(
+                    f"{where}: `setup.policy` fixture `{name}` grant {i} needs an `app` string"
+                )
+                continue
+            verbs = grant.get("verbs", [])
+            if not isinstance(verbs, list) or not all(isinstance(v, str) for v in verbs):
+                out.append(
+                    f"{where}: `setup.policy` fixture `{name}` grant {i} `verbs` must be a "
+                    f"list of strings"
+                )
+            if "mode" in grant and grant["mode"] not in POLICY_MODES:
+                out.append(
+                    f"{where}: `setup.policy` fixture `{name}` grant {i} `mode` must be one "
+                    f"of {sorted(POLICY_MODES)}"
+                )
+            if "budget" in grant:
+                out += budget_problems(where, name, grant["budget"])
+    out += budget_problems(where, name, data.get("budget", {}))
+    irreversible = data.get("irreversible", [])
+    if not isinstance(irreversible, list) or not all(isinstance(v, str) for v in irreversible):
+        out.append(
+            f"{where}: `setup.policy` fixture `{name}` `irreversible` must be a list of strings"
+        )
+    if "stopped" in data and not isinstance(data["stopped"], bool):
+        out.append(f"{where}: `setup.policy` fixture `{name}` `stopped` must be true or false")
+    return out
+
+
 def check_live_inputs(where: str, c: Case, setup: dict) -> list[str]:
     """A live step needs the binding and snapshot fixtures, and both fixtures must parse."""
     out: list[str] = []
@@ -621,6 +686,8 @@ def check_live_inputs(where: str, c: Case, setup: dict) -> list[str]:
         else:
             if not isinstance(data, dict):
                 out.append(f"{where}: `setup.policy` fixture `{policy}` must be a JSON object")
+            else:
+                out += check_policy_shape(where, policy, data)
     snapshot = setup.get("snapshot")
     if isinstance(snapshot, str) and snapshot.strip():
         try:
@@ -632,20 +699,52 @@ def check_live_inputs(where: str, c: Case, setup: dict) -> list[str]:
             controls = data.get("control", [])
             aliases: set[str] = set()
             for control in controls if isinstance(controls, list) else []:
+                index = control.get("index") if isinstance(control, dict) else None
                 if (
                     not isinstance(control, dict)
+                    or set(control) - FIXTURE_KEYS
                     or not all(
                         isinstance(control.get(k), str) and control[k].strip()
                         for k in ("alias", "role")
                     )
                     or (
+                        "name" in control
+                        and (not isinstance(control["name"], str) or not control["name"].strip())
+                    )
+                    or (
                         not (isinstance(control.get("name"), str) and control["name"].strip())
-                        and not isinstance(control.get("index"), int)
+                        and not (
+                            isinstance(index, int) and not isinstance(index, bool) and index >= 0
+                        )
                     )
                 ):
                     out.append(
-                        f"{where}: `setup.snapshot` fixture `{snapshot}` needs alias, role and "
-                        f"a name or an index"
+                        f"{where}: `setup.snapshot` fixture `{snapshot}` needs alias, role, a "
+                        f"non-blank name or an index, and known keys"
+                    )
+                    break
+                actions = control.get("actions", [])
+                if not isinstance(actions, list) or not all(
+                    isinstance(action, str) and action in FIXTURE_ACTIONS
+                    for action in actions
+                ):
+                    out.append(
+                        f"{where}: `setup.snapshot` fixture `{snapshot}` control "
+                        f"`{control['alias']}` names an unknown action"
+                    )
+                    break
+                state = next(
+                    (
+                        key
+                        for key, codes in FIXTURE_STATES.items()
+                        if key in control and control[key] not in codes
+                    ),
+                    None,
+                )
+                if state is not None:
+                    out.append(
+                        f"{where}: `setup.snapshot` fixture `{snapshot}` control "
+                        f"`{control['alias']}` has an unknown `{state}` code"
                     )
                     break
                 if control["alias"] in aliases:

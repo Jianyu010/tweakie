@@ -145,6 +145,7 @@ Family `cua-act` · floor `weekly` · status `active` · guards #466
 | [`act-receipt`](cua-act/cases/act-receipt/case.toml) |  | The receipt states what happened, and an irreversible verb waits for confirmation | weekly | documented | windows, macos | no |
 | [`e-stop`](cua-act/cases/e-stop/case.toml) |  | The e-stop refuses every later act and is audited; resume is explicit | weekly | documented | windows, macos | no |
 | [`expand-collapse-tree`](cua-act/cases/expand-collapse-tree/case.toml) |  | A tree node expands and collapses through its expand/collapse pattern | weekly | documented | windows | no |
+| [`live-act-after-recovery`](cua-act/cases/live-act-after-recovery/case.toml) |  | An act after a recovering read acts on the recovered tree | weekly | probation | windows | no |
 | [`live-e-stop`](cua-act/cases/live-e-stop/case.toml) |  | The e-stop refuses a granted act and the refusal names the stop | weekly | probation | windows | no |
 | [`live-expand-collapse-tree`](cua-act/cases/live-expand-collapse-tree/case.toml) |  | A tree node collapses and expands through its expand/collapse pattern | weekly | probation | windows | no |
 | [`live-no-grant`](cua-act/cases/live-no-grant/case.toml) |  | Without a grant the act asks for authorization and does not run | weekly | probation | windows | no |

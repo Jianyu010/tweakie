@@ -442,3 +442,33 @@ def test_a_non_utf8_snapshot_fixture_is_reported_not_crashed(tmp_path):
     controls.write_bytes('[[control]]\nalias = "toggle"'.encode("utf-16"))
     found = problems(root)
     assert any("`setup.snapshot` fixture" in p and "does not parse" in p for p in found)
+
+
+def test_an_act_takes_exactly_one_expected_outcome(tmp_path):
+    text = LIVE_CASE.replace(
+        'expect_issue = "expired"', 'expect_issue = "expired", expect = "verified"'
+    )
+    found = problems(live_tree(tmp_path, text))
+    assert any("exactly one of `expect` or `expect_issue`" in p for p in found)
+
+
+def test_fixture_action_and_state_codes_are_checked(tmp_path):
+    root = live_tree(tmp_path)
+    controls = root / "demo" / "fixtures" / "controls.toml"
+    controls.write_text(
+        CONTROLS.replace('actions = ["toggle"]', 'actions = ["press"]'), encoding="utf-8"
+    )
+    assert any("names an unknown action" in p for p in problems(root))
+    controls.write_text(CONTROLS.replace('toggled = "off"', 'toggled = "yes"'), encoding="utf-8")
+    assert any("unknown `toggled` code" in p for p in problems(root))
+
+
+def test_policy_shape_is_checked(tmp_path):
+    root = live_tree(tmp_path)
+    policy = root / "demo" / "fixtures" / "policy.json"
+    policy.write_text('{"stopped": "yes"}', encoding="utf-8")
+    assert any("`stopped` must be true or false" in p for p in problems(root))
+    policy.write_text('{"grants": "all"}', encoding="utf-8")
+    assert any("`grants` must be a list" in p for p in problems(root))
+    policy.write_text('{"budget": {"per_session": -1}}', encoding="utf-8")
+    assert any("`budget.per_session` must be a non-negative integer" in p for p in problems(root))
