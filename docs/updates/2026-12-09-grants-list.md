@@ -9,7 +9,9 @@
 
   Each row has Revoke. The revoke runs under the same policy-change lock as the allowlist edits
   and the final provider send, then writes the policy through the guard, so the file and the
-  live gate agree before the call returns. The grant is audited, the conversation's copy of the
+  live gate agree before the call returns. Gate checks read the policy under the same book lock
+  the revoke holds, and confirmations do too, so a check already in flight cannot resume on the
+  grant that was just withdrawn. The grant is audited, the conversation's copy of the
   same app, verbs and mode is dropped, and outstanding confirmations for those verbs are
   cancelled; the next action that needs the permission asks for authorization again. A
   confirmation card for the withdrawn grant is dropped with its ticket, so the panel never offers

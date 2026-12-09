@@ -490,14 +490,15 @@ impl Guard {
         ticket_now: Instant,
     ) -> Result<GuardVerdict, Issue> {
         self.refuse_unavailable()?;
-        let policy = self.policy.policy();
-        self.refuse_while_stopped(&policy)?;
         let (request, app, mode) = action_parts(subject)?;
         let mut book = self.book();
-        // The runtime e-stop is re-read under the book lock: `stop` sets it and clears pending
-        // tickets under this lock, so a stop that landed after the fast-path read above cannot
-        // be spent through, and a ticket issued here cannot outlive it. The persisted flag uses
-        // the snapshot read above, so no policy-port call runs while the lock is held.
+        // Read the policy under the book lock: a revoke holds the same lock while it writes and
+        // clears, so this check cannot resume on a grant the user just withdrew. The port call
+        // here keeps the book-then-port order `authorize` and `revoke_grant` use.
+        let policy = self.policy.policy();
+        // The runtime e-stop is re-read with the fresh policy: `stop` sets the flag before it
+        // clears pending tickets under this lock, so a stop that landed cannot be spent through,
+        // and a ticket issued here cannot outlive it.
         if self.stop.load(Ordering::SeqCst) || policy.stopped {
             return Err(stopped_issue());
         }
@@ -545,10 +546,11 @@ impl Guard {
         ticket_now: Instant,
     ) -> Result<GuardVerdict, Issue> {
         self.refuse_unavailable()?;
-        let policy = self.policy.policy();
-        self.refuse_while_stopped(&policy)?;
         let (request, app, mode) = action_parts(subject)?;
         let mut book = self.book();
+        // Read the policy under the book lock, like `check_at_instant`, so a confirmation
+        // cannot run on a grant a concurrent revoke just withdrew.
+        let policy = self.policy.policy();
         if self.stop.load(Ordering::SeqCst) || policy.stopped {
             return Err(stopped_issue());
         }
