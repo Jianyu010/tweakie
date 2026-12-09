@@ -865,8 +865,13 @@ function downloadText(name, text) {
   const link = document.createElement("a");
   link.href = url;
   link.download = name;
+  // WebKit ignores a click on an anchor that is not in the document, and revoking the blob
+  // URL before the save commits can cancel it; mount the anchor first and free the URL later.
+  link.hidden = true;
+  document.body.append(link);
   link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 0);
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
 /** @param {string} command @param {string} name */
