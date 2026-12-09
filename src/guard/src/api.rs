@@ -337,19 +337,21 @@ impl Guard {
                 return Err(issue);
             }
         };
-        if changed {
+        let audit = if changed {
             self.audit_event(&format!(
                 "the user revoked {what} for `{app}` in {} mode",
                 grants::mode_name(mode),
-            ))?;
+            ))
         } else {
             // A repeated revoke, or one whose verb the grant no longer covers, changed nothing:
             // the audit must not claim a withdrawal the store did not make.
             self.audit_event(&format!(
                 "the user's revoke of {what} for `{app}` in {} mode matched no standing grant",
                 grants::mode_name(mode),
-            ))?;
-        }
+            ))
+        };
+        // The store already removed the grant; the in-memory copies die with it even if the
+        // audit cannot be written, so a failed audit never leaves a revoke half applied.
         book.tickets.clear_grant(app, mode, verbs);
         book.session_grants.retain_mut(|existing| {
             if existing.app != app || grants::granted_mode(existing) != mode {
@@ -368,6 +370,7 @@ impl Guard {
             existing.verbs.len() == before
                 || !existing.verbs.iter().all(|verb| verb.trim().is_empty())
         });
+        audit?;
         Ok(changed)
     }
 
@@ -1747,6 +1750,51 @@ mod tests {
                 .iter()
                 .any(|event| event.message.contains("not revoked"))
         );
+    }
+
+    #[test]
+    fn a_failed_revoke_audit_still_drops_the_session_copy_and_the_ticket() {
+        let (guard, policy_port, audit) = guard(policy(&["click", "delete"], budget(5, 5)));
+        guard
+            .authorize(
+                "com.apple.TextEdit",
+                "click",
+                ActMode::Inline,
+                AuthorizationScope::Session,
+            )
+            .unwrap();
+        let click = click_request();
+        let delete = delete_request("note");
+        let GuardVerdict::NeedsConfirmation(ticket) = guard
+            .check_at(action(&delete, ActMode::Inline), t0())
+            .unwrap()
+        else {
+            panic!("an irreversible verb must still need confirmation");
+        };
+
+        audit.fail.store(true, Ordering::SeqCst);
+        let issue = guard
+            .revoke_grant(
+                "com.apple.TextEdit",
+                &["click".into(), "delete".into()],
+                ActMode::Inline,
+            )
+            .unwrap_err();
+        assert_eq!(issue.kind, IssueKind::Failed);
+
+        // The policy write already happened, so the in-memory copies must die with it even
+        // though the revoke reports the audit failure.
+        assert!(policy_port.policy().grants.is_empty());
+        assert_eq!(
+            guard
+                .check_at(action(&click, ActMode::Inline), t0())
+                .unwrap(),
+            GuardVerdict::NeedsAuthorization
+        );
+        let issue = guard
+            .check_confirmed_at(action(&delete, ActMode::Inline), &ticket, t0())
+            .unwrap_err();
+        assert!(issue.message.contains("withdrawn"));
     }
 
     #[test]
