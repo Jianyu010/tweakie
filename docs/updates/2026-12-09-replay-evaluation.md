@@ -17,9 +17,9 @@
   app exports and prints relative offsets, never absolute times, and never a window title,
   document name, URL or body text. A line that never attached to a poll is counted as an orphan
   instead of being silently dropped — even when every retained line is an orphan — and a
-  malformed line fails with its number. A worker that outlived its window and settles after the
-  loop started a newer look records no judge or bubble stage, so its late answer is never
-  attached to the newer check.
+  malformed line fails with its number. A worker that outlived its window and reports after the
+  loop started a newer look records no packet, judge or bubble stage, so neither its late packet
+  nor its late answer is attached to the newer check.
 
   **Word loop.** A new bounded metrics ring records one line per content operation — read,
   propose, apply — with the outcome (`Ok`, `Unsupported`, `NeedsAuthorization`, `Conflict`,
@@ -92,7 +92,7 @@
   attributed without a second poll, why-now, packet and judge attachment, orphan lines including
   an orphan-only file, the per-poll budget render, newest-day window, out-of-order lines,
   JSON-lines round-trip, malformed-line numbers, a text-free render, and an empty day; a stale
-  settle records no judge or bubble stage), for the metrics ring (rates, a target change counted
+  worker records neither its packet nor its settle stages), for the metrics ring (rates, a target change counted
   as the only conflict, a refused write counted as not-done, nearest-rank percentiles, undo
   coverage with an open record, one-day retention, hard bound, JSON-lines round-trip, malformed
   lines) and for the live recording path (one line per read/propose/apply with the undo flag

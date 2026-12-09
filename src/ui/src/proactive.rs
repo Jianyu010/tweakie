@@ -458,9 +458,10 @@ pub fn spawn_look(
                 lock(&host).stop_look(look_at, LookStop::PacketOverBudget);
                 return;
             }
-            {
+            let recorded = {
                 let mut host = lock(&host);
                 host.note_packet(
+                    look_at,
                     SystemTime::now(),
                     PacketObservation {
                         chars: rendered.chars,
@@ -470,21 +471,24 @@ pub fn spawn_look(
                         hash: rendered.hash,
                         truncated: rendered.truncated,
                     },
+                )
+            };
+            // Size, hash and version only; the packet's text never reaches a log. A stale worker's
+            // packet belongs to no tracked check, so its line would only mislead.
+            if recorded {
+                eprintln!(
+                    "tweakie: proactive packet: {} chars, ~{} tokens, reserved {}, nodes {}, hash {:016x}, target {:?}",
+                    rendered.chars,
+                    rendered.tokens,
+                    rendered.reservation,
+                    rendered.nodes,
+                    rendered.hash,
+                    built.target_version.as_ref().map(|version| (
+                        version.target_anchor.0.as_str(),
+                        version.target_hash.0.as_str()
+                    )),
                 );
             }
-            // Size, hash and version only; the packet's text never reaches a log.
-            eprintln!(
-                "tweakie: proactive packet: {} chars, ~{} tokens, reserved {}, nodes {}, hash {:016x}, target {:?}",
-                rendered.chars,
-                rendered.tokens,
-                rendered.reservation,
-                rendered.nodes,
-                rendered.hash,
-                built.target_version.as_ref().map(|version| (
-                    version.target_anchor.0.as_str(),
-                    version.target_hash.0.as_str()
-                )),
-            );
             look.prompt.digest = rendered.text;
             // The said-recently lines travel in the packet text now; the separate prompt field
             // is cleared so the model is told once and the usage estimate counts them once.

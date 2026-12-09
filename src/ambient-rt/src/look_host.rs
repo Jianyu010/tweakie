@@ -291,9 +291,21 @@ impl LookHost {
     }
 
     /// Records the packet a due look is about to send, for the "what did the last look cost"
-    /// line. Sizes, a hash and the reservation only; the text never reaches the timeline.
-    pub fn note_packet(&mut self, at: SystemTime, packet: PacketObservation) {
+    /// line. Sizes, a hash and the reservation only; the text never reaches the timeline. A
+    /// worker that outlived [`MAX_IN_FLIGHT`] may report after the loop recovered with a newer
+    /// look; only a packet that still owns the in-flight mark is recorded, so it cannot be
+    /// attached to the newer check. Returns whether the packet was recorded.
+    pub fn note_packet(
+        &mut self,
+        look_at: SystemTime,
+        at: SystemTime,
+        packet: PacketObservation,
+    ) -> bool {
+        if self.in_flight_since != Some(look_at) {
+            return false;
+        }
         self.diagnostics.record_packet(at, packet);
+        true
     }
 
     /// Cheap check: pause/exclusion, then the bubble gate, the hourly bucket and the schedule.
@@ -1977,6 +1989,50 @@ mod tests {
             check(&mut host, &ledger, &gate, &rules, at(1953), &interval, &[]),
             Poll::InFlight
         );
+    }
+
+    #[test]
+    fn a_stale_worker_cannot_attach_its_packet_to_a_newer_look() {
+        let rules = rules();
+        let gate = open_gate(&rules);
+        let ledger = Ledger::memory();
+        let mut host = LookHost::new(&rules);
+        let first = due_look(&mut host, &ledger, &gate, &rules);
+        let interval = [
+            focus(at(0), "com.apple.Safari", "Docs"),
+            click(at(800)),
+            click(at(1600)),
+        ];
+        let second = match check(&mut host, &ledger, &gate, &rules, at(1900), &interval, &[]) {
+            Poll::Due(look) => look,
+            other => panic!("expected a recovered look, got {other:?}"),
+        };
+
+        let packet = PacketObservation {
+            chars: 120,
+            tokens: 40,
+            reserved: 44,
+            nodes: 3,
+            hash: 7,
+            truncated: false,
+        };
+        // The stale worker's packet describes the first check, not the newer one; recording it
+        // would attach it to the newer check and orphan the newer worker's own packet.
+        assert!(!host.note_packet(first.at, at(1950), packet));
+        assert!(
+            !host
+                .diagnostics()
+                .observations()
+                .iter()
+                .any(|line| matches!(line.stage, LookStage::Packet(_)))
+        );
+
+        // The newer worker's own packet is recorded.
+        assert!(host.note_packet(second.at, at(1951), packet));
+        assert!(matches!(
+            host.diagnostics().last().map(|line| &line.stage),
+            Some(LookStage::Packet(_))
+        ));
     }
 
     #[test]
