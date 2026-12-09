@@ -11,8 +11,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use ambient_rt::api::{
     AnalysisResult, Cancel, DEFAULT_INPUT_TOKENS, Delivered, DraftSource, GateDecision, Judge,
-    JudgePrompt, Look, LookHost, MAX_RECENT_ACTIONS, MIN_IDLE, PacketObservation, PacketSlice,
-    PacketSource, PollReason, Route, SliceKind, WorkPacket, WorkspaceIdentity,
+    JudgePrompt, Look, LookHost, LookStop, MAX_RECENT_ACTIONS, MIN_IDLE, PacketObservation,
+    PacketSlice, PacketSource, Route, SliceKind, WorkPacket, WorkspaceIdentity,
     reservation_for_limits, route, spoken_line, workspace_kind,
 };
 use contracts::{
@@ -378,7 +378,7 @@ pub fn spawn_look(
                 JudgeStatus::Ready(agent) => agent,
                 JudgeStatus::Unavailable(reason) => {
                     eprintln!("tweakie: proactive look skipped: {reason}");
-                    lock(&host).abandon(look_at);
+                    lock(&host).stop_look(look_at, LookStop::JudgeUnavailable);
                     return;
                 }
             };
@@ -394,7 +394,7 @@ pub fn spawn_look(
                 .unwrap_or_default();
             if remaining.is_zero() {
                 eprintln!("tweakie: proactive look skipped: the packet expired before the call");
-                lock(&host).abandon(look_at);
+                lock(&host).stop_look(look_at, LookStop::PacketExpired);
                 return;
             }
             let output_limit = budgets.oneshot_model_max_tokens.max(1);
@@ -421,7 +421,7 @@ pub fn spawn_look(
                 eprintln!(
                     "tweakie: proactive look skipped: capture or front changed before the call"
                 );
-                lock(&host).abandon(look_at);
+                lock(&host).stop_look(look_at, LookStop::FrontChanged);
                 return;
             }
             // Reserve the declared input budget plus the output ceiling before the packet is
@@ -439,15 +439,9 @@ pub fn spawn_look(
                 eprintln!(
                     "tweakie: proactive look skipped: the hour could not reserve {needed} tokens"
                 );
-                let mut host = lock(&host);
-                let session = lock(&state.session);
-                host.note_skip(
-                    SystemTime::now(),
-                    PollReason::OverBudget,
-                    session.ledger(),
-                    &proactive_rules,
-                );
-                host.abandon(look_at);
+                // The due poll already recorded the hour's budget; this is the stop that
+                // followed it, not a second poll.
+                lock(&host).stop_look(look_at, LookStop::OverBudget);
                 return;
             };
             // The packet is built here, after the front re-check, so the slice describes what is
@@ -461,7 +455,7 @@ pub fn spawn_look(
                 lock(&state.session)
                     .ledger_mut()
                     .release_reservation(reservation);
-                lock(&host).abandon(look_at);
+                lock(&host).stop_look(look_at, LookStop::PacketOverBudget);
                 return;
             }
             {
@@ -510,7 +504,7 @@ pub fn spawn_look(
                 lock(&state.session)
                     .ledger_mut()
                     .release_reservation(reservation);
-                lock(&host).abandon(look_at);
+                lock(&host).stop_look(look_at, LookStop::PacketExpired);
                 return;
             }
             let budget = Budget {
@@ -724,7 +718,7 @@ pub fn spawn_look(
         });
     if let Err(error) = spawned {
         let _ = running.compare_exchange(generation, 0, Ordering::Release, Ordering::Acquire);
-        lock(&unstarted_host).abandon(look_at);
+        lock(&unstarted_host).stop_look(look_at, LookStop::WorkerFailed);
         eprintln!("tweakie: could not start the proactive judge: {error}");
     }
 }

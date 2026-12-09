@@ -26,7 +26,8 @@ use crate::digest::IntervalDigest;
 use crate::judge_schedule::{JudgeSchedule, LookSignals};
 use crate::ledger::{Ledger, Reservation};
 use crate::look_diagnostics::{
-    BubbleDelivery, JudgeAnswer, LookBudget, LookDiagnostics, PacketObservation, PollReason,
+    BubbleDelivery, JudgeAnswer, LookBudget, LookDiagnostics, LookStop, PacketObservation,
+    PollReason,
 };
 
 /// How many spoken lines the judge is told it said. The spec's `said_recently` row (§4.2): the
@@ -275,6 +276,16 @@ impl LookHost {
     /// the mark that still belongs to `look_at` is dropped.
     pub fn abandon(&mut self, look_at: SystemTime) {
         if self.in_flight_since == Some(look_at) {
+            self.in_flight_since = None;
+        }
+    }
+
+    /// Records why the due look stopped in the worker and drops its in-flight mark. A stale
+    /// worker reporting after the loop moved on records nothing: the line would attach to a
+    /// newer check. This is a stage on the due poll, not a second poll.
+    pub fn stop_look(&mut self, look_at: SystemTime, stop: LookStop) {
+        if self.in_flight_since == Some(look_at) {
+            self.diagnostics.record_stopped(SystemTime::now(), stop);
             self.in_flight_since = None;
         }
     }

@@ -124,12 +124,46 @@ pub struct JudgeObservation {
 pub enum LookStage {
     /// `LookHost::poll` (or the caller before it) answered.
     Poll(PollReason),
+    /// A due look stopped in the worker before its judge answered.
+    Stopped(LookStop),
     /// The packet for a due look was built and reserved.
     Packet(PacketObservation),
     /// The judge answered a due look.
     Judge(JudgeObservation),
     /// The judge's line was released or withheld.
     Bubble(BubbleDelivery),
+}
+
+/// Why a due look stopped in the worker before the judge answered. These happen after the poll
+/// said `Due`, so they are stages on that check rather than a second poll line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LookStop {
+    /// No one-shot judge was connected by the time the worker started.
+    JudgeUnavailable,
+    /// The proactive hour could not reserve the call's tokens.
+    OverBudget,
+    /// The built packet exceeded the input budget and was not sent.
+    PacketOverBudget,
+    /// The packet's deadline passed before the call could be made.
+    PacketExpired,
+    /// The capture policy or the foreground app changed since the poll.
+    FrontChanged,
+    /// The worker thread could not be started.
+    WorkerFailed,
+}
+
+impl LookStop {
+    /// The short name the replay uses; never contains any captured text.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::JudgeUnavailable => "judge unavailable",
+            Self::OverBudget => "budget",
+            Self::PacketOverBudget => "packet over budget",
+            Self::PacketExpired => "packet expired",
+            Self::FrontChanged => "front changed",
+            Self::WorkerFailed => "worker failed",
+        }
+    }
 }
 
 /// One line in the retained timeline.
@@ -216,6 +250,16 @@ impl LookDiagnostics {
             stage: LookStage::Poll(reason),
             workspace: workspace.map(str::to_owned),
             budget: Some(budget),
+        });
+    }
+
+    /// Records why a due look stopped in the worker before its judge answered.
+    pub fn record_stopped(&mut self, at: SystemTime, stop: LookStop) {
+        self.push(LookObservation {
+            at,
+            stage: LookStage::Stopped(stop),
+            workspace: None,
+            budget: None,
         });
     }
 
@@ -324,6 +368,8 @@ pub fn tally<'a>(observations: impl IntoIterator<Item = &'a LookObservation>) ->
                     | PollReason::NoInterval => counts.skipped = counts.skipped.saturating_add(1),
                 }
             }
+            // A stopped due look is attributed by the replay on its poll line; it adds no poll.
+            LookStage::Stopped(_) => {}
             LookStage::Packet(packet) => {
                 counts.packets = counts.packets.saturating_add(1);
                 if packet.truncated {

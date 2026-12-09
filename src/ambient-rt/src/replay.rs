@@ -17,8 +17,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::look_diagnostics::{
     BubbleDelivery, JudgeAnswer, JudgeObservation, LookBudget, LookCounts, LookObservation,
-    LookStage, MAX_ENTRIES, PacketObservation, PollReason, RETAIN, tally,
+    LookStage, LookStop, MAX_ENTRIES, PacketObservation, PollReason, RETAIN, tally,
 };
+
+/// The layer a worker stop belongs to: budget and delivery when the data or the cap stopped it,
+/// the outer gate otherwise.
+fn stop_layer(stop: LookStop) -> SilenceLayer {
+    match stop {
+        LookStop::OverBudget | LookStop::PacketOverBudget => SilenceLayer::Budget,
+        LookStop::PacketExpired => SilenceLayer::Delivery,
+        LookStop::JudgeUnavailable | LookStop::FrontChanged | LookStop::WorkerFailed => {
+            SilenceLayer::Outer
+        }
+    }
+}
 
 /// The layer that stopped a check from surfacing anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -65,6 +77,8 @@ pub enum CheckOutcome {
         packet: Option<PacketObservation>,
         judge: Option<JudgeObservation>,
         bubble: Option<BubbleDelivery>,
+        /// Set when the worker gave up before the judge answered.
+        stop: Option<LookStop>,
     },
 }
 
@@ -87,6 +101,11 @@ impl CheckOutcome {
                 // A due poll is represented by `Look`, not `Refused`.
                 PollReason::Due => SilenceLayer::Incomplete,
             }),
+            Self::Look {
+                judge: None,
+                stop: Some(stop),
+                ..
+            } => Some(stop_layer(*stop)),
             Self::Look { judge: None, .. } => Some(SilenceLayer::Incomplete),
             Self::Look {
                 judge: Some(judge),
@@ -179,6 +198,7 @@ impl LookReplay {
                             packet: None,
                             judge: None,
                             bubble: None,
+                            stop: None,
                         }
                     } else {
                         CheckOutcome::Refused(*reason)
@@ -189,6 +209,14 @@ impl LookReplay {
                         budget: observation.budget,
                         outcome,
                     });
+                }
+                LookStage::Stopped(stop) => {
+                    if !checks
+                        .last_mut()
+                        .is_some_and(|check| attach_stopped(check, *stop))
+                    {
+                        orphan_lines = orphan_lines.saturating_add(1);
+                    }
                 }
                 LookStage::Packet(packet) => {
                     if !checks
@@ -246,6 +274,21 @@ fn attach_packet(check: &mut LookCheck, packet: PacketObservation) -> bool {
     match &mut check.outcome {
         CheckOutcome::Look { packet: slot, .. } if slot.is_none() => {
             *slot = Some(packet);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Attaches a worker stop to its due check, unless an answer already followed it.
+fn attach_stopped(check: &mut LookCheck, stop: LookStop) -> bool {
+    match &mut check.outcome {
+        CheckOutcome::Look {
+            judge: None,
+            stop: slot,
+            ..
+        } if slot.is_none() => {
+            *slot = Some(stop);
             true
         }
         _ => false,
@@ -327,7 +370,11 @@ pub fn decode_timeline(text: &str) -> Result<Vec<LookObservation>, String> {
 pub fn render(replay: &LookReplay) -> String {
     let mut text = String::new();
     let Some((first, last)) = replay.window() else {
-        text.push_str("look replay: no retained lines\n");
+        text.push_str("look replay: no retained polls");
+        if replay.orphan_lines > 0 {
+            text.push_str(&format!(" ({} orphan lines)", replay.orphan_lines));
+        }
+        text.push('\n');
         return text;
     };
     let span = last.duration_since(first).unwrap_or(Duration::ZERO);
@@ -381,14 +428,18 @@ pub fn render(replay: &LookReplay) -> String {
                     .silence()
                     .map(SilenceLayer::name)
                     .unwrap_or("silent");
-                text.push_str(&format!("{at} {workspace}: {reason:?} silent: {layer}\n"));
+                text.push_str(&format!(
+                    "{at} {workspace}: {reason:?} silent: {layer}{}\n",
+                    budget_text(check.budget),
+                ));
             }
             CheckOutcome::Look {
                 packet,
                 judge,
                 bubble,
+                stop,
             } => {
-                let mut line = format!("{at} {workspace}: due");
+                let mut line = format!("{at} {workspace}: due{}", budget_text(check.budget));
                 if let Some(packet) = packet {
                     line.push_str(&format!(
                         ", packet {} chars {} tokens",
@@ -403,6 +454,9 @@ pub fn render(replay: &LookReplay) -> String {
                         ", judge {:?} {}ms {} tokens",
                         judge.answer, judge.latency_ms, judge.tokens
                     ));
+                }
+                if let Some(stop) = stop {
+                    line.push_str(&format!(", stopped: {}", stop.name()));
                 }
                 match bubble {
                     Some(bubble) => {
@@ -420,6 +474,18 @@ pub fn render(replay: &LookReplay) -> String {
         }
     }
     text
+}
+
+/// The per-poll budget, so a replay shows how close the hour was to its cap. Empty when the
+/// poll line carried none.
+fn budget_text(budget: Option<LookBudget>) -> String {
+    match budget {
+        Some(budget) => format!(
+            ", budget {}/{} calls {}/{} tokens",
+            budget.calls, budget.max_calls, budget.tokens, budget.max_tokens,
+        ),
+        None => String::new(),
+    }
 }
 
 /// A compact offset such as `t+1h02m05s`, so no absolute clock or timezone leaks into a report.
@@ -599,6 +665,7 @@ mod tests {
                 packet,
                 judge,
                 bubble,
+                ..
             } => {
                 assert!(packet.is_none());
                 assert_eq!(judge.as_ref().unwrap().answer, JudgeAnswer::Spoke);
@@ -661,7 +728,77 @@ mod tests {
         assert!(replay.checks.is_empty());
         assert_eq!(replay.surfaced, 0);
         assert!(replay.silent.is_empty());
-        assert_eq!(render(&replay), "look replay: no retained lines\n");
+        assert_eq!(render(&replay), "look replay: no retained polls\n");
+    }
+
+    #[test]
+    fn a_worker_stop_is_attributed_to_its_due_check() {
+        let observations = vec![
+            poll(PollReason::Due, 0, Some("word")),
+            LookObservation {
+                at: at(0),
+                stage: LookStage::Stopped(LookStop::OverBudget),
+                workspace: None,
+                budget: None,
+            },
+            poll(PollReason::Due, 600, Some("word")),
+            LookObservation {
+                at: at(600),
+                stage: LookStage::Stopped(LookStop::PacketExpired),
+                workspace: None,
+                budget: None,
+            },
+        ];
+        let replay = LookReplay::new(&observations);
+        // Two polls, not a second poll line for the stop, and no phantom "incomplete".
+        assert_eq!(replay.counts.polls, 2);
+        assert_eq!(replay.checks.len(), 2);
+        assert_eq!(
+            replay.checks[0].outcome.silence(),
+            Some(SilenceLayer::Budget)
+        );
+        assert_eq!(
+            replay.checks[1].outcome.silence(),
+            Some(SilenceLayer::Delivery)
+        );
+        let text = render(&replay);
+        assert!(text.contains("stopped: budget"), "{text}");
+        assert!(text.contains("stopped: packet expired"), "{text}");
+        assert_eq!(replay.orphan_lines, 0);
+    }
+
+    #[test]
+    fn an_orphan_only_file_reports_its_orphans() {
+        let observations = vec![
+            judge(JudgeAnswer::Spoke, 0),
+            bubble(BubbleDelivery::Shown, 0),
+            LookObservation {
+                at: at(1),
+                stage: LookStage::Packet(PacketObservation {
+                    chars: 900,
+                    tokens: 700,
+                    reserved: 3_548,
+                    nodes: 5,
+                    hash: 9,
+                    truncated: false,
+                }),
+                workspace: None,
+                budget: None,
+            },
+        ];
+        let replay = LookReplay::new(&observations);
+        assert!(replay.checks.is_empty());
+        assert_eq!(replay.orphan_lines, 3);
+        assert_eq!(
+            render(&replay),
+            "look replay: no retained polls (3 orphan lines)\n"
+        );
+    }
+
+    #[test]
+    fn the_replay_renders_the_per_poll_budget() {
+        let text = render(&LookReplay::new(&[poll(PollReason::Due, 0, Some("word"))]));
+        assert!(text.contains("budget 1/6 calls 900/20000 tokens"), "{text}");
     }
 
     #[test]

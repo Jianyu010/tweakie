@@ -44,7 +44,8 @@ pub use crate::ledger::{
 };
 pub use crate::look_diagnostics::{
     BubbleDelivery, JudgeAnswer, JudgeObservation, LookBudget, LookCounts, LookDiagnostics,
-    LookObservation, LookStage, MAX_ENTRIES, PacketObservation, PollReason, RETAIN, tally,
+    LookObservation, LookStage, LookStop, MAX_ENTRIES, PacketObservation, PollReason, RETAIN,
+    tally,
 };
 pub use crate::look_host::{
     Delivered, Judge, JudgePrompt, Look, LookHost, LookInput, LookOutcome, MAX_IN_FLIGHT, MIN_IDLE,
