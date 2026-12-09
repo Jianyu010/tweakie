@@ -1034,26 +1034,19 @@ pub fn revoke_action_grant(
         .guard
         .revoke_grant(&app, &verbs, mode)
         .map_err(|issue| issue.message)?;
-    // A confirmation card for the withdrawn grant can no longer run; drop it like an e-stop,
-    // instead of leaving a Confirm button whose ticket Guard just cancelled.
+    // A card for the withdrawn grant can no longer run: an action card's ticket and a content
+    // card's authorization both die with the grant. Drop it like an e-stop, instead of leaving a
+    // button that would re-create the permission the user just revoked.
     let withdrawn = {
         let action = lock(&state.action);
-        matches!(
-            &action.pending,
-            Some(PendingCard::Action(pending))
-                if revoke_covers(
-                    &pending.offer.app,
-                    pending.offer.mode,
-                    &pending.offer.request.verb,
-                    &app,
-                    &verbs,
-                    mode,
-                )
-        )
+        action
+            .pending
+            .as_ref()
+            .is_some_and(|pending| card_withdrawn(pending, &app, &verbs, mode))
     };
     if withdrawn {
-        // Guard already cancelled the ticket, so only the card goes; the run's other tools stay
-        // dispatchable.
+        // Guard already cancelled the action's ticket (a content card holds none), so only the
+        // card goes; the run's other tools stay dispatchable.
         clear_action(&state);
     }
     emit_panel(&handle);
@@ -2087,6 +2080,30 @@ fn revoke_covers(
     app == revoked_app
         && mode == revoked_mode
         && revoked_verbs.iter().any(|revoked| revoked == verb)
+}
+
+/// Whether the panel's pending card is the offer that revoking `app` + `verbs` + `mode`
+/// withdraws. A content card stands for the inline `content.edit` grant its click would make, so
+/// revoking that grant leaves the card no authorization to offer.
+fn card_withdrawn(pending: &PendingCard, app: &str, verbs: &[String], mode: ActMode) -> bool {
+    match pending {
+        PendingCard::Action(pending) => revoke_covers(
+            &pending.offer.app,
+            pending.offer.mode,
+            &pending.offer.request.verb,
+            app,
+            verbs,
+            mode,
+        ),
+        PendingCard::Content(pending) => revoke_covers(
+            &pending.offer.app,
+            ActMode::Inline,
+            "content.edit",
+            app,
+            verbs,
+            mode,
+        ),
+    }
 }
 
 fn grant_views(policy: &ActionPolicy) -> Vec<GrantView> {
@@ -4916,6 +4933,64 @@ mod tests {
             text.len() as f64 / 1024.0,
             read.bundle.evidence.len()
         );
+    }
+
+    struct NoWrite;
+    impl ContentWritePort for NoWrite {
+        fn apply(&self, _: &ContentApplyRequest, _: &Cancel) -> ContentApply {
+            ContentApply::NotWorkspace
+        }
+    }
+
+    fn content_card(app: &str) -> PendingCard {
+        PendingCard::Content(Box::new(PendingContent {
+            offer: ContentOffer {
+                app: app.into(),
+                request: ContentApplyRequest {
+                    reference: ContentRef("ref:1".into()),
+                    op: contracts::EditOp::Replace,
+                    value: "replacement".into(),
+                    expected_version: TargetVersion {
+                        workspace_id: WorkspaceId("word".into()),
+                        document_id: DocumentId("doc".into()),
+                        target_anchor: TargetAnchor("anchor".into()),
+                        target_hash: TargetHash("hash".into()),
+                    },
+                },
+            },
+            write: Arc::new(NoWrite),
+            generation: 1,
+        }))
+    }
+
+    #[test]
+    fn revoking_a_content_grants_verb_drops_the_content_card() {
+        let card = content_card("winword");
+        assert!(card_withdrawn(
+            &card,
+            "winword",
+            &["content.edit".into()],
+            ActMode::Inline
+        ));
+        // Another app, mode or verb is not the grant this card's click would make.
+        assert!(!card_withdrawn(
+            &card,
+            "excel",
+            &["content.edit".into()],
+            ActMode::Inline
+        ));
+        assert!(!card_withdrawn(
+            &card,
+            "winword",
+            &["content.edit".into()],
+            ActMode::Background
+        ));
+        assert!(!card_withdrawn(
+            &card,
+            "winword",
+            &["click".into()],
+            ActMode::Inline
+        ));
     }
 
     #[test]
