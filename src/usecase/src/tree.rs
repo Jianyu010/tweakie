@@ -456,6 +456,7 @@ fn numbers(file: &CaseFile) -> Result<(), String> {
         }
         match step {
             Step::Act {
+                verb,
                 value,
                 direction,
                 expect_issue,
@@ -468,6 +469,18 @@ fn numbers(file: &CaseFile) -> Result<(), String> {
                 {
                     return Err(format!(
                         "step {}: `act.direction` must be up, down, left or right",
+                        i + 1
+                    ));
+                }
+                if verb == "scroll" && direction.is_none() {
+                    return Err(format!(
+                        "step {}: `act` with verb `scroll` needs a `direction`",
+                        i + 1
+                    ));
+                }
+                if verb != "scroll" && direction.is_some() {
+                    return Err(format!(
+                        "step {}: `act.direction` belongs to the `scroll` verb",
                         i + 1
                     ));
                 }
@@ -1010,6 +1023,24 @@ mod tests {
         assert!(numbers(&act("expired")).is_ok());
         assert!(numbers(&act("Expired")).is_err());
         assert!(numbers(&act("gone")).is_err());
+        let scroll = |body: &str| {
+            with(&format!(
+                "[[steps]]\nact = {{ snapshot = \"s\", node = \"n\", {body} }}\n"
+            ))
+        };
+        assert!(
+            numbers(&scroll(
+                "verb = \"scroll\", direction = \"down\", expect = \"renewed\""
+            ))
+            .is_ok()
+        );
+        assert!(numbers(&scroll("verb = \"scroll\", expect = \"renewed\"")).is_err());
+        assert!(
+            numbers(&scroll(
+                "verb = \"invoke\", direction = \"down\", expect = \"dispatched\""
+            ))
+            .is_err()
+        );
         assert!(numbers(&with("[judge]\nrequired_facts = []\nmin_score = nan\n")).is_err());
         assert!(numbers(&with("[judge]\nrequired_facts = []\nmin_score = 0.8\n")).is_ok());
         let mut none = with("");

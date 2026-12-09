@@ -524,6 +524,14 @@ def check_steps(where: str, c: Case) -> list[str]:
                     out.append(
                         f"{where}: step {i} `act.direction` must be up, down, left or right"
                     )
+                # The direction belongs to `scroll`: a scroll without one cannot run, and no
+                # other verb reads it, so both are case-author mistakes the load can catch.
+                if value["verb"] == "scroll" and "direction" not in value:
+                    out.append(
+                        f"{where}: step {i} `act` with verb `scroll` needs a `direction`"
+                    )
+                elif value["verb"] != "scroll" and "direction" in value:
+                    out.append(f"{where}: step {i} `act.direction` belongs to the `scroll` verb")
         elif kind == "snapshot" and (not isinstance(value, str) or not value.strip()):
             out.append(f"{where}: step {i} `snapshot` takes a label")
         elif kind == "read":
