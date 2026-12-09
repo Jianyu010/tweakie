@@ -302,6 +302,15 @@ impl Uia {
                     result.observed_value = Some(value.clone());
                     result.state.value = Some(value.clone());
                 }
+                if observation.selected.is_some() {
+                    result.state.selected = observation.selected;
+                }
+                if observation.expanded.is_some() {
+                    result.state.expanded = observation.expanded;
+                }
+                if observation.toggled.is_some() {
+                    result.state.toggled = observation.toggled;
+                }
                 result.observation = observation;
             }
             // A live worker is only slow, not wedged: the wait is far shorter than the provider's
@@ -529,7 +538,7 @@ fn serve(automation: &IUIAutomation, request: Request) {
                     // next request: each remaining read is skipped once the budget is spent.
                     let deadline = Instant::now() + NODE_OBSERVATION_TIMEOUT;
                     let observation = catch_unwind(AssertUnwindSafe(|| {
-                        observe_target(&element, window, value_pattern.as_ref(), deadline)
+                        observe_target(&element, window, &action, value_pattern.as_ref(), deadline)
                     }))
                     .unwrap_or_default();
                     let _ = observation_reply.send(observation);
@@ -1300,6 +1309,103 @@ fn node_action(
                 value_pattern: Some(pattern),
             })
         }
+        NodeAction::Toggle => {
+            // SAFETY: pattern lookup on a live element; a provider may not offer Toggle.
+            let pattern = unsafe {
+                element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+            }
+            .map_err(|_| {
+                os(
+                    "act_on_node",
+                    "the node does not offer the toggle pattern".into(),
+                )
+            })?;
+            // SAFETY: flips the toggle state through the pattern; it does not focus or click.
+            unsafe { pattern.Toggle() }.map_err(|error| {
+                os(
+                    "act_on_node",
+                    format!("the node refused the toggle: {error}"),
+                )
+            })?;
+            Ok(acted_for_observation(element, window))
+        }
+        NodeAction::Select => {
+            // SAFETY: pattern lookup on a live element; a provider may not offer SelectionItem.
+            let pattern = unsafe {
+                element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                    UIA_SelectionItemPatternId,
+                )
+            }
+            .map_err(|_| {
+                os(
+                    "act_on_node",
+                    "the node does not offer the selection pattern".into(),
+                )
+            })?;
+            // SAFETY: selects the node through the pattern; it does not focus or click.
+            unsafe { pattern.Select() }.map_err(|error| {
+                os(
+                    "act_on_node",
+                    format!("the node refused the selection: {error}"),
+                )
+            })?;
+            Ok(acted_for_observation(element, window))
+        }
+        NodeAction::Expand => {
+            let pattern = expand_collapse_pattern(&element)?;
+            // SAFETY: expands the node through the pattern; it does not focus or click.
+            unsafe { pattern.Expand() }.map_err(|error| {
+                os(
+                    "act_on_node",
+                    format!("the node refused to expand: {error}"),
+                )
+            })?;
+            Ok(acted_for_observation(element, window))
+        }
+        NodeAction::Collapse => {
+            let pattern = expand_collapse_pattern(&element)?;
+            // SAFETY: collapses the node through the pattern; it does not focus or click.
+            unsafe { pattern.Collapse() }.map_err(|error| {
+                os(
+                    "act_on_node",
+                    format!("the node refused to collapse: {error}"),
+                )
+            })?;
+            Ok(acted_for_observation(element, window))
+        }
+    }
+}
+
+/// The ExpandCollapse pattern, or the refusal naming it.
+fn expand_collapse_pattern(
+    element: &IUIAutomationElement,
+) -> Result<IUIAutomationExpandCollapsePattern> {
+    // SAFETY: pattern lookup on a live element; a provider may not offer ExpandCollapse.
+    unsafe {
+        element
+            .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+    }
+    .map_err(|_| {
+        os(
+            "act_on_node",
+            "the node does not offer the expand/collapse pattern".into(),
+        )
+    })
+}
+
+/// A state verb's result: the call was accepted; everything else is read by the deferred
+/// observation, so a slow read cannot turn it into an error.
+fn acted_for_observation(element: IUIAutomationElement, window: HWND) -> Acted {
+    Acted {
+        result: NodeActionResult {
+            dispatched: true,
+            observed_value: None,
+            state: NodeState::default(),
+            observation: NodeObservation::default(),
+        },
+        element,
+        window,
+        value_pattern: None,
     }
 }
 
@@ -1313,13 +1419,15 @@ struct Acted {
 }
 
 /// Observe the target after its action result is already on its way to the caller. The window
-/// check is local; one provider read answers presence and focus, and a failed read stays unknown
-/// rather than claiming the target vanished. A value write also re-reads the value here, after
-/// the reply, so a slow read can only lose facets; it cannot turn an applied action into a
-/// timeout.
+/// check is local; one provider read answers presence and focus, and the acted verb's own state
+/// is re-read when it has one. A failed read stays unknown rather than claiming the target
+/// vanished. Everything runs after the reply under the caller's short budget, so a slow read can
+/// only lose facets; it cannot turn an applied action into a timeout, and once the budget is
+/// spent the remaining reads are skipped so the worker is freed for the next request.
 fn observe_target(
     element: &IUIAutomationElement,
     window: HWND,
+    action: &NodeAction,
     value_pattern: Option<&IUIAutomationValuePattern>,
     deadline: Instant,
 ) -> NodeObservation {
@@ -1329,7 +1437,7 @@ fn observe_target(
             target_present: Some(false),
             window_exists: Some(false),
             focused: None,
-            value: None,
+            ..NodeObservation::default()
         };
     }
     // A spent budget is unknown, not absent: the reads below would only delay the worker.
@@ -1341,19 +1449,85 @@ fn observe_target(
     };
     // SAFETY: reads the element's focus property; no state is changed.
     let focus = unsafe { element.CurrentHasKeyboardFocus() }.ok();
-    let value = value_pattern
-        .filter(|_| ready(deadline).is_some())
-        .and_then(|pattern| {
-            // SAFETY: value read on a live element and a held pattern; no state is changed.
-            unsafe { pattern.CurrentValue() }.ok()
-        })
-        .map(|value| bounded_verbatim(&value.to_string(), MAX_ACTION_VALUE_CHARS));
-    NodeObservation {
+    let mut observation = NodeObservation {
         target_present: focus.map(|_| true),
         window_exists: Some(true),
         focused: focus.map(|focused| focused.as_bool()),
-        value,
+        ..NodeObservation::default()
+    };
+    // Only the acted verb's own state is re-read; a registration the node also has stays
+    // unknown instead of being sampled for free.
+    let read = ready(deadline).is_some();
+    match action {
+        NodeAction::Invoke => {}
+        NodeAction::SetValue(_) => {
+            observation.value = value_pattern
+                .filter(|_| read)
+                .and_then(|pattern| {
+                    // SAFETY: value read on a live element and a held pattern; no state is
+                    // changed.
+                    unsafe { pattern.CurrentValue() }.ok()
+                })
+                .map(|value| bounded_verbatim(&value.to_string(), MAX_ACTION_VALUE_CHARS));
+        }
+        NodeAction::Toggle => {
+            observation.toggled = read
+                .then(|| {
+                    // SAFETY: pattern lookup on a live element; no state is changed.
+                    unsafe {
+                        element
+                            .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                    }
+                    .ok()
+                })
+                .flatten()
+                .and_then(|pattern| {
+                    ready(deadline)?;
+                    // SAFETY: state read on a live element; no state is changed.
+                    unsafe { pattern.CurrentToggleState() }.ok()
+                })
+                .and_then(toggle_state);
+        }
+        NodeAction::Select => {
+            observation.selected = read
+                .then(|| {
+                    // SAFETY: pattern lookup on a live element; no state is changed.
+                    unsafe {
+                        element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                            UIA_SelectionItemPatternId,
+                        )
+                    }
+                    .ok()
+                })
+                .flatten()
+                .and_then(|pattern| {
+                    ready(deadline)?;
+                    // SAFETY: state read on a live element; no state is changed.
+                    unsafe { pattern.CurrentIsSelected() }.ok()
+                })
+                .map(|selected| selected.as_bool());
+        }
+        NodeAction::Expand | NodeAction::Collapse => {
+            observation.expanded = read
+                .then(|| {
+                    // SAFETY: pattern lookup on a live element; no state is changed.
+                    unsafe {
+                        element.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                            UIA_ExpandCollapsePatternId,
+                        )
+                    }
+                    .ok()
+                })
+                .flatten()
+                .and_then(|pattern| {
+                    ready(deadline)?;
+                    // SAFETY: state read on a live element; no state is changed.
+                    unsafe { pattern.CurrentExpandCollapseState() }.ok()
+                })
+                .and_then(expand_state);
+        }
     }
+    observation
 }
 
 /// Walk the window's control view in the same order as `ui_tree` — pre-order, children in index

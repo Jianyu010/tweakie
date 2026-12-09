@@ -1,0 +1,20 @@
+id = "select-tab"
+title = "A tab selects through its selection pattern and the receipt proves it"
+tier = "weekly"
+status = "documented"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["any"]
+repeats = 3
+budget_minutes = 4
+notes = """
+Needs a live desktop with a test app that has at least two tabs and a tab item whose snapshot
+actions include `select`. Pass, deterministic only: `select` on the tab that is not current
+reports done, dispatched and verified, and the observation's postcondition holds because the tab
+is selected afterwards; the other tab's content becomes visible without a pointer, typing or
+clipboard effect; a node that does not advertise `select` is refused as unsupported before
+anything runs.
+"""
+
+[setup]
+recent_activity = false

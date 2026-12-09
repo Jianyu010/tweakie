@@ -144,8 +144,12 @@ Family `cua-act` · floor `weekly` · status `active` · guards #466
 |---|---|---|---|---|---|---|
 | [`act-receipt`](cua-act/cases/act-receipt/case.toml) |  | The receipt states what happened, and an irreversible verb waits for confirmation | weekly | documented | windows, macos | no |
 | [`e-stop`](cua-act/cases/e-stop/case.toml) |  | The e-stop refuses every later act and is audited; resume is explicit | weekly | documented | windows, macos | no |
+| [`expand-collapse-tree`](cua-act/cases/expand-collapse-tree/case.toml) |  | A tree node expands and collapses through its expand/collapse pattern | weekly | documented | windows | no |
 | [`m2-quiet`](cua-act/cases/m2-quiet/case.toml) |  | A quiet action succeeds with the foreground app and the pointer unchanged | weekly | documented | windows, macos | no |
 | [`ref-stale`](cua-act/cases/ref-stale/case.toml) |  | A reference the run's snapshot store cannot resolve is refused and nothing runs | weekly | probation | macos | no |
+| [`select-radio`](cua-act/cases/select-radio/case.toml) |  | A radio button selects through its selection pattern and the receipt proves it | weekly | documented | windows | no |
+| [`select-tab`](cua-act/cases/select-tab/case.toml) |  | A tab selects through its selection pattern and the receipt proves it | weekly | documented | windows | no |
+| [`toggle-checkbox`](cua-act/cases/toggle-checkbox/case.toml) |  | A checkbox flips through its toggle pattern and the receipt proves the flip | weekly | documented | windows | no |
 
 ### `proactive` · The cat looks on its own and speaks only when it is worth it
 

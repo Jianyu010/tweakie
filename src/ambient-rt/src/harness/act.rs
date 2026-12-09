@@ -25,20 +25,15 @@ use crate::harness::tool_dispatch::ToolDispatchPort;
 pub fn desktop_act_spec() -> AgentToolSpec {
     AgentToolSpec {
         name: DESKTOP_ACT.into(),
-        description: "Act on the window this ask captured, through the quiet accessibility \
-                      engine. One action per run. Name a verb (`invoke` presses the node; \
-                      `set-value` writes a string value) and a node from the current \
-                      desktop.snapshot. An action outside the user's grants asks the user to \
-                      authorize it in the panel; an irreversible one asks for the user's \
-                      confirmation. You never choose the engine and never confirm your own \
-                      action."
+        description: "Act on the window this ask captured, through the quiet accessibility engine. One action per run. Name a verb and a node from the current desktop.snapshot: `invoke` presses it, `set-value` writes a string value, `toggle` flips its check state, `select` selects it, and `expand`/`collapse` change a tab or tree node's expansion. Every verb uses the node's accessibility pattern: none moves the pointer, types, pastes or writes the clipboard, and a focus change is reported only if it was observed. The node must advertise the verb in its snapshot actions; otherwise the call is refused before anything runs. An action outside the user's grants asks the user to authorize it in the panel; an irreversible one asks for the user's confirmation. You never choose the engine and never confirm your own action."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
                 "verb": {
                     "type": "string",
-                    "description": "`invoke` or `set-value`."
+                    "enum": ["invoke", "set-value", "toggle", "select", "expand", "collapse"],
+                    "description": "A semantic action the target advertises in its snapshot actions. All act through the node's accessibility pattern; none types, pastes or moves the pointer."
                 },
                 "target": {
                     "type": "object",
@@ -216,8 +211,8 @@ impl ToolDispatchPort for ActTools {
                 ),
             );
         };
-        match self.snapshots.resolve(reference) {
-            NodeResolution::Found { .. } => {}
+        let resolved = match self.snapshots.resolve(reference) {
+            NodeResolution::Found { snapshot, node } => (snapshot, node),
             NodeResolution::Expired(expiry) => {
                 return self.refused(
                     call,
@@ -238,6 +233,35 @@ impl ToolDispatchPort for ActTools {
                         IssueKind::Ambiguous,
                         "the reference does not name one stable node, so it was not mapped by \
                          position",
+                    ),
+                );
+            }
+        };
+        // A completed probe that recorded the node's actions proves which verbs it supports. A
+        // verb missing from that set is refused here, before Guard or the driver: it is never
+        // tried in the hope a pattern exists. An empty set means unknown or unprobed (another
+        // platform, a non-interactive role or a cut walk), so it falls through to the driver's
+        // own pattern check instead of being read as "unsupported".
+        if let Some(verb) = contracts::NodeVerb::parse(&request.verb)
+            && let Some(node) = resolved.0.node(&resolved.1)
+            && !node.actions.is_empty()
+        {
+            let declared = node
+                .actions
+                .iter()
+                .filter_map(|kind| kind.verb())
+                .any(|known| known == verb);
+            if !declared {
+                return self.refused(
+                    call,
+                    request,
+                    ActMode::Inline,
+                    Issue::new(
+                        IssueKind::Unsupported,
+                        format!(
+                            "the node does not advertise `{}`, so nothing was run",
+                            request.verb
+                        ),
                     ),
                 );
             }
@@ -354,19 +378,36 @@ mod tests {
         ))
     }
 
-    fn snapshot() -> Arc<UiSnapshot> {
+    fn snapshot_with(actions: Vec<driver::NodeActionKind>) -> Arc<UiSnapshot> {
         Arc::new(UiSnapshot {
             id: SnapshotId("s-1".into()),
             window: Some(driver::WindowId(7)),
             pid: 42,
             started_at: None,
             captured_at: std::time::UNIX_EPOCH,
-            root: driver::UiNode::default(),
+            root: driver::UiNode {
+                role: driver::UiRole::Button,
+                id: Some(NodeId("uia-rt:1.2".into())),
+                enabled: true,
+                actions,
+                ..driver::UiNode::default()
+            },
             truncated: false,
             issues: Vec::new(),
             max_depth: 12,
             max_nodes: 2_000,
         })
+    }
+
+    fn snapshot() -> Arc<UiSnapshot> {
+        snapshot_with(vec![
+            driver::NodeActionKind::Invoke,
+            driver::NodeActionKind::Value,
+            driver::NodeActionKind::Toggle,
+            driver::NodeActionKind::Select,
+            driver::NodeActionKind::Expand,
+            driver::NodeActionKind::Collapse,
+        ])
     }
 
     fn reference() -> NodeRef {
@@ -615,6 +656,71 @@ mod tests {
             offer.report.outcome,
             ActionOutcome::NeedsAuthorization
         ));
+    }
+
+    #[test]
+    fn the_tool_advertises_every_semantic_verb() {
+        let spec = desktop_act_spec();
+        let verbs = spec.input_schema["properties"]["verb"]["enum"]
+            .as_array()
+            .expect("the verb list is an enum");
+        let expected: Vec<_> = contracts::NodeVerb::ALL
+            .into_iter()
+            .map(|verb| verb.as_str())
+            .collect();
+        let listed: Vec<_> = verbs
+            .iter()
+            .map(|verb| verb.as_str().expect("a verb is a string").to_owned())
+            .collect();
+        assert_eq!(listed, expected);
+    }
+
+    #[test]
+    fn a_verb_the_node_does_not_advertise_is_refused_before_the_driver() {
+        let resolution = NodeResolution::Found {
+            snapshot: snapshot_with(vec![driver::NodeActionKind::Invoke]),
+            node: NodeId("uia-rt:1.2".into()),
+        };
+        let (tools, control) = tools(policy(&["toggle"], &[]), resolution);
+        let result = tools.call(&act_call(node_request("toggle")), &Cancel::default());
+        // The snapshot did not record a toggle capability, so nothing is guessed and nothing
+        // reaches the gate or the driver.
+        assert_eq!(result.issues[0].kind, IssueKind::Unsupported);
+        assert!(result.issues[0].message.contains("toggle"));
+        assert_eq!(control.calls.load(Ordering::SeqCst), 0);
+        let summary = result.action.expect("an act result carries a summary");
+        assert!(!summary.dispatched);
+        assert!(!summary.verified);
+        assert!(
+            tools.take_offer().is_some(),
+            "the refusal is visible in the panel"
+        );
+    }
+
+    #[test]
+    fn an_unprobed_action_set_is_unknown_and_falls_through_to_the_driver() {
+        // An empty action set is "unknown", not "unsupported": a platform without probing or a
+        // truncated walk still reaches the driver, whose pattern lookup is the real check.
+        let resolution = NodeResolution::Found {
+            snapshot: snapshot_with(Vec::new()),
+            node: NodeId("uia-rt:1.2".into()),
+        };
+        let (tools, control) = tools(policy(&["toggle"], &[]), resolution);
+        let result = tools.call(&act_call(node_request("toggle")), &Cancel::default());
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
+        assert_eq!(control.calls.load(Ordering::SeqCst), 1);
+        let summary = result.action.expect("an act result carries a summary");
+        assert!(summary.dispatched);
+    }
+
+    #[test]
+    fn a_declared_state_verb_reaches_the_driver() {
+        let (tools, control) = tools(policy(&["toggle"], &[]), found());
+        let result = tools.call(&act_call(node_request("toggle")), &Cancel::default());
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
+        assert_eq!(control.calls.load(Ordering::SeqCst), 1);
+        let summary = result.action.expect("an act result carries a summary");
+        assert!(summary.dispatched);
     }
 
     #[test]

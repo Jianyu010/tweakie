@@ -12,6 +12,49 @@ pub struct ActionRequest {
     pub args: serde_json::Value,
 }
 
+/// The semantic verbs `desktop.act` accepts for a snapshot node. Every one acts through the
+/// node's accessibility pattern (UI Automation on Windows, AX on macOS): none moves the pointer,
+/// types, pastes or writes the clipboard. Typing, pasting and key presses are a separate class
+/// and never these verbs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NodeVerb {
+    Invoke,
+    SetValue,
+    Toggle,
+    Select,
+    Expand,
+    Collapse,
+}
+
+impl NodeVerb {
+    /// Every semantic verb, in the order the tool schema lists them.
+    pub const ALL: [Self; 6] = [
+        Self::Invoke,
+        Self::SetValue,
+        Self::Toggle,
+        Self::Select,
+        Self::Expand,
+        Self::Collapse,
+    ];
+
+    /// The verb's model-facing name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Invoke => "invoke",
+            Self::SetValue => "set-value",
+            Self::Toggle => "toggle",
+            Self::Select => "select",
+            Self::Expand => "expand",
+            Self::Collapse => "collapse",
+        }
+    }
+
+    /// The semantic verb `verb` names, or `None` when it names none of them.
+    pub fn parse(verb: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|known| known.as_str() == verb)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ActionTarget {
@@ -208,6 +251,16 @@ impl ActionSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_semantic_verb_round_trips_its_name() {
+        for verb in NodeVerb::ALL {
+            assert_eq!(NodeVerb::parse(verb.as_str()), Some(verb));
+        }
+        assert_eq!(NodeVerb::parse("click"), None);
+        assert_eq!(NodeVerb::parse("type"), None);
+        assert_eq!(NodeVerb::parse(""), None);
+    }
 
     #[test]
     fn the_default_policy_grants_nothing() {

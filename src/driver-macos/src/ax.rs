@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use driver::{
     DisplayId, DriverError, NodeAction, NodeActionResult, NodeId, NodeObservation, NodeState,
-    Permission, Rect, Result, UiNode, UiRole, UiTreeRequest,
+    Permission, Platform, Rect, Result, UiNode, UiRole, UiTreeRequest,
 };
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{
@@ -666,6 +666,11 @@ pub fn act_on_node(
                 state: NodeState::default(),
                 observation: NodeObservation::default(),
             })
+        }
+        // The semantic state verbs are not implemented on this platform yet. Reporting
+        // Unsupported keeps the interface identical and lets the ladder fall through.
+        NodeAction::Toggle | NodeAction::Select | NodeAction::Expand | NodeAction::Collapse => {
+            Err(DriverError::unsupported("act_on_node", Platform::MacOs))
         }
     }
 }
