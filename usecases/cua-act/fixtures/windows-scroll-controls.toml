@@ -1,0 +1,14 @@
+# The stable identities of windows-scroll-controls.ps1. The list has more items than fit, so it
+# advertises the scroll pattern; the button advertises invoke only, so a scroll on it is refused.
+
+[[control]]
+alias = "list"
+role = "List"
+name = "Fixture list"
+actions = ["scroll"]
+
+[[control]]
+alias = "button"
+role = "Button"
+name = "Fixture apply"
+actions = ["invoke"]

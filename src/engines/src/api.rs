@@ -10,7 +10,7 @@ use contracts::{
 };
 use driver::{
     ExpandedState, NodeAction, NodeActionRequest, NodeResolution, NodeState, OsDriver,
-    SnapshotResolver,
+    ScrollDirection, SnapshotResolver,
 };
 use guard::api::{AuthorizationScope, Guard, GuardVerdict, Subject};
 
@@ -87,6 +87,9 @@ impl QuietNodeEngine {
             NodeVerb::Collapse => after
                 .expanded
                 .map(|state| state == ExpandedState::Collapsed),
+            // A scroll has no generic postcondition: the viewport moved or the provider refused,
+            // and neither is a state the target reports back.
+            NodeVerb::Scroll => None,
         }
     }
 
@@ -115,6 +118,18 @@ impl QuietNodeEngine {
             NodeVerb::Select => Ok(NodeAction::Select),
             NodeVerb::Expand => Ok(NodeAction::Expand),
             NodeVerb::Collapse => Ok(NodeAction::Collapse),
+            NodeVerb::Scroll => request
+                .args
+                .get("direction")
+                .and_then(|direction| direction.as_str())
+                .and_then(ScrollDirection::parse)
+                .map(NodeAction::Scroll)
+                .ok_or_else(|| {
+                    Issue::new(
+                        IssueKind::Failed,
+                        "scroll needs a `direction` of up, down, left or right",
+                    )
+                }),
         }
     }
 }
@@ -1284,6 +1299,54 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn a_scroll_carries_its_direction_and_has_no_postcondition() {
+        let driver = Arc::new(FakeDriver::ok(None));
+        let engine = QuietNodeEngine::new(driver.clone(), Arc::new(FakeSnapshots(found())), "uia");
+        let request = request(
+            "scroll",
+            serde_json::json!({ "direction": "down" }),
+            Some(ActionTarget::Node(reference())),
+        );
+        let report = engine.invoke(&request, ActMode::Inline);
+        assert_eq!(
+            report.outcome,
+            ActionOutcome::Done {
+                rung: "uia".into(),
+                verified: false
+            }
+        );
+        assert!(report.receipt.dispatched);
+        assert_eq!(
+            driver.calls.lock().unwrap()[0].action,
+            NodeAction::Scroll(driver::ScrollDirection::Down)
+        );
+        assert_eq!(report.receipt.observation.postcondition, None);
+        assert_eq!(report.receipt.effects, ActionEffects::default());
+    }
+
+    #[test]
+    fn a_scroll_without_a_known_direction_is_refused_before_the_driver() {
+        let driver = Arc::new(FakeDriver::ok(None));
+        let engine = QuietNodeEngine::new(driver.clone(), Arc::new(FakeSnapshots(found())), "uia");
+        for args in [
+            serde_json::json!({}),
+            serde_json::json!({ "direction": "diagonal" }),
+            serde_json::json!({ "direction": 3 }),
+        ] {
+            let request = request("scroll", args, Some(ActionTarget::Node(reference())));
+            let report = engine.invoke(&request, ActMode::Inline);
+            assert!(matches!(
+                report.outcome,
+                ActionOutcome::NotDone(Issue {
+                    kind: IssueKind::Failed,
+                    ..
+                })
+            ));
+        }
+        assert!(driver.calls.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -493,6 +493,16 @@ impl ActionGate {
             .and_then(|binding| binding.app_id.as_deref())
     }
 
+    /// The window binding the ask captured, for a scroll's later re-read.
+    pub(crate) fn binding(&self) -> Option<&DesktopBinding> {
+        self.binding.as_ref()
+    }
+
+    /// The driver the gate checks, so a renewal reads the same bound window.
+    pub(crate) fn driver(&self) -> Arc<dyn OsDriver> {
+        Arc::clone(&self.driver)
+    }
+
     pub fn check(&self) -> Result<(), Issue> {
         let Some(binding) = &self.binding else {
             return Err(Issue::new(
@@ -629,7 +639,7 @@ fn cancelled(call: &ToolCall) -> ToolResult {
     )
 }
 
-fn next_snapshot_id(now: SystemTime) -> SnapshotId {
+pub(crate) fn next_snapshot_id(now: SystemTime) -> SnapshotId {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let millis = now
         .duration_since(UNIX_EPOCH)
@@ -641,7 +651,7 @@ fn next_snapshot_id(now: SystemTime) -> SnapshotId {
     ))
 }
 
-fn any_truncated(node: &UiNode) -> bool {
+pub(crate) fn any_truncated(node: &UiNode) -> bool {
     node.truncated || node.children.iter().any(any_truncated)
 }
 
@@ -665,7 +675,7 @@ fn expiry_note(expiry: driver::Expiry) -> &'static str {
 /// The bounded value an open-ended control may expose.
 const MAX_NODE_TEXT_CHARS: usize = 4_096;
 
-fn evidence(
+pub(crate) fn evidence(
     tool: &'static str,
     source: Option<&str>,
     text: String,

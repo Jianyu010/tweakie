@@ -807,6 +807,7 @@ impl ContentTools {
                     effects: ActionEffects::default(),
                     needs_confirmation: false,
                     needs_authorization: true,
+                    snapshot: None,
                 });
                 result
             }

@@ -23,8 +23,8 @@ use ambient_rt::api::{
     ActionGate, ActionOffer, ActionView, AnalysisResult, BubbleOutcome, Cancel, Consent,
     ContentOffer, ContentWritePort, DesktopBinding, DraftLane, DraftSource, GateDecision,
     InteractionKind, Ledger, LookHost, LookInput, LookSignals, LoopMetrics, MAX_IN_FLIGHT,
-    ModelCallOrigin, ModelMode, ModelRouter, PanelState, Poll, PollReason, PostTail, Session,
-    Tails, WindowFrame, current_body_hash, focus_started_at, system_proxy,
+    ModelCallOrigin, ModelMode, ModelRouter, PanelState, Poll, PollReason, PostTail, ScrollRenewal,
+    Session, Tails, WindowFrame, current_body_hash, focus_started_at, system_proxy,
 };
 use contracts::{AttentionTail, ModelRouteKind, OutputGrade, ScreenRect};
 use driver::{DisplayId, DriverError, HotKey, HotKeyId, InputEvent, Key, Modifiers, OsDriver};
@@ -116,6 +116,8 @@ pub struct PendingAction {
     pub engines: Arc<Engines>,
     /// Re-checks the capture gates at click time: the confirmation may age on screen.
     pub gate: ActionGate,
+    /// Renews the snapshot store after a scroll that ran from the panel rather than the tool.
+    pub renewal: ScrollRenewal,
     /// The conversation generation the card was offered in, so an authorization click that
     /// arrives after a new or resumed conversation started is refused instead of granting into it.
     pub generation: u64,

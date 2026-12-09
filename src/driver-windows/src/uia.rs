@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use driver::{
     CaretField, CaretRequest, DriverError, ExpandedState, NodeAction, NodeActionKind,
-    NodeActionResult, NodeId, NodeObservation, NodeRef, NodeState, Rect, Result, TextCaret,
-    ToggleState, UiNode, UiRole, UiTreeRequest,
+    NodeActionResult, NodeId, NodeObservation, NodeRef, NodeState, Rect, Result, ScrollDirection,
+    TextCaret, ToggleState, UiNode, UiRole, UiTreeRequest,
 };
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Com::{
@@ -39,7 +39,8 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationElement, IUIAutomationElementArray, IUIAutomationExpandCollapsePattern,
     IUIAutomationInvokePattern, IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern,
     IUIAutomationTextPattern, IUIAutomationTextPattern2, IUIAutomationTextRange,
-    IUIAutomationTogglePattern, IUIAutomationValuePattern, TextPatternRangeEndpoint_End,
+    IUIAutomationTogglePattern, IUIAutomationValuePattern, ScrollAmount_LargeDecrement,
+    ScrollAmount_LargeIncrement, ScrollAmount_NoAmount, TextPatternRangeEndpoint_End,
     TextPatternRangeEndpoint_Start, TextUnit_Line, ToggleState as UiaToggleState,
     ToggleState_Indeterminate, ToggleState_Off, ToggleState_On, TreeScope_Children,
     TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
@@ -1373,6 +1374,58 @@ fn node_action(
             })?;
             Ok(acted_for_observation(element, window))
         }
+        NodeAction::Scroll(direction) => {
+            // SAFETY: pattern lookup on a live element; a provider may not offer Scroll.
+            let pattern = unsafe {
+                element.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+            }
+            .map_err(|_| {
+                os(
+                    "act_on_node",
+                    "the node does not offer the scroll pattern".into(),
+                )
+            })?;
+            // One page is the pattern's large increment on the axis the direction moves, and no
+            // amount on the other: the runtime fixes the step, so no pixel value is accepted.
+            let (horizontal, vertical) = match direction {
+                ScrollDirection::Up => (ScrollAmount_NoAmount, ScrollAmount_LargeDecrement),
+                ScrollDirection::Down => (ScrollAmount_NoAmount, ScrollAmount_LargeIncrement),
+                ScrollDirection::Left => (ScrollAmount_LargeDecrement, ScrollAmount_NoAmount),
+                ScrollDirection::Right => (ScrollAmount_LargeIncrement, ScrollAmount_NoAmount),
+            };
+            // A pattern that exists but reports this axis unscrollable would accept the call and
+            // do nothing, so refuse it by name instead of reporting a silent no-op as dispatched.
+            // SAFETY: reads the pattern's scrollable flag; no state is changed.
+            let scrollable = match direction {
+                ScrollDirection::Up | ScrollDirection::Down => unsafe {
+                    pattern.CurrentVerticallyScrollable()
+                },
+                ScrollDirection::Left | ScrollDirection::Right => unsafe {
+                    pattern.CurrentHorizontallyScrollable()
+                },
+            }
+            .map_err(|error| {
+                os(
+                    "act_on_node",
+                    format!("the scroll state could not be read: {error}"),
+                )
+            })?;
+            if !scrollable.as_bool() {
+                return Err(os(
+                    "act_on_node",
+                    format!("the node does not scroll {}", direction.as_str()),
+                ));
+            }
+            // SAFETY: scrolls the container through the pattern; it does not move the pointer,
+            // focus the node or write the clipboard.
+            unsafe { pattern.Scroll(horizontal, vertical) }.map_err(|error| {
+                os(
+                    "act_on_node",
+                    format!("the node refused to scroll: {error}"),
+                )
+            })?;
+            Ok(acted_for_observation(element, window))
+        }
     }
 }
 
@@ -1507,6 +1560,9 @@ fn observe_target(
                 })
                 .map(|selected| selected.as_bool());
         }
+        // A scroll has no target state to re-read; presence and focus above are its whole
+        // observation.
+        NodeAction::Scroll(_) => {}
         NodeAction::Expand | NodeAction::Collapse => {
             observation.expanded = read
                 .then(|| {

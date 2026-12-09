@@ -7,32 +7,33 @@
 //! confirmation ticket — goes to the UI-only offer slot and never into a tool result.
 
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use common::Cancel;
 use contracts::{
     ActMode, ActionEffects, ActionOutcome, ActionReceipt, ActionReport, ActionRequest,
-    ActionSummary, ActionTarget, ContextBundle, DESKTOP_ACT, Issue, IssueKind, SideEffect,
-    ToolCall, ToolResult, TweakieTool,
+    ActionSummary, ActionTarget, ContextBundle, DESKTOP_ACT, EvidenceHandle, Issue, IssueKind,
+    NodeVerb, SideEffect, SnapshotId, ToolCall, ToolResult, TweakieTool,
 };
-use driver::{NodeResolution, SnapshotResolver};
+use driver::{NodeResolution, SnapshotPublisher, UiSnapshot, UiTreeRequest};
 use engines::api::Engines;
 use model_call::api::AgentToolSpec;
 
-use crate::harness::desktop::ActionGate;
+use crate::harness::desktop::{ActionGate, any_truncated, evidence, next_snapshot_id};
 use crate::harness::tool_dispatch::ToolDispatchPort;
 
 /// The provider-facing declaration of `desktop.act`.
 pub fn desktop_act_spec() -> AgentToolSpec {
     AgentToolSpec {
         name: DESKTOP_ACT.into(),
-        description: "Act on the window this ask captured, through the quiet accessibility engine. One action per run. Name a verb and a node from the current desktop.snapshot: `invoke` presses it, `set-value` writes a string value, `toggle` flips its check state, `select` selects it, and `expand`/`collapse` change a tab or tree node's expansion. Every verb uses the node's accessibility pattern: none moves the pointer, types, pastes or writes the clipboard, and a focus change is reported only if it was observed. The node must advertise the verb in its snapshot actions; otherwise the call is refused before anything runs. An action outside the user's grants asks the user to authorize it in the panel; an irreversible one asks for the user's confirmation. You never choose the engine and never confirm your own action."
+        description: "Act on the window this ask captured, through the quiet accessibility engine. One action per run. Name a verb and a node from the current desktop.snapshot: `invoke` presses it, `set-value` writes a string value, `toggle` flips its check state, `select` selects it, `expand`/`collapse` change a tab or tree node's expansion, and `scroll` moves a container's view one page up, down, left or right. Every verb uses the node's accessibility pattern: none moves the pointer, types, pastes or writes the clipboard, and a focus change is reported only if it was observed. The node must advertise the verb in its snapshot actions; otherwise the call is refused before anything runs. A scroll changes the tree: every earlier node reference expires and the result names the one new snapshot id. An action outside the user's grants asks the user to authorize it in the panel; an irreversible one asks for the user's confirmation. You never choose the engine and never confirm your own action."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
                 "verb": {
                     "type": "string",
-                    "enum": ["invoke", "set-value", "toggle", "select", "expand", "collapse"],
+                    "enum": ["invoke", "set-value", "toggle", "select", "expand", "collapse", "scroll"],
                     "description": "A semantic action the target advertises in its snapshot actions. All act through the node's accessibility pattern; none types, pastes or moves the pointer."
                 },
                 "target": {
@@ -52,7 +53,7 @@ pub fn desktop_act_spec() -> AgentToolSpec {
                 },
                 "args": {
                     "type": "object",
-                    "description": "The verb's arguments, e.g. {\"value\": \"...\"} for set-value."
+                    "description": "The verb's arguments, e.g. {\"value\": \"...\"} for set-value or {\"direction\": \"down\"} for scroll (up, down, left or right)."
                 }
             },
             "required": ["verb", "target"]
@@ -81,17 +82,114 @@ pub struct ActTools {
     /// The capture gates the ask was taken under; a later revocation refuses the action exactly
     /// as it refuses a read, and the panel re-runs the same gate before a confirmation.
     gate: ActionGate,
-    /// The same store the read tools wrote, so the model's node reference resolves here.
-    snapshots: Arc<dyn SnapshotResolver>,
+    /// The same store the read tools wrote, so the model's node reference resolves here. A scroll
+    /// also renews it, so the references it expires are the ones the read tools installed.
+    snapshots: Arc<dyn SnapshotPublisher>,
     /// The UI-only side channel. One run may act once, so at most one offer is recorded.
     offer: Arc<Mutex<Option<ActionOffer>>>,
+}
+
+/// The one snapshot a successful scroll installed, and the bounded tree text that names it.
+struct Renewed {
+    id: SnapshotId,
+    source: Option<String>,
+    text: String,
+    truncated: bool,
+}
+
+/// The store and capture gates a scroll renewal needs. The panel's confirmed and authorized
+/// clicks run the action through the registry directly rather than through [`ActTools`]; they
+/// hold this so they renew the same store the model's references came from.
+#[derive(Clone)]
+pub struct ScrollRenewal {
+    snapshots: Arc<dyn SnapshotPublisher>,
+    gate: ActionGate,
+}
+
+impl ScrollRenewal {
+    /// A scroll changes the tree under every reference. The old read expires at once, then
+    /// exactly one new read is installed; a failed read leaves the references expired instead of
+    /// keeping the old tree resolvable. One bounded local read, no retry.
+    fn renew(&self) -> Result<Renewed, Issue> {
+        self.snapshots.expire();
+        // The action passed the gate before it ran, but this read happens after it; re-run the
+        // same capture gates `desktop.read`'s refresh does, so an allowance revoked, a pause
+        // turned on or a window changed during the action is not read around.
+        self.gate.check()?;
+        let Some(binding) = self.gate.binding() else {
+            return Err(Issue::new(
+                IssueKind::PermissionDenied,
+                "this conversation captured no app to re-read after the scroll",
+            ));
+        };
+        let request = UiTreeRequest {
+            expected_pid: Some(binding.pid),
+            expected_window: binding.window,
+            expected_started_at: binding.started_at,
+            ..UiTreeRequest::default()
+        };
+        let root = self
+            .gate
+            .driver()
+            .ui_tree(&request)
+            .map_err(|error| error.issue())?;
+        let now = SystemTime::now();
+        let id = next_snapshot_id(now);
+        let (tree_text, text_truncated) = protocols::api::render_snapshot_tree(&root);
+        let truncated = text_truncated || any_truncated(&root);
+        let source = root.name.clone();
+        self.snapshots.replace(UiSnapshot {
+            id: id.clone(),
+            window: binding.window,
+            pid: binding.pid,
+            started_at: binding.started_at,
+            captured_at: now,
+            root,
+            truncated,
+            issues: if truncated {
+                vec![Issue::new(
+                    IssueKind::Downgraded,
+                    "the accessibility tree was truncated; unlisted nodes cannot be read",
+                )]
+            } else {
+                Vec::new()
+            },
+            max_depth: request.max_depth,
+            max_nodes: request.max_nodes,
+        });
+        Ok(Renewed {
+            text: format!("snapshot {}\n{tree_text}", id.0),
+            id,
+            source,
+            truncated,
+        })
+    }
+
+    /// Renews after a dispatched scroll and folds a failure into the report as a `Downgraded`
+    /// note on the completed action, never a failure. Any other outcome is left untouched.
+    pub fn renew_report(&self, request: &ActionRequest, report: &mut ActionReport) {
+        let scroll = NodeVerb::parse(&request.verb) == Some(NodeVerb::Scroll);
+        if !(report.receipt.dispatched && scroll) {
+            return;
+        }
+        if let Err(issue) = self.renew() {
+            report.receipt.issues.push(Issue::new(
+                IssueKind::Downgraded,
+                format!(
+                    "the scroll ran but the window was not re-read; earlier node references \
+                     expired: {}",
+                    issue.message
+                ),
+            ));
+        }
+    }
 }
 
 impl ActTools {
     pub fn new(
         engines: Arc<Engines>,
         gate: ActionGate,
-        snapshots: Arc<dyn SnapshotResolver>,
+        snapshots: Arc<dyn SnapshotPublisher>,
         offer: Arc<Mutex<Option<ActionOffer>>>,
     ) -> Self {
         Self {
@@ -121,8 +219,26 @@ impl ActTools {
         request: &ActionRequest,
         mode: ActMode,
         report: ActionReport,
+        renewed: Option<Renewed>,
     ) -> ToolResult {
-        let summary = ActionSummary::of(request, &report);
+        let mut summary = ActionSummary::of(request, &report);
+        summary.snapshot = renewed.as_ref().map(|renewed| renewed.id.clone());
+        // A renewal is the same bounded tree `desktop.snapshot` returns, so the model can see the
+        // content it just scrolled to instead of re-reading node by node.
+        let renewed_truncated = renewed.as_ref().is_some_and(|renewed| renewed.truncated);
+        let bundle = match renewed {
+            Some(renewed) => ContextBundle {
+                evidence: vec![evidence(
+                    DESKTOP_ACT,
+                    renewed.source.as_deref(),
+                    renewed.text,
+                    EvidenceHandle(format!("snapshot:{}", renewed.id.0)),
+                    renewed.truncated,
+                )],
+                return_tail: None,
+            },
+            None => ContextBundle::default(),
+        };
         // The panel records every outcome, so a granted action and a refusal are visible there
         // too; only a confirmation carries a ticket.
         if let Some(app) = self.gate.app_id().map(str::to_owned) {
@@ -134,16 +250,22 @@ impl ActTools {
                 irreversible: self.engines.is_irreversible(&request.verb),
             });
         }
-        let issues = match &report.outcome {
+        let mut issues = match &report.outcome {
             ActionOutcome::Done { .. } => report.receipt.issues.clone(),
             ActionOutcome::NeedsConfirmation(_) | ActionOutcome::NeedsAuthorization => Vec::new(),
             ActionOutcome::NotDone(issue) => std::iter::once(issue.clone())
                 .chain(report.receipt.issues.iter().cloned())
                 .collect(),
         };
+        if renewed_truncated {
+            issues.push(Issue::new(
+                IssueKind::Downgraded,
+                "the renewed accessibility tree was truncated; unlisted nodes cannot be read",
+            ));
+        }
         ToolResult {
             id: call.id.clone(),
-            bundle: ContextBundle::default(),
+            bundle,
             issues,
             cached: false,
             action: Some(summary),
@@ -174,7 +296,21 @@ impl ActTools {
                     issues: Vec::new(),
                 },
             },
+            None,
         )
+    }
+
+    /// The store and gates a scroll renewal needs, for the panel's confirmed and authorized
+    /// clicks, which dispatch through the registry directly.
+    pub fn scroll_renewal(&self) -> ScrollRenewal {
+        ScrollRenewal {
+            snapshots: Arc::clone(&self.snapshots),
+            gate: self.gate.clone(),
+        }
+    }
+
+    fn renew_after_scroll(&self) -> Result<Renewed, Issue> {
+        self.scroll_renewal().renew()
     }
 }
 
@@ -298,8 +434,30 @@ impl ToolDispatchPort for ActTools {
         }
         // One quiet rung, inline mode: the window the ask captured, never a background window
         // the user did not show Tweakie.
-        let report = self.engines.invoke(request, &app, ActMode::Inline);
-        self.report_result(call, request, ActMode::Inline, report)
+        let mut report = self.engines.invoke(request, &app, ActMode::Inline);
+        // Only a dispatched scroll can move the tree. A failed renewal is a note on a completed
+        // action, never a failure: the old references are already expired.
+        let renewed = if report.receipt.dispatched
+            && NodeVerb::parse(&request.verb) == Some(NodeVerb::Scroll)
+        {
+            match self.renew_after_scroll() {
+                Ok(renewed) => Some(renewed),
+                Err(issue) => {
+                    report.receipt.issues.push(Issue::new(
+                        IssueKind::Downgraded,
+                        format!(
+                            "the scroll ran but the window was not re-read; earlier node \
+                             references expired: {}",
+                            issue.message
+                        ),
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        self.report_result(call, request, ActMode::Inline, report, renewed)
     }
 }
 
@@ -308,10 +466,10 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use contracts::{
-        ActionBudget, ActionGrant, ActionPolicy, NodeId, NodeRef, SnapshotId, ToolCallId,
-        TraceEvent,
+        ActionBudget, ActionGrant, ActionObservation, ActionPolicy, EvidenceContent, NodeId,
+        NodeRef, SnapshotId, ToolCallId, TraceEvent,
     };
-    use driver::{CapturePolicy, Expiry, OsDriver, Platform, UiSnapshot};
+    use driver::{CapturePolicy, Expiry, OsDriver, Platform, SnapshotResolver, UiSnapshot};
     use engines::api::quiet_rung;
     use guard::api::{ActionPolicyPort, AuditPort, Guard};
 
@@ -407,6 +565,7 @@ mod tests {
             driver::NodeActionKind::Select,
             driver::NodeActionKind::Expand,
             driver::NodeActionKind::Collapse,
+            driver::NodeActionKind::Scroll,
         ])
     }
 
@@ -424,19 +583,48 @@ mod tests {
         }
     }
 
-    /// A resolver that answers with a fixed verdict, without a snapshot store.
-    struct Fixed(NodeResolution);
+    /// A store that answers with a fixed verdict until a renewal replaces it, recording what the
+    /// renewal installed.
+    struct Fixed {
+        resolution: Mutex<NodeResolution>,
+        replacements: Mutex<Vec<SnapshotId>>,
+        expired: AtomicUsize,
+    }
 
-    impl SnapshotResolver for Fixed {
-        fn resolve(&self, _: &NodeRef) -> NodeResolution {
-            self.0.clone()
+    impl Fixed {
+        fn new(resolution: NodeResolution) -> Self {
+            Self {
+                resolution: Mutex::new(resolution),
+                replacements: Mutex::new(Vec::new()),
+                expired: AtomicUsize::new(0),
+            }
         }
     }
 
-    /// What a test flips: dispatch count, capture pause, the app in front and the capture
-    /// allowlist the run was taken under.
+    impl SnapshotResolver for Fixed {
+        fn resolve(&self, _: &NodeRef) -> NodeResolution {
+            self.resolution.lock().unwrap().clone()
+        }
+    }
+
+    impl SnapshotPublisher for Fixed {
+        fn replace(&self, snapshot: UiSnapshot) {
+            *self.resolution.lock().unwrap() = NodeResolution::Expired(Expiry::AnotherSnapshot);
+            self.replacements.lock().unwrap().push(snapshot.id);
+        }
+
+        fn expire(&self) {
+            *self.resolution.lock().unwrap() = NodeResolution::Expired(Expiry::NoSnapshot);
+            self.expired.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// What a test flips: dispatch count, tree reads, capture pause, the app in front and the
+    /// capture allowlist the run was taken under.
     struct Control {
         calls: Arc<AtomicUsize>,
+        tree_reads: Arc<AtomicUsize>,
+        tree_fails: Arc<AtomicBool>,
         paused: Arc<AtomicBool>,
         foreground: Arc<AtomicBool>,
         allowlist: CapturePolicy,
@@ -444,6 +632,8 @@ mod tests {
 
     struct NoDriver {
         calls: Arc<AtomicUsize>,
+        tree_reads: Arc<AtomicUsize>,
+        tree_fails: Arc<AtomicBool>,
         paused: Arc<AtomicBool>,
         foreground: Arc<AtomicBool>,
     }
@@ -514,6 +704,13 @@ mod tests {
         }
 
         fn ui_tree(&self, _: &driver::UiTreeRequest) -> driver::Result<driver::UiNode> {
+            self.tree_reads.fetch_add(1, Ordering::SeqCst);
+            if self.tree_fails.load(Ordering::SeqCst) {
+                return Err(driver::DriverError::Os {
+                    operation: "ui_tree",
+                    message: "the window could not be read".into(),
+                });
+            }
             Ok(driver::UiNode::default())
         }
 
@@ -587,32 +784,47 @@ mod tests {
         }
     }
 
-    fn tools_with(
+    fn tools_with_state(
         policy: ActionPolicy,
         resolution: NodeResolution,
         bound: Option<DesktopBinding>,
-    ) -> (ActTools, Control) {
+    ) -> (ActTools, Control, Arc<Fixed>) {
         let allowlist = CapturePolicy::default();
         allowlist.set(vec!["com.apple.TextEdit".into()]);
         let control = Control {
             calls: Arc::new(AtomicUsize::new(0)),
+            tree_reads: Arc::new(AtomicUsize::new(0)),
+            tree_fails: Arc::new(AtomicBool::new(false)),
             paused: Arc::new(AtomicBool::new(false)),
             foreground: Arc::new(AtomicBool::new(true)),
             allowlist,
         };
         let driver: Arc<dyn OsDriver> = Arc::new(NoDriver {
             calls: Arc::clone(&control.calls),
+            tree_reads: Arc::clone(&control.tree_reads),
+            tree_fails: Arc::clone(&control.tree_fails),
             paused: Arc::clone(&control.paused),
             foreground: Arc::clone(&control.foreground),
         });
-        let snapshots = Arc::new(Fixed(resolution)) as Arc<dyn SnapshotResolver>;
+        let snapshots = Arc::new(Fixed::new(resolution));
+        let resolver: Arc<dyn SnapshotResolver> = snapshots.clone();
+        let publisher: Arc<dyn SnapshotPublisher> = snapshots.clone();
         let gate = ActionGate::new(Arc::clone(&driver), control.allowlist.clone(), bound);
         let tools = ActTools::new(
-            registry(policy, driver, Arc::clone(&snapshots)),
+            registry(policy, driver, resolver),
             gate,
-            snapshots,
+            publisher,
             Arc::new(Mutex::new(None)),
         );
+        (tools, control, snapshots)
+    }
+
+    fn tools_with(
+        policy: ActionPolicy,
+        resolution: NodeResolution,
+        bound: Option<DesktopBinding>,
+    ) -> (ActTools, Control) {
+        let (tools, control, _) = tools_with_state(policy, resolution, bound);
         (tools, control)
     }
 
@@ -721,6 +933,192 @@ mod tests {
         assert_eq!(control.calls.load(Ordering::SeqCst), 1);
         let summary = result.action.expect("an act result carries a summary");
         assert!(summary.dispatched);
+    }
+
+    fn scroll_request() -> ActionRequest {
+        ActionRequest {
+            verb: "scroll".into(),
+            target: Some(ActionTarget::Node(reference())),
+            args: serde_json::json!({ "direction": "down" }),
+        }
+    }
+
+    #[test]
+    fn a_scroll_renews_the_snapshot_once_and_expires_every_old_reference() {
+        let (tools, control, store) =
+            tools_with_state(policy(&["scroll"], &[]), found(), Some(binding()));
+        let result = tools.call(&act_call(scroll_request()), &Cancel::default());
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
+        let summary = result.action.expect("an act result carries a summary");
+        assert!(summary.dispatched);
+        // Exactly one re-read, and the old reference is gone: the store expired it before the
+        // read and installed the one new snapshot.
+        assert_eq!(control.tree_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(store.expired.load(Ordering::SeqCst), 1);
+        let replacements = store.replacements.lock().unwrap();
+        assert_eq!(replacements.len(), 1);
+        assert_eq!(summary.snapshot.as_ref(), Some(&replacements[0]));
+        assert_eq!(
+            store.resolve(&reference()),
+            NodeResolution::Expired(Expiry::AnotherSnapshot)
+        );
+        // The result carries the new snapshot's bounded tree, named by its id.
+        let EvidenceContent::Text(text) = &result.bundle.evidence[0].content else {
+            panic!("the renewal is text");
+        };
+        assert!(text.starts_with(&format!("snapshot {}", replacements[0].0)));
+        assert_eq!(control.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_failed_renewal_still_expires_the_old_references() {
+        let (tools, control, store) =
+            tools_with_state(policy(&["scroll"], &[]), found(), Some(binding()));
+        control.tree_fails.store(true, Ordering::SeqCst);
+        let result = tools.call(&act_call(scroll_request()), &Cancel::default());
+        let summary = result.action.expect("an act result carries a summary");
+        // The scroll ran; only its renewal failed, and the result says so without claiming the
+        // action failed.
+        assert!(summary.dispatched);
+        assert!(summary.snapshot.is_none());
+        assert!(result.bundle.evidence.is_empty());
+        assert_eq!(result.issues.len(), 1);
+        assert_eq!(result.issues[0].kind, IssueKind::Downgraded);
+        assert_eq!(control.tree_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(store.expired.load(Ordering::SeqCst), 1);
+        assert!(store.replacements.lock().unwrap().is_empty());
+        assert_eq!(
+            store.resolve(&reference()),
+            NodeResolution::Expired(Expiry::NoSnapshot)
+        );
+    }
+
+    #[test]
+    fn a_verb_that_leaves_the_tree_unchanged_never_renews() {
+        let (tools, control, store) =
+            tools_with_state(policy(&["invoke"], &[]), found(), Some(binding()));
+        let result = tools.call(&act_call(node_request("invoke")), &Cancel::default());
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
+        assert_eq!(control.tree_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(store.expired.load(Ordering::SeqCst), 0);
+        assert!(store.replacements.lock().unwrap().is_empty());
+        assert!(result.action.unwrap().snapshot.is_none());
+        assert!(result.bundle.evidence.is_empty());
+    }
+
+    fn dispatched_report(request: &ActionRequest) -> ActionReport {
+        ActionReport {
+            outcome: ActionOutcome::Done {
+                rung: quiet_rung().into(),
+                verified: false,
+            },
+            receipt: ActionReceipt {
+                rung: quiet_rung().into(),
+                mode: ActMode::Inline,
+                target: request.target.clone(),
+                dispatched: true,
+                verified: false,
+                observation: ActionObservation::default(),
+                effects: ActionEffects::default(),
+                issues: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn a_panel_scroll_renews_the_same_store_as_the_tool_path() {
+        let (tools, control, store) =
+            tools_with_state(policy(&["scroll"], &[]), found(), Some(binding()));
+        let renewal = tools.scroll_renewal();
+        let request = scroll_request();
+        let mut report = dispatched_report(&request);
+        // The panel's confirmed or authorized click runs the registry directly; it holds this
+        // renewal so the old reference still expires and one new read is installed.
+        renewal.renew_report(&request, &mut report);
+        assert_eq!(control.tree_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(store.expired.load(Ordering::SeqCst), 1);
+        assert_eq!(store.replacements.lock().unwrap().len(), 1);
+        assert!(
+            report.receipt.issues.is_empty(),
+            "{:?}",
+            report.receipt.issues
+        );
+        assert_eq!(
+            store.resolve(&reference()),
+            NodeResolution::Expired(Expiry::AnotherSnapshot)
+        );
+    }
+
+    #[test]
+    fn a_panel_scroll_whose_renewal_fails_keeps_the_old_references_expired() {
+        let (tools, control, store) =
+            tools_with_state(policy(&["scroll"], &[]), found(), Some(binding()));
+        control.tree_fails.store(true, Ordering::SeqCst);
+        let renewal = tools.scroll_renewal();
+        let request = scroll_request();
+        let mut report = dispatched_report(&request);
+        renewal.renew_report(&request, &mut report);
+        assert_eq!(report.receipt.issues.len(), 1);
+        assert_eq!(report.receipt.issues[0].kind, IssueKind::Downgraded);
+        assert!(store.replacements.lock().unwrap().is_empty());
+        assert_eq!(
+            store.resolve(&reference()),
+            NodeResolution::Expired(Expiry::NoSnapshot)
+        );
+    }
+
+    #[test]
+    fn a_renewal_refused_by_a_closed_gate_reads_nothing_and_leaves_the_references_expired() {
+        let (tools, control, store) =
+            tools_with_state(policy(&["scroll"], &[]), found(), Some(binding()));
+        // The scroll itself passed the gate; the pause lands during the action, so only the
+        // renewal read sees it.
+        control.paused.store(true, Ordering::SeqCst);
+        let renewal = tools.scroll_renewal();
+        let request = scroll_request();
+        let mut report = dispatched_report(&request);
+        renewal.renew_report(&request, &mut report);
+        assert_eq!(control.tree_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(store.expired.load(Ordering::SeqCst), 1);
+        assert!(store.replacements.lock().unwrap().is_empty());
+        assert_eq!(report.receipt.issues.len(), 1);
+        assert_eq!(report.receipt.issues[0].kind, IssueKind::Downgraded);
+        assert_eq!(
+            store.resolve(&reference()),
+            NodeResolution::Expired(Expiry::NoSnapshot)
+        );
+    }
+
+    #[test]
+    fn a_panel_report_that_ran_no_scroll_is_left_alone() {
+        let (tools, control, store) =
+            tools_with_state(policy(&["invoke", "scroll"], &[]), found(), Some(binding()));
+        let renewal = tools.scroll_renewal();
+        let invoke = node_request("invoke");
+        let mut invoked = dispatched_report(&invoke);
+        renewal.renew_report(&invoke, &mut invoked);
+        let scroll = scroll_request();
+        let mut unrun = dispatched_report(&scroll);
+        unrun.receipt.dispatched = false;
+        renewal.renew_report(&scroll, &mut unrun);
+        assert_eq!(control.tree_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(store.expired.load(Ordering::SeqCst), 0);
+        assert!(invoked.receipt.issues.is_empty() && unrun.receipt.issues.is_empty());
+    }
+
+    #[test]
+    fn an_undeclared_scroll_is_refused_without_touching_the_store() {
+        let resolution = NodeResolution::Found {
+            snapshot: snapshot_with(vec![driver::NodeActionKind::Invoke]),
+            node: NodeId("uia-rt:1.2".into()),
+        };
+        let (tools, control, store) =
+            tools_with_state(policy(&["scroll"], &[]), resolution, Some(binding()));
+        let result = tools.call(&act_call(scroll_request()), &Cancel::default());
+        assert_eq!(control.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(control.tree_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(store.expired.load(Ordering::SeqCst), 0);
+        assert_eq!(result.issues[0].kind, IssueKind::Unsupported);
     }
 
     #[test]

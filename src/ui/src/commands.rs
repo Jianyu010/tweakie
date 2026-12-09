@@ -743,12 +743,20 @@ pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
                 kind: issue_kind(&issue),
                 message: issue.message,
             },
-            Ok(()) => action_outcome_view(&pending.engines.invoke_confirmed(
-                &pending.offer.request,
-                &pending.offer.app,
-                pending.offer.mode,
-                &ConfirmTicket(ticket),
-            )),
+            Ok(()) => {
+                let mut report = pending.engines.invoke_confirmed(
+                    &pending.offer.request,
+                    &pending.offer.app,
+                    pending.offer.mode,
+                    &ConfirmTicket(ticket),
+                );
+                // A scroll confirmed here moves the tree under every reference; renew the store
+                // the model's references came from, as the inline path does.
+                pending
+                    .renewal
+                    .renew_report(&pending.offer.request, &mut report);
+                action_outcome_view(&report)
+            }
         };
         let state = app.state::<App>();
         {
@@ -847,7 +855,7 @@ fn run_authorized_action(
 ) {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<App>();
-        let report = match pending.gate.check() {
+        let mut report = match pending.gate.check() {
             Err(issue) => {
                 let mut action = lock(&state.action);
                 if action.epoch != epoch {
@@ -875,6 +883,11 @@ fn run_authorized_action(
                 pending.generation,
             ),
         };
+        // A scroll authorized here moves the tree under every reference; renew the store the
+        // model's references came from, as the inline path does.
+        pending
+            .renewal
+            .renew_report(&pending.offer.request, &mut report);
         // Compare and write under the same lock the clear uses, so an outcome finishing as the
         // card is dropped cannot draw itself into the conversation after it.
         let mut action = lock(&state.action);
@@ -1599,6 +1612,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                                                     offer,
                                                     engines,
                                                     gate,
+                                                    renewal: tools.scroll_renewal(),
                                                     generation: state.guard.session_generation(),
                                                     always_refused: false,
                                                 },

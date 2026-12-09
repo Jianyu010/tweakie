@@ -101,6 +101,41 @@ def test_ask_must_be_the_single_last_step(tmp_path):
     assert any("exactly one `ask`, as its last step" in p for p in problems(tree(tmp_path, ("one", text))))
 
 
+def test_a_scroll_needs_a_direction_and_other_verbs_cannot_take_one(tmp_path):
+    steps = (
+        '[[steps]]\nsnapshot = "s"\n\n'
+        '[[steps]]\nact = { snapshot = "s", node = "list", verb = "scroll", '
+        'direction = "down", expect = "renewed" }\n\n'
+        '[[steps]]\nask = "what is this?"'
+    )
+    opening = '[[steps]]\nopen = { app = "Preview", file = "../../fixtures/pic.png" }\n\n'
+    good = case().replace(opening + '[[steps]]\nask = "what is this?"', opening + steps)
+    good = good.replace(
+        'allow = ["com.apple.Preview"]',
+        'allow = ["com.apple.Preview"]\nbinding = "powershell.exe"\n'
+        'snapshot = "../../fixtures/controls.toml"',
+    )
+    fixture = (
+        '[[control]]\nalias = "list"\nrole = "List"\nname = "Fixture list"\n'
+        'actions = ["scroll"]\n'
+    )
+
+    def checked(directory: str, text: str) -> list[str]:
+        root = tree(tmp_path / directory, ("one", text))
+        (root / "demo" / "fixtures" / "controls.toml").write_text(fixture)
+        return problems(root)
+
+    assert checked("ok", good) == []
+    missing = good.replace(', direction = "down"', "")
+    assert any(
+        "verb `scroll` needs a `direction`" in p for p in checked("missing", missing)
+    )
+    stray = good.replace(
+        'verb = "scroll", direction = "down"', 'verb = "invoke", direction = "down"'
+    )
+    assert any("belongs to the `scroll` verb" in p for p in checked("stray", stray))
+
+
 def test_a_look_step_is_shaped_and_typed(tmp_path):
     look = '[[steps]]\nlook = { expect = "verdict" }\n'
     base = case().replace('[expect]\nfront_app = "Preview"\n', "")

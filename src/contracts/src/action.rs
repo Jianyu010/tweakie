@@ -24,17 +24,19 @@ pub enum NodeVerb {
     Select,
     Expand,
     Collapse,
+    Scroll,
 }
 
 impl NodeVerb {
     /// Every semantic verb, in the order the tool schema lists them.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Invoke,
         Self::SetValue,
         Self::Toggle,
         Self::Select,
         Self::Expand,
         Self::Collapse,
+        Self::Scroll,
     ];
 
     /// The verb's model-facing name.
@@ -46,6 +48,7 @@ impl NodeVerb {
             Self::Select => "select",
             Self::Expand => "expand",
             Self::Collapse => "collapse",
+            Self::Scroll => "scroll",
         }
     }
 
@@ -229,6 +232,10 @@ pub struct ActionSummary {
     /// The action is waiting for the user's authorization in the panel; nothing ran yet.
     #[serde(default)]
     pub needs_authorization: bool,
+    /// The snapshot the window was re-read as after a scroll; every earlier reference expired.
+    /// `None` for a verb that leaves the tree unchanged or a renewal that failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<crate::SnapshotId>,
 }
 
 impl ActionSummary {
@@ -244,6 +251,7 @@ impl ActionSummary {
             effects: report.receipt.effects,
             needs_confirmation: matches!(report.outcome, ActionOutcome::NeedsConfirmation(_)),
             needs_authorization: matches!(report.outcome, ActionOutcome::NeedsAuthorization),
+            snapshot: None,
         }
     }
 }

@@ -268,6 +268,9 @@ pub enum Step {
         verb: String,
         #[serde(default)]
         value: Option<String>,
+        /// A scroll's direction: `up`, `down`, `left` or `right`.
+        #[serde(default)]
+        direction: Option<String>,
         /// The issue kind the tool result must carry, as kebab-case (`"expired"`).
         #[serde(default)]
         expect_issue: Option<String>,
@@ -453,11 +456,40 @@ fn numbers(file: &CaseFile) -> Result<(), String> {
         }
         match step {
             Step::Act {
+                verb,
+                value,
+                direction,
                 expect_issue,
                 expect,
                 expect_contains,
                 ..
             } => {
+                if let Some(direction) = direction
+                    && !["up", "down", "left", "right"].contains(&direction.as_str())
+                {
+                    return Err(format!(
+                        "step {}: `act.direction` must be up, down, left or right",
+                        i + 1
+                    ));
+                }
+                if verb == "scroll" && direction.is_none() {
+                    return Err(format!(
+                        "step {}: `act` with verb `scroll` needs a `direction`",
+                        i + 1
+                    ));
+                }
+                if verb != "scroll" && direction.is_some() {
+                    return Err(format!(
+                        "step {}: `act.direction` belongs to the `scroll` verb",
+                        i + 1
+                    ));
+                }
+                if value.is_some() && direction.is_some() {
+                    return Err(format!(
+                        "step {}: `act` takes `value` or `direction`, never both",
+                        i + 1
+                    ));
+                }
                 if expect_contains.is_some() && expect_issue.is_none() {
                     return Err(format!(
                         "step {}: `act.expect_contains` needs an `expect_issue` refusal",
@@ -522,11 +554,12 @@ fn numbers(file: &CaseFile) -> Result<(), String> {
 }
 
 /// The outcomes an `act` step's receipt may be held to.
-pub const ACT_OUTCOMES: [&str; 4] = [
+pub const ACT_OUTCOMES: [&str; 5] = [
     "verified",
     "dispatched",
     "unverified",
     "needs-authorization",
+    "renewed",
 ];
 
 /// The step shape a runnable case must have, independent of the numbers: exactly one decision
@@ -990,6 +1023,24 @@ mod tests {
         assert!(numbers(&act("expired")).is_ok());
         assert!(numbers(&act("Expired")).is_err());
         assert!(numbers(&act("gone")).is_err());
+        let scroll = |body: &str| {
+            with(&format!(
+                "[[steps]]\nact = {{ snapshot = \"s\", node = \"n\", {body} }}\n"
+            ))
+        };
+        assert!(
+            numbers(&scroll(
+                "verb = \"scroll\", direction = \"down\", expect = \"renewed\""
+            ))
+            .is_ok()
+        );
+        assert!(numbers(&scroll("verb = \"scroll\", expect = \"renewed\"")).is_err());
+        assert!(
+            numbers(&scroll(
+                "verb = \"invoke\", direction = \"down\", expect = \"dispatched\""
+            ))
+            .is_err()
+        );
         assert!(numbers(&with("[judge]\nrequired_facts = []\nmin_score = nan\n")).is_err());
         assert!(numbers(&with("[judge]\nrequired_facts = []\nmin_score = 0.8\n")).is_ok());
         let mut none = with("");
@@ -1046,6 +1097,7 @@ mod tests {
                     node: "n".into(),
                     verb: "invoke".into(),
                     value: None,
+                    direction: None,
                     expect_issue: Some("expired".into()),
                     expect_contains: None,
                     expect: None,

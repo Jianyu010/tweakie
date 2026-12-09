@@ -55,7 +55,7 @@ BACKENDS = {"any", "claude-code", "anthropic-api", "openai-compatible"}
 DIFFERS_BY = {"wording", "state", "route"}
 STEPS = {"open", "front", "wait", "act", "look", "ask", "snapshot", "read"}
 # The outcomes a live act step's receipt may be held to (#520).
-ACT_OUTCOMES = {"verified", "dispatched", "unverified", "needs-authorization"}
+ACT_OUTCOMES = {"verified", "dispatched", "unverified", "needs-authorization", "renewed"}
 # The keys and codes `FixtureControl` accepts (src/usecase/src/tree.rs).
 FIXTURE_KEYS = {"alias", "role", "name", "index", "actions", "toggled", "selected", "expanded"}
 FIXTURE_ACTIONS = {"invoke", "value", "toggle", "select", "expand", "collapse", "scroll"}
@@ -467,7 +467,16 @@ def check_steps(where: str, c: Case) -> list[str]:
         ):
             out.append(f"{where}: step {i} `wait` takes seconds in (0, 30]")
         elif kind == "act":
-            allowed = {"snapshot", "node", "verb", "value", "expect_issue", "expect_contains", "expect"}
+            allowed = {
+                "snapshot",
+                "node",
+                "verb",
+                "value",
+                "direction",
+                "expect_issue",
+                "expect_contains",
+                "expect",
+            }
             if (
                 not isinstance(value, dict)
                 or set(value) - allowed
@@ -477,16 +486,25 @@ def check_steps(where: str, c: Case) -> list[str]:
                 )
                 or any(
                     not isinstance(value[k], str)
-                    for k in ("snapshot", "value", "expect_issue", "expect_contains", "expect")
+                    for k in (
+                        "snapshot",
+                        "value",
+                        "direction",
+                        "expect_issue",
+                        "expect_contains",
+                        "expect",
+                    )
                     if k in value
                 )
                 or ("expect" not in value and "expect_issue" not in value)
                 or ("expect" in value and "expect_issue" in value)
                 or ("expect_contains" in value and "expect_issue" not in value)
+                or ("value" in value and "direction" in value)
             ):
                 out.append(
                     f"{where}: step {i} `act` needs `node` and `verb`, an optional `snapshot`, "
-                    f"`value` and `expect_contains`, and exactly one of `expect` or `expect_issue`"
+                    f"`value` or `direction`, and `expect_contains`, and exactly one of `expect` "
+                    f"or `expect_issue`"
                 )
             else:
                 if "expect_issue" in value and value["expect_issue"] not in ISSUE_KINDS:
@@ -497,6 +515,23 @@ def check_steps(where: str, c: Case) -> list[str]:
                     out.append(
                         f"{where}: step {i} `act.expect` must be one of {sorted(ACT_OUTCOMES)}"
                     )
+                if "direction" in value and value["direction"] not in {
+                    "up",
+                    "down",
+                    "left",
+                    "right",
+                }:
+                    out.append(
+                        f"{where}: step {i} `act.direction` must be up, down, left or right"
+                    )
+                # The direction belongs to `scroll`: a scroll without one cannot run, and no
+                # other verb reads it, so both are case-author mistakes the load can catch.
+                if value["verb"] == "scroll" and "direction" not in value:
+                    out.append(
+                        f"{where}: step {i} `act` with verb `scroll` needs a `direction`"
+                    )
+                elif value["verb"] != "scroll" and "direction" in value:
+                    out.append(f"{where}: step {i} `act.direction` belongs to the `scroll` verb")
         elif kind == "snapshot" and (not isinstance(value, str) or not value.strip()):
             out.append(f"{where}: step {i} `snapshot` takes a label")
         elif kind == "read":

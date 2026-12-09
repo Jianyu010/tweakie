@@ -345,6 +345,12 @@ fn action_text(action: &ActionSummary) -> String {
     } else {
         line.push_str(&format!("; changed: {}", effects.join(", ")));
     }
+    if let Some(snapshot) = &action.snapshot {
+        line.push_str(&format!(
+            "; the window was re-read as snapshot {} and earlier node references expired",
+            snapshot.0
+        ));
+    }
     line
 }
 
@@ -1165,6 +1171,7 @@ mod tests {
                 effects: contracts::ActionEffects::default(),
                 needs_confirmation: true,
                 needs_authorization: false,
+                snapshot: None,
             }),
         };
         let provider = AnthropicProvider::new("k");
@@ -1200,6 +1207,7 @@ mod tests {
             effects: contracts::ActionEffects::default(),
             needs_confirmation: false,
             needs_authorization: true,
+            snapshot: None,
         });
         assert!(text.contains("needs the user's authorization"), "{text}");
         assert!(text.contains("nothing ran"), "{text}");
