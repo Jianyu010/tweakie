@@ -517,16 +517,19 @@ fn serve(automation: &IUIAutomation, request: Request) {
             .unwrap_or_else(|_| Err(os("act_on_node", "UI Automation panicked".into())));
             match acted {
                 Ok(acted) => {
-                    let reads_value = matches!(action, NodeAction::SetValue(_));
                     let Acted {
                         result,
                         element,
                         window,
+                        value_pattern,
                     } = acted;
                     let _ = reply.send(Ok(result));
-                    // Everything above is settled; a slow observation loses only facets.
+                    // Everything above is settled; a slow observation loses only facets. The
+                    // deadline keeps a slow provider from holding the worker for the caller's
+                    // next request: each remaining read is skipped once the budget is spent.
+                    let deadline = Instant::now() + NODE_OBSERVATION_TIMEOUT;
                     let observation = catch_unwind(AssertUnwindSafe(|| {
-                        observe_target(&element, window, reads_value)
+                        observe_target(&element, window, value_pattern.as_ref(), deadline)
                     }))
                     .unwrap_or_default();
                     let _ = observation_reply.send(observation);
@@ -1257,6 +1260,7 @@ fn node_action(
                 },
                 element,
                 window,
+                value_pattern: None,
             })
         }
         NodeAction::SetValue(value) => {
@@ -1282,7 +1286,8 @@ fn node_action(
                 )
             })?;
             // The value re-read is deferred to the observation, after this result is reported:
-            // a slow read must not turn an applied write into a timeout.
+            // a slow read must not turn an applied write into a timeout. The held pattern goes
+            // with it so the read needs no second lookup.
             Ok(Acted {
                 result: NodeActionResult {
                     dispatched: true,
@@ -1292,6 +1297,7 @@ fn node_action(
                 },
                 element,
                 window,
+                value_pattern: Some(pattern),
             })
         }
     }
@@ -1303,6 +1309,7 @@ struct Acted {
     result: NodeActionResult,
     element: IUIAutomationElement,
     window: HWND,
+    value_pattern: Option<IUIAutomationValuePattern>,
 }
 
 /// Observe the target after its action result is already on its way to the caller. The window
@@ -1313,7 +1320,8 @@ struct Acted {
 fn observe_target(
     element: &IUIAutomationElement,
     window: HWND,
-    read_value: bool,
+    value_pattern: Option<&IUIAutomationValuePattern>,
+    deadline: Instant,
 ) -> NodeObservation {
     // SAFETY: a local window query; no state is changed.
     if !unsafe { IsWindow(Some(window)) }.as_bool() {
@@ -1324,17 +1332,22 @@ fn observe_target(
             value: None,
         };
     }
+    // A spent budget is unknown, not absent: the reads below would only delay the worker.
+    let Some(()) = ready(deadline) else {
+        return NodeObservation {
+            window_exists: Some(true),
+            ..NodeObservation::default()
+        };
+    };
     // SAFETY: reads the element's focus property; no state is changed.
     let focus = unsafe { element.CurrentHasKeyboardFocus() }.ok();
-    let value = read_value
-        .then(|| {
-            // SAFETY: pattern lookup and value read on a live element; no state is changed.
-            unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
-                .ok()
-                .and_then(|pattern| unsafe { pattern.CurrentValue() }.ok())
-                .map(|value| bounded_verbatim(&value.to_string(), MAX_ACTION_VALUE_CHARS))
+    let value = value_pattern
+        .filter(|_| ready(deadline).is_some())
+        .and_then(|pattern| {
+            // SAFETY: value read on a live element and a held pattern; no state is changed.
+            unsafe { pattern.CurrentValue() }.ok()
         })
-        .flatten();
+        .map(|value| bounded_verbatim(&value.to_string(), MAX_ACTION_VALUE_CHARS));
     NodeObservation {
         target_present: focus.map(|_| true),
         window_exists: Some(true),

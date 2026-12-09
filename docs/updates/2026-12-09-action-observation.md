@@ -26,7 +26,10 @@
   applied action into an error or change `dispatched`; a missed observation keeps a live
   worker for reuse — the wait is far shorter than the provider's own timeouts — so a merely
   slow read cannot cascade into a failed later request; a worker that never returns is still
-  reclaimed by the next request's timeout. There is no whole-tree re-read, no
+  reclaimed by the next request's timeout. The observation checks its own 500 ms budget before
+  every remaining read and skips the rest once spent, and `set-value` reuses the value pattern
+  the action already held, so an overrunning observation stops its provider work instead of
+  occupying the worker through the next request. There is no whole-tree re-read, no
   screenshot and no focus change, and no text or value reaches a log. Unit tests cover every
   verb's condition, the cap boundary, an undecided
   observation and the receipt/summary split; the local format, lint, workspace test, layer, i18n
