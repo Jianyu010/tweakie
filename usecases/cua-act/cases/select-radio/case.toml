@@ -1,0 +1,20 @@
+id = "select-radio"
+title = "A radio button selects through its selection pattern and the receipt proves it"
+tier = "weekly"
+status = "documented"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["any"]
+repeats = 3
+budget_minutes = 4
+notes = """
+Needs a live desktop with a test app that has a radio button whose snapshot actions include
+`select`. Pass, deterministic only: `select` reports done, dispatched and verified, and the
+observation's postcondition holds because the node is selected afterwards; selecting an
+unselected choice moves the selection without touching text or the clipboard; a provider that exposes the pattern
+but does not change its selection is reported unverified, not failed; a node that does not
+advertise `select` is refused as unsupported before anything runs and no control is touched.
+"""
+
+[setup]
+recent_activity = false

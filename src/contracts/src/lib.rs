@@ -24,7 +24,7 @@ mod usage;
 pub use action::{
     ActMode, ActionBudget, ActionEffects, ActionGrant, ActionObservation, ActionOutcome,
     ActionPolicy, ActionReceipt, ActionReport, ActionRequest, ActionSummary, ActionTarget,
-    ConfirmTicket,
+    ConfirmTicket, NodeVerb,
 };
 pub use attention::{
     AttentionClip, AttentionEvent, AttentionEventKind, AttentionReport, AttentionTail, CursorCrop,

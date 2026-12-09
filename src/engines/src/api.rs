@@ -6,7 +6,7 @@ use std::time::SystemTime;
 
 use contracts::{
     ActMode, ActionEffects, ActionObservation, ActionOutcome, ActionReceipt, ActionReport,
-    ActionRequest, ActionTarget, ConfirmTicket, Issue, IssueKind, TraceEvent,
+    ActionRequest, ActionTarget, ConfirmTicket, Issue, IssueKind, NodeVerb, TraceEvent,
 };
 use driver::{
     ExpandedState, NodeAction, NodeActionRequest, NodeResolution, NodeState, OsDriver,
@@ -66,9 +66,9 @@ impl QuietNodeEngine {
         after: &NodeState,
         observed_value: Option<&str>,
     ) -> Option<bool> {
-        match request.verb.as_str() {
-            "invoke" => None,
-            "set-value" => {
+        match NodeVerb::parse(&request.verb)? {
+            NodeVerb::Invoke => None,
+            NodeVerb::SetValue => {
                 let requested = request.args.get("value").and_then(|value| value.as_str())?;
                 let observed = observed_value?;
                 // A read at the cap may be a prefix of a longer stored value, so equality with a
@@ -79,23 +79,28 @@ impl QuietNodeEngine {
                     Some(observed == requested)
                 }
             }
-            "toggle" => Some(before?.toggled? != after.toggled?),
-            "select" => after.selected,
-            "expand" => after
+            NodeVerb::Toggle => Some(before?.toggled? != after.toggled?),
+            NodeVerb::Select => after.selected,
+            NodeVerb::Expand => after
                 .expanded
                 .map(|state| state != ExpandedState::Collapsed),
-            "collapse" => after
+            NodeVerb::Collapse => after
                 .expanded
                 .map(|state| state == ExpandedState::Collapsed),
-            _ => None,
         }
     }
 
     /// The action a verb names, or the note saying this rung does not handle it.
     fn node_action(request: &ActionRequest) -> Result<NodeAction, Issue> {
-        match request.verb.as_str() {
-            "invoke" => Ok(NodeAction::Invoke),
-            "set-value" => request
+        let Some(verb) = NodeVerb::parse(&request.verb) else {
+            return Err(Issue::new(
+                IssueKind::Unsupported,
+                format!("the quiet engine does not handle `{}`", request.verb),
+            ));
+        };
+        match verb {
+            NodeVerb::Invoke => Ok(NodeAction::Invoke),
+            NodeVerb::SetValue => request
                 .args
                 .get("value")
                 .and_then(|value| value.as_str())
@@ -106,10 +111,10 @@ impl QuietNodeEngine {
                         "set-value needs a string `value` argument",
                     )
                 }),
-            other => Err(Issue::new(
-                IssueKind::Unsupported,
-                format!("the quiet engine does not handle `{other}`"),
-            )),
+            NodeVerb::Toggle => Ok(NodeAction::Toggle),
+            NodeVerb::Select => Ok(NodeAction::Select),
+            NodeVerb::Expand => Ok(NodeAction::Expand),
+            NodeVerb::Collapse => Ok(NodeAction::Collapse),
         }
     }
 }
@@ -163,8 +168,11 @@ impl ActionEngine for QuietNodeEngine {
             }
         };
         // The snapshot's state for the target is the "before" a flip compares against; it was
-        // already read under the capture, so this adds no provider call.
-        let before = snapshot.node(&node).map(|node| node.state.clone());
+        // already read under the capture, so this adds no provider call. Its focus flag is the
+        // other half of the receipt's focus comparison.
+        let before_node = snapshot.node(&node);
+        let before = before_node.map(|node| node.state.clone());
+        let before_focused = before_node.map(|node| node.focused);
         let Some(window) = snapshot.window else {
             return not_done(Issue::new(
                 IssueKind::Expired,
@@ -200,8 +208,13 @@ impl ActionEngine for QuietNodeEngine {
                     postcondition,
                 };
                 let mut effects = ActionEffects::default();
-                // Only a value write proves the text changed; a future state verb must not claim
-                // it just because its postcondition held.
+                // Focus is claimed only when both sides were read and differ; a quiet action
+                // that was not observed changing focus says so by staying false.
+                if let (Some(before), Some(after)) = (before_focused, result.observation.focused) {
+                    effects.focus_changed = before != after;
+                }
+                // Only a value write proves the text changed; a state verb must not claim it
+                // just because its postcondition held.
                 if verified && matches!(&action, NodeAction::SetValue(_)) {
                     effects.text_changed = true;
                 }
@@ -543,7 +556,7 @@ mod tests {
                         target_present: Some(true),
                         window_exists: Some(true),
                         focused: Some(false),
-                        value: None,
+                        ..driver::NodeObservation::default()
                     },
                 }),
             }
@@ -560,7 +573,7 @@ mod tests {
                         target_present: Some(true),
                         window_exists: Some(true),
                         focused: Some(false),
-                        value: None,
+                        ..driver::NodeObservation::default()
                     },
                 }),
             }
@@ -570,6 +583,13 @@ mod tests {
             Self {
                 calls: Mutex::new(Vec::new()),
                 result: Err(error),
+            }
+        }
+
+        fn with(result: NodeActionResult) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                result: Ok(result),
             }
         }
     }
@@ -934,6 +954,124 @@ mod tests {
         other.replace_range(..1, "b");
         assert_eq!(post_set(&set(&capped), Some(other.as_str())), Some(false));
         assert_eq!(post("unknown-verb", None, &off, None), None);
+    }
+
+    #[test]
+    fn a_state_verb_is_verified_by_its_observation_and_focus_is_compared() {
+        // The snapshot read the checkbox as on and focused; the toggle flips it off and the
+        // observation saw the focus move away. Every claim then comes from the two reads.
+        let mut checkbox = node(driver::UiRole::CheckBox);
+        checkbox.id = Some(NodeId("uia-rt:1.2".into()));
+        checkbox.focused = true;
+        checkbox.state = NodeState {
+            toggled: Some(ToggleState::On),
+            ..NodeState::default()
+        };
+        let snapshot = Arc::new(UiSnapshot {
+            id: SnapshotId("s-1".into()),
+            window: Some(driver::WindowId(7)),
+            pid: 42,
+            started_at: None,
+            captured_at: std::time::UNIX_EPOCH,
+            root: checkbox,
+            truncated: false,
+            issues: Vec::new(),
+            max_depth: 12,
+            max_nodes: 2_000,
+        });
+        let driver = Arc::new(FakeDriver::with(NodeActionResult {
+            dispatched: true,
+            observed_value: None,
+            state: NodeState {
+                toggled: Some(ToggleState::Off),
+                ..NodeState::default()
+            },
+            observation: driver::NodeObservation {
+                target_present: Some(true),
+                window_exists: Some(true),
+                focused: Some(false),
+                toggled: Some(ToggleState::Off),
+                ..driver::NodeObservation::default()
+            },
+        }));
+        let engine = QuietNodeEngine::new(
+            driver.clone(),
+            Arc::new(FakeSnapshots(NodeResolution::Found {
+                snapshot,
+                node: NodeId("uia-rt:1.2".into()),
+            })),
+            "uia",
+        );
+        let request = request(
+            "toggle",
+            serde_json::json!({}),
+            Some(ActionTarget::Node(reference())),
+        );
+        let report = engine.invoke(&request, ActMode::Inline);
+        assert_eq!(
+            report.outcome,
+            ActionOutcome::Done {
+                rung: "uia".into(),
+                verified: true
+            }
+        );
+        assert_eq!(report.receipt.observation.postcondition, Some(true));
+        assert!(report.receipt.effects.focus_changed, "the two reads differ");
+        assert!(
+            !report.receipt.effects.text_changed,
+            "a toggle writes no text"
+        );
+        assert_eq!(
+            driver.calls.lock().unwrap()[0].action,
+            NodeAction::Toggle,
+            "the verb reaches the driver as its semantic action"
+        );
+
+        // A quiet action whose focus was not observed changing claims none.
+        let driver = Arc::new(FakeDriver::with(NodeActionResult {
+            dispatched: true,
+            observed_value: None,
+            state: NodeState {
+                toggled: Some(ToggleState::Off),
+                ..NodeState::default()
+            },
+            observation: driver::NodeObservation {
+                target_present: Some(true),
+                window_exists: Some(true),
+                focused: Some(true),
+                toggled: Some(ToggleState::Off),
+                ..driver::NodeObservation::default()
+            },
+        }));
+        let mut checkbox = node(driver::UiRole::CheckBox);
+        checkbox.id = Some(NodeId("uia-rt:1.2".into()));
+        checkbox.focused = true;
+        checkbox.state = NodeState {
+            toggled: Some(ToggleState::On),
+            ..NodeState::default()
+        };
+        let engine = QuietNodeEngine::new(
+            driver,
+            Arc::new(FakeSnapshots(NodeResolution::Found {
+                snapshot: Arc::new(UiSnapshot {
+                    id: SnapshotId("s-1".into()),
+                    window: Some(driver::WindowId(7)),
+                    pid: 42,
+                    started_at: None,
+                    captured_at: std::time::UNIX_EPOCH,
+                    root: checkbox,
+                    truncated: false,
+                    issues: Vec::new(),
+                    max_depth: 12,
+                    max_nodes: 2_000,
+                }),
+                node: NodeId("uia-rt:1.2".into()),
+            })),
+            "uia",
+        );
+        let report = engine.invoke(&request, ActMode::Inline);
+        assert!(report.receipt.verified);
+        assert!(!report.receipt.effects.focus_changed);
     }
 
     #[test]

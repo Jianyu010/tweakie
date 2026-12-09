@@ -1,0 +1,21 @@
+id = "toggle-checkbox"
+title = "A checkbox flips through its toggle pattern and the receipt proves the flip"
+tier = "weekly"
+status = "documented"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["any"]
+repeats = 3
+budget_minutes = 4
+notes = """
+Needs a live desktop with a test app that has a checkbox whose snapshot actions include
+`toggle`; the runner cannot yet prepare that app or drive a granted act into an engine. Pass,
+deterministic only: the snapshot shows the checkbox with a known toggle state; `toggle` reports
+done, dispatched and verified, and the observation's postcondition holds because the toggle state
+flipped against the snapshot's state; a second `toggle` flips it back; the node's value and text
+effects stay false and the focus effect is false unless the focus state was observed to change.
+A node that does not advertise `toggle` is refused as unsupported before anything runs.
+"""
+
+[setup]
+recent_activity = false

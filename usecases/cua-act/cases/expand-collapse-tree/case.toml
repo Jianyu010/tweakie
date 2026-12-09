@@ -1,0 +1,20 @@
+id = "expand-collapse-tree"
+title = "A tree node expands and collapses through its expand/collapse pattern"
+tier = "weekly"
+status = "documented"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["any"]
+repeats = 3
+budget_minutes = 4
+notes = """
+Needs a live desktop with a test app that has a tree with a parent node whose snapshot actions
+include `expand` and `collapse`. Pass, deterministic only: the snapshot shows the node's
+expansion state; `collapse` reports verified when the observation saw collapsed; `expand`
+reports verified when the observation saw a non-collapsed state; a wrong verb for the node is
+refused as unsupported before anything runs, never applied to another node; no pointer, clipboard
+or window effect is claimed and focus is only reported when observed changed.
+"""
+
+[setup]
+recent_activity = false

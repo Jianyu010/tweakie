@@ -956,6 +956,20 @@ impl NodeActionKind {
             Self::Scroll => "scroll",
         }
     }
+
+    /// The `desktop.act` verb this capability answers, when one does. `Value` answers
+    /// `set-value`; `Scroll` has no verb in this version.
+    pub fn verb(self) -> Option<contracts::NodeVerb> {
+        match self {
+            Self::Invoke => Some(contracts::NodeVerb::Invoke),
+            Self::Value => Some(contracts::NodeVerb::SetValue),
+            Self::Toggle => Some(contracts::NodeVerb::Toggle),
+            Self::Select => Some(contracts::NodeVerb::Select),
+            Self::Expand => Some(contracts::NodeVerb::Expand),
+            Self::Collapse => Some(contracts::NodeVerb::Collapse),
+            Self::Scroll => None,
+        }
+    }
 }
 
 /// The state a node's accessibility patterns report. Every field is `None` when the provider
@@ -1059,6 +1073,14 @@ pub enum NodeAction {
     Invoke,
     /// Set the node's value (UI Automation ValuePattern, AX `AXValue`).
     SetValue(String),
+    /// Flip the node's toggle state (UI Automation TogglePattern).
+    Toggle,
+    /// Select the node (UI Automation SelectionItemPattern).
+    Select,
+    /// Expand the node (UI Automation ExpandCollapsePattern).
+    Expand,
+    /// Collapse the node (UI Automation ExpandCollapsePattern).
+    Collapse,
 }
 
 /// One quiet action on a node of the current snapshot. The expected process and window are the
@@ -1089,6 +1111,12 @@ pub struct NodeObservation {
     /// The target's value after the action, bounded by [`ACTION_VALUE_READ_CAP`]. Read only for
     /// a value write; `None` is unknown, never an empty value.
     pub value: Option<String>,
+    /// The target's selection state after the action. Read only for `select`.
+    pub selected: Option<bool>,
+    /// The target's expansion state after the action. Read only for `expand` and `collapse`.
+    pub expanded: Option<ExpandedState>,
+    /// The target's toggle state after the action. Read only for `toggle`.
+    pub toggled: Option<ToggleState>,
 }
 
 /// What the platform accepted and observed. `dispatched` means the OS accepted the call;
@@ -1348,6 +1376,39 @@ mod tests {
             },
         };
         assert_eq!(h.to_string(), "Ctrl+Alt+T");
+    }
+
+    #[test]
+    fn each_capability_names_the_verb_it_answers() {
+        assert_eq!(
+            NodeActionKind::Invoke.verb(),
+            Some(contracts::NodeVerb::Invoke)
+        );
+        assert_eq!(
+            NodeActionKind::Value.verb(),
+            Some(contracts::NodeVerb::SetValue)
+        );
+        assert_eq!(
+            NodeActionKind::Toggle.verb(),
+            Some(contracts::NodeVerb::Toggle)
+        );
+        assert_eq!(
+            NodeActionKind::Select.verb(),
+            Some(contracts::NodeVerb::Select)
+        );
+        assert_eq!(
+            NodeActionKind::Expand.verb(),
+            Some(contracts::NodeVerb::Expand)
+        );
+        assert_eq!(
+            NodeActionKind::Collapse.verb(),
+            Some(contracts::NodeVerb::Collapse)
+        );
+        assert_eq!(
+            NodeActionKind::Scroll.verb(),
+            None,
+            "scroll has no act verb in this version"
+        );
     }
 
     #[test]
