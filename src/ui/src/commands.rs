@@ -12,11 +12,11 @@ use ambient_rt::api::{
     UsageTotals, WorkspaceRead, WorkspaceReadPort, fallback, hour_start, hunt, tool_specs,
 };
 use contracts::{
-    ActMode, ActionOutcome, ActionReport, ActionRequest, ActionTarget, Budget, ConfirmTicket,
-    ContentAction, ContentNode, ContentRef, ContentSource, ContextBundle, DocumentId,
-    EvidenceContent, ImageConsent, Issue, IssueKind, TargetAnchor, TargetHash, TargetModel,
-    TargetVersion, ToolCall, ToolName, ToolResult, UsageMode, UsageOutcome, UsageTrigger,
-    WorkspaceId,
+    ActMode, ActionOutcome, ActionPolicy, ActionReport, ActionRequest, ActionTarget, Budget,
+    ConfirmTicket, ContentAction, ContentNode, ContentRef, ContentSource, ContextBundle,
+    DocumentId, EvidenceContent, ImageConsent, Issue, IssueKind, TargetAnchor, TargetHash,
+    TargetModel, TargetVersion, ToolCall, ToolName, ToolResult, UsageMode, UsageOutcome,
+    UsageTrigger, WorkspaceId,
 };
 use driver::{Permission, PermissionState};
 use guard::api::{AuthorizationScope, DEFAULT_AUTHORIZATION_BUDGET, Guard, GuardVerdict, Subject};
@@ -1018,6 +1018,47 @@ pub fn set_action_estop(app: AppHandle, stopped: bool) -> Result<(), String> {
     set_actions_stopped(&app, stopped)
 }
 
+/// Revokes one standing grant from Settings. Serialized with the allowlist edits and the final
+/// provider send, so an action cannot start on a grant this call is withdrawing. Returns the
+/// fresh list so the page renders what the store now holds, not what it asked to remove.
+#[tauri::command(async)]
+pub fn revoke_action_grant(
+    handle: AppHandle,
+    state: State<'_, App>,
+    app: String,
+    verbs: Vec<String>,
+    mode: ActMode,
+) -> Result<GrantsRevokeView, String> {
+    let _change = lock(&state.policy_change);
+    let outcome = state
+        .guard
+        .revoke_grant(&app, &verbs, mode)
+        .map_err(|issue| issue.message)?;
+    // A card for the withdrawn grant can no longer run: an action card's ticket and a content
+    // card's authorization both die with the grant. Drop it like an e-stop, instead of leaving a
+    // button that would re-create the permission the user just revoked.
+    let withdrawn = {
+        let action = lock(&state.action);
+        action
+            .pending
+            .as_ref()
+            .is_some_and(|pending| card_withdrawn(pending, &app, &verbs, mode))
+    };
+    if withdrawn {
+        // Guard already cancelled the action's ticket (a content card holds none), so only the
+        // card goes; the run's other tools stay dispatchable.
+        clear_action(&state);
+    }
+    emit_panel(&handle);
+    // The store write already happened; a failed audit line is a warning on the fresh list,
+    // never a failed revoke that leaves the row looking still in force.
+    Ok(GrantsRevokeView {
+        grants: grant_views(&state.guard.policy()),
+        changed: outcome.changed,
+        warning: outcome.issue.map(|issue| issue.message),
+    })
+}
+
 /// The panel's Dismiss: the offered action never runs. The card records that the user said no
 /// until the next ask.
 #[tauri::command]
@@ -2012,6 +2053,106 @@ fn proactive_switch_refusal(recording: bool, can_record: bool) -> Option<String>
     })
 }
 
+/// A revoke's fresh list plus the audit failure, if any. The revocation stands when the warning
+/// is present, so the page must not present it as a failure.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantsRevokeView {
+    grants: Vec<GrantView>,
+    /// A stored grant changed; `false` means the request matched no standing grant.
+    changed: bool,
+    warning: Option<String>,
+}
+
+/// One standing grant as Settings shows it. Display only: the gate re-reads the policy on every
+/// action, so the list never becomes a second source of truth.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantView {
+    app: String,
+    verbs: Vec<String>,
+    mode: ActMode,
+    /// The allowance the gate applies: the grant's own, or the policy's for a hand-written
+    /// grant that carries none.
+    budget: GrantBudget,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantBudget {
+    per_session: u32,
+    per_hour: u32,
+}
+
+/// Whether revoking `app` + `verbs` + `mode` withdraws the grant behind an offered action. An
+/// empty verb list covers no action verb, so it withdraws no offered action.
+fn revoke_covers(
+    app: &str,
+    mode: ActMode,
+    verb: &str,
+    revoked_app: &str,
+    revoked_verbs: &[String],
+    revoked_mode: ActMode,
+) -> bool {
+    app == revoked_app
+        && mode == revoked_mode
+        && revoked_verbs.iter().any(|revoked| revoked == verb)
+}
+
+/// Whether the panel's pending card is the offer that revoking `app` + `verbs` + `mode`
+/// withdraws. A content card stands for the inline `content.edit` grant its click would make, so
+/// revoking that grant leaves the card no authorization to offer.
+fn card_withdrawn(pending: &PendingCard, app: &str, verbs: &[String], mode: ActMode) -> bool {
+    match pending {
+        PendingCard::Action(pending) => revoke_covers(
+            &pending.offer.app,
+            pending.offer.mode,
+            &pending.offer.request.verb,
+            app,
+            verbs,
+            mode,
+        ),
+        PendingCard::Content(pending) => revoke_covers(
+            &pending.offer.app,
+            ActMode::Inline,
+            "content.edit",
+            app,
+            verbs,
+            mode,
+        ),
+    }
+}
+
+fn grant_views(policy: &ActionPolicy) -> Vec<GrantView> {
+    policy
+        .grants
+        .iter()
+        // A grant with no app can never cover an action (`check` denies a blank app before any
+        // lookup), so it is not a standing permission the user can act on.
+        .filter(|grant| !grant.app.trim().is_empty())
+        .map(|grant| {
+            let budget = grant.budget.unwrap_or(policy.budget);
+            GrantView {
+                app: grant.app.clone(),
+                // A blank verb grants nothing, and sending it would make the whole revoke
+                // request invalid; the remaining verbs (or the whole grant when none remain)
+                // are what the row offers to withdraw.
+                verbs: grant
+                    .verbs
+                    .iter()
+                    .filter(|verb| !verb.trim().is_empty())
+                    .cloned()
+                    .collect(),
+                mode: grant.mode.unwrap_or_default(),
+                budget: GrantBudget {
+                    per_session: budget.per_session,
+                    per_hour: budget.per_hour,
+                },
+            }
+        })
+        .collect()
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsState {
@@ -2079,6 +2220,11 @@ pub struct SettingsState {
     /// True when `rules.toml` on disk differs from the version this app loaded or wrote, so the
     /// page can offer Reload after a hand edit instead of silently using the stale table.
     rules_changed_on_disk: bool,
+    /// The standing action grants, read from the live policy.
+    grants: Vec<GrantView>,
+    /// Why the policy now in force is the fail-closed default, so the list can say the file it
+    /// reads is unreadable instead of showing an empty grant set as if it were the whole story.
+    grants_note: Option<String>,
 }
 
 const PERMISSIONS: [(&str, Permission); 3] = [
@@ -2186,6 +2332,8 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
         rules_note: lock(&state.rules_note).clone(),
         app_access_note: lock(&state.app_access_note).clone(),
         rules_changed_on_disk: rules_changed_on_disk(&state),
+        grants: grant_views(&state.guard.policy()),
+        grants_note: state.guard.policy_note(),
         proactive_consent,
         looks_active,
         looks_reason,
@@ -4400,6 +4548,8 @@ mod tests {
             proactive: ProactiveView::of(&rules::ProactiveRules::default()),
             usage_rules: UsageRuleView::of(&rules::UsageRules::default()),
             rules_changed_on_disk: false,
+            grants: Vec::new(),
+            grants_note: None,
         };
         let json = serde_json::to_value(state).unwrap();
         assert_eq!(json["language"], "system");
@@ -4800,5 +4950,107 @@ mod tests {
             text.len() as f64 / 1024.0,
             read.bundle.evidence.len()
         );
+    }
+
+    struct NoWrite;
+    impl ContentWritePort for NoWrite {
+        fn apply(&self, _: &ContentApplyRequest, _: &Cancel) -> ContentApply {
+            ContentApply::NotWorkspace
+        }
+    }
+
+    fn content_card(app: &str) -> PendingCard {
+        PendingCard::Content(Box::new(PendingContent {
+            offer: ContentOffer {
+                app: app.into(),
+                request: ContentApplyRequest {
+                    reference: ContentRef("ref:1".into()),
+                    op: contracts::EditOp::Replace,
+                    value: "replacement".into(),
+                    expected_version: TargetVersion {
+                        workspace_id: WorkspaceId("word".into()),
+                        document_id: DocumentId("doc".into()),
+                        target_anchor: TargetAnchor("anchor".into()),
+                        target_hash: TargetHash("hash".into()),
+                    },
+                },
+            },
+            write: Arc::new(NoWrite),
+            generation: 1,
+        }))
+    }
+
+    #[test]
+    fn revoking_a_content_grants_verb_drops_the_content_card() {
+        let card = content_card("winword");
+        assert!(card_withdrawn(
+            &card,
+            "winword",
+            &["content.edit".into()],
+            ActMode::Inline
+        ));
+        // Another app, mode or verb is not the grant this card's click would make.
+        assert!(!card_withdrawn(
+            &card,
+            "excel",
+            &["content.edit".into()],
+            ActMode::Inline
+        ));
+        assert!(!card_withdrawn(
+            &card,
+            "winword",
+            &["content.edit".into()],
+            ActMode::Background
+        ));
+        assert!(!card_withdrawn(
+            &card,
+            "winword",
+            &["click".into()],
+            ActMode::Inline
+        ));
+    }
+
+    #[test]
+    fn standing_grants_serialize_for_the_settings_list() {
+        let policy = ActionPolicy {
+            grants: vec![
+                contracts::ActionGrant {
+                    app: "com.example.editor".into(),
+                    verbs: vec!["invoke".into(), String::new(), "set-value".into()],
+                    mode: None,
+                    budget: Some(contracts::ActionBudget {
+                        per_session: 3,
+                        per_hour: 15,
+                    }),
+                },
+                contracts::ActionGrant {
+                    app: "com.example.background".into(),
+                    verbs: vec!["click".into()],
+                    mode: Some(ActMode::Background),
+                    budget: None,
+                },
+                contracts::ActionGrant {
+                    app: "  ".into(),
+                    verbs: vec!["click".into()],
+                    mode: None,
+                    budget: None,
+                },
+            ],
+            ..ActionPolicy::default()
+        };
+        let json = serde_json::to_value(grant_views(&policy)).unwrap();
+        // A blank app grants nothing and is not a row; a blank verb is not offered.
+        assert_eq!(json.as_array().unwrap().len(), 2);
+        assert_eq!(json[0]["app"], "com.example.editor");
+        assert_eq!(json[0]["verbs"].as_array().unwrap().len(), 2);
+        assert_eq!(json[0]["verbs"][1], "set-value");
+        // A hand-written grant without a mode is the inline grant it means.
+        assert_eq!(json[0]["mode"], "inline");
+        assert_eq!(json[0]["budget"]["perSession"], 3);
+        assert_eq!(json[0]["budget"]["perHour"], 15);
+        assert_eq!(json[1]["mode"], "background");
+        // A hand-written grant without its own budget shows the policy-wide allowance.
+        assert_eq!(json[1]["budget"]["perSession"], 0);
+        assert_eq!(json[1]["budget"]["perHour"], 0);
     }
 }

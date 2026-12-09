@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::SystemTime;
 
-use contracts::{ActionGrant, ActionPolicy, Issue, IssueKind, TraceEvent};
+use contracts::{ActMode, ActionGrant, ActionPolicy, Issue, IssueKind, TraceEvent};
 
 use crate::api::{ActionPolicyPort, AuditPort, MAX_AUTHORIZATION_BUDGET};
 use crate::grants::granted_mode;
@@ -306,6 +306,84 @@ impl ActionPolicyPort for PolicyStore {
             stale: false,
         };
         Ok(())
+    }
+
+    /// Removes `verbs` from the standing grant for `app` in `mode`, dropping the grant when no
+    /// usable verb is left; an empty `verbs` removes the matching grants that have no usable
+    /// verb. A
+    /// missing file or a grant that is
+    /// already gone is an idempotent success that reports `false`: the user asked for the
+    /// permission to be absent, and it is. A no-op leaves the memo alone, so the next `policy()`
+    /// re-checks the file instead of pinning content read before a hand edit.
+    fn revoke_grant(&self, app: &str, verbs: &[String], mode: ActMode) -> Result<bool, Issue> {
+        if app.trim().is_empty() || verbs.iter().any(|verb| verb.trim().is_empty()) {
+            return Err(Issue::new(
+                IssueKind::PermissionDenied,
+                "the revoke names an empty app or verb",
+            ));
+        }
+        let mut loaded = lock(&self.loaded);
+        let mut stored = match fs::read(&self.path) {
+            Ok(bytes) => serde_json::from_slice::<ActionPolicy>(&bytes).map_err(|error| {
+                failed(
+                    "the action policy file could not be read, so the grant could not be revoked",
+                    error,
+                )
+            })?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Self::refresh(&self.path, &mut loaded);
+                return Ok(false);
+            }
+            Err(error) => {
+                return Err(failed(
+                    "the action policy file could not be read, so the grant could not be revoked",
+                    error,
+                ));
+            }
+        };
+        let mut emptied = Vec::new();
+        let mut changed = false;
+        for (index, existing) in stored.grants.iter_mut().enumerate() {
+            if existing.app != app || granted_mode(existing) != mode {
+                continue;
+            }
+            if verbs.is_empty() {
+                // The row that offers this has no usable verb, so withdraw only the grants that
+                // likewise cover nothing; a grant with a real verb for the same app and mode was
+                // not what the user selected and stays.
+                if existing.verbs.iter().all(|verb| verb.trim().is_empty()) {
+                    emptied.push(index);
+                    changed = true;
+                }
+                continue;
+            }
+            let before = existing.verbs.len();
+            existing
+                .verbs
+                .retain(|verb| !verbs.iter().any(|revoked| revoked == verb));
+            // The row lists only usable verbs, so a blank leftover like ["click", ""] would
+            // otherwise survive as a verb-less row that one Revoke was supposed to remove. Only
+            // a grant this revoke changed is queued; an untouched blank row is not ours to drop.
+            if existing.verbs.len() != before {
+                changed = true;
+                if existing.verbs.iter().all(|verb| verb.trim().is_empty()) {
+                    emptied.push(index);
+                }
+            }
+        }
+        if changed {
+            for index in emptied.into_iter().rev() {
+                stored.grants.remove(index);
+            }
+            Self::write(&self.path, &stored)?;
+            *loaded = Loaded {
+                policy: stored,
+                stamp: Self::stamp(&self.path).ok().flatten(),
+                note: None,
+                stale: false,
+            };
+        }
+        Ok(changed)
     }
 }
 
@@ -665,5 +743,166 @@ mod tests {
         let (reopened, note) = PolicyStore::open(path);
         assert!(note.is_none());
         assert_eq!(reopened.policy(), granted());
+    }
+
+    #[test]
+    fn a_revoke_removes_only_its_verbs_and_takes_effect_at_once() {
+        let dir = TempDir::new("revoke");
+        let path = dir.join("policy.json");
+        let mut policy = granted();
+        policy.grants[0].verbs = vec!["click".into(), "type".into()];
+        PolicyStore::write(&path, &policy).unwrap();
+        let (store, note) = PolicyStore::open(path.clone());
+        assert!(note.is_none());
+
+        store
+            .revoke_grant("com.apple.TextEdit", &["click".into()], ActMode::Inline)
+            .unwrap();
+        // The live policy already reflects the revoke, and the file agrees.
+        assert_eq!(store.policy().grants[0].verbs, ["type"]);
+        let (reopened, note) = PolicyStore::open(path.clone());
+        assert!(note.is_none());
+        assert_eq!(reopened.policy().grants[0].verbs, ["type"]);
+
+        // Revoking the last verb drops the grant; repeating the revoke is harmless.
+        store
+            .revoke_grant("com.apple.TextEdit", &["type".into()], ActMode::Inline)
+            .unwrap();
+        assert!(store.policy().grants.is_empty());
+        store
+            .revoke_grant("com.apple.TextEdit", &["type".into()], ActMode::Inline)
+            .unwrap();
+        let (reopened, note) = PolicyStore::open(path);
+        assert!(note.is_none());
+        assert!(reopened.policy().grants.is_empty());
+    }
+
+    #[test]
+    fn a_revoke_that_leaves_only_blank_verbs_drops_the_grant() {
+        let dir = TempDir::new("revoke-mixed");
+        let path = dir.join("policy.json");
+        let mut policy = granted();
+        policy.grants[0].verbs = vec!["click".into(), String::new()];
+        PolicyStore::write(&path, &policy).unwrap();
+        let (store, note) = PolicyStore::open(path.clone());
+        assert!(note.is_none());
+
+        // The row lists only the usable verb, so the UI revokes `click`; the blank leftover must
+        // not keep the grant alive as a verb-less row.
+        store
+            .revoke_grant("com.apple.TextEdit", &["click".into()], ActMode::Inline)
+            .unwrap();
+        assert!(store.policy().grants.is_empty());
+        let (reopened, note) = PolicyStore::open(path);
+        assert!(note.is_none());
+        assert!(reopened.policy().grants.is_empty());
+    }
+
+    #[test]
+    fn a_revoke_leaves_an_unselected_blank_grant_alone() {
+        let dir = TempDir::new("revoke-blank-neighbour");
+        let path = dir.join("policy.json");
+        let mut hand = granted();
+        let app = "com.apple.TextEdit";
+        hand.grants = vec![
+            ActionGrant {
+                app: app.into(),
+                verbs: vec!["click".into()],
+                mode: Some(ActMode::Inline),
+                budget: None,
+            },
+            ActionGrant {
+                app: app.into(),
+                verbs: vec![String::new()],
+                mode: Some(ActMode::Inline),
+                budget: None,
+            },
+        ];
+        PolicyStore::write(&path, &hand).unwrap();
+        let (store, note) = PolicyStore::open(path.clone());
+        assert!(note.is_none());
+
+        // The selected grant goes; the untouched blank row stays for its own row's revoke.
+        store
+            .revoke_grant(app, &["click".into()], ActMode::Inline)
+            .unwrap();
+        assert_eq!(store.policy().grants.len(), 1);
+        assert!(
+            store.policy().grants[0]
+                .verbs
+                .iter()
+                .all(|verb| verb.trim().is_empty())
+        );
+        let (reopened, note) = PolicyStore::open(path);
+        assert!(note.is_none());
+        assert_eq!(reopened.policy().grants.len(), 1);
+    }
+
+    #[test]
+    fn a_revoke_outside_the_grant_or_without_a_file_changes_nothing() {
+        let dir = TempDir::new("revoke-noop");
+        let path = dir.join("policy.json");
+        PolicyStore::write(&path, &granted()).unwrap();
+        let (store, note) = PolicyStore::open(path.clone());
+        assert!(note.is_none());
+        // Another mode is a different grant; revoking it leaves the inline grant alone and
+        // reports that nothing changed.
+        let changed = store
+            .revoke_grant(
+                "com.apple.TextEdit",
+                &["invoke".into()],
+                ActMode::Background,
+            )
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(store.policy(), granted());
+
+        // A hand-written grant with only a blank verb can still be withdrawn: an empty verb list
+        // removes it, without touching the usable grant for the same app and mode.
+        let mut hand = granted();
+        hand.grants = vec![
+            ActionGrant {
+                app: "com.apple.TextEdit".into(),
+                verbs: vec!["click".into()],
+                mode: Some(ActMode::Inline),
+                budget: None,
+            },
+            ActionGrant {
+                app: "com.apple.TextEdit".into(),
+                verbs: vec![String::new()],
+                mode: Some(ActMode::Inline),
+                budget: None,
+            },
+        ];
+        PolicyStore::write(&path, &hand).unwrap();
+        assert!(
+            store
+                .revoke_grant("com.apple.TextEdit", &[], ActMode::Inline)
+                .unwrap()
+        );
+        assert_eq!(store.policy().grants.len(), 1);
+        assert_eq!(store.policy().grants[0].verbs, ["click"]);
+        assert!(
+            store
+                .revoke_grant("com.apple.TextEdit", &["click".into()], ActMode::Inline)
+                .unwrap()
+        );
+        assert!(store.policy().grants.is_empty());
+        let (reopened, note) = PolicyStore::open(path.clone());
+        assert!(note.is_none());
+        assert!(reopened.policy().grants.is_empty());
+
+        // With no file there is nothing to revoke, and the revoke does not create one.
+        let missing = TempDir::new("revoke-missing");
+        let missing_path = missing.join("policy.json");
+        let (store, note) = PolicyStore::open(missing_path.clone());
+        assert!(note.is_none());
+        assert!(
+            !store
+                .revoke_grant("com.apple.TextEdit", &["invoke".into()], ActMode::Inline)
+                .unwrap()
+        );
+        assert!(!missing_path.exists());
+        assert_eq!(store.policy(), ActionPolicy::default());
     }
 }

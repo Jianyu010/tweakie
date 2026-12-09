@@ -18,6 +18,9 @@ const UI = SettingsUI;
  * @typedef {{ apps: AllowedApp[], staleApps: string[] }} AllowedAppsState
  * @typedef {{ id: string, label: string, windows: number | null }} RunningApp
  * @typedef {{ id: string, label: string, windows: number | null, running: boolean }} AppAccessRow
+ * @typedef {{ perSession: number, perHour: number }} GrantBudget
+ * @typedef {{ app: string, verbs: string[], mode: string, budget: GrantBudget | null }} GrantView
+ * @typedef {{ grants: GrantView[], changed: boolean, warning: string | null }} GrantsRevokeView
  * @typedef {{ language: string, activeLanguage: string, systemLanguage: string,
  *   agent: string, agents: Choice[], provider: string | null,
  *   baseUrl: string | null, model: string | null, supportsImages: boolean,
@@ -29,7 +32,8 @@ const UI = SettingsUI;
  *   platform: string, rulesNote: string | null, appAccessNote: string | null,
  *   proactive: ProactiveSettings,
  *   proactiveConsent: string, looksActive: boolean, looksReason: string | null,
- *   usageRules: UsageRules, rulesChangedOnDisk: boolean }} SettingsState
+ *   usageRules: UsageRules, rulesChangedOnDisk: boolean, grants: GrantView[],
+ *   grantsNote: string | null }} SettingsState
  * @typedef {{ enabled: boolean, lookEverySecs: number, bodyChars: number,
  *   dialogueBodyChars: number, textSpanChars: number, textSpanKeep: number,
  *   textSpanSettleSecs: number, digestSpanChars: number, digestSpansPerCall: number,
@@ -400,6 +404,15 @@ async function refresh() {
     staleApps = s.staleApps;
     renderAllowedApps();
   }
+  if (revokeInFlight) {
+    // A state read that began before the revoke's policy write must not repaint the older list.
+    grantsRefreshSkipped = true;
+  } else {
+    renderGrants(s.grants ?? [], Boolean(s.grantsNote));
+    const grantsNote = s.grantsNote ?? "";
+    $("grants-note").hidden = grantsNote === "";
+    $("grants-note").textContent = grantsNote;
+  }
   // The screen-access prompt is macOS's; other platforms don't ask.
   const mac = s.platform === "macOS";
   $("record-mac").hidden = !mac;
@@ -672,6 +685,175 @@ async function saveAppAccess(app, allow) {
   } finally {
     savingAllowedApps = false;
     renderAllowedApps();
+  }
+}
+
+/* ---- Standing action grants ----------------------------------------------- */
+
+/** @param {GrantView} grant */
+function grantDetail(grant) {
+  const parts = [
+    tf(t("settings.access.grants.verbs", "Verbs: {verbs}"), { verbs: grant.verbs.join(", ") }),
+    grant.mode === "background"
+      ? t("settings.access.grants.mode-background", "Background")
+      : t("settings.access.grants.mode-inline", "Inline"),
+  ];
+  if (grant.budget) {
+    parts.push(
+      tf(t("settings.access.grants.budget", "{session} per conversation · {hour} per hour"), {
+        session: grant.budget.perSession,
+        hour: grant.budget.perHour,
+      }),
+    );
+  }
+  return parts.join(" · ");
+}
+
+/** @param {GrantView[]} grants @param {boolean} unavailable */
+function renderGrants(grants, unavailable) {
+  const list = $("grants");
+  if (grants.length === 0) {
+    list.replaceChildren(
+      Object.assign(document.createElement("div"), {
+        className: "row status",
+        textContent: unavailable
+          ? t(
+              "settings.access.grants.unavailable",
+              "Grants are unavailable until the policy file can be read.",
+            )
+          : t(
+              "settings.access.grants.empty",
+              'No standing action grants. One appears here after you allow an app "always".',
+            ),
+      }),
+    );
+    return;
+  }
+  list.replaceChildren(
+    ...grants.map((grant) => {
+      const row = document.createElement("div");
+      row.className = "row";
+      const text = document.createElement("span");
+      text.className = "row-text";
+      text.append(
+        Object.assign(document.createElement("span"), {
+          className: "row-title",
+          textContent: grant.app,
+        }),
+      );
+      text.append(
+        Object.assign(document.createElement("span"), {
+          className: "row-desc",
+          textContent: grantDetail(grant),
+        }),
+      );
+      const button = document.createElement("button");
+      button.className = "btn ghost";
+      button.textContent = t("settings.access.grants.revoke", "Revoke");
+      button.setAttribute(
+        "aria-label",
+        tf(t("settings.access.grants.revoke-label", "Revoke the actions allowed for {app}"), {
+          app: grant.app,
+        }),
+      );
+      button.onclick = () => revokeGrant(grant);
+      row.append(text, button);
+      return row;
+    }),
+  );
+}
+
+/** @param {boolean} busy */
+function setGrantsBusy(busy) {
+  $("grants")
+    .querySelectorAll("button")
+    .forEach((button) => {
+      button.disabled = busy;
+    });
+  $("grants-refresh").disabled = busy;
+}
+
+/** One revoke at a time: two overlapping responses can arrive out of order, and the older one
+ * would repaint a list that still contains a grant the other request removed. */
+let revokeInFlight = false;
+/** A refresh that landed mid-revoke; it is re-run once the store write has settled. */
+let grantsRefreshSkipped = false;
+
+/** @param {GrantView} grant */
+async function revokeGrant(grant) {
+  if (revokeInFlight) return;
+  revokeInFlight = true;
+  setGrantsBusy(true);
+  const note = $("grant-note");
+  UI.status(note, "", "muted");
+  try {
+    /** @type {GrantsRevokeView} */
+    const next = await invoke("revoke_action_grant", {
+      app: grant.app,
+      verbs: grant.verbs,
+      mode: grant.mode,
+    });
+    // The store write already happened; an audit failure is a warning, not a failed revoke.
+    renderGrants(next.grants ?? [], false);
+    if (!next.changed) {
+      // A repeat, or a row whose verbs the store no longer holds: do not claim a revocation.
+      UI.status(
+        note,
+        next.warning
+          ? tf(
+              t(
+                "settings.access.grants.unchanged-unaudited",
+                "{app} had no stored grant for {verbs}; the list is up to date, but the audit line could not be written: {error}.",
+              ),
+              { verbs: grant.verbs.join(", ") || "—", app: grant.app, error: next.warning },
+            )
+          : tf(
+              t(
+                "settings.access.grants.unchanged",
+                "{app} had no stored grant for {verbs}; the list is up to date.",
+              ),
+              { verbs: grant.verbs.join(", ") || "—", app: grant.app },
+            ),
+        next.warning ? "warn" : "muted",
+      );
+    } else {
+      UI.status(
+        note,
+        next.warning
+          ? tf(
+              t(
+                "settings.access.grants.revoked-unaudited",
+                "Revoked {verbs} for {app}, but the audit line could not be written: {error}. The next such action will ask again.",
+              ),
+              { verbs: grant.verbs.join(", "), app: grant.app, error: next.warning },
+            )
+          : tf(
+              t(
+                "settings.access.grants.revoked",
+                "Revoked {verbs} for {app}. The next such action will ask again.",
+              ),
+              { verbs: grant.verbs.join(", "), app: grant.app },
+            ),
+        next.warning ? "warn" : "muted",
+      );
+    }
+  } catch (e) {
+    UI.status(
+      note,
+      tf(t("settings.access.grants.failed", "Could not revoke the grant: {error}"), {
+        error: String(e),
+      }),
+      "warn",
+    );
+  } finally {
+    revokeInFlight = false;
+    // A successful render rebuilt the rows; after a failure the old ones must re-enable.
+    setGrantsBusy(false);
+    // A refresh skipped during the flight now reads the store the revoke left behind.
+    if (grantsRefreshSkipped) {
+      grantsRefreshSkipped = false;
+      void refresh();
+    }
   }
 }
 
@@ -1846,6 +2028,7 @@ $("relaunch-btn").onclick = () => {
 };
 
 $("app-refresh").onclick = () => loadRunningApps();
+$("grants-refresh").onclick = () => refresh();
 
 $("connection-test").onclick = async () => {
   testButton.disabled = true;

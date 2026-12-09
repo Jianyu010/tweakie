@@ -25,6 +25,10 @@ pub(crate) fn ticket_fingerprint(app: &str, mode: ActMode, request: &ActionReque
 #[derive(Debug)]
 struct Pending {
     fingerprint: String,
+    /// The grant the ticket was issued under, so a revoke can cancel exactly its confirmations.
+    app: String,
+    mode: ActMode,
+    verb: String,
     expires_at: Instant,
 }
 
@@ -48,6 +52,20 @@ impl TicketBook {
         self.pending.clear();
     }
 
+    /// Cancels the confirmations issued under the grant for `app` in `mode` covering `verbs`.
+    /// An empty `verbs` covers no action verb and cancels nothing; a confirmation for another
+    /// grant keeps waiting.
+    pub(crate) fn clear_grant(&mut self, app: &str, mode: ActMode, verbs: &[String]) {
+        if verbs.is_empty() {
+            return;
+        }
+        self.pending.retain(|_, pending| {
+            !(pending.app == app
+                && pending.mode == mode
+                && verbs.iter().any(|verb| verb == &pending.verb))
+        });
+    }
+
     /// A fresh unguessable ticket, so a model cannot forge one even knowing the action it asked
     /// for. Nothing is spent here.
     ///
@@ -56,7 +74,14 @@ impl TicketBook {
     /// of minting another, so the map cannot grow with the check rate and one user decision
     /// cannot be replayed through several live tickets. Expiry is not extended, so the first
     /// issue still starts the 60 s clock.
-    pub(crate) fn issue(&mut self, fingerprint: String, now: Instant) -> ConfirmTicket {
+    pub(crate) fn issue(
+        &mut self,
+        fingerprint: String,
+        app: &str,
+        mode: ActMode,
+        verb: &str,
+        now: Instant,
+    ) -> ConfirmTicket {
         if let Some((ticket, _)) = self
             .pending
             .iter()
@@ -69,6 +94,9 @@ impl TicketBook {
             ticket.clone(),
             Pending {
                 fingerprint,
+                app: app.to_owned(),
+                mode,
+                verb: verb.to_owned(),
                 expires_at: now + TICKET_TTL,
             },
         );
@@ -134,7 +162,7 @@ mod tests {
         let click_print = ticket_fingerprint("app", ActMode::Inline, &click);
         let mut book = TicketBook::default();
         let now = Instant::now();
-        let ticket = book.issue(click_print.clone(), now);
+        let ticket = book.issue(click_print.clone(), "app", ActMode::Inline, "click", now);
         let wrong = book
             .consume(
                 &ticket,
@@ -153,13 +181,13 @@ mod tests {
         let print = ticket_fingerprint("app", ActMode::Inline, &action);
         let mut book = TicketBook::default();
         let now = Instant::now();
-        let ticket = book.issue(print.clone(), now);
+        let ticket = book.issue(print.clone(), "app", ActMode::Inline, "click", now);
         book.consume(&ticket, &print, now).unwrap();
         let replayed = book.consume(&ticket, &print, now).unwrap_err();
         assert!(replayed.message.contains("already used"));
 
         let later = now + TICKET_TTL + Duration::from_secs(1);
-        let ticket = book.issue(print.clone(), later);
+        let ticket = book.issue(print.clone(), "app", ActMode::Inline, "click", later);
         book.prune(later + TICKET_TTL + Duration::from_secs(1));
         let expired = book
             .consume(&ticket, &print, later + TICKET_TTL + Duration::from_secs(1))
@@ -174,8 +202,14 @@ mod tests {
         let print = ticket_fingerprint("app", ActMode::Inline, &action);
         let mut book = TicketBook::default();
         let now = Instant::now();
-        let first = book.issue(print.clone(), now);
-        let again = book.issue(print.clone(), now + Duration::from_secs(10));
+        let first = book.issue(print.clone(), "app", ActMode::Inline, "delete", now);
+        let again = book.issue(
+            print.clone(),
+            "app",
+            ActMode::Inline,
+            "delete",
+            now + Duration::from_secs(10),
+        );
         assert_eq!(first, again);
         assert_eq!(book.pending.len(), 1);
 
@@ -185,15 +219,60 @@ mod tests {
             ActMode::Inline,
             &request("delete", serde_json::json!({ "item": "other" })),
         );
-        let other_ticket = book.issue(other, now);
+        let other_ticket = book.issue(other, "app", ActMode::Inline, "delete", now);
         assert_ne!(first, other_ticket);
         assert_eq!(book.pending.len(), 2);
 
         // Once a ticket is spent, a fresh check mints a new one.
         book.consume(&first, &print, now).unwrap();
-        let fresh = book.issue(print.clone(), now);
+        let fresh = book.issue(print.clone(), "app", ActMode::Inline, "delete", now);
         assert_ne!(first, fresh);
         assert_eq!(book.pending.len(), 2);
+    }
+
+    #[test]
+    fn revoking_a_grant_cancels_only_its_pending_confirmations() {
+        let mut book = TicketBook::default();
+        let now = Instant::now();
+        let doomed = request("delete", serde_json::json!({ "item": "a" }));
+        let kept = request("delete", serde_json::json!({ "item": "b" }));
+        let other_verb = request("click", serde_json::json!({}));
+        let doomed_print = ticket_fingerprint("app-a", ActMode::Inline, &doomed);
+        let kept_print = ticket_fingerprint("app-b", ActMode::Inline, &kept);
+        let other_print = ticket_fingerprint("app-a", ActMode::Inline, &other_verb);
+        let doomed_ticket = book.issue(
+            doomed_print.clone(),
+            "app-a",
+            ActMode::Inline,
+            "delete",
+            now,
+        );
+        let kept_ticket = book.issue(kept_print.clone(), "app-b", ActMode::Inline, "delete", now);
+        let other_ticket = book.issue(other_print.clone(), "app-a", ActMode::Inline, "click", now);
+
+        book.clear_grant("app-a", ActMode::Inline, &["delete".into()]);
+        assert_eq!(book.pending.len(), 2);
+        let cancelled = book
+            .consume(&doomed_ticket, &doomed_print, now)
+            .unwrap_err();
+        assert!(cancelled.message.contains("unknown or expired"));
+        // The other app's delete and the same app's click still confirm.
+        book.consume(&kept_ticket, &kept_print, now).unwrap();
+        book.consume(&other_ticket, &other_print, now).unwrap();
+    }
+
+    #[test]
+    fn an_empty_verb_list_cancels_nothing() {
+        let mut book = TicketBook::default();
+        let now = Instant::now();
+        for (verb, app) in [("click", "app-a"), ("delete", "app-a"), ("click", "app-b")] {
+            let request = request(verb, serde_json::json!({}));
+            let print = ticket_fingerprint(app, ActMode::Inline, &request);
+            book.issue(print, app, ActMode::Inline, verb, now);
+        }
+        // A grant with no usable verb covers no action, so it owns none of these tickets.
+        book.clear_grant("app-a", ActMode::Inline, &[]);
+        assert_eq!(book.pending.len(), 3);
     }
 
     #[test]
