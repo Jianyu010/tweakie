@@ -16,11 +16,11 @@
   **How it is tested.** `src/ambient-rt/src/look_host.rs` adds
   `focus_switches_inside_the_interval_spend_no_call_and_start_no_worker` (30 switches at 20 s
   spacing, interval 1,800 s: every check returns not-due with `IntervalNotElapsed`, so no due
-  poll ever starts the worker, and the fake judge sees zero calls; then one due look at 1,800 s
-  and one judge call) and `in_flight_ticks_do_not_queue_or_advance_the_interval` (four ticks
+  poll ever starts the worker; then exactly one due look at 1,800 s) and
+  `in_flight_ticks_do_not_queue_or_advance_the_interval` (four ticks
   inside a look return `InFlight`, the look settles inside its packet lifetime, the interval
-  still starts at the due look, 1,799 s is not due and 1,800 s is due, with one judge call
-  total). `src/ambient-rt/src/judge_schedule.rs` adds
+  still starts at the due look, 1,799 s is not due and 1,800 s is due).
+  `src/ambient-rt/src/judge_schedule.rs` adds
   `a_long_interval_carries_every_switch_it_waited_out` (every switch is refused as
   `IntervalNotElapsed`; the digest that finally expires contains all 30). Existing tests already
   covered the day-long cost gates, quiet intervals, min-gap and the rolling-hour cap, so this
@@ -40,7 +40,8 @@
   py -3.12 -m pytest -q scripts/tests                       365 passed
   ```
 
-  Idle CPU and memory were not measured for this change; the checklist records them for
-  information only and they are not a CI gate. No live desktop run is claimed: this change is
-  test evidence over the existing controller, and it alters no interval semantics.
+  Idle CPU and memory are intentionally not recorded here: this change is test-only and alters
+  no runtime behavior, so a sample would describe an unchanged build rather than this change's
+  evidence. They are informational only and never a CI gate. No live desktop run is claimed:
+  this is test evidence over the existing controller, and it alters no interval semantics.
   - Closes [#526](https://github.com/Jianyu010/tweakie/issues/526).

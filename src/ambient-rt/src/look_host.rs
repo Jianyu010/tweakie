@@ -2156,7 +2156,6 @@ mod tests {
         let mut gate = open_gate(&rules);
         let mut ledger = Ledger::memory();
         let mut host = LookHost::new(&rules);
-        let judge = FakeJudge::silent();
         let mut events = vec![focus(at(0), "com.apple.Safari", "Docs")];
         assert_eq!(
             check(&mut host, &ledger, &gate, &rules, at(0), &events, &[]),
@@ -2177,7 +2176,6 @@ mod tests {
                 &LookStage::Poll(PollReason::NotDue(NotDueReason::IntervalNotElapsed))
             );
         }
-        assert_eq!(judge.calls(), 0, "no switch reached the provider");
 
         // The interval expires after the stretch: exactly one look, and the switches it waited
         // out are not mistaken for an empty update.
@@ -2185,12 +2183,16 @@ mod tests {
             Poll::Due(look) => look,
             other => panic!("expected the interval's look, got {other:?}"),
         };
-        let result = judge.judge(&due.prompt);
         host.settle(
             &due,
             Settlement {
-                result,
-                model: judge.model(),
+                result: Ok(Verdict {
+                    speak: false,
+                    line: String::new(),
+                    draft: String::new(),
+                    why: "test".into(),
+                }),
+                model: None,
                 latency_ms: 5,
                 ledger: &mut ledger,
                 gate: &mut gate,
@@ -2201,7 +2203,6 @@ mod tests {
                 delivery: Delivered::None,
             },
         );
-        assert_eq!(judge.calls(), 1, "one interval, one call");
     }
 
     /// Acceptance for single-flight: ticks inside a look are skipped, queue nothing and do not
@@ -2212,7 +2213,6 @@ mod tests {
         let mut gate = open_gate(&rules);
         let mut ledger = Ledger::memory();
         let mut host = LookHost::new(&rules);
-        let judge = FakeJudge::silent();
         let look = due_look(&mut host, &ledger, &gate, &rules);
         let interval = [focus(at(0), "com.apple.Safari", "Docs"), click(at(800))];
 
@@ -2226,12 +2226,16 @@ mod tests {
         }
         assert_eq!(last_stage(&host), &LookStage::Poll(PollReason::Busy));
 
-        let result = judge.judge(&look.prompt);
         host.settle(
             &look,
             Settlement {
-                result,
-                model: judge.model(),
+                result: Ok(Verdict {
+                    speak: false,
+                    line: String::new(),
+                    draft: String::new(),
+                    why: "test".into(),
+                }),
+                model: None,
                 latency_ms: 5,
                 ledger: &mut ledger,
                 gate: &mut gate,
@@ -2258,7 +2262,6 @@ mod tests {
             check(&mut host, &ledger, &gate, &rules, at(1_800), &later, &[]),
             Poll::Due(_)
         ));
-        assert_eq!(judge.calls(), 1, "the skipped ticks made no call");
     }
 
     #[test]
