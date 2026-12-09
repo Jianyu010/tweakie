@@ -73,6 +73,9 @@ const UI_TREE_WALK_BUDGET: Duration = Duration::from_secs(8);
 /// A quiet action should stay low-latency: locate the node within this budget or refuse.
 const NODE_ACTION_TIMEOUT: Duration = Duration::from_secs(5);
 const NODE_ACTION_WALK_BUDGET: Duration = Duration::from_secs(3);
+/// How long the caller waits for the best-effort observation after the action result is in. A
+/// missed observation leaves its facets unknown; it never affects the action's outcome.
+const NODE_OBSERVATION_TIMEOUT: Duration = Duration::from_millis(500);
 /// The re-read value a set-value action reports back; the caller only compares it.
 const MAX_ACTION_VALUE_CHARS: usize = driver::ACTION_VALUE_READ_CAP;
 /// Hard caps even when a caller asks for more: an accessibility tree can be enormous and every
@@ -167,6 +170,8 @@ enum Request {
         max_depth: u32,
         max_nodes: u32,
         reply: Sender<Result<NodeActionResult>>,
+        /// Sent only after `reply`, so a slow observation can never delay or fail the action.
+        observation_reply: Sender<NodeObservation>,
     },
 }
 
@@ -245,6 +250,10 @@ impl Uia {
     /// One quiet action on a node from the current snapshot: find the element by the stable
     /// identity the snapshot emitted inside the bound window, then activate it through its
     /// pattern. Never focuses, moves the pointer, clicks or writes the clipboard.
+    ///
+    /// The action's result is awaited separately from the observation that follows it: once the
+    /// worker reports the result, a slow or wedged observation read can only time out its own
+    /// short wait and leave the observation unknown, never turn the action into an error.
     pub(crate) fn act_on_node(
         &self,
         reference: NodeRef,
@@ -254,19 +263,42 @@ impl Uia {
         max_depth: u32,
         max_nodes: u32,
     ) -> Result<NodeActionResult> {
-        self.request(
-            |reply| Request::NodeAction {
-                reference,
-                pid,
-                window,
-                action,
-                max_depth,
-                max_nodes,
-                reply,
-            },
-            NODE_ACTION_TIMEOUT,
-            "act_on_node",
-        )
+        let _gate = lock(&self.gate);
+        let worker = self
+            .worker()
+            .map_err(|message| os("act_on_node", message))?;
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let (observation_tx, observation_rx) = mpsc::channel();
+        let request = Request::NodeAction {
+            reference,
+            pid,
+            window,
+            action,
+            max_depth,
+            max_nodes,
+            reply: reply_tx,
+            observation_reply: observation_tx,
+        };
+        if worker.send(request).is_err() {
+            self.reset();
+            return Err(os(
+                "act_on_node",
+                "the UI Automation worker is not running".into(),
+            ));
+        }
+        let mut result = match reply_rx.recv_timeout(NODE_ACTION_TIMEOUT) {
+            Ok(result) => result?,
+            Err(_) => {
+                self.reset();
+                return Err(os("act_on_node", "UI Automation did not answer".into()));
+            }
+        };
+        // The outcome above is final; the observation is best-effort and its failure cannot
+        // change `dispatched` or the state the action already reported.
+        if let Ok(observation) = observation_rx.recv_timeout(NODE_OBSERVATION_TIMEOUT) {
+            result.observation = observation;
+        }
+        Ok(result)
     }
 
     fn request<T: Send + 'static>(
@@ -462,14 +494,32 @@ fn serve(automation: &IUIAutomation, request: Request) {
             max_depth,
             max_nodes,
             reply,
+            observation_reply,
         } => {
-            let result = catch_unwind(AssertUnwindSafe(|| {
+            let acted = catch_unwind(AssertUnwindSafe(|| {
                 node_action(
                     automation, &reference, pid, window, &action, max_depth, max_nodes,
                 )
             }))
             .unwrap_or_else(|_| Err(os("act_on_node", "UI Automation panicked".into())));
-            let _ = reply.send(result);
+            match acted {
+                Ok(acted) => {
+                    let Acted {
+                        result,
+                        element,
+                        window,
+                    } = acted;
+                    let _ = reply.send(Ok(result));
+                    // Everything above is settled; a slow observation loses only facets.
+                    let observation =
+                        catch_unwind(AssertUnwindSafe(|| observe_target(&element, window)))
+                            .unwrap_or_default();
+                    let _ = observation_reply.send(observation);
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                }
+            }
         }
     }
 }
@@ -1102,7 +1152,7 @@ fn node_action(
     action: &NodeAction,
     max_depth: u32,
     max_nodes: u32,
-) -> Result<NodeActionResult> {
+) -> Result<Acted> {
     let window = HWND(window as *mut _);
     if window.is_invalid() {
         return Err(expired(
@@ -1183,13 +1233,15 @@ fn node_action(
                     format!("the node refused the invoke: {error}"),
                 )
             })?;
-            // An invoke has no generic state postcondition, so only presence, window and focus
-            // are observed after it; the action is already applied, so this stays one call.
-            Ok(NodeActionResult {
-                dispatched: true,
-                observed_value: None,
-                state: NodeState::default(),
-                observation: observe_target(&element, window),
+            Ok(Acted {
+                result: NodeActionResult {
+                    dispatched: true,
+                    observed_value: None,
+                    state: NodeState::default(),
+                    observation: NodeObservation::default(),
+                },
+                element,
+                window,
             })
         }
         NodeAction::SetValue(value) => {
@@ -1224,19 +1276,32 @@ fn node_action(
                 value: observed.clone(),
                 ..NodeState::default()
             };
-            Ok(NodeActionResult {
-                dispatched: true,
-                observed_value: observed,
-                state,
-                observation: observe_target(&element, window),
+            Ok(Acted {
+                result: NodeActionResult {
+                    dispatched: true,
+                    observed_value: observed,
+                    state,
+                    observation: NodeObservation::default(),
+                },
+                element,
+                window,
             })
         }
     }
 }
 
-/// Observe the target after dispatch without walking the tree again. The window check is local;
-/// one provider read answers presence and focus, and a failed read stays unknown rather than
-/// claiming the target vanished.
+/// The action result and the live target kept for the observation, which runs only after the
+/// result has been reported.
+struct Acted {
+    result: NodeActionResult,
+    element: IUIAutomationElement,
+    window: HWND,
+}
+
+/// Observe the target after its action result is already on its way to the caller. The window
+/// check is local; one provider read answers presence and focus, and a failed read stays unknown
+/// rather than claiming the target vanished. Running this after the reply means a slow or wedged
+/// read can only lose facets; it cannot turn an applied action into a timeout.
 fn observe_target(element: &IUIAutomationElement, window: HWND) -> NodeObservation {
     // SAFETY: a local window query; no state is changed.
     if !unsafe { IsWindow(Some(window)) }.as_bool() {

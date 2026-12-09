@@ -10,15 +10,22 @@
   requires the node to be selected, `expand` requires an expansion state other than collapsed,
   `collapse` requires collapsed, and `set-value` requires the re-read value to equal the written
   value below the 2 048-character read cap. `invoke` has no generic postcondition and is never
-  verified. A re-read at the cap may be a prefix of a longer value, so it stays unverified with
-  the existing note. An observation that fails or runs out of time leaves its facets unknown,
-  which can only leave the action unverified; it is never upgraded to success, the action is not
-  retried because its observation failed, and `dispatched` stays separate from `verified`.
+  verified. Today the quiet engine can dispatch `invoke` and `set-value`; the four state verbs
+  and their conditions arrive with the verb set that can dispatch them, and a request for one
+  still reports `Unsupported`. A re-read at the cap may be a prefix of a longer value, so the
+  equality is undecided: the action stays unverified with the existing note, and the audit
+  records the postcondition as unknown rather than false. An observation that fails or runs out
+  of time leaves its facets unknown, which can only leave the action unverified; it is never
+  upgraded to success, the action is not retried because its observation failed, and
+  `dispatched` stays separate from `verified`.
 
   After dispatch the driver observes the target only: the window check is local, one provider
   read answers presence and focus, and `set-value` reuses its value pattern for the value read.
-  There is no whole-tree re-read, no screenshot and no focus change, and no text or value
-  reaches a log. Unit tests cover every verb's condition, the cap boundary, an undecided
+  The action's result is reported to the caller before the observation runs, and the observation
+  gets its own short wait, so a slow or wedged read can only lose facets — it can never turn an
+  applied action into an error or change `dispatched`. There is no whole-tree re-read, no
+  screenshot and no focus change, and no text or value reaches a log. Unit tests cover every
+  verb's condition, the cap boundary, an undecided
   observation and the receipt/summary split; the local format, lint, workspace test, layer, i18n
   and use-case gates pass. A Windows live run against a real window reports, for a button,
   `target_present=true`, `window_exists=true`, no postcondition and `verified=false`; for a text

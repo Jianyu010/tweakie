@@ -71,10 +71,13 @@ impl QuietNodeEngine {
             "set-value" => {
                 let requested = request.args.get("value").and_then(|value| value.as_str())?;
                 let observed = observed_value?;
-                Some(
-                    observed == requested
-                        && observed.chars().count() < driver::ACTION_VALUE_READ_CAP,
-                )
+                // A read at the cap may be a prefix of a longer stored value, so equality with a
+                // matching prefix is undecidable; a differing prefix already disproves it.
+                if observed.chars().count() >= driver::ACTION_VALUE_READ_CAP {
+                    (!requested.starts_with(observed)).then_some(false)
+                } else {
+                    Some(observed == requested)
+                }
             }
             "toggle" => Some(before?.toggled? != after.toggled?),
             "select" => after.selected,
@@ -197,7 +200,9 @@ impl ActionEngine for QuietNodeEngine {
                     postcondition,
                 };
                 let mut effects = ActionEffects::default();
-                if verified {
+                // Only a value write proves the text changed; a future state verb must not claim
+                // it just because its postcondition held.
+                if verified && matches!(&action, NodeAction::SetValue(_)) {
                     effects.text_changed = true;
                 }
                 let mut issues = Vec::new();
@@ -916,9 +921,16 @@ mod tests {
         let capped = "a".repeat(driver::ACTION_VALUE_READ_CAP);
         assert_eq!(
             post_set(&set(&capped), Some(capped.as_str())),
-            Some(false),
-            "a read at the cap may be a prefix, so it never verifies"
+            None,
+            "a read at the cap may be a prefix, so equality is undecided, not false"
         );
+        // A request longer than the cap whose capped prefix matches is equally undecidable.
+        let longer = "a".repeat(driver::ACTION_VALUE_READ_CAP + 10);
+        assert_eq!(post_set(&set(&longer), Some(capped.as_str())), None);
+        // A differing first cap characters disprove the equality even at the cap.
+        let mut other = capped.clone();
+        other.replace_range(..1, "b");
+        assert_eq!(post_set(&set(&capped), Some(other.as_str())), Some(false));
         assert_eq!(post("unknown-verb", None, &off, None), None);
     }
 
