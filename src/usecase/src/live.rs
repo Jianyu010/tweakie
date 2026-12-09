@@ -349,7 +349,14 @@ impl Live {
                     .store
                     .current()
                     .ok_or("the act left no current snapshot")?;
-                match nodes_named(&current.root, name, role).as_slice() {
+                // The driver searched only inside the container the request named.
+                let container = node_with_id(&current.root, &stale.node).ok_or_else(|| {
+                    format!(
+                        "the scroll-to container could not be re-identified in the renewed \
+                         snapshot, so `{name}` was not verified"
+                    )
+                })?;
+                match nodes_named(container, name, role).as_slice() {
                     [target] if target.id.is_some() && !target.id_is_fallback => {}
                     [] => {
                         return Err(format!("no node named `{name}` is in the renewed snapshot"));
@@ -567,6 +574,20 @@ fn collect_matches<'a>(
     for child in &node.children {
         collect_matches(child, control, found);
     }
+}
+
+/// The node in `root` carrying the stable id `id`. A fallback id never addresses a node, so it
+/// never identifies the container.
+fn node_with_id<'a>(
+    root: &'a driver::UiNode,
+    id: &contracts::NodeId,
+) -> Option<&'a driver::UiNode> {
+    if !root.id_is_fallback && root.id.as_ref() == Some(id) {
+        return Some(root);
+    }
+    root.children
+        .iter()
+        .find_map(|child| node_with_id(child, id))
 }
 
 /// Every node in `root` named `name` whose role matches `role` when one is given, stopping at

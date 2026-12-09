@@ -13,7 +13,7 @@ use common::Cancel;
 use contracts::{
     ActMode, ActionEffects, ActionOutcome, ActionReceipt, ActionReport, ActionRequest,
     ActionSummary, ActionTarget, ContextBundle, DESKTOP_ACT, EvidenceHandle, Issue, IssueKind,
-    NodeVerb, SideEffect, SnapshotId, ToolCall, ToolResult, TweakieTool,
+    NodeId, NodeVerb, SideEffect, SnapshotId, ToolCall, ToolResult, TweakieTool,
 };
 use driver::{NodeResolution, SnapshotPublisher, UiSnapshot, UiTreeRequest};
 use engines::api::Engines;
@@ -219,7 +219,22 @@ fn apply_scroll_to_match(request: &ActionRequest, report: &mut ActionReport, ren
     let Some(root) = renewed.root.as_ref() else {
         return;
     };
-    let matches = named_nodes(root, name, role);
+    // The driver searched only inside the container the request named; the same-named node
+    // elsewhere in the window is not evidence that the container's target came into view.
+    let Some(ActionTarget::Node(reference)) = &request.target else {
+        return;
+    };
+    let Some(container) = node_with_id(root, &reference.node) else {
+        report.receipt.issues.push(Issue::new(
+            IssueKind::Downgraded,
+            format!(
+                "the container could not be re-identified in the renewed snapshot, so `{name}` \
+                 was not verified"
+            ),
+        ));
+        return;
+    };
+    let matches = named_nodes(container, name, role);
     match matches.as_slice() {
         [node] => {
             report.receipt.verified = true;
@@ -253,6 +268,17 @@ fn apply_scroll_to_match(request: &ActionRequest, report: &mut ActionReport, ren
             format!("more than one node in the renewed snapshot is named `{name}`"),
         )),
     }
+}
+
+/// The node in `root` carrying the stable id `id`. A fallback id never addresses a node, so it
+/// never identifies the container.
+fn node_with_id<'a>(root: &'a driver::UiNode, id: &NodeId) -> Option<&'a driver::UiNode> {
+    if !root.id_is_fallback && root.id.as_ref() == Some(id) {
+        return Some(root);
+    }
+    root.children
+        .iter()
+        .find_map(|child| node_with_id(child, id))
 }
 
 /// Every node in `root` named `name` whose role matches `role` when one is given. Stops at two:
@@ -1285,12 +1311,23 @@ mod tests {
         }
     }
 
+    /// The renewed tree with the container `reference()` targets, so a scroll-to match can be
+    /// scoped to it.
+    fn tree_with_container(children: Vec<driver::UiNode>) -> driver::UiNode {
+        driver::UiNode {
+            role: driver::UiRole::List,
+            id: Some(NodeId("uia-rt:1.2".into())),
+            children,
+            ..driver::UiNode::default()
+        }
+    }
+
     #[test]
     fn a_scroll_to_verifies_its_named_target_in_the_one_renewed_tree() {
         let (tools, control, store) =
             tools_with_state(policy(&["scroll-to"], &[]), found(), Some(binding()));
         *control.tree.lock().unwrap() =
-            tree_with(vec![named_list_item("Fixture target", Some("uia-rt:2.15"))]);
+            tree_with_container(vec![named_list_item("Fixture target", Some("uia-rt:2.15"))]);
         let result = tools.call(&act_call(scroll_to_request()), &Cancel::default());
         assert!(result.issues.is_empty(), "{:?}", result.issues);
         let summary = result.action.expect("an act result carries a summary");
@@ -1316,7 +1353,7 @@ mod tests {
         let (tools, control, _) =
             tools_with_state(policy(&["scroll-to"], &[]), found(), Some(binding()));
         *control.tree.lock().unwrap() =
-            tree_with(vec![named_list_item("Fixture target", Some("uia-rt:2.15"))]);
+            tree_with_container(vec![named_list_item("Fixture target", Some("uia-rt:2.15"))]);
         let mut request = scroll_to_request();
         request.args = serde_json::json!({
             "name": " Fixture target ",
@@ -1332,7 +1369,8 @@ mod tests {
     fn a_scroll_to_whose_target_is_absent_or_repeated_says_so_and_does_not_verify() {
         let (tools, control, _) =
             tools_with_state(policy(&["scroll-to"], &[]), found(), Some(binding()));
-        *control.tree.lock().unwrap() = tree_with(vec![named_list_item("Something else", None)]);
+        *control.tree.lock().unwrap() =
+            tree_with_container(vec![named_list_item("Something else", None)]);
         let result = tools.call(&act_call(scroll_to_request()), &Cancel::default());
         let summary = result.action.expect("an act result carries a summary");
         assert!(summary.dispatched);
@@ -1345,7 +1383,7 @@ mod tests {
     fn a_scroll_to_with_more_than_one_target_is_ambiguous_and_does_not_verify() {
         let (tools, control, _) =
             tools_with_state(policy(&["scroll-to"], &[]), found(), Some(binding()));
-        *control.tree.lock().unwrap() = tree_with(vec![
+        *control.tree.lock().unwrap() = tree_with_container(vec![
             named_list_item("Fixture target", None),
             named_list_item("Fixture target", None),
         ]);
@@ -1354,6 +1392,36 @@ mod tests {
         assert!(summary.dispatched);
         assert!(!summary.verified);
         assert_eq!(result.issues[0].kind, IssueKind::Ambiguous);
+    }
+
+    #[test]
+    fn a_scroll_to_match_outside_the_container_does_not_verify() {
+        let (tools, control, _) =
+            tools_with_state(policy(&["scroll-to"], &[]), found(), Some(binding()));
+        *control.tree.lock().unwrap() = tree_with(vec![
+            tree_with_container(vec![named_list_item("Something else", None)]),
+            named_list_item("Fixture target", Some("uia-rt:3.1")),
+        ]);
+        let result = tools.call(&act_call(scroll_to_request()), &Cancel::default());
+        let summary = result.action.expect("an act result carries a summary");
+        assert!(summary.dispatched);
+        assert!(!summary.verified);
+        assert_eq!(result.issues[0].kind, IssueKind::Expired);
+        assert!(result.issues[0].message.contains("no node named"));
+    }
+
+    #[test]
+    fn a_scroll_to_whose_container_is_gone_does_not_verify() {
+        let (tools, control, _) =
+            tools_with_state(policy(&["scroll-to"], &[]), found(), Some(binding()));
+        *control.tree.lock().unwrap() =
+            tree_with(vec![named_list_item("Fixture target", Some("uia-rt:3.1"))]);
+        let result = tools.call(&act_call(scroll_to_request()), &Cancel::default());
+        let summary = result.action.expect("an act result carries a summary");
+        assert!(summary.dispatched);
+        assert!(!summary.verified);
+        assert_eq!(result.issues[0].kind, IssueKind::Downgraded);
+        assert!(result.issues[0].message.contains("container"));
     }
 
     #[test]
@@ -1377,7 +1445,7 @@ mod tests {
         let (tools, control, _) =
             tools_with_state(policy(&["scroll-to"], &[]), found(), Some(binding()));
         *control.tree.lock().unwrap() =
-            tree_with(vec![named_list_item("Fixture target", Some("uia-rt:2.15"))]);
+            tree_with_container(vec![named_list_item("Fixture target", Some("uia-rt:2.15"))]);
         let renewal = tools.scroll_renewal();
         let request = scroll_to_request();
         let mut report = dispatched_report(&request);
