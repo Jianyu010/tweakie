@@ -1154,6 +1154,42 @@ pub fn snapshot_name(name: &str) -> &str {
     }
 }
 
+/// The name as the snapshot text renders it: debug-escaped and clipped to
+/// [`SNAPSHOT_NAME_CHARS`] escaped characters, without the clipping marker.
+fn rendered_name(name: &str) -> String {
+    let mut out = String::new();
+    let mut emitted = 0;
+    for character in name.chars() {
+        let escaped = character.escape_debug().to_string();
+        let width = escaped.chars().count();
+        // A source character's escape is atomic: never emit half of `\u{1b}`.
+        if emitted + width > SNAPSHOT_NAME_CHARS {
+            break;
+        }
+        out.push_str(&escaped);
+        emitted += width;
+    }
+    out
+}
+
+/// Whether a live accessible name is `requested`, accepting the raw name and the escaped form the
+/// snapshot text prints (with or without the clipping marker). A request copied verbatim from a
+/// snapshot line round-trips through this rule; one the model unescaped matches as-is.
+pub fn snapshot_name_matches(live: &str, requested: &str) -> bool {
+    let live = snapshot_name(live);
+    let requested = requested.trim();
+    let clipped = snapshot_name(requested);
+    if live == requested || live == clipped {
+        return true;
+    }
+    let escaped = rendered_name(live);
+    if requested == escaped || clipped == escaped {
+        return true;
+    }
+    let with_marker = format!("{escaped}…");
+    requested == with_marker || clipped == with_marker
+}
+
 /// One quiet action on a node of the current snapshot. The expected process and window are the
 /// ones the snapshot was read under: a focus change between the read and the act refuses the
 /// call instead of acting on whatever is foreground now.
@@ -1445,6 +1481,19 @@ mod tests {
         // A request copied from the clipped snapshot line, marker included, compares through the
         // same form and still matches the live name's clipped prefix.
         assert_eq!(snapshot_name(&format!("{long}…")), snapshot_name(&long));
+    }
+
+    #[test]
+    fn a_snapshot_name_matches_the_escaped_form_the_text_prints() {
+        let live = "Say \"hi\"\nnext\tstop";
+        assert!(snapshot_name_matches(live, live));
+        assert!(snapshot_name_matches(live, "Say \\\"hi\\\"\\nnext\\tstop"));
+        assert!(!snapshot_name_matches(live, "Say hi"));
+        // A clipped escaped name matches with or without the marker.
+        let long = format!("{} trailing", "a".repeat(SNAPSHOT_NAME_CHARS - 5));
+        let escaped = rendered_name(&long);
+        assert!(snapshot_name_matches(&long, &escaped));
+        assert!(snapshot_name_matches(&long, &format!("{escaped}…")));
     }
 
     #[test]

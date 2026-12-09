@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use driver::{
     CaretField, CaretRequest, DriverError, ExpandedState, NodeAction, NodeActionKind,
     NodeActionResult, NodeId, NodeObservation, NodeRef, NodeState, Rect, Result, ScrollDirection,
-    TextCaret, ToggleState, UiNode, UiRole, UiTreeRequest, snapshot_name,
+    TextCaret, ToggleState, UiNode, UiRole, UiTreeRequest, snapshot_name_matches,
 };
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Com::{
@@ -74,7 +74,6 @@ const UI_TREE_WALK_BUDGET: Duration = Duration::from_secs(8);
 /// A quiet action should stay low-latency: locate the node within this budget or refuse.
 const NODE_ACTION_TIMEOUT: Duration = Duration::from_secs(5);
 const NODE_ACTION_WALK_BUDGET: Duration = Duration::from_secs(3);
-/// The most same-named elements a `scroll-to` search reads from one provider result.
 /// How long the caller waits for the best-effort observation after the action result is in. A
 /// missed observation leaves its facets unknown; it never affects the action's outcome.
 const NODE_OBSERVATION_TIMEOUT: Duration = Duration::from_millis(500);
@@ -1495,8 +1494,8 @@ fn scroll_one_page(pattern: &IUIAutomationScrollPattern, direction: ScrollDirect
 
 /// The one descendant of `container` whose name the snapshot renders as `name` and whose role
 /// matches `role` when one is given. The search includes nodes outside the viewport, which the
-/// snapshot walk skips. Both the live name and the request are compared through [`snapshot_name`],
-/// so a request copied from the snapshot matches even when the live name is padded or over the
+/// snapshot walk skips. Both names are compared through [`snapshot_name_matches`], so a request
+/// copied from the snapshot matches even when the live name is padded, escaped or over the
 /// display cap, and duplicates are decided on that one rule. The walk is bounded by the
 /// node-action budget, so a provider cannot make the search overrun the request timeout; a cut
 /// walk returns what it has, leaving the caller's one-page fallback.
@@ -1513,41 +1512,49 @@ fn named_descendant(
             format!("could not build the control view: {error}"),
         )
     })?;
-    let requested = snapshot_name(name);
     let deadline = Instant::now() + NODE_ACTION_WALK_BUDGET;
+    // One budget counts every element the walk reads, not every element it pops, so a very wide
+    // node cannot spend unbounded cross-process calls.
+    let mut budget = MAX_TREE_NODES as usize;
+    let mut pending = direct_children(container, &condition, budget);
+    budget = budget.saturating_sub(pending.len());
     let mut matches = Vec::new();
-    let mut pending = direct_children(container, &condition);
-    let mut visited = 0usize;
     while let Some(element) = pending.pop() {
-        if visited >= MAX_TREE_NODES as usize || Instant::now() >= deadline {
+        if budget == 0 || Instant::now() >= deadline {
             break;
         }
-        visited += 1;
         let live = property(unsafe { element.CurrentName() });
-        if role.is_none_or(|role| role_matches(&element, role)) && snapshot_name(&live) == requested
+        if role.is_none_or(|role| role_matches(&element, role))
+            && snapshot_name_matches(&live, name)
         {
             matches.push(element.clone());
             if matches.len() > 1 {
                 break;
             }
         }
-        pending.extend(direct_children(&element, &condition));
+        let children = direct_children(&element, &condition, budget);
+        budget = budget.saturating_sub(children.len());
+        pending.extend(children);
     }
     unique(matches, name)
 }
 
-/// The element's direct children in the control view, reversed so a stack pops them in order.
+/// The element's direct children in the control view, reversed so a stack pops them in order. One
+/// node can report thousands of children, so no more than the `allowance` the walk still has are
+/// read: the node budget bounds provider calls, not only the loop that follows them.
 fn direct_children(
     element: &IUIAutomationElement,
     condition: &IUIAutomationCondition,
+    allowance: usize,
 ) -> Vec<IUIAutomationElement> {
     // SAFETY: reads the element's direct children; no state is changed.
     let Ok(found) = (unsafe { element.FindAll(TreeScope_Children, condition) }) else {
         return Vec::new();
     };
     let count = unsafe { found.Length() }.unwrap_or(0);
+    let scan = count.min(allowance.min(i32::MAX as usize) as i32);
     let mut children = Vec::new();
-    for index in 0..count {
+    for index in 0..scan {
         if let Ok(child) = unsafe { found.GetElement(index) } {
             children.push(child);
         }

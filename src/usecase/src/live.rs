@@ -20,7 +20,7 @@ use contracts::{
 };
 use driver::{
     ExpandedState, NodeResolution, OsDriver, SnapshotPublisher, SnapshotResolver, SnapshotStore,
-    ToggleState, snapshot_name,
+    ToggleState, snapshot_name_matches,
 };
 use engines::api::{Engines, QuietNodeEngine, quiet_rung};
 use guard::api::{AuditLog, Guard, PolicyStore};
@@ -611,7 +611,7 @@ fn descendants_named<'a>(
         let named = node
             .name
             .as_deref()
-            .is_some_and(|name| snapshot_name(name) == requested);
+            .is_some_and(|name| snapshot_name_matches(name, requested));
         let role_matches = role
             .is_none_or(|role| format!("{:?}", node.role) == role || node.platform_role == role);
         if named && role_matches {
@@ -621,10 +621,9 @@ fn descendants_named<'a>(
             walk(child, requested, role, found);
         }
     }
-    let requested = snapshot_name(name);
     let mut found = Vec::new();
     for child in &container.children {
-        walk(child, requested, role, &mut found);
+        walk(child, name, role, &mut found);
     }
     found
 }

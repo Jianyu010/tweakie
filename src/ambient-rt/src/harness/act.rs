@@ -15,7 +15,7 @@ use contracts::{
     ActionSummary, ActionTarget, ContextBundle, DESKTOP_ACT, EvidenceHandle, Issue, IssueKind,
     NodeId, NodeVerb, SideEffect, SnapshotId, ToolCall, ToolResult, TweakieTool,
 };
-use driver::{NodeResolution, SnapshotPublisher, UiSnapshot, UiTreeRequest, snapshot_name};
+use driver::{NodeResolution, SnapshotPublisher, UiSnapshot, UiTreeRequest, snapshot_name_matches};
 use engines::api::Engines;
 use model_call::api::AgentToolSpec;
 
@@ -302,7 +302,7 @@ fn descendants_named<'a>(
         let named = node
             .name
             .as_deref()
-            .is_some_and(|name| snapshot_name(name) == requested);
+            .is_some_and(|name| snapshot_name_matches(name, requested));
         let role_matches = role
             .is_none_or(|role| format!("{:?}", node.role) == role || node.platform_role == role);
         if named && role_matches {
@@ -312,10 +312,9 @@ fn descendants_named<'a>(
             walk(child, requested, role, found);
         }
     }
-    let requested = snapshot_name(name);
     let mut found = Vec::new();
     for child in &container.children {
-        walk(child, requested, role, &mut found);
+        walk(child, name, role, &mut found);
     }
     found
 }
@@ -594,10 +593,12 @@ impl ToolDispatchPort for ActTools {
                             self.engines
                                 .record_verification(request, &app, ActMode::Inline)
                     {
+                        // Only a log gap: the action ran and was verified. The panel path
+                        // ignores the same failure, and both paths keep the verdict.
                         report.receipt.issues.push(Issue::new(
-                            IssueKind::Failed,
+                            IssueKind::Downgraded,
                             format!(
-                                "the action ran and was verified but its verification audit \
+                                "the action ran and was verified, but its verification audit \
                                  line could not be written: {}",
                                 issue.message
                             ),
@@ -1384,6 +1385,22 @@ mod tests {
         let mut request = scroll_to_request();
         request.args = serde_json::json!({
             "name": shown,
+            "direction": "down",
+        });
+        let result = tools.call(&act_call(request), &Cancel::default());
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
+        assert!(result.action.unwrap().verified);
+    }
+
+    #[test]
+    fn a_scroll_to_verifies_a_target_named_as_the_snapshot_escaped_it() {
+        let (tools, control, _) =
+            tools_with_state(policy(&["scroll-to"], &[]), found(), Some(binding()));
+        *control.tree.lock().unwrap() =
+            tree_with_container(vec![named_list_item("Say \"hi\"", Some("uia-rt:2.15"))]);
+        let mut request = scroll_to_request();
+        request.args = serde_json::json!({
+            "name": "Say \\\"hi\\\"",
             "direction": "down",
         });
         let result = tools.call(&act_call(request), &Cancel::default());
