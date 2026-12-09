@@ -312,10 +312,10 @@ impl ActionPolicyPort for PolicyStore {
     /// usable verb is left; an empty `verbs` removes the matching grants that have no usable
     /// verb. A
     /// missing file or a grant that is
-    /// already gone is an idempotent success: the user asked for the permission to be absent, and
-    /// it is. A no-op leaves the memo alone, so the next `policy()` re-checks the file instead of
-    /// pinning content read before a hand edit.
-    fn revoke_grant(&self, app: &str, verbs: &[String], mode: ActMode) -> Result<(), Issue> {
+    /// already gone is an idempotent success that reports `false`: the user asked for the
+    /// permission to be absent, and it is. A no-op leaves the memo alone, so the next `policy()`
+    /// re-checks the file instead of pinning content read before a hand edit.
+    fn revoke_grant(&self, app: &str, verbs: &[String], mode: ActMode) -> Result<bool, Issue> {
         if app.trim().is_empty() || verbs.iter().any(|verb| verb.trim().is_empty()) {
             return Err(Issue::new(
                 IssueKind::PermissionDenied,
@@ -332,7 +332,7 @@ impl ActionPolicyPort for PolicyStore {
             })?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 Self::refresh(&self.path, &mut loaded);
-                return Ok(());
+                return Ok(false);
             }
             Err(error) => {
                 return Err(failed(
@@ -383,7 +383,7 @@ impl ActionPolicyPort for PolicyStore {
                 stale: false,
             };
         }
-        Ok(())
+        Ok(changed)
     }
 }
 
@@ -845,14 +845,16 @@ mod tests {
         PolicyStore::write(&path, &granted()).unwrap();
         let (store, note) = PolicyStore::open(path.clone());
         assert!(note.is_none());
-        // Another mode is a different grant; revoking it leaves the inline grant alone.
-        store
+        // Another mode is a different grant; revoking it leaves the inline grant alone and
+        // reports that nothing changed.
+        let changed = store
             .revoke_grant(
                 "com.apple.TextEdit",
                 &["invoke".into()],
                 ActMode::Background,
             )
             .unwrap();
+        assert!(!changed);
         assert_eq!(store.policy(), granted());
 
         // A hand-written grant with only a blank verb can still be withdrawn: an empty verb list
@@ -873,14 +875,18 @@ mod tests {
             },
         ];
         PolicyStore::write(&path, &hand).unwrap();
-        store
-            .revoke_grant("com.apple.TextEdit", &[], ActMode::Inline)
-            .unwrap();
+        assert!(
+            store
+                .revoke_grant("com.apple.TextEdit", &[], ActMode::Inline)
+                .unwrap()
+        );
         assert_eq!(store.policy().grants.len(), 1);
         assert_eq!(store.policy().grants[0].verbs, ["click"]);
-        store
-            .revoke_grant("com.apple.TextEdit", &["click".into()], ActMode::Inline)
-            .unwrap();
+        assert!(
+            store
+                .revoke_grant("com.apple.TextEdit", &["click".into()], ActMode::Inline)
+                .unwrap()
+        );
         assert!(store.policy().grants.is_empty());
         let (reopened, note) = PolicyStore::open(path.clone());
         assert!(note.is_none());
@@ -891,9 +897,11 @@ mod tests {
         let missing_path = missing.join("policy.json");
         let (store, note) = PolicyStore::open(missing_path.clone());
         assert!(note.is_none());
-        store
-            .revoke_grant("com.apple.TextEdit", &["invoke".into()], ActMode::Inline)
-            .unwrap();
+        assert!(
+            !store
+                .revoke_grant("com.apple.TextEdit", &["invoke".into()], ActMode::Inline)
+                .unwrap()
+        );
         assert!(!missing_path.exists());
         assert_eq!(store.policy(), ActionPolicy::default());
     }
