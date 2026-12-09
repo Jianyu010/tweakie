@@ -1076,20 +1076,37 @@ pub struct NodeActionRequest {
     pub max_nodes: u32,
 }
 
+/// What the driver observed about the target after a quiet action. A facet is `None` when the
+/// read failed or ran out of budget: unknown is not absent, and never a default.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeObservation {
+    /// The target was still present. `Some(false)` only when the bound window is known gone.
+    pub target_present: Option<bool>,
+    /// The bound window still existed when the observation ran.
+    pub window_exists: Option<bool>,
+    /// The target held keyboard focus after the action.
+    pub focused: Option<bool>,
+    /// The target's value after the action, bounded by [`ACTION_VALUE_READ_CAP`]. Read only for
+    /// a value write; `None` is unknown, never an empty value.
+    pub value: Option<String>,
+}
+
 /// What the platform accepted and observed. `dispatched` means the OS accepted the call;
 /// `observed_value` is a bounded re-read of the node's value afterwards, when the pattern
-/// exposes one; `state` is the target node's own re-read state. An absent observation is not
-/// evidence of failure.
+/// exposes one; `state` and `observation` are the target node's own re-read facts. An absent
+/// observation is not evidence of failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeActionResult {
     pub dispatched: bool,
     pub observed_value: Option<String>,
     /// The target node's state after the action. Only facets the caller consumes are read, and
     /// only from the target element — never a tree re-read or a screenshot. A `set-value` reads
-    /// back its value and reports it here as well as in `observed_value`; an `invoke` reads
-    /// nothing, because the action is already applied and no unbudgeted call should follow it.
-    /// A failed read leaves its facet unknown.
+    /// back its value and reports it here as well as in `observed_value`; an `invoke` reads no
+    /// state facet because it has no generic postcondition. A failed read leaves its facet
+    /// unknown.
     pub state: NodeState,
+    /// Whether the target and its window were still there, and whether it held focus.
+    pub observation: NodeObservation,
 }
 
 /// The most characters a driver reads back after a `set-value`. The observation is verbatim up

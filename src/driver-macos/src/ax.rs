@@ -10,8 +10,8 @@ use std::ptr::{self, NonNull};
 use std::time::{Duration, Instant};
 
 use driver::{
-    DisplayId, DriverError, NodeAction, NodeActionResult, NodeId, NodeState, Permission, Rect,
-    Result, UiNode, UiRole, UiTreeRequest,
+    DisplayId, DriverError, NodeAction, NodeActionResult, NodeId, NodeObservation, NodeState,
+    Permission, Rect, Result, UiNode, UiRole, UiTreeRequest,
 };
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{
@@ -600,8 +600,9 @@ pub fn act_on_node(
                 AXError::Success => Ok(NodeActionResult {
                     dispatched: true,
                     observed_value: None,
-                    // State probing is Windows-only for now; unknown here.
+                    // State and target observation are Windows-only for now; unknown here.
                     state: NodeState::default(),
+                    observation: NodeObservation::default(),
                 }),
                 AXError::APIDisabled => {
                     Err(DriverError::PermissionDenied(Permission::Accessibility))
@@ -661,8 +662,9 @@ pub fn act_on_node(
             Ok(NodeActionResult {
                 dispatched: true,
                 observed_value: observed,
-                // State probing is Windows-only for now; unknown here.
+                // State and target observation are Windows-only for now; unknown here.
                 state: NodeState::default(),
+                observation: NodeObservation::default(),
             })
         }
     }

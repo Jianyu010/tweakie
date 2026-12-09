@@ -4063,6 +4063,7 @@ mod tests {
                     target: None,
                     dispatched: false,
                     verified: false,
+                    observation: contracts::ActionObservation::default(),
                     effects: contracts::ActionEffects::default(),
                     issues: Vec::new(),
                 },

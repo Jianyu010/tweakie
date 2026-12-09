@@ -14,15 +14,15 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use driver::{
     CaretField, CaretRequest, DriverError, ExpandedState, NodeAction, NodeActionKind,
-    NodeActionResult, NodeId, NodeRef, NodeState, Rect, Result, TextCaret, ToggleState, UiNode,
-    UiRole, UiTreeRequest,
+    NodeActionResult, NodeId, NodeObservation, NodeRef, NodeState, Rect, Result, TextCaret,
+    ToggleState, UiNode, UiRole, UiTreeRequest,
 };
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Com::{
@@ -55,7 +55,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_ToolTipControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
     UIA_WindowControlTypeId,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor};
+use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, IsWindow};
 use windows::core::{BOOL, BSTR, IUnknown, Interface};
 
 use crate::browser::{self, Candidate};
@@ -73,6 +73,9 @@ const UI_TREE_WALK_BUDGET: Duration = Duration::from_secs(8);
 /// A quiet action should stay low-latency: locate the node within this budget or refuse.
 const NODE_ACTION_TIMEOUT: Duration = Duration::from_secs(5);
 const NODE_ACTION_WALK_BUDGET: Duration = Duration::from_secs(3);
+/// How long the caller waits for the best-effort observation after the action result is in. A
+/// missed observation leaves its facets unknown; it never affects the action's outcome.
+const NODE_OBSERVATION_TIMEOUT: Duration = Duration::from_millis(500);
 /// The re-read value a set-value action reports back; the caller only compares it.
 const MAX_ACTION_VALUE_CHARS: usize = driver::ACTION_VALUE_READ_CAP;
 /// Hard caps even when a caller asks for more: an accessibility tree can be enormous and every
@@ -167,6 +170,8 @@ enum Request {
         max_depth: u32,
         max_nodes: u32,
         reply: Sender<Result<NodeActionResult>>,
+        /// Sent only after `reply`, so a slow observation can never delay or fail the action.
+        observation_reply: Sender<NodeObservation>,
     },
 }
 
@@ -245,6 +250,10 @@ impl Uia {
     /// One quiet action on a node from the current snapshot: find the element by the stable
     /// identity the snapshot emitted inside the bound window, then activate it through its
     /// pattern. Never focuses, moves the pointer, clicks or writes the clipboard.
+    ///
+    /// The action's result is awaited separately from the observation that follows it: once the
+    /// worker reports the result, a slow or wedged observation read can only time out its own
+    /// short wait and leave the observation unknown, never turn the action into an error.
     pub(crate) fn act_on_node(
         &self,
         reference: NodeRef,
@@ -254,19 +263,55 @@ impl Uia {
         max_depth: u32,
         max_nodes: u32,
     ) -> Result<NodeActionResult> {
-        self.request(
-            |reply| Request::NodeAction {
-                reference,
-                pid,
-                window,
-                action,
-                max_depth,
-                max_nodes,
-                reply,
-            },
-            NODE_ACTION_TIMEOUT,
-            "act_on_node",
-        )
+        let _gate = lock(&self.gate);
+        let worker = self
+            .worker()
+            .map_err(|message| os("act_on_node", message))?;
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let (observation_tx, observation_rx) = mpsc::channel();
+        let request = Request::NodeAction {
+            reference,
+            pid,
+            window,
+            action,
+            max_depth,
+            max_nodes,
+            reply: reply_tx,
+            observation_reply: observation_tx,
+        };
+        if worker.send(request).is_err() {
+            self.reset();
+            return Err(os(
+                "act_on_node",
+                "the UI Automation worker is not running".into(),
+            ));
+        }
+        let mut result = match reply_rx.recv_timeout(NODE_ACTION_TIMEOUT) {
+            Ok(result) => result?,
+            Err(_) => {
+                self.reset();
+                return Err(os("act_on_node", "UI Automation did not answer".into()));
+            }
+        };
+        // The outcome above is final; the observation is best-effort and its failure cannot
+        // change `dispatched`. A value write receives its re-read value from here, so a missed
+        // observation leaves it unknown and the write unverified rather than failing it.
+        match observation_rx.recv_timeout(NODE_OBSERVATION_TIMEOUT) {
+            Ok(observation) => {
+                if let Some(value) = &observation.value {
+                    result.observed_value = Some(value.clone());
+                    result.state.value = Some(value.clone());
+                }
+                result.observation = observation;
+            }
+            // A live worker is only slow, not wedged: the wait is far shorter than the provider's
+            // own timeouts, so keep it for the next request. A worker that never returns is
+            // reclaimed by that request's timeout, as for any other provider call.
+            Err(RecvTimeoutError::Timeout) => {}
+            // The worker is gone, so its sender must not stay in the slot.
+            Err(RecvTimeoutError::Disconnected) => self.reset(),
+        }
+        Ok(result)
     }
 
     fn request<T: Send + 'static>(
@@ -462,14 +507,37 @@ fn serve(automation: &IUIAutomation, request: Request) {
             max_depth,
             max_nodes,
             reply,
+            observation_reply,
         } => {
-            let result = catch_unwind(AssertUnwindSafe(|| {
+            let acted = catch_unwind(AssertUnwindSafe(|| {
                 node_action(
                     automation, &reference, pid, window, &action, max_depth, max_nodes,
                 )
             }))
             .unwrap_or_else(|_| Err(os("act_on_node", "UI Automation panicked".into())));
-            let _ = reply.send(result);
+            match acted {
+                Ok(acted) => {
+                    let Acted {
+                        result,
+                        element,
+                        window,
+                        value_pattern,
+                    } = acted;
+                    let _ = reply.send(Ok(result));
+                    // Everything above is settled; a slow observation loses only facets. The
+                    // deadline keeps a slow provider from holding the worker for the caller's
+                    // next request: each remaining read is skipped once the budget is spent.
+                    let deadline = Instant::now() + NODE_OBSERVATION_TIMEOUT;
+                    let observation = catch_unwind(AssertUnwindSafe(|| {
+                        observe_target(&element, window, value_pattern.as_ref(), deadline)
+                    }))
+                    .unwrap_or_default();
+                    let _ = observation_reply.send(observation);
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                }
+            }
         }
     }
 }
@@ -1102,7 +1170,7 @@ fn node_action(
     action: &NodeAction,
     max_depth: u32,
     max_nodes: u32,
-) -> Result<NodeActionResult> {
+) -> Result<Acted> {
     let window = HWND(window as *mut _);
     if window.is_invalid() {
         return Err(expired(
@@ -1183,12 +1251,16 @@ fn node_action(
                     format!("the node refused the invoke: {error}"),
                 )
             })?;
-            // Nothing after an invoke is read: the caller has no facet to consume yet, and the
-            // action is already applied, so no provider call should follow it unbudgeted.
-            Ok(NodeActionResult {
-                dispatched: true,
-                observed_value: None,
-                state: NodeState::default(),
+            Ok(Acted {
+                result: NodeActionResult {
+                    dispatched: true,
+                    observed_value: None,
+                    state: NodeState::default(),
+                    observation: NodeObservation::default(),
+                },
+                element,
+                window,
+                value_pattern: None,
             })
         }
         NodeAction::SetValue(value) => {
@@ -1213,22 +1285,74 @@ fn node_action(
                     format!("the node refused the value: {error}"),
                 )
             })?;
-            // One re-read of the target's value only — the facet this action consumes. The read
-            // shares the value pattern already held, so no pattern is looked up again; a failed
-            // read leaves `None` (not evidence of failure) and the state's other facets unknown.
-            let observed = unsafe { pattern.CurrentValue() }
-                .ok()
-                .map(|value| bounded_verbatim(&value.to_string(), MAX_ACTION_VALUE_CHARS));
-            let state = NodeState {
-                value: observed.clone(),
-                ..NodeState::default()
-            };
-            Ok(NodeActionResult {
-                dispatched: true,
-                observed_value: observed,
-                state,
+            // The value re-read is deferred to the observation, after this result is reported:
+            // a slow read must not turn an applied write into a timeout. The held pattern goes
+            // with it so the read needs no second lookup.
+            Ok(Acted {
+                result: NodeActionResult {
+                    dispatched: true,
+                    observed_value: None,
+                    state: NodeState::default(),
+                    observation: NodeObservation::default(),
+                },
+                element,
+                window,
+                value_pattern: Some(pattern),
             })
         }
+    }
+}
+
+/// The action result and the live target kept for the observation, which runs only after the
+/// result has been reported.
+struct Acted {
+    result: NodeActionResult,
+    element: IUIAutomationElement,
+    window: HWND,
+    value_pattern: Option<IUIAutomationValuePattern>,
+}
+
+/// Observe the target after its action result is already on its way to the caller. The window
+/// check is local; one provider read answers presence and focus, and a failed read stays unknown
+/// rather than claiming the target vanished. A value write also re-reads the value here, after
+/// the reply, so a slow read can only lose facets; it cannot turn an applied action into a
+/// timeout.
+fn observe_target(
+    element: &IUIAutomationElement,
+    window: HWND,
+    value_pattern: Option<&IUIAutomationValuePattern>,
+    deadline: Instant,
+) -> NodeObservation {
+    // SAFETY: a local window query; no state is changed.
+    if !unsafe { IsWindow(Some(window)) }.as_bool() {
+        return NodeObservation {
+            target_present: Some(false),
+            window_exists: Some(false),
+            focused: None,
+            value: None,
+        };
+    }
+    // A spent budget is unknown, not absent: the reads below would only delay the worker.
+    let Some(()) = ready(deadline) else {
+        return NodeObservation {
+            window_exists: Some(true),
+            ..NodeObservation::default()
+        };
+    };
+    // SAFETY: reads the element's focus property; no state is changed.
+    let focus = unsafe { element.CurrentHasKeyboardFocus() }.ok();
+    let value = value_pattern
+        .filter(|_| ready(deadline).is_some())
+        .and_then(|pattern| {
+            // SAFETY: value read on a live element and a held pattern; no state is changed.
+            unsafe { pattern.CurrentValue() }.ok()
+        })
+        .map(|value| bounded_verbatim(&value.to_string(), MAX_ACTION_VALUE_CHARS));
+    NodeObservation {
+        target_present: focus.map(|_| true),
+        window_exists: Some(true),
+        focused: focus.map(|focused| focused.as_bool()),
+        value,
     }
 }
 
