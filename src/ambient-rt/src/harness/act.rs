@@ -97,6 +97,90 @@ struct Renewed {
     truncated: bool,
 }
 
+/// The store and capture gates a scroll renewal needs. The panel's confirmed and authorized
+/// clicks run the action through the registry directly rather than through [`ActTools`]; they
+/// hold this so they renew the same store the model's references came from.
+#[derive(Clone)]
+pub struct ScrollRenewal {
+    snapshots: Arc<dyn SnapshotPublisher>,
+    gate: ActionGate,
+}
+
+impl ScrollRenewal {
+    /// A scroll changes the tree under every reference. The old read expires at once, then
+    /// exactly one new read is installed; a failed read leaves the references expired instead of
+    /// keeping the old tree resolvable. One bounded local read, no retry.
+    fn renew(&self) -> Result<Renewed, Issue> {
+        self.snapshots.expire();
+        let Some(binding) = self.gate.binding() else {
+            return Err(Issue::new(
+                IssueKind::PermissionDenied,
+                "this conversation captured no app to re-read after the scroll",
+            ));
+        };
+        let request = UiTreeRequest {
+            expected_pid: Some(binding.pid),
+            expected_window: binding.window,
+            expected_started_at: binding.started_at,
+            ..UiTreeRequest::default()
+        };
+        let root = self
+            .gate
+            .driver()
+            .ui_tree(&request)
+            .map_err(|error| error.issue())?;
+        let now = SystemTime::now();
+        let id = next_snapshot_id(now);
+        let (tree_text, text_truncated) = protocols::api::render_snapshot_tree(&root);
+        let truncated = text_truncated || any_truncated(&root);
+        let source = root.name.clone();
+        self.snapshots.replace(UiSnapshot {
+            id: id.clone(),
+            window: binding.window,
+            pid: binding.pid,
+            started_at: binding.started_at,
+            captured_at: now,
+            root,
+            truncated,
+            issues: if truncated {
+                vec![Issue::new(
+                    IssueKind::Downgraded,
+                    "the accessibility tree was truncated; unlisted nodes cannot be read",
+                )]
+            } else {
+                Vec::new()
+            },
+            max_depth: request.max_depth,
+            max_nodes: request.max_nodes,
+        });
+        Ok(Renewed {
+            text: format!("snapshot {}\n{tree_text}", id.0),
+            id,
+            source,
+            truncated,
+        })
+    }
+
+    /// Renews after a dispatched scroll and folds a failure into the report as a `Downgraded`
+    /// note on the completed action, never a failure. Any other outcome is left untouched.
+    pub fn renew_report(&self, request: &ActionRequest, report: &mut ActionReport) {
+        let scroll = NodeVerb::parse(&request.verb) == Some(NodeVerb::Scroll);
+        if !(report.receipt.dispatched && scroll) {
+            return;
+        }
+        if let Err(issue) = self.renew() {
+            report.receipt.issues.push(Issue::new(
+                IssueKind::Downgraded,
+                format!(
+                    "the scroll ran but the window was not re-read; earlier node references \
+                     expired: {}",
+                    issue.message
+                ),
+            ));
+        }
+    }
+}
+
 impl ActTools {
     pub fn new(
         engines: Arc<Engines>,
@@ -212,58 +296,17 @@ impl ActTools {
         )
     }
 
-    /// A scroll changes the tree under every reference. The old read expires at once, then
-    /// exactly one new read is installed; a failed read leaves the references expired instead of
-    /// keeping the old tree resolvable. One bounded local read, no retry.
+    /// The store and gates a scroll renewal needs, for the panel's confirmed and authorized
+    /// clicks, which dispatch through the registry directly.
+    pub fn scroll_renewal(&self) -> ScrollRenewal {
+        ScrollRenewal {
+            snapshots: Arc::clone(&self.snapshots),
+            gate: self.gate.clone(),
+        }
+    }
+
     fn renew_after_scroll(&self) -> Result<Renewed, Issue> {
-        self.snapshots.expire();
-        let Some(binding) = self.gate.binding() else {
-            return Err(Issue::new(
-                IssueKind::PermissionDenied,
-                "this conversation captured no app to re-read after the scroll",
-            ));
-        };
-        let request = UiTreeRequest {
-            expected_pid: Some(binding.pid),
-            expected_window: binding.window,
-            expected_started_at: binding.started_at,
-            ..UiTreeRequest::default()
-        };
-        let root = self
-            .gate
-            .driver()
-            .ui_tree(&request)
-            .map_err(|error| error.issue())?;
-        let now = SystemTime::now();
-        let id = next_snapshot_id(now);
-        let (tree_text, text_truncated) = protocols::api::render_snapshot_tree(&root);
-        let truncated = text_truncated || any_truncated(&root);
-        let source = root.name.clone();
-        self.snapshots.replace(UiSnapshot {
-            id: id.clone(),
-            window: binding.window,
-            pid: binding.pid,
-            started_at: binding.started_at,
-            captured_at: now,
-            root,
-            truncated,
-            issues: if truncated {
-                vec![Issue::new(
-                    IssueKind::Downgraded,
-                    "the accessibility tree was truncated; unlisted nodes cannot be read",
-                )]
-            } else {
-                Vec::new()
-            },
-            max_depth: request.max_depth,
-            max_nodes: request.max_nodes,
-        });
-        Ok(Renewed {
-            text: format!("snapshot {}\n{tree_text}", id.0),
-            id,
-            source,
-            truncated,
-        })
+        self.scroll_renewal().renew()
     }
 }
 
@@ -419,8 +462,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use contracts::{
-        ActionBudget, ActionGrant, ActionPolicy, EvidenceContent, NodeId, NodeRef, SnapshotId,
-        ToolCallId, TraceEvent,
+        ActionBudget, ActionGrant, ActionObservation, ActionPolicy, EvidenceContent, NodeId,
+        NodeRef, SnapshotId, ToolCallId, TraceEvent,
     };
     use driver::{CapturePolicy, Expiry, OsDriver, Platform, SnapshotResolver, UiSnapshot};
     use engines::api::quiet_rung;
@@ -957,6 +1000,84 @@ mod tests {
         assert!(store.replacements.lock().unwrap().is_empty());
         assert!(result.action.unwrap().snapshot.is_none());
         assert!(result.bundle.evidence.is_empty());
+    }
+
+    fn dispatched_report(request: &ActionRequest) -> ActionReport {
+        ActionReport {
+            outcome: ActionOutcome::Done {
+                rung: quiet_rung().into(),
+                verified: false,
+            },
+            receipt: ActionReceipt {
+                rung: quiet_rung().into(),
+                mode: ActMode::Inline,
+                target: request.target.clone(),
+                dispatched: true,
+                verified: false,
+                observation: ActionObservation::default(),
+                effects: ActionEffects::default(),
+                issues: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn a_panel_scroll_renews_the_same_store_as_the_tool_path() {
+        let (tools, control, store) =
+            tools_with_state(policy(&["scroll"], &[]), found(), Some(binding()));
+        let renewal = tools.scroll_renewal();
+        let request = scroll_request();
+        let mut report = dispatched_report(&request);
+        // The panel's confirmed or authorized click runs the registry directly; it holds this
+        // renewal so the old reference still expires and one new read is installed.
+        renewal.renew_report(&request, &mut report);
+        assert_eq!(control.tree_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(store.expired.load(Ordering::SeqCst), 1);
+        assert_eq!(store.replacements.lock().unwrap().len(), 1);
+        assert!(
+            report.receipt.issues.is_empty(),
+            "{:?}",
+            report.receipt.issues
+        );
+        assert_eq!(
+            store.resolve(&reference()),
+            NodeResolution::Expired(Expiry::AnotherSnapshot)
+        );
+    }
+
+    #[test]
+    fn a_panel_scroll_whose_renewal_fails_keeps_the_old_references_expired() {
+        let (tools, control, store) =
+            tools_with_state(policy(&["scroll"], &[]), found(), Some(binding()));
+        control.tree_fails.store(true, Ordering::SeqCst);
+        let renewal = tools.scroll_renewal();
+        let request = scroll_request();
+        let mut report = dispatched_report(&request);
+        renewal.renew_report(&request, &mut report);
+        assert_eq!(report.receipt.issues.len(), 1);
+        assert_eq!(report.receipt.issues[0].kind, IssueKind::Downgraded);
+        assert!(store.replacements.lock().unwrap().is_empty());
+        assert_eq!(
+            store.resolve(&reference()),
+            NodeResolution::Expired(Expiry::NoSnapshot)
+        );
+    }
+
+    #[test]
+    fn a_panel_report_that_ran_no_scroll_is_left_alone() {
+        let (tools, control, store) =
+            tools_with_state(policy(&["invoke", "scroll"], &[]), found(), Some(binding()));
+        let renewal = tools.scroll_renewal();
+        let invoke = node_request("invoke");
+        let mut invoked = dispatched_report(&invoke);
+        renewal.renew_report(&invoke, &mut invoked);
+        let scroll = scroll_request();
+        let mut unrun = dispatched_report(&scroll);
+        unrun.receipt.dispatched = false;
+        renewal.renew_report(&scroll, &mut unrun);
+        assert_eq!(control.tree_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(store.expired.load(Ordering::SeqCst), 0);
+        assert!(invoked.receipt.issues.is_empty() && unrun.receipt.issues.is_empty());
     }
 
     #[test]

@@ -12,7 +12,7 @@ pub use crate::diff::DiffBaseline;
 pub use crate::digest::{
     Coverage, Episode, IntervalDigest, MAX_EPISODES, MAX_SPANS, SPAN_CHARS, SpanExcerpt, digest,
 };
-pub use crate::harness::act::{ActTools, ActionOffer, desktop_act_spec};
+pub use crate::harness::act::{ActTools, ActionOffer, ScrollRenewal, desktop_act_spec};
 pub use crate::harness::agent_run::{
     ACTION_NOTICE, AgentRun, CancelReason, FINAL_ROUND_NOTICE, FinalizeReason, RunLimits, RunState,
     RunStep,
