@@ -133,7 +133,33 @@ def test_a_scroll_needs_a_direction_and_other_verbs_cannot_take_one(tmp_path):
     stray = good.replace(
         'verb = "scroll", direction = "down"', 'verb = "invoke", direction = "down"'
     )
-    assert any("belongs to the `scroll` verb" in p for p in checked("stray", stray))
+    assert any(
+        "belongs to the `scroll` and `scroll-to` verbs" in p
+        for p in checked("stray", stray)
+    )
+
+    # A scroll-to names its target and moves the same way a scroll does.
+    scroll_to = good.replace(
+        'verb = "scroll", direction = "down"', 'verb = "scroll-to", name = "Fixture target", direction = "down"'
+    ).replace('expect = "renewed"', 'expect = "in-view"')
+    assert checked("to-ok", scroll_to) == []
+    no_direction = scroll_to.replace(', direction = "down"', "")
+    assert any(
+        "verb `scroll-to` needs a `direction`" in p
+        for p in checked("to-direction", no_direction)
+    )
+    no_name = scroll_to.replace('name = "Fixture target", ', "")
+    assert any(
+        "verb `scroll-to` needs a non-blank `name`" in p
+        for p in checked("to-name", no_name)
+    )
+    stray_name = good.replace(
+        'verb = "scroll", direction = "down"', 'verb = "invoke", name = "Fixture target"'
+    )
+    assert any(
+        "`act.name` and `act.role` belong to the `scroll-to` verb" in p
+        for p in checked("to-stray", stray_name)
+    )
 
 
 def test_a_look_step_is_shaped_and_typed(tmp_path):

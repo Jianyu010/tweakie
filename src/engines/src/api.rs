@@ -88,8 +88,9 @@ impl QuietNodeEngine {
                 .expanded
                 .map(|state| state == ExpandedState::Collapsed),
             // A scroll has no generic postcondition: the viewport moved or the provider refused,
-            // and neither is a state the target reports back.
-            NodeVerb::Scroll => None,
+            // and neither is a state the target reports back. A scroll-to target is verified by
+            // finding it in the renewed snapshot, which the handler does, not here.
+            NodeVerb::Scroll | NodeVerb::ScrollTo => None,
         }
     }
 
@@ -130,6 +131,49 @@ impl QuietNodeEngine {
                         "scroll needs a `direction` of up, down, left or right",
                     )
                 }),
+            NodeVerb::ScrollTo => {
+                let name = request
+                    .args
+                    .get("name")
+                    .and_then(|name| name.as_str())
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty());
+                let Some(name) = name else {
+                    return Err(Issue::new(
+                        IssueKind::Failed,
+                        "scroll-to needs a non-empty `name` of the node to bring into view",
+                    ));
+                };
+                let role = match request.args.get("role") {
+                    None => None,
+                    Some(role) => {
+                        let Some(role) = role.as_str().map(str::trim).filter(|r| !r.is_empty())
+                        else {
+                            return Err(Issue::new(
+                                IssueKind::Failed,
+                                "scroll-to's `role` must be a non-empty string when given",
+                            ));
+                        };
+                        Some(role.to_string())
+                    }
+                };
+                let direction = request
+                    .args
+                    .get("direction")
+                    .and_then(|direction| direction.as_str())
+                    .and_then(ScrollDirection::parse)
+                    .ok_or_else(|| {
+                        Issue::new(
+                            IssueKind::Failed,
+                            "scroll-to needs a `direction` of up, down, left or right",
+                        )
+                    })?;
+                Ok(NodeAction::ScrollTo {
+                    name: name.to_string(),
+                    role,
+                    direction,
+                })
+            }
         }
     }
 }

@@ -1,0 +1,44 @@
+id = "live-scroll-to"
+title = "An offscreen list item is brought into view and becomes addressable"
+tier = "weekly"
+status = "probation"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["any"]
+repeats = 1
+budget_minutes = 2
+notes = """
+Live on the committed WinForms fixture app; there is no nightly Windows desktop, so this runs
+when a person selects it on Windows. Row 15 is named "Fixture target" and starts below the
+visible page. A `scroll-to` aimed at the list brings it into view through its scroll-item pattern,
+or one page of the container's own scroll when it has none, then re-reads the window once: the
+target is uniquely present in the renewed snapshot with a stable node id, the old reference
+expired, and the receipt says verified. A later read through the old reference recovers in the
+renewed tree. A `scroll-to` on the button, which does not advertise scrolling, is refused as
+unsupported before anything runs.
+"""
+
+[setup]
+recent_activity = false
+allow = ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"]
+policy = "../../fixtures/policy-granted.json"
+binding = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+snapshot = "../../fixtures/windows-scroll-to.toml"
+
+[[steps]]
+open = { app = "powershell.exe", file = "../../fixtures/windows-scroll-to.ps1" }
+
+[[steps]]
+wait = 2.0
+
+[[steps]]
+snapshot = "controls"
+
+[[steps]]
+act = { node = "list", verb = "scroll-to", name = "Fixture target", role = "ListItem", direction = "down", expect = "in-view" }
+
+[[steps]]
+read = { snapshot = "controls", node = "list", expect = "recovered" }
+
+[[steps]]
+act = { node = "button", verb = "scroll-to", name = "Fixture target", role = "ListItem", direction = "down", expect_issue = "unsupported" }

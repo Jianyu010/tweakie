@@ -228,6 +228,8 @@ impl Live {
         verb: &str,
         value: Option<&str>,
         direction: Option<&str>,
+        name: Option<&str>,
+        role: Option<&str>,
         expect_issue: Option<&str>,
         expect_contains: Option<&str>,
         expect: Option<&str>,
@@ -261,6 +263,12 @@ impl Live {
         }
         if let Some(direction) = direction {
             args.insert("direction".into(), direction.into());
+        }
+        if let Some(name) = name {
+            args.insert("name".into(), name.into());
+        }
+        if let Some(role) = role {
+            args.insert("role".into(), role.into());
         }
         let request = ActionRequest {
             verb: verb.to_owned(),
@@ -323,18 +331,36 @@ impl Live {
             // A scroll expired the old tree and installed exactly one new snapshot. The case
             // holds the result to the id it names and to the old reference no longer resolving.
             "renewed" => {
-                let Some(id) = &summary.snapshot else {
-                    return Err("the act renewed no snapshot".into());
-                };
+                self.renewed_snapshot(summary, &stale)?;
+                dispatched
+            }
+            // A scroll-to must add to the renewal that its target is uniquely present in the
+            // renewed tree and stably addressable there, so a later step can name it.
+            "in-view" => {
+                self.renewed_snapshot(summary, &stale)?;
+                let name = name.ok_or("the in-view act has no target name")?;
                 let current = self
                     .store
                     .current()
                     .ok_or("the act left no current snapshot")?;
-                if current.id != *id {
-                    return Err("the act's snapshot id is not the stored one".into());
+                match nodes_named(&current.root, name, role).as_slice() {
+                    [target] if target.id.is_some() && !target.id_is_fallback => {}
+                    [] => {
+                        return Err(format!("no node named `{name}` is in the renewed snapshot"));
+                    }
+                    [_] => {
+                        return Err(format!(
+                            "`{name}` is in the renewed snapshot but has no stable node id"
+                        ));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "more than one node is named `{name}` in the renewed snapshot"
+                        ));
+                    }
                 }
-                if !matches!(self.store.resolve(&stale), NodeResolution::Expired(_)) {
-                    return Err("the old reference still resolves after the scroll".into());
+                if !summary.verified {
+                    return Err("the scroll-to did not verify its target".into());
                 }
                 dispatched
             }
@@ -348,6 +374,29 @@ impl Live {
             ));
         }
         Ok(())
+    }
+
+    /// Holds a renewal to exactly one new current snapshot, the id the summary names, and the
+    /// reference from before the scroll no longer resolving.
+    fn renewed_snapshot(
+        &self,
+        summary: &contracts::ActionSummary,
+        stale: &NodeRef,
+    ) -> Result<contracts::SnapshotId, String> {
+        let Some(id) = &summary.snapshot else {
+            return Err("the act renewed no snapshot".into());
+        };
+        let current = self
+            .store
+            .current()
+            .ok_or("the act left no current snapshot")?;
+        if current.id != *id {
+            return Err("the act's snapshot id is not the stored one".into());
+        }
+        if !matches!(self.store.resolve(stale), NodeResolution::Expired(_)) {
+            return Err("the old reference still resolves after the scroll".into());
+        }
+        Ok(id.clone())
     }
 
     /// A reference into the tree a labelled snapshot read. The node must be a fixture alias
@@ -512,6 +561,37 @@ fn collect_matches<'a>(
     for child in &node.children {
         collect_matches(child, control, found);
     }
+}
+
+/// Every node in `root` named `name` whose role matches `role` when one is given, stopping at
+/// two: the caller only distinguishes none, one and several.
+fn nodes_named<'a>(
+    root: &'a driver::UiNode,
+    name: &str,
+    role: Option<&str>,
+) -> Vec<&'a driver::UiNode> {
+    fn walk<'a>(
+        node: &'a driver::UiNode,
+        name: &str,
+        role: Option<&str>,
+        found: &mut Vec<&'a driver::UiNode>,
+    ) {
+        if found.len() > 1 {
+            return;
+        }
+        let named = node.name.as_deref() == Some(name);
+        let role_matches = role
+            .is_none_or(|role| format!("{:?}", node.role) == role || node.platform_role == role);
+        if named && role_matches {
+            found.push(node);
+        }
+        for child in &node.children {
+            walk(child, name, role, found);
+        }
+    }
+    let mut found = Vec::new();
+    walk(root, name, role, &mut found);
+    found
 }
 
 fn state_code(state: &FixtureState) -> &'static str {

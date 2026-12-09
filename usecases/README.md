@@ -136,7 +136,7 @@ Evaluation fixtures (read by `usecase eval`, not the case runner):
 
 ### `cua-act` · Act does exactly what was asked, quietly, and says what it cannot prove
 
-One action tool, one policy, one receipt. `act` runs only for an app and verb the policy or the user's card grants; with no grant the panel offers a bounded "this conversation / always" authorization, a wrong mode is still denied, and an irreversible verb gets one card that authorizes, confirms and runs; a quiet engine changes the value without taking focus or moving the pointer, and the receipt says whether the write was verified; a stale ref is refused instead of retried; a scroll moves a container one bounded page and renews the snapshot; and the e-stop refuses every later action and is audited (#425, #466, #468, #488, #528).
+One action tool, one policy, one receipt. `act` runs only for an app and verb the policy or the user's card grants; with no grant the panel offers a bounded "this conversation / always" authorization, a wrong mode is still denied, and an irreversible verb gets one card that authorizes, confirms and runs; a quiet engine changes the value without taking focus or moving the pointer, and the receipt says whether the write was verified; a stale ref is refused instead of retried; a scroll moves a container one bounded page and renews the snapshot, and a scroll-to brings a named offscreen node into view in the same one-read renewal; and the e-stop refuses every later action and is audited (#425, #466, #468, #488, #528, #530).
 
 Family `cua-act` · floor `weekly` · status `active` · guards #466
 
@@ -153,6 +153,7 @@ Family `cua-act` · floor `weekly` · status `active` · guards #466
 | [`live-read-recover`](cua-act/cases/live-read-recover/case.toml) |  | A reference from an earlier snapshot recovers with one bounded re-read | weekly | probation | windows | no |
 | [`live-refusals`](cua-act/cases/live-refusals/case.toml) |  | A stale reference and an unadvertised verb are refused before anything runs | weekly | probation | windows | no |
 | [`live-scroll`](cua-act/cases/live-scroll/case.toml) |  | A list scrolls through its accessibility pattern and renews the snapshot | weekly | probation | windows | no |
+| [`live-scroll-to`](cua-act/cases/live-scroll-to/case.toml) |  | An offscreen list item is brought into view and becomes addressable | weekly | probation | windows | no |
 | [`live-select-tree-item`](cua-act/cases/live-select-tree-item/case.toml) |  | A tree item selects through its selection pattern and the receipt proves it | weekly | probation | windows | no |
 | [`live-toggle-checkbox`](cua-act/cases/live-toggle-checkbox/case.toml) |  | A checkbox flips through its toggle pattern and the receipt proves the flip | weekly | probation | windows | no |
 | [`m2-quiet`](cua-act/cases/m2-quiet/case.toml) |  | A quiet action succeeds with the foreground app and the pointer unchanged | weekly | documented | windows, macos | no |

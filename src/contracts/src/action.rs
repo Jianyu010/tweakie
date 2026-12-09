@@ -25,11 +25,12 @@ pub enum NodeVerb {
     Expand,
     Collapse,
     Scroll,
+    ScrollTo,
 }
 
 impl NodeVerb {
     /// Every semantic verb, in the order the tool schema lists them.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Invoke,
         Self::SetValue,
         Self::Toggle,
@@ -37,6 +38,7 @@ impl NodeVerb {
         Self::Expand,
         Self::Collapse,
         Self::Scroll,
+        Self::ScrollTo,
     ];
 
     /// The verb's model-facing name.
@@ -49,6 +51,7 @@ impl NodeVerb {
             Self::Expand => "expand",
             Self::Collapse => "collapse",
             Self::Scroll => "scroll",
+            Self::ScrollTo => "scroll-to",
         }
     }
 

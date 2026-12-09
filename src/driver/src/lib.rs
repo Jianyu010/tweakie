@@ -396,6 +396,12 @@ pub enum DriverError {
         operation: &'static str,
         message: String,
     },
+    /// More than one element matches the requested identity, so the platform refuses to pick
+    /// one by position.
+    Ambiguous {
+        operation: &'static str,
+        message: String,
+    },
 }
 
 impl DriverError {
@@ -414,6 +420,7 @@ impl DriverError {
             Self::PermissionDenied(_) => contracts::IssueKind::PermissionDenied,
             Self::Expired { .. } => contracts::IssueKind::Expired,
             Self::Skipped { .. } => contracts::IssueKind::Downgraded,
+            Self::Ambiguous { .. } => contracts::IssueKind::Ambiguous,
             Self::HotKeyTaken(_) | Self::Os { .. } => contracts::IssueKind::Failed,
         };
         contracts::Issue::new(kind, self.to_string())
@@ -436,6 +443,9 @@ impl fmt::Display for DriverError {
                 write!(f, "{operation} skipped: {message} (the capture expired)")
             }
             Self::Skipped { operation, message } => write!(f, "{operation} skipped: {message}"),
+            Self::Ambiguous { operation, message } => {
+                write!(f, "{operation} refused: {message}")
+            }
         }
     }
 }
@@ -1086,6 +1096,16 @@ pub enum NodeAction {
     /// ScrollPattern). The amount is the platform's large increment; arbitrary pixel scrolling is
     /// not part of this action.
     Scroll(ScrollDirection),
+    /// Bring a named node of this container into view. Windows asks the node's scroll-item
+    /// pattern first; when the node has none, or the container's subtree does not hold it, the
+    /// container's own scroll pattern moves one page in `direction`. The name is matched inside
+    /// the container's accessible subtree, including nodes outside the viewport; `role` narrows
+    /// the match to a node the snapshot text would print with that role.
+    ScrollTo {
+        name: String,
+        role: Option<String>,
+        direction: ScrollDirection,
+    },
 }
 
 /// The direction a scroll moves a container's viewport.

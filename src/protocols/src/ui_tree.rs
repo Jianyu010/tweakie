@@ -100,6 +100,7 @@ pub(crate) fn issue_from(error: DriverError) -> Issue {
         // A stale capture binding is not a platform failure (#418).
         DriverError::Expired { .. } => IssueKind::Expired,
         DriverError::Skipped { .. } => IssueKind::Downgraded,
+        DriverError::Ambiguous { .. } => IssueKind::Ambiguous,
         DriverError::HotKeyTaken(_) | DriverError::Os { .. } => IssueKind::Failed,
     };
     Issue::new(kind, error.to_string())

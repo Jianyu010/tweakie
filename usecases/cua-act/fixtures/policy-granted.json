@@ -9,7 +9,8 @@
         "select",
         "expand",
         "collapse",
-        "scroll"
+        "scroll",
+        "scroll-to"
       ],
       "mode": "inline",
       "budget": {
