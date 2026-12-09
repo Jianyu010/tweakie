@@ -441,7 +441,11 @@ impl LookHost {
         } = settlement;
         // A worker that outlived MAX_IN_FLIGHT may settle after the loop recovered and started
         // a newer look; releasing that look's mark here would allow a third concurrent call.
-        if self.in_flight_since == Some(look.at) {
+        // Its answer also no longer belongs to the check the timeline now holds, so the judge
+        // and bubble lines are not recorded: attaching them to the newer check would credit it
+        // with an answer it never produced.
+        let current = self.in_flight_since == Some(look.at);
+        if current {
             self.in_flight_since = None;
         }
         let shown = delivery == Delivered::Bubble;
@@ -565,10 +569,12 @@ impl LookHost {
             outcome,
             latency_ms,
         });
-        self.diagnostics
-            .record_judge(at, answer, latency_ms, charged);
-        if let Some(outcome) = record {
-            self.diagnostics.record_bubble(at, outcome);
+        if current {
+            self.diagnostics
+                .record_judge(at, answer, latency_ms, charged);
+            if let Some(outcome) = record {
+                self.diagnostics.record_bubble(at, outcome);
+            }
         }
         let issue = judge_issue.or_else(|| {
             (superseded && wanted && delivery != Delivered::Tray).then(|| {
@@ -1960,6 +1966,10 @@ mod tests {
             Poll::InFlight,
             "the second look is still running"
         );
+        // The stale answer is not kept either: a judge line here would attach to the second
+        // check in the replay and credit it with an answer it never produced.
+        let counts = host.diagnostics().counts();
+        assert_eq!((counts.judge_silent, counts.judge_spoke), (0, 0));
 
         // The second worker's own report does release it.
         host.abandon(second.at);

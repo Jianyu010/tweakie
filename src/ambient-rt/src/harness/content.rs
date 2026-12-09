@@ -152,11 +152,12 @@ impl ContentApply {
         match self {
             Self::Applied(_) => OpOutcome::Ok,
             Self::Conflict(_) => OpOutcome::Conflict,
-            // A real authorization card is the `NeedsAuthorization` variant above; a refusal
-            // with the same issue kind (a foreground or confirmation refusal) never showed one.
+            // A real authorization card is the `NeedsAuthorization` variant below; every other
+            // write-port refusal (a foreground/idle or confirmation refusal, an uneditable
+            // target) is a write that was not done, not a hard failure.
             Self::NotDone(issue) => match issue.kind {
                 IssueKind::Unsupported => OpOutcome::Unsupported,
-                _ => OpOutcome::Failed,
+                _ => OpOutcome::NotDone,
             },
             Self::NeedsAuthorization { .. } => OpOutcome::NeedsAuthorization,
             Self::NotWorkspace => OpOutcome::Unsupported,
@@ -1201,7 +1202,9 @@ fn outcome_of(result: &ToolResult) -> OpOutcome {
         match issue.kind {
             IssueKind::Downgraded => {}
             IssueKind::Unsupported => return OpOutcome::Unsupported,
-            IssueKind::PermissionDenied => return OpOutcome::NeedsAuthorization,
+            // Only a result that actually offers a card counts as authorization friction, and
+            // that is the `action` check above; a bare PermissionDenied refusal (a refused COM
+            // read, say) never showed one.
             _ => outcome = OpOutcome::Failed,
         }
     }
@@ -2358,16 +2361,39 @@ mod tests {
         assert_eq!(summary.apply.not_done, 0);
         assert_eq!(summary.apply.failed, 0);
 
-        // A refusal for another reason stays explicit and is not a conflict.
+        // A refusal for another reason stays explicit, is not a conflict, and is a write that
+        // was not done rather than a hard failure.
         assert_eq!(
             ContentApply::NotDone(Issue::new(IssueKind::Unsupported, "no")).outcome(),
             OpOutcome::Unsupported
         );
         assert_eq!(
             ContentApply::NotDone(Issue::new(IssueKind::Failed, "no")).outcome(),
-            OpOutcome::Failed
+            OpOutcome::NotDone
+        );
+        assert_eq!(
+            ContentApply::NotDone(Issue::new(IssueKind::PermissionDenied, "no")).outcome(),
+            OpOutcome::NotDone
         );
         assert_eq!(ContentApply::NotWorkspace.outcome(), OpOutcome::Unsupported);
+    }
+
+    #[test]
+    fn a_refused_write_counts_as_not_done_not_failed() {
+        let metrics = Arc::new(Mutex::new(LoopMetrics::new()));
+        let write = FakeWrite::with(ContentApply::NotDone(Issue::new(
+            IssueKind::PermissionDenied,
+            "the captured app is not in the foreground; nothing was written",
+        )));
+        let tools = write_tools(ContentRead::NotWorkspace, write).with_metrics(metrics.clone());
+        let mut request = apply_without_version();
+        request.expected_version = Some(node_version());
+        tools.call(&edit(request), &Cancel::default());
+        let summary = metrics.lock().unwrap().summary();
+        assert_eq!(summary.apply.tries, 1);
+        assert_eq!(summary.apply.not_done, 1);
+        assert_eq!(summary.apply.failed, 0);
+        assert_eq!(summary.conflicts(), 0);
     }
 
     #[test]

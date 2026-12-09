@@ -17,16 +17,20 @@
   app exports and prints relative offsets, never absolute times, and never a window title,
   document name, URL or body text. A line that never attached to a poll is counted as an orphan
   instead of being silently dropped — even when every retained line is an orphan — and a
-  malformed line fails with its number.
+  malformed line fails with its number. A worker that outlived its window and settles after the
+  loop started a newer look records no judge or bubble stage, so its late answer is never
+  attached to the newer check.
 
   **Word loop.** A new bounded metrics ring records one line per content operation — read,
   propose, apply — with the outcome (`Ok`, `Unsupported`, `NeedsAuthorization`, `Conflict`,
   `NotDone`, `Failed`) and its latency, plus, for an applied write, whether Word closed its
-  single undo record. A target change is its own `Conflict` outcome; an `Unsupported` or other
-  refusal keeps its own outcome and is never counted as a conflict, and neither the conflict nor
-  any refusal counts as a success. The card's authorized rerun is recorded where it runs, so the
-  write that actually lands is counted as `Ok` with its undo flag instead of staying at
-  `NeedsAuthorization`. Authorization cards are recorded where the panel draws and answers them:
+  single undo record. A target change is its own `Conflict` outcome; an unsupported refusal stays
+  `Unsupported`, any other write-port refusal (a foreground, idle or confirmation refusal) is
+  `NotDone`, and only a result that actually offered a card is `NeedsAuthorization`; none of
+  these counts as a success or as a conflict. The card's authorized rerun is recorded where it
+  runs, so the write that actually lands is counted as `Ok` with its undo flag instead of staying
+  at `NeedsAuthorization`. Authorization cards are recorded where the panel draws and answers
+  them:
   offered, declined, granted for the conversation, granted always. Only authorization cards
   count as friction; an irreversible verb's confirmation card is its own step. `loop-summary
   <events.jsonl>` turns the file into per-op success counts, the conflict count and rate (apply
@@ -87,11 +91,12 @@
   Acceptance is pinned by unit tests for the replay (each silence names a layer, worker stops are
   attributed without a second poll, why-now, packet and judge attachment, orphan lines including
   an orphan-only file, the per-poll budget render, newest-day window, out-of-order lines,
-  JSON-lines round-trip, malformed-line numbers, a text-free render, and an empty day), for the
-  metrics ring (rates, a target change counted as the only conflict, nearest-rank percentiles,
-  undo coverage with an open record, one-day retention, hard bound, JSON-lines round-trip,
-  malformed lines) and for the live recording path (one line per read/propose/apply with the undo
-  flag carried through, including the card's authorized rerun). The local format, lint,
+  JSON-lines round-trip, malformed-line numbers, a text-free render, and an empty day; a stale
+  settle records no judge or bubble stage), for the metrics ring (rates, a target change counted
+  as the only conflict, a refused write counted as not-done, nearest-rank percentiles, undo
+  coverage with an open record, one-day retention, hard bound, JSON-lines round-trip, malformed
+  lines) and for the live recording path (one line per read/propose/apply with the undo flag
+  carried through, including the card's authorized rerun). The local format, lint,
   workspace test, layer, i18n and use-case gates pass, and `probe-cli look-replay` /
   `loop-summary` were run on the sample files above. Listing or exporting changes no online
   behavior and tunes no threshold.

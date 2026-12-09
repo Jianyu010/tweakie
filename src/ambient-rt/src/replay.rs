@@ -179,7 +179,8 @@ pub struct LookReplay {
     pub silent: BTreeMap<SilenceLayer, u64>,
     /// Checks whose bubble or draft the user saw.
     pub surfaced: u64,
-    /// Stage lines with no current check to attach to (a stale settle, a truncated file).
+    /// Stage lines with no current check to attach to: a truncated file, or a stage whose poll
+    /// fell out of the retained window. A stale settle records no stage, so it never lands here.
     pub orphan_lines: u64,
 }
 
