@@ -8,9 +8,10 @@ use ambient_rt::api::{
     CancelReason, CardKind, CardOutcome, Consent, ContentApplied, ContentApply,
     ContentApplyEffects, ContentApplyRequest, ContentOffer, ContentRead, ContentReadPort,
     ContentReadRequest, ContentReadResult, ContentWritePort, ContextEngine, GrantBudgetView,
-    HuntInput, Lane, LookObservation, ModelMode, ModelRouter, PanelState, RunLimits, RunState,
-    RunStep, Session, ToolDispatchPort, ToolHost, ToolPolicyPort, UsageTotals, WorkspaceRead,
-    WorkspaceReadPort, encode_loop, encode_timeline, fallback, hour_start, hunt, tool_specs,
+    HuntInput, Lane, LookObservation, LoopOp, ModelMode, ModelRouter, PanelState, RunLimits,
+    RunState, RunStep, Session, ToolDispatchPort, ToolHost, ToolPolicyPort, UsageTotals,
+    WorkspaceRead, WorkspaceReadPort, encode_loop, encode_timeline, fallback, hour_start, hunt,
+    tool_specs,
 };
 use contracts::{
     ActMode, ActionOutcome, ActionPolicy, ActionReport, ActionRequest, ActionTarget, Budget,
@@ -297,10 +298,22 @@ impl LiveWorkspace {
                 })
             }
             Ok(protocols::api::WordContentApply::NotDone(reason)) => {
-                ContentApply::NotDone(Issue::new(
+                let issue = Issue::new(
                     IssueKind::Failed,
                     format!("{}; the edit was not applied", reason.message()),
-                ))
+                );
+                // The document, target or selection moved under the read. A distinct outcome
+                // keeps these out of the other refusals in the evaluation.
+                if matches!(
+                    reason,
+                    protocols::api::WordEditReason::TargetChanged
+                        | protocols::api::WordEditReason::DocumentChanged
+                        | protocols::api::WordEditReason::SelectionMoved
+                ) {
+                    ContentApply::Conflict(issue)
+                } else {
+                    ContentApply::NotDone(issue)
+                }
             }
             Ok(protocols::api::WordContentApply::NotWord) => ContentApply::NotDone(Issue::new(
                 IssueKind::Unsupported,
@@ -903,30 +916,50 @@ fn run_authorized_content(
                 kind: issue_kind(&issue),
                 message: issue.message,
             },
-            Ok(_) => match pending
-                .write
-                .apply_authorized(&pending.offer.request, &Cancel::default())
-            {
-                ContentApply::Applied(applied) => ActionOutcomeView::Done {
-                    // Word applies the edit through one COM range write; the adapter verified
-                    // the replacement when it could read it back.
-                    rung: "word-range".into(),
-                    dispatched: true,
-                    verified: applied.verified,
-                },
-                ContentApply::NotDone(issue) => ActionOutcomeView::NotDone {
-                    kind: issue_kind(&issue),
-                    message: issue.message,
-                },
-                ContentApply::NeedsAuthorization { .. } => ActionOutcomeView::NotDone {
-                    kind: kind_name(IssueKind::PermissionDenied),
-                    message: "the authorization did not take effect; nothing was written".into(),
-                },
-                ContentApply::NotWorkspace => ActionOutcomeView::NotDone {
-                    kind: kind_name(IssueKind::Unsupported),
-                    message: "this ask was not captured over a document workspace".into(),
-                },
-            },
+            Ok(_) => {
+                // The card's rerun is the write that actually lands; the first attempt only
+                // recorded that it was waiting. Record this one as the apply it turns out to be.
+                let started = std::time::Instant::now();
+                let applied = pending
+                    .write
+                    .apply_authorized(&pending.offer.request, &Cancel::default());
+                let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let undo = match &applied {
+                    ContentApply::Applied(applied) => Some(applied.undo_record_closed),
+                    _ => None,
+                };
+                lock(&state.loop_metrics).record_op(
+                    SystemTime::now(),
+                    LoopOp::Apply,
+                    applied.outcome(),
+                    latency_ms,
+                    undo,
+                );
+                match applied {
+                    ContentApply::Applied(applied) => ActionOutcomeView::Done {
+                        // Word applies the edit through one COM range write; the adapter
+                        // verified the replacement when it could read it back.
+                        rung: "word-range".into(),
+                        dispatched: true,
+                        verified: applied.verified,
+                    },
+                    ContentApply::Conflict(issue) | ContentApply::NotDone(issue) => {
+                        ActionOutcomeView::NotDone {
+                            kind: issue_kind(&issue),
+                            message: issue.message,
+                        }
+                    }
+                    ContentApply::NeedsAuthorization { .. } => ActionOutcomeView::NotDone {
+                        kind: kind_name(IssueKind::PermissionDenied),
+                        message: "the authorization did not take effect; nothing was written"
+                            .into(),
+                    },
+                    ContentApply::NotWorkspace => ActionOutcomeView::NotDone {
+                        kind: kind_name(IssueKind::Unsupported),
+                        message: "this ask was not captured over a document workspace".into(),
+                    },
+                }
+            }
         };
         let mut action = lock(&state.action);
         if action.epoch != epoch {

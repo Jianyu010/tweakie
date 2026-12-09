@@ -35,7 +35,9 @@ pub enum OpOutcome {
     Unsupported,
     /// The write is waiting for the panel's authorization card.
     NeedsAuthorization,
-    /// The write was not done: the target moved or changed since it was read.
+    /// The target moved or changed since it was read; the write was not done.
+    Conflict,
+    /// The write was refused for a reason that is not a target change.
     NotDone,
     /// The call failed for another reason.
     Failed,
@@ -96,6 +98,8 @@ pub struct OpStats {
     pub ok: u64,
     pub unsupported: u64,
     pub needs_authorization: u64,
+    /// Target changes, kept apart from other refusals so the conflict rate is not inflated.
+    pub conflict: u64,
     pub not_done: u64,
     pub failed: u64,
     pub p50_ms: u64,
@@ -127,7 +131,7 @@ pub struct LoopSummary {
 impl LoopSummary {
     /// Writes that did not land because the target changed: the conflict count.
     pub fn conflicts(&self) -> u64 {
-        self.apply.not_done
+        self.apply.conflict
     }
 
     /// The share of apply attempts that hit a target change; zero when nothing was applied.
@@ -246,6 +250,7 @@ pub fn summary<'a>(events: impl IntoIterator<Item = &'a LoopEvent>) -> LoopSumma
                     OpOutcome::NeedsAuthorization => {
                         stats.needs_authorization = stats.needs_authorization.saturating_add(1)
                     }
+                    OpOutcome::Conflict => stats.conflict = stats.conflict.saturating_add(1),
                     OpOutcome::NotDone => stats.not_done = stats.not_done.saturating_add(1),
                     OpOutcome::Failed => stats.failed = stats.failed.saturating_add(1),
                 }
@@ -349,12 +354,13 @@ pub fn render(summary: &LoopSummary) -> String {
     ] {
         text.push_str(&format!(
             "{name}: tries {}, ok {} ({:.0}%), unsupported {}, needs authorization {}, \
-             not done {}, failed {}; p50 {}ms p95 {}ms\n",
+             target changed {}, not done {}, failed {}; p50 {}ms p95 {}ms\n",
             stats.tries,
             stats.ok,
             stats.success_rate() * 100.0,
             stats.unsupported,
             stats.needs_authorization,
+            stats.conflict,
             stats.not_done,
             stats.failed,
             stats.p50_ms,
@@ -362,7 +368,7 @@ pub fn render(summary: &LoopSummary) -> String {
         ));
     }
     text.push_str(&format!(
-        "conflicts: {} (apply not done, {:.0}% of applies)\n",
+        "conflicts: {} (apply target changed, {:.0}% of applies)\n",
         summary.conflicts(),
         summary.conflict_rate() * 100.0,
     ));
@@ -426,16 +432,20 @@ mod tests {
             op(1, LoopOp::Read, OpOutcome::Unsupported, 20, None),
             op(2, LoopOp::Propose, OpOutcome::Ok, 30, None),
             op(3, LoopOp::Apply, OpOutcome::Ok, 40, Some(true)),
-            op(4, LoopOp::Apply, OpOutcome::NotDone, 50, None),
-            op(5, LoopOp::Apply, OpOutcome::NeedsAuthorization, 60, None),
+            op(4, LoopOp::Apply, OpOutcome::Conflict, 50, None),
+            op(5, LoopOp::Apply, OpOutcome::NotDone, 60, None),
+            op(6, LoopOp::Apply, OpOutcome::NeedsAuthorization, 70, None),
         ];
         let summary = summary(&events);
         assert_eq!(summary.read.tries, 2);
         assert_eq!(summary.read.ok, 1);
         assert!((summary.read.success_rate() - 0.5).abs() < f64::EPSILON);
-        assert_eq!(summary.apply.tries, 3);
+        assert_eq!(summary.apply.tries, 4);
+        // Only a target change is a conflict; a refused write for another reason is not.
         assert_eq!(summary.conflicts(), 1);
-        assert!((summary.conflict_rate() - 1.0 / 3.0).abs() < 1e-9);
+        assert_eq!(summary.apply.not_done, 1);
+        assert_eq!(summary.apply.needs_authorization, 1);
+        assert!((summary.conflict_rate() - 0.25).abs() < 1e-9);
         assert_eq!(summary.undo_coverage(), Some(1.0));
     }
 

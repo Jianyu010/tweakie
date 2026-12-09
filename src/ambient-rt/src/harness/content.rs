@@ -132,8 +132,10 @@ pub struct ContentApplied {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ContentApply {
     Applied(ContentApplied),
-    /// The edit was refused or failed; nothing is claimed as written. A target change is
-    /// reported here, never retried onto new text.
+    /// The target moved or changed since it was read; nothing is claimed as written. Kept apart
+    /// from other refusals so the evaluation does not count every refusal as a conflict.
+    Conflict(Issue),
+    /// The edit was refused or failed; nothing is claimed as written.
     NotDone(Issue),
     /// The edit needs the user's authorization; nothing was read or written. The harness keeps
     /// the resolved request for the panel, and the model is told the write is waiting.
@@ -141,6 +143,25 @@ pub enum ContentApply {
         app: String,
     },
     NotWorkspace,
+}
+
+impl ContentApply {
+    /// How the evaluation counts this apply. A target change is its own outcome, so a refusal
+    /// for another reason never reads as a conflict and an Unsupported refusal stays explicit.
+    pub fn outcome(&self) -> OpOutcome {
+        match self {
+            Self::Applied(_) => OpOutcome::Ok,
+            Self::Conflict(_) => OpOutcome::Conflict,
+            // A real authorization card is the `NeedsAuthorization` variant above; a refusal
+            // with the same issue kind (a foreground or confirmation refusal) never showed one.
+            Self::NotDone(issue) => match issue.kind {
+                IssueKind::Unsupported => OpOutcome::Unsupported,
+                _ => OpOutcome::Failed,
+            },
+            Self::NeedsAuthorization { .. } => OpOutcome::NeedsAuthorization,
+            Self::NotWorkspace => OpOutcome::Unsupported,
+        }
+    }
 }
 
 /// The one content write waiting for the user's authorization, for the panel only. It carries
@@ -683,7 +704,8 @@ impl ContentTools {
             value,
             expected_version,
         };
-        match self.write.apply(&apply_request, cancel) {
+        let outcome = self.write.apply(&apply_request, cancel);
+        match &outcome {
             ContentApply::Applied(applied) => {
                 pinned.set((OpOutcome::Ok, Some(applied.undo_record_closed)));
                 // The write landed, so the proposal is spent and the target changed under every
@@ -698,7 +720,7 @@ impl ContentTools {
                     }
                     proposals.invalidate(&reference);
                 }
-                let text = apply_receipt(&applied, op, proposal_id.as_deref());
+                let text = apply_receipt(applied, op, proposal_id.as_deref());
                 let mut issues = Vec::new();
                 if applied.version.is_none() {
                     issues.push(Issue::new(
@@ -787,9 +809,9 @@ impl ContentTools {
                 });
                 result
             }
-            ContentApply::NotDone(issue) => {
-                pinned.set((OpOutcome::NotDone, None));
-                ToolResult::failed(call.id.clone(), issue)
+            ContentApply::Conflict(issue) | ContentApply::NotDone(issue) => {
+                pinned.set((outcome.outcome(), None));
+                ToolResult::failed(call.id.clone(), issue.clone())
             }
             ContentApply::NotWorkspace => {
                 pinned.set((OpOutcome::Unsupported, None));
@@ -2317,6 +2339,35 @@ mod tests {
         assert_eq!((summary.apply.tries, summary.apply.ok), (1, 1));
         // The applied line carried whether Word closed its one undo record.
         assert_eq!(summary.undo_coverage(), Some(1.0));
+    }
+
+    #[test]
+    fn only_a_target_change_counts_as_a_conflict() {
+        let metrics = Arc::new(Mutex::new(LoopMetrics::new()));
+        let write = FakeWrite::with(ContentApply::Conflict(Issue::new(
+            IssueKind::Failed,
+            "the target changed since it was read; it was not written",
+        )));
+        let tools = write_tools(ContentRead::NotWorkspace, write).with_metrics(metrics.clone());
+        let mut request = apply_without_version();
+        request.expected_version = Some(node_version());
+        tools.call(&edit(request), &Cancel::default());
+        let summary = metrics.lock().unwrap().summary();
+        assert_eq!(summary.apply.tries, 1);
+        assert_eq!(summary.conflicts(), 1);
+        assert_eq!(summary.apply.not_done, 0);
+        assert_eq!(summary.apply.failed, 0);
+
+        // A refusal for another reason stays explicit and is not a conflict.
+        assert_eq!(
+            ContentApply::NotDone(Issue::new(IssueKind::Unsupported, "no")).outcome(),
+            OpOutcome::Unsupported
+        );
+        assert_eq!(
+            ContentApply::NotDone(Issue::new(IssueKind::Failed, "no")).outcome(),
+            OpOutcome::Failed
+        );
+        assert_eq!(ContentApply::NotWorkspace.outcome(), OpOutcome::Unsupported);
     }
 
     #[test]
