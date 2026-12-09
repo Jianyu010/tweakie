@@ -344,11 +344,13 @@ impl Guard {
                 // exist; another grant for the same app and mode is not this row's to drop.
                 return true;
             }
+            let before = existing.verbs.len();
             existing
                 .verbs
                 .retain(|verb| !verbs.iter().any(|revoked| revoked == verb));
-            // A copy left with only blank verbs covers nothing, like its standing grant did.
-            !existing.verbs.iter().all(|verb| verb.trim().is_empty())
+            // Only a copy this revoke changed can be emptied; an untouched one is not its to drop.
+            existing.verbs.len() == before
+                || !existing.verbs.iter().all(|verb| verb.trim().is_empty())
         });
         Ok(())
     }
@@ -723,10 +725,12 @@ mod tests {
                 if verbs.is_empty() {
                     return !grant.verbs.iter().all(|verb| verb.trim().is_empty());
                 }
+                let before = grant.verbs.len();
                 grant
                     .verbs
                     .retain(|verb| !verbs.iter().any(|revoked| revoked == verb));
-                !grant.verbs.iter().all(|verb| verb.trim().is_empty())
+                grant.verbs.len() == before
+                    || !grant.verbs.iter().all(|verb| verb.trim().is_empty())
             });
             Ok(())
         }

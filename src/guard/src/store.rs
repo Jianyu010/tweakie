@@ -361,11 +361,14 @@ impl ActionPolicyPort for PolicyStore {
             existing
                 .verbs
                 .retain(|verb| !verbs.iter().any(|revoked| revoked == verb));
-            changed |= existing.verbs.len() != before;
             // The row lists only usable verbs, so a blank leftover like ["click", ""] would
-            // otherwise survive as a verb-less row that one Revoke was supposed to remove.
-            if existing.verbs.iter().all(|verb| verb.trim().is_empty()) {
-                emptied.push(index);
+            // otherwise survive as a verb-less row that one Revoke was supposed to remove. Only
+            // a grant this revoke changed is queued; an untouched blank row is not ours to drop.
+            if existing.verbs.len() != before {
+                changed = true;
+                if existing.verbs.iter().all(|verb| verb.trim().is_empty()) {
+                    emptied.push(index);
+                }
             }
         }
         if changed {
@@ -793,6 +796,46 @@ mod tests {
         let (reopened, note) = PolicyStore::open(path);
         assert!(note.is_none());
         assert!(reopened.policy().grants.is_empty());
+    }
+
+    #[test]
+    fn a_revoke_leaves_an_unselected_blank_grant_alone() {
+        let dir = TempDir::new("revoke-blank-neighbour");
+        let path = dir.join("policy.json");
+        let mut hand = granted();
+        let app = "com.apple.TextEdit";
+        hand.grants = vec![
+            ActionGrant {
+                app: app.into(),
+                verbs: vec!["click".into()],
+                mode: Some(ActMode::Inline),
+                budget: None,
+            },
+            ActionGrant {
+                app: app.into(),
+                verbs: vec![String::new()],
+                mode: Some(ActMode::Inline),
+                budget: None,
+            },
+        ];
+        PolicyStore::write(&path, &hand).unwrap();
+        let (store, note) = PolicyStore::open(path.clone());
+        assert!(note.is_none());
+
+        // The selected grant goes; the untouched blank row stays for its own row's revoke.
+        store
+            .revoke_grant(app, &["click".into()], ActMode::Inline)
+            .unwrap();
+        assert_eq!(store.policy().grants.len(), 1);
+        assert!(
+            store.policy().grants[0]
+                .verbs
+                .iter()
+                .all(|verb| verb.trim().is_empty())
+        );
+        let (reopened, note) = PolicyStore::open(path);
+        assert!(note.is_none());
+        assert_eq!(reopened.policy().grants.len(), 1);
     }
 
     #[test]

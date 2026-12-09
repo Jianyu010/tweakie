@@ -1052,7 +1052,8 @@ pub fn revoke_action_grant(
         )
     };
     if withdrawn {
-        state.cancel_tools();
+        // Guard already cancelled the ticket, so only the card goes; the run's other tools stay
+        // dispatchable.
         clear_action(&state);
     }
     emit_panel(&handle);
