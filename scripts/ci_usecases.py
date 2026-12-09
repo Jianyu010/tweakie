@@ -602,7 +602,9 @@ def check_policy_shape(where: str, name: str, data: dict) -> list[str]:
                     f"{where}: `setup.policy` fixture `{name}` grant {i} `verbs` must be a "
                     f"list of strings"
                 )
-            if "mode" in grant and grant["mode"] not in POLICY_MODES:
+            if "mode" in grant and (
+                not isinstance(grant["mode"], str) or grant["mode"] not in POLICY_MODES
+            ):
                 out.append(
                     f"{where}: `setup.policy` fixture `{name}` grant {i} `mode` must be one "
                     f"of {sorted(POLICY_MODES)}"
@@ -737,7 +739,10 @@ def check_live_inputs(where: str, c: Case, setup: dict) -> list[str]:
                     (
                         key
                         for key, codes in FIXTURE_STATES.items()
-                        if key in control and control[key] not in codes
+                        if key in control
+                        and (
+                            not isinstance(control[key], str) or control[key] not in codes
+                        )
                     ),
                     None,
                 )

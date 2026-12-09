@@ -472,3 +472,14 @@ def test_policy_shape_is_checked(tmp_path):
     assert any("`grants` must be a list" in p for p in problems(root))
     policy.write_text('{"budget": {"per_session": -1}}', encoding="utf-8")
     assert any("`budget.per_session` must be a non-negative integer" in p for p in problems(root))
+    policy.write_text('{"grants": [{"app": "x", "mode": ["inline"]}]}', encoding="utf-8")
+    assert any("`mode` must be one of" in p for p in problems(root))
+
+
+def test_a_non_scalar_state_code_is_reported_not_crashed(tmp_path):
+    root = live_tree(tmp_path)
+    controls = root / "demo" / "fixtures" / "controls.toml"
+    controls.write_text(
+        CONTROLS.replace('toggled = "off"', 'toggled = ["off"]'), encoding="utf-8"
+    )
+    assert any("unknown `toggled` code" in p for p in problems(root))
