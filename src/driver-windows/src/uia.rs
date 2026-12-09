@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -304,9 +304,12 @@ impl Uia {
                 }
                 result.observation = observation;
             }
-            // A wedged observation must not hold the shared worker: abandon it like a missed
-            // reply, so the next request gets a fresh worker while this one drains.
-            Err(_) => self.reset(),
+            // A live worker is only slow, not wedged: the wait is far shorter than the provider's
+            // own timeouts, so keep it for the next request. A worker that never returns is
+            // reclaimed by that request's timeout, as for any other provider call.
+            Err(RecvTimeoutError::Timeout) => {}
+            // The worker is gone, so its sender must not stay in the slot.
+            Err(RecvTimeoutError::Disconnected) => self.reset(),
         }
         Ok(result)
     }
