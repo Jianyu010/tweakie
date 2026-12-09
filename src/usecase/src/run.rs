@@ -29,6 +29,7 @@ use rules::ProactiveRules;
 
 use crate::expect;
 use crate::judge;
+use crate::live::Live;
 use crate::report::{Attempt, Metrics};
 use crate::tree::{Case, Step};
 
@@ -135,6 +136,11 @@ pub trait Host {
     fn open(&self, app: &str, file: &Path) -> Result<(), String>;
     /// Brings a running app to the front.
     fn front(&self, app: &str) -> Result<(), String>;
+    /// The top-level window this run opened for `app`, when the platform names one. A live case
+    /// binds only that window: the foreground app alone can be another window of the same app.
+    fn launched_window(&self, _app: &str) -> Option<driver::WindowId> {
+        None
+    }
     /// Closes the documents of `app` at `file`, nothing else of the app. An error is a note on
     /// the attempt, never a hang: macOS asks once for Automation permission before an app can be
     /// told to close a document, and an unanswered prompt must not stall the run.
@@ -280,6 +286,9 @@ pub fn attempt(
                 Metrics::default(),
             )
         }),
+        // Every deterministic step held itself to its declared outcome; there is no answer to
+        // judge and no `[expect]` to evaluate on this path.
+        Ok(Done::Checks) => failed(repeat, "PASS", None::<String>, Metrics::default()),
         Err(reason) => judge_and_check(case, repeat, Err(reason), agents, runtime, deadline),
     };
     with_cleanup_notes(done, notes)
@@ -464,6 +473,9 @@ enum Done {
     Ask(Box<ContextPacket>, Metrics),
     /// The case's own `look` step ends the steps; the caller reads its expectation from the case.
     Look,
+    /// A case of deterministic checks ended with its last step; each step already held itself
+    /// to its declared outcome, so there is no answer to judge.
+    Checks,
 }
 
 /// Runs the steps up to and including the case's decision step: `ask`'s capture, or the `look`
@@ -493,6 +505,9 @@ fn steps(
     // directory and a store that holds no snapshot. A case can therefore prove a refusal — a
     // reference that cannot resolve — on any machine, without a test app (P6, #470).
     let act = act_tools(driver, workdir);
+    // Live steps share one ladder for the case: the first one binds to the app in front and
+    // copies the case's policy fixture; later steps read and act in the same tree.
+    let mut live: Option<Live> = None;
     for (i, step) in case.file.steps.iter().enumerate() {
         // The steps share the attempt's wall limit with the answer and the judge.
         let left = deadline.saturating_duration_since(Instant::now());
@@ -519,14 +534,52 @@ fn steps(
                 wait_front(driver, host, app)?;
             }
             Step::Wait(seconds) => host.pump(Duration::from_secs_f64(*seconds).min(left)),
+            Step::Snapshot(label) => {
+                live_tools(&mut live, case, driver, host, workdir)?
+                    .snapshot(label)
+                    .map_err(|reason| format!("step {}: {reason}", i + 1))?;
+            }
+            Step::Read {
+                snapshot,
+                node,
+                expect,
+            } => {
+                live_tools(&mut live, case, driver, host, workdir)?
+                    .read(snapshot, node, expect)
+                    .map_err(|reason| format!("step {}: {reason}", i + 1))?;
+            }
             Step::Act {
                 snapshot,
                 node,
                 verb,
                 value,
                 expect_issue,
-            } => run_act(&act, snapshot, node, verb, value.as_deref(), expect_issue)
-                .map_err(|reason| format!("step {}: {reason}", i + 1))?,
+                expect_contains,
+                expect,
+            } => {
+                if case.file.setup.binding.is_some() {
+                    live_tools(&mut live, case, driver, host, workdir)?
+                        .act(
+                            snapshot.as_deref(),
+                            node,
+                            verb,
+                            value.as_deref(),
+                            expect_issue.as_deref(),
+                            expect_contains.as_deref(),
+                            expect.as_deref(),
+                        )
+                        .map_err(|reason| format!("step {}: {reason}", i + 1))?;
+                } else {
+                    let snapshot = snapshot.as_deref().ok_or_else(|| {
+                        format!("step {}: a refusal act needs a literal `snapshot`", i + 1)
+                    })?;
+                    let expect_issue = expect_issue.as_deref().ok_or_else(|| {
+                        format!("step {}: a refusal act needs `expect_issue`", i + 1)
+                    })?;
+                    run_act(&act, snapshot, node, verb, value.as_deref(), expect_issue)
+                        .map_err(|reason| format!("step {}: {reason}", i + 1))?;
+                }
+            }
             Step::Ask(_) => {
                 let started = Instant::now();
                 let (packet, clip) = capture_scene(driver.as_ref(), || {
@@ -543,7 +596,32 @@ fn steps(
             Step::Look { .. } => return Ok(Done::Look),
         }
     }
+    if case.checks() {
+        return Ok(Done::Checks);
+    }
     Err("the case has no `ask` or `look` step".into())
+}
+
+/// The case's one live ladder, built on its first live step. The fixture app must be in front
+/// by then, so the binding is the window the case opened, never another window of the app.
+fn live_tools<'a>(
+    live: &'a mut Option<Live>,
+    case: &Case,
+    driver: &Arc<dyn OsDriver>,
+    host: &dyn Host,
+    workdir: &Path,
+) -> Result<&'a mut Live, String> {
+    if live.is_none() {
+        let launched = case
+            .file
+            .setup
+            .binding
+            .as_deref()
+            .and_then(|app| host.launched_window(app));
+        *live = Some(Live::open(case, driver, workdir, launched)?);
+    }
+    live.as_mut()
+        .ok_or_else(|| "the live ladder did not build".into())
 }
 
 /// Everything the look runs against: the case and the attempt's live environment.
@@ -964,7 +1042,7 @@ fn wait_front(driver: &Arc<dyn OsDriver>, host: &dyn Host, app: &str) -> Result<
 /// Whether the frontmost app is `app`: its display name (macOS and Windows), its executable's
 /// stem, or its full path. Windows cases name the executable (`notepad.exe`) while the driver
 /// reports the version resource's name ("Notepad").
-fn front_is(app: &str, focused: &driver::FocusedApp) -> bool {
+pub(crate) fn front_is(app: &str, focused: &driver::FocusedApp) -> bool {
     // Both separators, because the case tree is checked on Linux too, where `Path` treats only
     // `/` as one and a Windows path's "file name" is the whole string.
     fn key(s: &str) -> String {

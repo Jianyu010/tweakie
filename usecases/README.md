@@ -145,6 +145,15 @@ Family `cua-act` · floor `weekly` · status `active` · guards #466
 | [`act-receipt`](cua-act/cases/act-receipt/case.toml) |  | The receipt states what happened, and an irreversible verb waits for confirmation | weekly | documented | windows, macos | no |
 | [`e-stop`](cua-act/cases/e-stop/case.toml) |  | The e-stop refuses every later act and is audited; resume is explicit | weekly | documented | windows, macos | no |
 | [`expand-collapse-tree`](cua-act/cases/expand-collapse-tree/case.toml) |  | A tree node expands and collapses through its expand/collapse pattern | weekly | documented | windows | no |
+| [`live-act-after-recovery`](cua-act/cases/live-act-after-recovery/case.toml) |  | An act after a recovering read acts on the recovered tree | weekly | probation | windows | no |
+| [`live-e-stop`](cua-act/cases/live-e-stop/case.toml) |  | The e-stop refuses a granted act and the refusal names the stop | weekly | probation | windows | no |
+| [`live-expand-collapse-tree`](cua-act/cases/live-expand-collapse-tree/case.toml) |  | A tree node collapses and expands through its expand/collapse pattern | weekly | probation | windows | no |
+| [`live-no-grant`](cua-act/cases/live-no-grant/case.toml) |  | Without a grant the act asks for authorization and does not run | weekly | probation | windows | no |
+| [`live-node-capabilities`](cua-act/cases/live-node-capabilities/case.toml) |  | A live tree reports the actions and state each fixture control advertises | weekly | probation | windows | no |
+| [`live-read-recover`](cua-act/cases/live-read-recover/case.toml) |  | A reference from an earlier snapshot recovers with one bounded re-read | weekly | probation | windows | no |
+| [`live-refusals`](cua-act/cases/live-refusals/case.toml) |  | A stale reference and an unadvertised verb are refused before anything runs | weekly | probation | windows | no |
+| [`live-select-tree-item`](cua-act/cases/live-select-tree-item/case.toml) |  | A tree item selects through its selection pattern and the receipt proves it | weekly | probation | windows | no |
+| [`live-toggle-checkbox`](cua-act/cases/live-toggle-checkbox/case.toml) |  | A checkbox flips through its toggle pattern and the receipt proves the flip | weekly | probation | windows | no |
 | [`m2-quiet`](cua-act/cases/m2-quiet/case.toml) |  | A quiet action succeeds with the foreground app and the pointer unchanged | weekly | documented | windows, macos | no |
 | [`ref-stale`](cua-act/cases/ref-stale/case.toml) |  | A reference the run's snapshot store cannot resolve is refused and nothing runs | weekly | probation | macos | no |
 | [`select-radio`](cua-act/cases/select-radio/case.toml) |  | A radio button selects through its selection pattern and the receipt proves it | weekly | documented | windows | no |

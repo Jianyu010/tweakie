@@ -1,0 +1,33 @@
+id = "live-e-stop"
+title = "The e-stop refuses a granted act and the refusal names the stop"
+tier = "weekly"
+status = "probation"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["any"]
+repeats = 1
+budget_minutes = 2
+notes = """
+Live on the committed WinForms fixture app; there is no nightly Windows desktop, so this runs
+when a person selects it on Windows. The policy fixture grants the verb but sets the e-stop, so
+the act is refused as permission denied with a message that names the e-stop and nothing runs.
+"""
+
+[setup]
+recent_activity = false
+allow = ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"]
+policy = "../../fixtures/policy-stopped.json"
+binding = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+snapshot = "../../fixtures/windows-controls.toml"
+
+[[steps]]
+open = { app = "powershell.exe", file = "../../fixtures/windows-controls.ps1" }
+
+[[steps]]
+wait = 2.0
+
+[[steps]]
+snapshot = "controls"
+
+[[steps]]
+act = { node = "toggle", verb = "toggle", expect_issue = "permission-denied", expect_contains = "e-stop" }

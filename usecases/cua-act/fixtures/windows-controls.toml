@@ -1,0 +1,43 @@
+# The stable identities of windows-controls.ps1. A live snapshot step resolves each control by
+# platform role and name and holds it to the actions and state below. The tree's provider exposes
+# no names, so its nodes are named by index within the role; the tree shape is fixed.
+
+[[control]]
+alias = "toggle"
+role = "CheckBox"
+name = "Fixture toggle"
+actions = ["toggle"]
+toggled = "off"
+
+[[control]]
+alias = "radio"
+role = "RadioButton"
+name = "Fixture radio"
+actions = ["select"]
+selected = "unselected"
+
+[[control]]
+alias = "tree"
+role = "Tree"
+index = 1
+actions = ["expand", "collapse"]
+expanded = "expanded"
+
+[[control]]
+alias = "field"
+role = "Edit"
+name = "Fixture field"
+actions = ["value"]
+
+[[control]]
+alias = "button"
+role = "Button"
+name = "Fixture apply"
+actions = ["invoke"]
+
+[[control]]
+alias = "tree_child"
+role = "Tree"
+index = 2
+actions = ["select"]
+selected = "unselected"

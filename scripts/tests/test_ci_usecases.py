@@ -356,3 +356,130 @@ def test_eval_manifest_paths_must_stay_inside_the_fixture(tmp_path):
         manifest["raw"]["screenshot"] = name
         root = eval_tree(tmp_path / f"case{i}", manifest)
         assert any("must stay inside the fixture directory" in p for p in problems(root)), name
+
+
+LIVE_CASE = """
+id = "live"
+title = "A live case"
+tier = "weekly"
+status = "probation"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["any"]
+budget_minutes = 2
+
+[setup]
+recent_activity = false
+allow = ["powershell.exe"]
+policy = "../../fixtures/policy.json"
+binding = "powershell.exe"
+snapshot = "../../fixtures/controls.toml"
+
+[[steps]]
+snapshot = "first"
+
+[[steps]]
+act = { snapshot = "first", node = "toggle", verb = "toggle", expect_issue = "expired" }
+"""
+
+CONTROLS = """
+[[control]]
+alias = "toggle"
+role = "CheckBox"
+name = "Fixture toggle"
+actions = ["toggle"]
+toggled = "off"
+"""
+
+
+def live_tree(tmp: Path, text: str = LIVE_CASE) -> Path:
+    # A nightly filler keeps the demo scenario above its floor.
+    root = tree(tmp, ("live", text), ("filler", case(id="filler")))
+    fixtures = root / "demo" / "fixtures"
+    (fixtures / "policy.json").write_text("{}", encoding="utf-8")
+    (fixtures / "controls.toml").write_text(CONTROLS, encoding="utf-8")
+    return root
+
+
+def test_a_live_case_needs_its_binding_and_snapshot_fixtures(tmp_path):
+    assert problems(live_tree(tmp_path)) == []
+    missing = LIVE_CASE.replace('binding = "powershell.exe"\n', "")
+    found = problems(live_tree(tmp_path / "no-binding", missing))
+    assert any("a live step needs `setup.binding`" in p for p in found)
+
+
+def test_a_live_act_names_an_earlier_snapshot_label(tmp_path):
+    text = LIVE_CASE.replace('snapshot = "first", node', 'snapshot = "missing", node')
+    found = problems(live_tree(tmp_path, text))
+    assert any("`act.snapshot` `missing` is not an earlier `snapshot` label" in p for p in found)
+    text = LIVE_CASE.replace(
+        'act = { snapshot = "first", node = "toggle", verb = "toggle", expect_issue = "expired" }',
+        'read = { snapshot = "missing", node = "toggle", expect = "recovered" }',
+    )
+    found = problems(live_tree(tmp_path / "read", text))
+    assert any("`read.snapshot` `missing` is not an earlier `snapshot` label" in p for p in found)
+    text = LIVE_CASE.replace('[[steps]]\nsnapshot = "first"\n\n', "").replace(
+        'act = { snapshot = "first", node', "act = { node"
+    )
+    found = problems(live_tree(tmp_path / "no-first", text))
+    assert any("needs an earlier `snapshot` step" in p for p in found)
+
+
+def test_a_non_live_act_with_an_outcome_is_rejected(tmp_path):
+    ask = '[[steps]]\nask = "what is this?"'
+    with_act = (
+        '[[steps]]\nact = { snapshot = "snapshot-absent", node = "uia:1.1", '
+        'verb = "toggle", expect = "verified" }\n\n' + ask
+    )
+    text = case().replace(ask, with_act, 1)
+    found = problems(tree(tmp_path, ("one", text)))
+    assert any("`act.expect` needs a live case with `setup.binding`" in p for p in found)
+
+
+def test_a_non_utf8_snapshot_fixture_is_reported_not_crashed(tmp_path):
+    root = live_tree(tmp_path)
+    controls = root / "demo" / "fixtures" / "controls.toml"
+    controls.write_bytes('[[control]]\nalias = "toggle"'.encode("utf-16"))
+    found = problems(root)
+    assert any("`setup.snapshot` fixture" in p and "does not parse" in p for p in found)
+
+
+def test_an_act_takes_exactly_one_expected_outcome(tmp_path):
+    text = LIVE_CASE.replace(
+        'expect_issue = "expired"', 'expect_issue = "expired", expect = "verified"'
+    )
+    found = problems(live_tree(tmp_path, text))
+    assert any("exactly one of `expect` or `expect_issue`" in p for p in found)
+
+
+def test_fixture_action_and_state_codes_are_checked(tmp_path):
+    root = live_tree(tmp_path)
+    controls = root / "demo" / "fixtures" / "controls.toml"
+    controls.write_text(
+        CONTROLS.replace('actions = ["toggle"]', 'actions = ["press"]'), encoding="utf-8"
+    )
+    assert any("names an unknown action" in p for p in problems(root))
+    controls.write_text(CONTROLS.replace('toggled = "off"', 'toggled = "yes"'), encoding="utf-8")
+    assert any("unknown `toggled` code" in p for p in problems(root))
+
+
+def test_policy_shape_is_checked(tmp_path):
+    root = live_tree(tmp_path)
+    policy = root / "demo" / "fixtures" / "policy.json"
+    policy.write_text('{"stopped": "yes"}', encoding="utf-8")
+    assert any("`stopped` must be true or false" in p for p in problems(root))
+    policy.write_text('{"grants": "all"}', encoding="utf-8")
+    assert any("`grants` must be a list" in p for p in problems(root))
+    policy.write_text('{"budget": {"per_session": -1}}', encoding="utf-8")
+    assert any("`budget.per_session` must be a non-negative integer" in p for p in problems(root))
+    policy.write_text('{"grants": [{"app": "x", "mode": ["inline"]}]}', encoding="utf-8")
+    assert any("`mode` must be one of" in p for p in problems(root))
+
+
+def test_a_non_scalar_state_code_is_reported_not_crashed(tmp_path):
+    root = live_tree(tmp_path)
+    controls = root / "demo" / "fixtures" / "controls.toml"
+    controls.write_text(
+        CONTROLS.replace('toggled = "off"', 'toggled = ["off"]'), encoding="utf-8"
+    )
+    assert any("unknown `toggled` code" in p for p in problems(root))

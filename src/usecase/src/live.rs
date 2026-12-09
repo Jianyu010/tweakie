@@ -1,0 +1,644 @@
+//! The live ladder a Windows use-case case runs on a real desktop (#520).
+//!
+//! The runner already has a refusal path: a reference the store cannot resolve. A live case
+//! needs the other half — a policy fixture with its own grants, budgets and e-stop; a binding
+//! taken from the app in front; and one snapshot store the read and act tools share. The case's
+//! snapshot fixture names the controls of the committed fixture app by platform role and name,
+//! so node identities come from the live tree instead of a runtime id hard-coded in the case.
+//! Nothing here reads or writes the user's policy, and nothing logs a window title, a node name
+//! or a value.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use ambient_rt::api::{ActTools, ActionGate, DesktopBinding, DesktopTools, ToolDispatchPort};
+use common::Cancel;
+use contracts::{
+    ActionRequest, ActionTarget, EvidenceContent, Issue, IssueKind, NodeId, NodeRef, SnapshotScope,
+    ToolCall, ToolCallId, ToolResult, TweakieTool,
+};
+use driver::{ExpandedState, OsDriver, SnapshotResolver, SnapshotStore, ToggleState};
+use engines::api::{Engines, QuietNodeEngine, quiet_rung};
+use guard::api::{AuditLog, Guard, PolicyStore};
+
+use crate::tree::{Case, FixtureControl, FixtureState, SnapshotFixture};
+
+/// The most lines a recovered read may return: the "re-read there" line and the node's own
+/// bounded detail. A whole tree would be many more.
+const MAX_RECOVERED_LINES: usize = 8;
+
+/// One case's live tools, labels and resolved control identities.
+pub struct Live {
+    desktop: DesktopTools,
+    act: ActTools,
+    store: Arc<SnapshotStore>,
+    fixture: SnapshotFixture,
+    /// Snapshot label to the id the snapshot step returned.
+    labels: BTreeMap<String, String>,
+    /// Snapshot id to each fixture alias's stable node id in that tree.
+    nodes: BTreeMap<String, BTreeMap<String, NodeId>>,
+}
+
+impl Live {
+    /// Builds the live tools for `case` after the fixture app is in front, copying the case's
+    /// policy fixture into the run's own guard directory. The app in front must match the case's
+    /// binding with the same rule `wait_front` accepts, and when the host names the window it
+    /// opened it must be that window, so a run never acts in another window of the app.
+    pub fn open(
+        case: &Case,
+        driver: &Arc<dyn OsDriver>,
+        workdir: &Path,
+        launched: Option<driver::WindowId>,
+    ) -> Result<Self, String> {
+        let binding_id = case
+            .file
+            .setup
+            .binding
+            .as_deref()
+            .ok_or("a live step needs `setup.binding`")?;
+        let app = driver
+            .focused_app()
+            .map_err(|error| format!("the driver could not name the app in front: {error}"))?;
+        if !crate::run::front_is(binding_id, &app) {
+            return Err(format!(
+                "the app in front is not the case's binding `{binding_id}`"
+            ));
+        }
+        if launched.is_some_and(|expected| app.window != Some(expected)) {
+            return Err("the app in front is not the window this case opened".into());
+        }
+        let (Some(pid), Some(window)) = (app.pid, app.window) else {
+            return Err("the bound app exposes no process or top-level window".into());
+        };
+        let started_at = match driver.process_identity(pid) {
+            Ok(identity) => identity.and_then(|identity| identity.started_at),
+            Err(error) => return Err(format!("the process identity could not be read: {error}")),
+        };
+        let binding = DesktopBinding {
+            app_id: Some(binding_id.to_owned()),
+            pid,
+            window: Some(window),
+            started_at,
+        };
+
+        let guard_dir = workdir.join("live-guard");
+        std::fs::create_dir_all(&guard_dir).map_err(|e| format!("live guard dir: {e}"))?;
+        let policy_path = guard_dir.join("policy.json");
+        if let Some(fixture) = &case.file.setup.policy {
+            std::fs::copy(case.dir.join(fixture), &policy_path)
+                .map_err(|e| format!("policy fixture `{fixture}`: {e}"))?;
+        }
+        let (policy, note) = PolicyStore::open(policy_path);
+        if let Some(note) = note {
+            return Err(format!(
+                "the policy fixture failed to load: {}",
+                note.message
+            ));
+        }
+        let guard = Arc::new(Guard::new(
+            Arc::new(policy),
+            Arc::new(AuditLog::open(guard_dir.join("audit.jsonl"))),
+        ));
+        let store = Arc::new(SnapshotStore::new());
+        let resolver: Arc<dyn SnapshotResolver> = Arc::clone(&store) as Arc<dyn SnapshotResolver>;
+        let engines = Arc::new(Engines::new(
+            guard,
+            vec![Box::new(QuietNodeEngine::new(
+                Arc::clone(driver),
+                Arc::clone(&resolver),
+                quiet_rung(),
+            ))],
+        ));
+        let gate = ActionGate::new(
+            Arc::clone(driver),
+            driver.capture_policy(),
+            Some(binding.clone()),
+        );
+        let desktop = DesktopTools::new(
+            Arc::clone(driver),
+            driver.capture_policy(),
+            Some(binding),
+            Arc::clone(&store),
+        );
+        let act = ActTools::new(engines, gate, resolver, Arc::new(Mutex::new(None)));
+        let fixture = case
+            .file
+            .setup
+            .snapshot
+            .as_deref()
+            .map(|path| SnapshotFixture::load(&case.dir.join(path)))
+            .transpose()?
+            .ok_or("a live step needs `setup.snapshot`")?;
+        Ok(Self {
+            desktop,
+            act,
+            store,
+            fixture,
+            labels: BTreeMap::new(),
+            nodes: BTreeMap::new(),
+        })
+    }
+
+    /// One accessibility-tree read of the bound window under `label`, with every control the
+    /// fixture names resolved exactly once and held to its advertised actions and state.
+    pub fn snapshot(&mut self, label: &str) -> Result<(), String> {
+        let call = ToolCall {
+            id: ToolCallId(format!("snapshot-{label}")),
+            tool: TweakieTool::DesktopSnapshot {
+                scope: SnapshotScope::Foreground,
+            },
+        };
+        let result = self.desktop.call(&call, &Cancel::default());
+        self.require_clean(&result, "snapshot")?;
+        let text = evidence_text(&result).ok_or("the snapshot returned no tree text")?;
+        let id = snapshot_id(text).ok_or("the snapshot has no id line")?;
+        let current = self
+            .store
+            .current()
+            .ok_or("the snapshot step stored no tree")?;
+        if current.id.0 != id {
+            return Err("the stored tree and the snapshot id disagree".into());
+        }
+        let mut resolved = BTreeMap::new();
+        for control in self.fixture.control.clone() {
+            let node_id = resolve_control(&current.root, &control)?;
+            resolved.insert(control.alias.clone(), node_id);
+        }
+        self.nodes.insert(id.clone(), resolved);
+        self.labels.insert(label.to_owned(), id);
+        Ok(())
+    }
+
+    /// One bounded read through a reference from an earlier snapshot label. `expect` is
+    /// `recovered`, or the issue kind a refusal must carry.
+    pub fn read(&self, snapshot: &str, node: &str, expect: &str) -> Result<(), String> {
+        let reference = self.reference(snapshot, node)?;
+        let call = ToolCall {
+            id: ToolCallId("live-read".into()),
+            tool: TweakieTool::DesktopRead { reference },
+        };
+        let result = self.desktop.call(&call, &Cancel::default());
+        if expect == "recovered" {
+            if result.action.is_some() {
+                return Err("the read returned an action; a read has none".into());
+            }
+            if let Some(issue) = result
+                .issues
+                .iter()
+                .find(|issue| issue.kind != IssueKind::Downgraded)
+            {
+                return Err(format!("the read did not recover: {}", issue.message));
+            }
+            let text = evidence_text(&result).ok_or("the recovered read returned no text")?;
+            let mut lines = text.lines();
+            let first = lines.next().ok_or("the recovered read is unnamed")?;
+            let rest = first
+                .strip_prefix("snapshot ")
+                .ok_or("the recovered read does not name its snapshot")?;
+            if !rest.contains("the earlier reference expired; this node was re-read there") {
+                return Err("the read did not say the earlier reference expired".into());
+            }
+            if text.lines().count() > MAX_RECOVERED_LINES {
+                return Err("the recovered read returned more than one node's detail".into());
+            }
+            return Ok(());
+        }
+        let issue = only_issue(&result.issues, expect)?;
+        if kind_name(issue.kind) != expect {
+            return Err(format!(
+                "the read was refused as `{}`, not `{expect}`",
+                kind_name(issue.kind)
+            ));
+        }
+        Ok(())
+    }
+
+    /// One `act` through the same dispatcher, Guard and ladder the model's call takes.
+    #[allow(clippy::too_many_arguments)] // one call site already holds the case's fields
+    pub fn act(
+        &self,
+        snapshot: Option<&str>,
+        node: &str,
+        verb: &str,
+        value: Option<&str>,
+        expect_issue: Option<&str>,
+        expect_contains: Option<&str>,
+        expect: Option<&str>,
+    ) -> Result<(), String> {
+        let reference = match snapshot {
+            Some(label) => self.reference(label, node)?,
+            None => {
+                let current = self
+                    .store
+                    .current()
+                    .ok_or("an act without a snapshot label needs a current snapshot")?;
+                let node_id = match self
+                    .nodes
+                    .get(current.id.0.as_str())
+                    .and_then(|aliases| aliases.get(node))
+                {
+                    Some(id) => id.clone(),
+                    // The current tree may be one a recovering read produced.
+                    None => resolve_identity(&current.root, &self.fixture, node)?,
+                };
+                NodeRef {
+                    snapshot: current.id.clone(),
+                    node: node_id,
+                }
+            }
+        };
+        let request = ActionRequest {
+            verb: verb.to_owned(),
+            target: Some(ActionTarget::Node(reference)),
+            args: match value {
+                Some(value) => serde_json::json!({ "value": value }),
+                None => serde_json::json!({}),
+            },
+        };
+        let call = ToolCall {
+            id: ToolCallId(format!("live-act-{verb}")),
+            tool: TweakieTool::DesktopAct { request },
+        };
+        let result = self.act.call(&call, &Cancel::default());
+        let dispatched = result
+            .action
+            .as_ref()
+            .is_some_and(|summary| summary.dispatched);
+        if let Some(expect_issue) = expect_issue {
+            if dispatched {
+                return Err(format!("the {verb} act was dispatched; it must be refused"));
+            }
+            let issue = only_issue(&result.issues, expect_issue)?;
+            if kind_name(issue.kind) != expect_issue {
+                return Err(format!(
+                    "the act was refused as `{}`, not `{expect_issue}`",
+                    kind_name(issue.kind)
+                ));
+            }
+            if let Some(needle) = expect_contains
+                && !issue.message.contains(needle)
+            {
+                return Err(format!(
+                    "the refusal does not name `{needle}`: {}",
+                    issue.message
+                ));
+            }
+            return Ok(());
+        }
+        let Some(expect) = expect else {
+            return Err("the act step has no expected outcome".into());
+        };
+        let summary = result
+            .action
+            .as_ref()
+            .ok_or("the act returned no summary")?;
+        let issues: Vec<&str> = result
+            .issues
+            .iter()
+            .map(|issue| kind_name(issue.kind))
+            .collect();
+        if !issues.is_empty() {
+            return Err(format!("the act returned issues {issues:?}"));
+        }
+        let met = match expect {
+            "verified" => dispatched && summary.verified,
+            "dispatched" => dispatched,
+            "unverified" => dispatched && !summary.verified,
+            "needs-authorization" => summary.needs_authorization && !dispatched,
+            other => return Err(format!("unknown act outcome `{other}`")),
+        };
+        if !met {
+            return Err(format!(
+                "the {verb} act did not meet `{expect}` (dispatched {dispatched}, verified {}, \
+                 needs authorization {})",
+                summary.verified, summary.needs_authorization
+            ));
+        }
+        Ok(())
+    }
+
+    /// A reference into the tree a labelled snapshot read. The node must be a fixture alias
+    /// resolved in that tree; a literal id belongs to the non-live refusal path only.
+    fn reference(&self, snapshot: &str, node: &str) -> Result<NodeRef, String> {
+        let id = self
+            .labels
+            .get(snapshot)
+            .ok_or_else(|| format!("no earlier snapshot is labelled `{snapshot}`"))?;
+        Ok(NodeRef {
+            snapshot: contracts::SnapshotId(id.clone()),
+            node: self.node_id(id, node)?,
+        })
+    }
+
+    fn node_id(&self, snapshot: &str, node: &str) -> Result<NodeId, String> {
+        fixture_alias(&self.nodes, snapshot, node)
+    }
+
+    fn require_clean(&self, result: &ToolResult, what: &str) -> Result<(), String> {
+        if let Some(issue) = result
+            .issues
+            .iter()
+            .find(|issue| issue.kind != IssueKind::Downgraded)
+        {
+            return Err(format!("the {what} failed: {}", issue.message));
+        }
+        Ok(())
+    }
+}
+
+/// The node id an alias was resolved to in `snapshot`. A live step has no literal ids: an alias
+/// that the snapshot step did not record fails here instead of passing as an anonymous id.
+fn fixture_alias(
+    nodes: &BTreeMap<String, BTreeMap<String, NodeId>>,
+    snapshot: &str,
+    node: &str,
+) -> Result<NodeId, String> {
+    nodes
+        .get(snapshot)
+        .and_then(|aliases| aliases.get(node))
+        .cloned()
+        .ok_or_else(|| format!("`{node}` is not a fixture alias in snapshot `{snapshot}`"))
+}
+
+/// The one node a fixture control names in `root`, by role and name or by its position among
+/// the role's nodes. A missing, ambiguous or unaddressable control fails here.
+fn select_node<'a>(
+    root: &'a driver::UiNode,
+    control: &FixtureControl,
+) -> Result<(NodeId, &'a driver::UiNode), String> {
+    let mut matches = Vec::new();
+    collect_matches(root, control, &mut matches);
+    let node = match (control.index, matches.as_slice()) {
+        (Some(index), nodes) => match nodes.get(index) {
+            Some(node) => *node,
+            None => {
+                return Err(format!(
+                    "the fixture control `{}` has no node at index {index} among {} {} nodes",
+                    control.alias,
+                    nodes.len(),
+                    control.role
+                ));
+            }
+        },
+        (None, []) => {
+            return Err(format!(
+                "the fixture control `{}` ({}) was not found in the tree",
+                control.alias, control.role
+            ));
+        }
+        (None, [one]) => *one,
+        (None, _) => {
+            return Err(format!(
+                "the fixture control `{}` is ambiguous: {} nodes match",
+                control.alias,
+                matches.len()
+            ));
+        }
+    };
+    let Some(id) = &node.id else {
+        return Err(format!(
+            "the fixture control `{}` is unaddressable",
+            control.alias
+        ));
+    };
+    if node.id_is_fallback {
+        return Err(format!(
+            "the fixture control `{}` has only a fallback identity",
+            control.alias
+        ));
+    }
+    Ok((id.clone(), node))
+}
+
+/// The one error node a control's identity resolves to, held to the actions and state the
+/// fixture declares. A missing, ambiguous or unaddressable control fails the snapshot step.
+fn resolve_control(root: &driver::UiNode, control: &FixtureControl) -> Result<NodeId, String> {
+    let (id, node) = select_node(root, control)?;
+    for action in &control.actions {
+        if !node
+            .actions
+            .iter()
+            .any(|known| known.code() == action.as_str())
+        {
+            return Err(format!(
+                "the fixture control `{}` does not advertise `{action}` (it reports {:?})",
+                control.alias,
+                node.actions
+                    .iter()
+                    .map(|kind| kind.code())
+                    .collect::<Vec<_>>()
+            ));
+        }
+    }
+    for expected in control.expected_state()? {
+        let state = &node.state;
+        let held = match expected {
+            FixtureState::Toggled(want) => state.toggled == Some(want),
+            FixtureState::Selected(want) => state.selected == Some(want),
+            FixtureState::Expanded(want) => state.expanded == Some(want),
+        };
+        if !held {
+            return Err(format!(
+                "the fixture control `{}` does not report the declared state `{}`",
+                control.alias,
+                state_code(&expected)
+            ));
+        }
+    }
+    Ok(id)
+}
+
+/// The node id a fixture alias names in `root`, without the state assertions a snapshot step
+/// applies. A recovering read replaces the tree, so a later bare act resolves there instead of
+/// failing on a map only snapshot steps fill.
+fn resolve_identity(
+    root: &driver::UiNode,
+    fixture: &SnapshotFixture,
+    alias: &str,
+) -> Result<NodeId, String> {
+    let control = fixture
+        .control
+        .iter()
+        .find(|control| control.alias == alias)
+        .ok_or_else(|| format!("`{alias}` is not a fixture control"))?;
+    select_node(root, control).map(|(id, _)| id)
+}
+
+fn collect_matches<'a>(
+    node: &'a driver::UiNode,
+    control: &FixtureControl,
+    found: &mut Vec<&'a driver::UiNode>,
+) {
+    let named = control
+        .name
+        .as_deref()
+        .is_none_or(|name| node.name.as_deref() == Some(name));
+    if node.platform_role == control.role && named {
+        found.push(node);
+    }
+    for child in &node.children {
+        collect_matches(child, control, found);
+    }
+}
+
+fn state_code(state: &FixtureState) -> &'static str {
+    match state {
+        FixtureState::Toggled(ToggleState::On) => "on",
+        FixtureState::Toggled(ToggleState::Off) => "off",
+        FixtureState::Toggled(ToggleState::Indeterminate) => "indeterminate",
+        FixtureState::Selected(true) => "selected",
+        FixtureState::Selected(false) => "unselected",
+        FixtureState::Expanded(ExpandedState::Expanded) => "expanded",
+        FixtureState::Expanded(ExpandedState::Collapsed) => "collapsed",
+        FixtureState::Expanded(ExpandedState::PartiallyExpanded) => "partially-expanded",
+        FixtureState::Expanded(ExpandedState::Leaf) => "leaf",
+    }
+}
+
+fn evidence_text(result: &ToolResult) -> Option<&str> {
+    match &result.bundle.evidence.first()?.content {
+        EvidenceContent::Text(text) => Some(text),
+        _ => None,
+    }
+}
+
+fn snapshot_id(text: &str) -> Option<String> {
+    text.lines()
+        .next()?
+        .strip_prefix("snapshot ")?
+        .split_whitespace()
+        .next()
+        .map(str::to_owned)
+}
+
+fn only_issue<'a>(issues: &'a [Issue], expect: &str) -> Result<&'a Issue, String> {
+    let [issue] = issues else {
+        return Err(format!(
+            "the call returned {} issues; it must be refused as `{expect}` alone",
+            issues.len()
+        ));
+    };
+    Ok(issue)
+}
+
+fn kind_name(kind: IssueKind) -> &'static str {
+    match kind {
+        IssueKind::Unsupported => "unsupported",
+        IssueKind::PermissionDenied => "permission-denied",
+        IssueKind::Failed => "failed",
+        IssueKind::OverBudget => "over-budget",
+        IssueKind::Cancelled => "cancelled",
+        IssueKind::Downgraded => "downgraded",
+        IssueKind::Expired => "expired",
+        IssueKind::Ambiguous => "ambiguous",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use driver::{NodeActionKind, UiNode, UiRole};
+
+    use super::*;
+
+    fn checkbox(name: &str, actions: Vec<NodeActionKind>) -> UiNode {
+        UiNode {
+            role: UiRole::CheckBox,
+            platform_role: "CheckBox".into(),
+            name: Some(name.into()),
+            enabled: true,
+            id: Some(NodeId(format!("uia-rt:{name}"))),
+            actions,
+            state: driver::NodeState {
+                toggled: Some(ToggleState::Off),
+                ..driver::NodeState::default()
+            },
+            ..UiNode::default()
+        }
+    }
+
+    fn control(alias: &str) -> FixtureControl {
+        FixtureControl {
+            alias: alias.into(),
+            role: "CheckBox".into(),
+            name: Some("Fixture toggle".into()),
+            index: None,
+            actions: vec!["toggle".into()],
+            toggled: Some("off".into()),
+            selected: None,
+            expanded: None,
+        }
+    }
+
+    #[test]
+    fn a_control_resolves_by_role_and_name_and_holds_its_actions_and_state() {
+        let node = checkbox("Fixture toggle", vec![NodeActionKind::Toggle]);
+        let id = resolve_control(&node, &control("toggle")).unwrap();
+        assert_eq!(id.0, "uia-rt:Fixture toggle");
+    }
+
+    #[test]
+    fn a_missing_ambiguous_or_unadvertised_control_fails() {
+        let missing = checkbox("Another control", vec![NodeActionKind::Toggle]);
+        let error = resolve_control(&missing, &control("toggle")).unwrap_err();
+        assert!(error.contains("was not found"), "{error}");
+
+        let mut ambiguous = checkbox("Fixture toggle", vec![NodeActionKind::Toggle]);
+        ambiguous.children = vec![checkbox("Fixture toggle", vec![NodeActionKind::Toggle])];
+        let error = resolve_control(&ambiguous, &control("toggle")).unwrap_err();
+        assert!(error.contains("ambiguous"), "{error}");
+
+        let unadvertised = checkbox("Fixture toggle", vec![NodeActionKind::Invoke]);
+        let error = resolve_control(&unadvertised, &control("toggle")).unwrap_err();
+        assert!(error.contains("does not advertise `toggle`"), "{error}");
+    }
+
+    #[test]
+    fn a_declared_state_that_the_node_does_not_report_fails() {
+        let mut node = checkbox("Fixture toggle", vec![NodeActionKind::Toggle]);
+        node.state.toggled = Some(ToggleState::On);
+        let error = resolve_control(&node, &control("toggle")).unwrap_err();
+        assert!(
+            error.contains("does not report the declared state"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_fallback_identity_is_not_a_resolved_control() {
+        let mut node = checkbox("Fixture toggle", vec![NodeActionKind::Toggle]);
+        node.id_is_fallback = true;
+        let error = resolve_control(&node, &control("toggle")).unwrap_err();
+        assert!(error.contains("fallback identity"), "{error}");
+    }
+
+    #[test]
+    fn a_recovered_tree_resolves_a_fixture_alias_by_identity() {
+        let tree = checkbox("Fixture toggle", vec![NodeActionKind::Toggle]);
+        let fixture = SnapshotFixture {
+            control: vec![control("toggle")],
+        };
+        assert_eq!(
+            resolve_identity(&tree, &fixture, "toggle").unwrap().0,
+            "uia-rt:Fixture toggle"
+        );
+        let error = resolve_identity(&tree, &fixture, "other").unwrap_err();
+        assert!(error.contains("is not a fixture control"), "{error}");
+    }
+
+    #[test]
+    fn a_live_step_resolves_only_a_recorded_alias() {
+        let mut aliases = BTreeMap::new();
+        aliases.insert("toggle".to_owned(), NodeId("uia-rt:1".into()));
+        let mut nodes = BTreeMap::new();
+        nodes.insert("one".to_owned(), aliases);
+        assert_eq!(
+            fixture_alias(&nodes, "one", "toggle").unwrap().0,
+            "uia-rt:1"
+        );
+        let error = fixture_alias(&nodes, "one", "toggel").unwrap_err();
+        assert!(error.contains("not a fixture alias"), "{error}");
+        let error = fixture_alias(&nodes, "two", "toggle").unwrap_err();
+        assert!(error.contains("not a fixture alias"), "{error}");
+    }
+}

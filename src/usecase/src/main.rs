@@ -11,6 +11,7 @@
 mod eval;
 mod expect;
 mod judge;
+mod live;
 mod report;
 mod run;
 mod tree;
@@ -621,8 +622,21 @@ mod windows_host {
                     .arg(format!("--user-data-dir={}", dir.display()));
                 profile = Some(dir);
             }
+            // A committed `.ps1` fixture is a small WinForms app; run it with the policy the
+            // runner needs regardless of the machine's default, in an STA thread WinForms
+            // requires. Any other document is handed to the app as before.
+            let script = file
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("ps1"))
+                && stem == "powershell";
+            if script {
+                command
+                    .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Sta", "-File"])
+                    .arg(file);
+            } else {
+                command.arg(file);
+            }
             let mut child = match command
-                .arg(file)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -743,6 +757,25 @@ mod windows_host {
             let window =
                 find_window_of_app(&exe_for(app)).ok_or_else(|| format!("no window for {app}"))?;
             front_window(window, app)
+        }
+
+        /// The window recorded for this run's launch, while it is still ours. A recycled handle
+        /// or another process's window is not the one the case opened, so it is not offered.
+        fn launched_window(&self, app: &str) -> Option<driver::WindowId> {
+            let all = self.launched.lock().unwrap();
+            let launched = all.iter().rev().find(|l| same_app(&l.app, app))?;
+            let window = launched.window?;
+            let pid = launched.child.id();
+            let name = launched
+                .file
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase());
+            let ours = match name.as_deref() {
+                Some(name) => is_our_window(window, pid, name),
+                // SAFETY: the handle is only tested for validity.
+                None => unsafe { IsWindow(Some(window)).as_bool() },
+            };
+            ours.then_some(driver::WindowId(window.0 as usize as u64))
         }
 
         fn close(&self, app: &str, file: &Path) -> Result<(), String> {

@@ -1,0 +1,40 @@
+id = "live-refusals"
+title = "A stale reference and an unadvertised verb are refused before anything runs"
+tier = "weekly"
+status = "probation"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["any"]
+repeats = 1
+budget_minutes = 2
+notes = """
+Live on the committed WinForms fixture app; there is no nightly Windows desktop, so this runs
+when a person selects it on Windows. Act with the expired first snapshot is refused as expired;
+act on the checkbox with `select`, a verb it does not advertise, is refused as unsupported
+before Guard or the driver, and neither call dispatches.
+"""
+
+[setup]
+recent_activity = false
+allow = ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"]
+policy = "../../fixtures/policy-granted.json"
+binding = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+snapshot = "../../fixtures/windows-controls.toml"
+
+[[steps]]
+open = { app = "powershell.exe", file = "../../fixtures/windows-controls.ps1" }
+
+[[steps]]
+wait = 2.0
+
+[[steps]]
+snapshot = "first"
+
+[[steps]]
+snapshot = "second"
+
+[[steps]]
+act = { snapshot = "first", node = "toggle", verb = "toggle", expect_issue = "expired" }
+
+[[steps]]
+act = { node = "toggle", verb = "select", expect_issue = "unsupported" }
