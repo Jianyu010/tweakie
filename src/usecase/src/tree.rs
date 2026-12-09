@@ -626,6 +626,12 @@ fn shape(file: &CaseFile) -> Result<(), String> {
                         i + 1
                     ));
                 }
+                Step::Act { snapshot: None, .. } if earlier.is_empty() => {
+                    return Err(format!(
+                        "step {}: an act without `snapshot` needs an earlier `snapshot` step",
+                        i + 1
+                    ));
+                }
                 _ => {}
             }
         }
@@ -1085,6 +1091,14 @@ mod tests {
         )))
         .unwrap_err();
         assert!(error.contains("not an earlier `snapshot` label"), "{error}");
+        let error = shape(&with(&format!(
+            "{setup}[[steps]]\nact = {{ node = \"toggle\", verb = \"toggle\", expect = \"verified\" }}\n"
+        )))
+        .unwrap_err();
+        assert!(
+            error.contains("needs an earlier `snapshot` step"),
+            "{error}"
+        );
     }
 
     #[test]

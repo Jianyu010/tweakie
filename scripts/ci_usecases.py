@@ -592,6 +592,10 @@ def check_live_inputs(where: str, c: Case, setup: dict) -> list[str]:
                         f"{where}: step {i} `act.snapshot` `{act['snapshot']}` is not an "
                         f"earlier `snapshot` label"
                     )
+            if isinstance(act, dict) and "snapshot" not in act and not labels:
+                out.append(
+                    f"{where}: step {i} an act without `snapshot` needs an earlier `snapshot` step"
+                )
             read = step.get("read")
             if isinstance(read, dict) and isinstance(read.get("snapshot"), str):
                 if read["snapshot"] not in labels:

@@ -418,6 +418,11 @@ def test_a_live_act_names_an_earlier_snapshot_label(tmp_path):
     )
     found = problems(live_tree(tmp_path / "read", text))
     assert any("`read.snapshot` `missing` is not an earlier `snapshot` label" in p for p in found)
+    text = LIVE_CASE.replace('[[steps]]\nsnapshot = "first"\n\n', "").replace(
+        'act = { snapshot = "first", node', "act = { node"
+    )
+    found = problems(live_tree(tmp_path / "no-first", text))
+    assert any("needs an earlier `snapshot` step" in p for p in found)
 
 
 def test_a_non_live_act_with_an_outcome_is_rejected(tmp_path):
