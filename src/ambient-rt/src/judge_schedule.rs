@@ -19,6 +19,7 @@ use std::time::{Duration, SystemTime};
 
 use contracts::AttentionEvent;
 use rules::ProactiveRules;
+use serde::{Deserialize, Serialize};
 
 /// The six-per-hour hard cap as a spacing, for rules that do not set a tighter one. The cap's
 /// real ceiling is `max-calls-per-hour`, checked over a rolling hour below.
@@ -27,7 +28,7 @@ pub const MIN_LOOK_GAP: Duration = Duration::from_secs(600);
 /// Why the schedule did not produce a due interval (R1). The distinction is diagnostic only:
 /// every variant leaves the interval open exactly as before, but "the look was not due" is not
 /// an answer to "why was the cat silent" until the specific gate is named.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NotDueReason {
     /// The first check only starts the clock; there is no interval yet.
     FirstCheck,

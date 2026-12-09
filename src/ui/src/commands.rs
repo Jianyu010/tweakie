@@ -5,11 +5,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
     ActionOffer, ActionOutcomeView, ActionView, AgentRun, AgentSessionPort, BubbleOutcome, Cancel,
-    CancelReason, Consent, ContentApplied, ContentApply, ContentApplyEffects, ContentApplyRequest,
-    ContentOffer, ContentRead, ContentReadPort, ContentReadRequest, ContentReadResult,
-    ContentWritePort, ContextEngine, GrantBudgetView, HuntInput, Lane, ModelMode, ModelRouter,
-    PanelState, RunLimits, RunState, RunStep, Session, ToolDispatchPort, ToolHost, ToolPolicyPort,
-    UsageTotals, WorkspaceRead, WorkspaceReadPort, fallback, hour_start, hunt, tool_specs,
+    CancelReason, CardKind, CardOutcome, Consent, ContentApplied, ContentApply,
+    ContentApplyEffects, ContentApplyRequest, ContentOffer, ContentRead, ContentReadPort,
+    ContentReadRequest, ContentReadResult, ContentWritePort, ContextEngine, GrantBudgetView,
+    HuntInput, Lane, LookObservation, LoopOp, ModelMode, ModelRouter, PanelState, RunLimits,
+    RunState, RunStep, Session, ToolDispatchPort, ToolHost, ToolPolicyPort, UsageTotals,
+    WorkspaceRead, WorkspaceReadPort, encode_loop, encode_timeline, fallback, hour_start, hunt,
+    tool_specs,
 };
 use contracts::{
     ActMode, ActionOutcome, ActionPolicy, ActionReport, ActionRequest, ActionTarget, Budget,
@@ -296,10 +298,22 @@ impl LiveWorkspace {
                 })
             }
             Ok(protocols::api::WordContentApply::NotDone(reason)) => {
-                ContentApply::NotDone(Issue::new(
+                let issue = Issue::new(
                     IssueKind::Failed,
                     format!("{}; the edit was not applied", reason.message()),
-                ))
+                );
+                // The document, target or selection moved under the read. A distinct outcome
+                // keeps these out of the other refusals in the evaluation.
+                if matches!(
+                    reason,
+                    protocols::api::WordEditReason::TargetChanged
+                        | protocols::api::WordEditReason::DocumentChanged
+                        | protocols::api::WordEditReason::SelectionMoved
+                ) {
+                    ContentApply::Conflict(issue)
+                } else {
+                    ContentApply::NotDone(issue)
+                }
             }
             Ok(protocols::api::WordContentApply::NotWord) => ContentApply::NotDone(Issue::new(
                 IssueKind::Unsupported,
@@ -802,6 +816,7 @@ pub fn authorize_action(app: AppHandle, state: State<'_, App>, scope: String) {
                     needs_authorization: false,
                     ..action_view_of(&pending.offer)
                 });
+                record_card(&state, CardKind::Action, scope_card(scope));
                 (PendingCard::Action(pending), action.epoch)
             }
             PendingCard::Content(pending) => {
@@ -811,6 +826,7 @@ pub fn authorize_action(app: AppHandle, state: State<'_, App>, scope: String) {
                     needs_authorization: false,
                     ..content_view(&pending.offer)
                 });
+                record_card(&state, CardKind::Content, scope_card(scope));
                 (PendingCard::Content(pending), action.epoch)
             }
         }
@@ -900,30 +916,50 @@ fn run_authorized_content(
                 kind: issue_kind(&issue),
                 message: issue.message,
             },
-            Ok(_) => match pending
-                .write
-                .apply_authorized(&pending.offer.request, &Cancel::default())
-            {
-                ContentApply::Applied(applied) => ActionOutcomeView::Done {
-                    // Word applies the edit through one COM range write; the adapter verified
-                    // the replacement when it could read it back.
-                    rung: "word-range".into(),
-                    dispatched: true,
-                    verified: applied.verified,
-                },
-                ContentApply::NotDone(issue) => ActionOutcomeView::NotDone {
-                    kind: issue_kind(&issue),
-                    message: issue.message,
-                },
-                ContentApply::NeedsAuthorization { .. } => ActionOutcomeView::NotDone {
-                    kind: kind_name(IssueKind::PermissionDenied),
-                    message: "the authorization did not take effect; nothing was written".into(),
-                },
-                ContentApply::NotWorkspace => ActionOutcomeView::NotDone {
-                    kind: kind_name(IssueKind::Unsupported),
-                    message: "this ask was not captured over a document workspace".into(),
-                },
-            },
+            Ok(_) => {
+                // The card's rerun is the write that actually lands; the first attempt only
+                // recorded that it was waiting. Record this one as the apply it turns out to be.
+                let started = std::time::Instant::now();
+                let applied = pending
+                    .write
+                    .apply_authorized(&pending.offer.request, &Cancel::default());
+                let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let undo = match &applied {
+                    ContentApply::Applied(applied) => Some(applied.undo_record_closed),
+                    _ => None,
+                };
+                lock(&state.loop_metrics).record_op(
+                    SystemTime::now(),
+                    LoopOp::Apply,
+                    applied.outcome(),
+                    latency_ms,
+                    undo,
+                );
+                match applied {
+                    ContentApply::Applied(applied) => ActionOutcomeView::Done {
+                        // Word applies the edit through one COM range write; the adapter
+                        // verified the replacement when it could read it back.
+                        rung: "word-range".into(),
+                        dispatched: true,
+                        verified: applied.verified,
+                    },
+                    ContentApply::Conflict(issue) | ContentApply::NotDone(issue) => {
+                        ActionOutcomeView::NotDone {
+                            kind: issue_kind(&issue),
+                            message: issue.message,
+                        }
+                    }
+                    ContentApply::NeedsAuthorization { .. } => ActionOutcomeView::NotDone {
+                        kind: kind_name(IssueKind::PermissionDenied),
+                        message: "the authorization did not take effect; nothing was written"
+                            .into(),
+                    },
+                    ContentApply::NotWorkspace => ActionOutcomeView::NotDone {
+                        kind: kind_name(IssueKind::Unsupported),
+                        message: "this ask was not captured over a document workspace".into(),
+                    },
+                }
+            }
         };
         let mut action = lock(&state.action);
         if action.epoch != epoch {
@@ -1059,6 +1095,33 @@ pub fn revoke_action_grant(
     })
 }
 
+/// Exports the retained proactive look timeline as one JSON object per line, for the offline
+/// replay. Metadata only, and reading it changes nothing in the loop.
+#[tauri::command]
+pub fn export_look_timeline(state: State<'_, App>) -> Result<String, String> {
+    let observations: Vec<LookObservation> = state
+        .look_host
+        .get()
+        .map(|host| {
+            lock(host)
+                .diagnostics()
+                .observations()
+                .iter()
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    encode_timeline(&observations)
+}
+
+/// Exports the retained Word-loop timeline as one JSON object per line, for the offline
+/// evaluation. Counts, kinds, latencies and outcomes; no document text.
+#[tauri::command]
+pub fn export_loop_metrics(state: State<'_, App>) -> Result<String, String> {
+    let events: Vec<_> = lock(&state.loop_metrics).events().iter().cloned().collect();
+    encode_loop(&events)
+}
+
 /// The panel's Dismiss: the offered action never runs. The card records that the user said no
 /// until the next ask.
 #[tauri::command]
@@ -1071,6 +1134,16 @@ pub fn dismiss_action(app: AppHandle, state: State<'_, App>) {
         PendingCard::Action(action) => action_view_of(&action.offer),
         PendingCard::Content(content) => content_view(&content.offer),
     };
+    // A confirmation card's Dismiss is the irreversible verb's own answer, not authorization
+    // friction, so only an authorization card is counted as declined.
+    let declined = match &pending {
+        PendingCard::Action(action) => matches!(
+            &action.offer.report.outcome,
+            ActionOutcome::NeedsAuthorization
+        )
+        .then_some(CardKind::Action),
+        PendingCard::Content(_) => Some(CardKind::Content),
+    };
     action.last = Some(ActionView {
         outcome: Some(ActionOutcomeView::Dismissed),
         ticket: None,
@@ -1078,6 +1151,9 @@ pub fn dismiss_action(app: AppHandle, state: State<'_, App>) {
         ..card
     });
     drop(action);
+    if let Some(kind) = declined {
+        record_card(&state, kind, CardOutcome::Declined);
+    }
     emit_panel(&app);
 }
 
@@ -1444,7 +1520,8 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             workspace.clone(),
             workspace,
             Arc::clone(&state.guard),
-        );
+        )
+        .with_metrics(Arc::clone(&state.loop_metrics));
         let policy = ToolCatalog;
         let started = std::time::Instant::now();
         let port = ProviderAgentPort {
@@ -1506,6 +1583,12 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                             if owns {
                                 let mut action = lock(&state.action);
                                 if action.epoch == action_epoch {
+                                    // Only an authorization card is authorization friction; a
+                                    // confirmation card is the irreversible verb's own step.
+                                    let authorization = matches!(
+                                        &offer.report.outcome,
+                                        ActionOutcome::NeedsAuthorization
+                                    );
                                     match &offer.report.outcome {
                                         ActionOutcome::NeedsConfirmation(_)
                                         | ActionOutcome::NeedsAuthorization => {
@@ -1521,6 +1604,13 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                                                 },
                                             )));
                                             action.last = None;
+                                            if authorization {
+                                                record_card(
+                                                    &state,
+                                                    CardKind::Action,
+                                                    CardOutcome::Offered,
+                                                );
+                                            }
                                         }
                                         _ => {
                                             action.pending = None;
@@ -1545,6 +1635,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                                             generation: state.guard.session_generation(),
                                         })));
                                     action.last = None;
+                                    record_card(&state, CardKind::Content, CardOutcome::Offered);
                                 }
                             }
                         }
@@ -2151,6 +2242,19 @@ fn grant_views(policy: &ActionPolicy) -> Vec<GrantView> {
             }
         })
         .collect()
+}
+
+/// Records one authorization card line for the evaluation. Offer and answer are recorded where
+/// the card is drawn and answered, so the timeline follows what the user actually saw.
+fn record_card(state: &App, kind: CardKind, outcome: CardOutcome) {
+    lock(&state.loop_metrics).record_card(SystemTime::now(), kind, outcome);
+}
+
+fn scope_card(scope: AuthorizationScope) -> CardOutcome {
+    match scope {
+        AuthorizationScope::Session => CardOutcome::Session,
+        AuthorizationScope::Always => CardOutcome::Always,
+    }
 }
 
 #[derive(Serialize)]

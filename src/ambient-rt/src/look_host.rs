@@ -26,7 +26,8 @@ use crate::digest::IntervalDigest;
 use crate::judge_schedule::{JudgeSchedule, LookSignals};
 use crate::ledger::{Ledger, Reservation};
 use crate::look_diagnostics::{
-    BubbleDelivery, JudgeAnswer, LookBudget, LookDiagnostics, PacketObservation, PollReason,
+    BubbleDelivery, JudgeAnswer, LookBudget, LookDiagnostics, LookStop, PacketObservation,
+    PollReason,
 };
 
 /// How many spoken lines the judge is told it said. The spec's `said_recently` row (§4.2): the
@@ -266,7 +267,7 @@ impl LookHost {
         rules: &ProactiveRules,
     ) {
         self.diagnostics
-            .record_poll(now, reason, budget_state(ledger, now, rules));
+            .record_poll(now, reason, budget_state(ledger, now, rules), None);
     }
 
     /// The look will never settle (the worker skipped before making its call, or could not
@@ -279,10 +280,32 @@ impl LookHost {
         }
     }
 
+    /// Records why the due look stopped in the worker and drops its in-flight mark. A stale
+    /// worker reporting after the loop moved on records nothing: the line would attach to a
+    /// newer check. This is a stage on the due poll, not a second poll.
+    pub fn stop_look(&mut self, look_at: SystemTime, stop: LookStop) {
+        if self.in_flight_since == Some(look_at) {
+            self.diagnostics.record_stopped(SystemTime::now(), stop);
+            self.in_flight_since = None;
+        }
+    }
+
     /// Records the packet a due look is about to send, for the "what did the last look cost"
-    /// line. Sizes, a hash and the reservation only; the text never reaches the timeline.
-    pub fn note_packet(&mut self, at: SystemTime, packet: PacketObservation) {
+    /// line. Sizes, a hash and the reservation only; the text never reaches the timeline. A
+    /// worker that outlived [`MAX_IN_FLIGHT`] may report after the loop recovered with a newer
+    /// look; only a packet that still owns the in-flight mark is recorded, so it cannot be
+    /// attached to the newer check. Returns whether the packet was recorded.
+    pub fn note_packet(
+        &mut self,
+        look_at: SystemTime,
+        at: SystemTime,
+        packet: PacketObservation,
+    ) -> bool {
+        if self.in_flight_since != Some(look_at) {
+            return false;
+        }
         self.diagnostics.record_packet(at, packet);
+        true
     }
 
     /// Cheap check: pause/exclusion, then the bubble gate, the hourly bucket and the schedule.
@@ -291,14 +314,23 @@ impl LookHost {
     /// records its reason in the diagnostics timeline.
     pub fn poll(&mut self, ledger: &Ledger, gate: &BubbleGate, input: LookInput<'_>) -> Poll {
         let budget = budget_state(ledger, input.now, input.rules);
+        let workspace = workspace_of(input.signals.events);
         if input.paused {
-            self.diagnostics
-                .record_poll(input.now, PollReason::Paused, budget);
+            self.diagnostics.record_poll(
+                input.now,
+                PollReason::Paused,
+                budget,
+                workspace.as_deref(),
+            );
             return Poll::Paused;
         }
         if !input.allowed {
-            self.diagnostics
-                .record_poll(input.now, PollReason::Excluded, budget);
+            self.diagnostics.record_poll(
+                input.now,
+                PollReason::Excluded,
+                budget,
+                workspace.as_deref(),
+            );
             return Poll::Excluded;
         }
         if let Some(since) = self.in_flight_since {
@@ -311,22 +343,26 @@ impl LookHost {
                 .duration_since(since)
                 .is_ok_and(|age| age >= MAX_IN_FLIGHT);
             if !timed_out {
-                self.diagnostics
-                    .record_poll(input.now, PollReason::Busy, budget);
+                self.diagnostics.record_poll(
+                    input.now,
+                    PollReason::Busy,
+                    budget,
+                    workspace.as_deref(),
+                );
                 return Poll::InFlight;
             }
             self.in_flight_since = None;
         }
         if input.explicit_busy {
             self.diagnostics
-                .record_poll(input.now, PollReason::Busy, budget);
+                .record_poll(input.now, PollReason::Busy, budget, workspace.as_deref());
             return Poll::ExplicitBusy;
         }
         // The user must have stopped acting, and the workspace must have settled: a look is
         // about what they were looking at, not what they were leaving.
         if input.idle.is_some_and(|idle| idle < MIN_IDLE) {
             self.diagnostics
-                .record_poll(input.now, PollReason::Idle, budget);
+                .record_poll(input.now, PollReason::Idle, budget, workspace.as_deref());
             return Poll::Idle;
         }
         if input.focus_since.is_some_and(|focus| {
@@ -335,34 +371,54 @@ impl LookHost {
                 .duration_since(focus)
                 .is_ok_and(|age| age < WORKSPACE_SETTLE)
         }) {
-            self.diagnostics
-                .record_poll(input.now, PollReason::Settling, budget);
+            self.diagnostics.record_poll(
+                input.now,
+                PollReason::Settling,
+                budget,
+                workspace.as_deref(),
+            );
             return Poll::Settling;
         }
         let topic = look_topic(input.signals.events);
         match gate.allow(input.now, &topic) {
             GateDecision::Allow => {}
             decision => {
-                self.diagnostics
-                    .record_poll(input.now, PollReason::Gated(decision), budget);
+                self.diagnostics.record_poll(
+                    input.now,
+                    PollReason::Gated(decision),
+                    budget,
+                    workspace.as_deref(),
+                );
                 return Poll::Gated(decision);
             }
         }
         if !within_rules_budget(ledger, input.now, input.rules) {
-            self.diagnostics
-                .record_poll(input.now, PollReason::OverBudget, budget);
+            self.diagnostics.record_poll(
+                input.now,
+                PollReason::OverBudget,
+                budget,
+                workspace.as_deref(),
+            );
             return Poll::OverBudget;
         }
         match self.schedule.check(input.now, input.signals) {
             Err(reason) => {
-                self.diagnostics
-                    .record_poll(input.now, PollReason::NotDue(reason), budget);
+                self.diagnostics.record_poll(
+                    input.now,
+                    PollReason::NotDue(reason),
+                    budget,
+                    workspace.as_deref(),
+                );
                 Poll::NotDue
             }
             Ok(digest) => {
                 let interval = digest.digest(input.ring_since, input.spans);
-                self.diagnostics
-                    .record_poll(input.now, PollReason::Due, budget);
+                self.diagnostics.record_poll(
+                    input.now,
+                    PollReason::Due,
+                    budget,
+                    workspace.as_deref(),
+                );
                 let look = look_from(
                     input.now,
                     interval,
@@ -397,7 +453,11 @@ impl LookHost {
         } = settlement;
         // A worker that outlived MAX_IN_FLIGHT may settle after the loop recovered and started
         // a newer look; releasing that look's mark here would allow a third concurrent call.
-        if self.in_flight_since == Some(look.at) {
+        // Its answer also no longer belongs to the check the timeline now holds, so the judge
+        // and bubble lines are not recorded: attaching them to the newer check would credit it
+        // with an answer it never produced.
+        let current = self.in_flight_since == Some(look.at);
+        if current {
             self.in_flight_since = None;
         }
         let shown = delivery == Delivered::Bubble;
@@ -521,10 +581,12 @@ impl LookHost {
             outcome,
             latency_ms,
         });
-        self.diagnostics
-            .record_judge(at, answer, latency_ms, charged);
-        if let Some(outcome) = record {
-            self.diagnostics.record_bubble(at, outcome);
+        if current {
+            self.diagnostics
+                .record_judge(at, answer, latency_ms, charged);
+            if let Some(outcome) = record {
+                self.diagnostics.record_bubble(at, outcome);
+            }
         }
         let issue = judge_issue.or_else(|| {
             (superseded && wanted && delivery != Delivered::Tray).then(|| {
@@ -553,6 +615,17 @@ pub fn target_moved(expected: Option<&TargetVersion>, current: Option<&TargetVer
         (Some(expected), Some(current)) => !expected.matches(current),
         (Some(_), None) => true,
     }
+}
+
+/// The workspace kind of the ring's newest focus event, for the timeline only. The app id
+/// itself is not kept: the mapping returns a bounded label ("word") or nothing.
+fn workspace_of(events: &[AttentionEvent]) -> Option<String> {
+    for event in events.iter().rev() {
+        if let AttentionEventKind::FocusChanged { app, .. } = &event.kind {
+            return app.as_deref().and_then(crate::work_packet::workspace_kind);
+        }
+    }
+    None
 }
 
 /// The topic a look would speak about: the newest focus change's app and title. With none in
@@ -1905,6 +1978,10 @@ mod tests {
             Poll::InFlight,
             "the second look is still running"
         );
+        // The stale answer is not kept either: a judge line here would attach to the second
+        // check in the replay and credit it with an answer it never produced.
+        let counts = host.diagnostics().counts();
+        assert_eq!((counts.judge_silent, counts.judge_spoke), (0, 0));
 
         // The second worker's own report does release it.
         host.abandon(second.at);
@@ -1912,6 +1989,50 @@ mod tests {
             check(&mut host, &ledger, &gate, &rules, at(1953), &interval, &[]),
             Poll::InFlight
         );
+    }
+
+    #[test]
+    fn a_stale_worker_cannot_attach_its_packet_to_a_newer_look() {
+        let rules = rules();
+        let gate = open_gate(&rules);
+        let ledger = Ledger::memory();
+        let mut host = LookHost::new(&rules);
+        let first = due_look(&mut host, &ledger, &gate, &rules);
+        let interval = [
+            focus(at(0), "com.apple.Safari", "Docs"),
+            click(at(800)),
+            click(at(1600)),
+        ];
+        let second = match check(&mut host, &ledger, &gate, &rules, at(1900), &interval, &[]) {
+            Poll::Due(look) => look,
+            other => panic!("expected a recovered look, got {other:?}"),
+        };
+
+        let packet = PacketObservation {
+            chars: 120,
+            tokens: 40,
+            reserved: 44,
+            nodes: 3,
+            hash: 7,
+            truncated: false,
+        };
+        // The stale worker's packet describes the first check, not the newer one; recording it
+        // would attach it to the newer check and orphan the newer worker's own packet.
+        assert!(!host.note_packet(first.at, at(1950), packet));
+        assert!(
+            !host
+                .diagnostics()
+                .observations()
+                .iter()
+                .any(|line| matches!(line.stage, LookStage::Packet(_)))
+        );
+
+        // The newer worker's own packet is recorded.
+        assert!(host.note_packet(second.at, at(1951), packet));
+        assert!(matches!(
+            host.diagnostics().last().map(|line| &line.stage),
+            Some(LookStage::Packet(_))
+        ));
     }
 
     #[test]

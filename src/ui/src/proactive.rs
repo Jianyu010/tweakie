@@ -11,9 +11,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use ambient_rt::api::{
     AnalysisResult, Cancel, DEFAULT_INPUT_TOKENS, Delivered, DraftSource, GateDecision, Judge,
-    JudgePrompt, Look, LookHost, MAX_RECENT_ACTIONS, MIN_IDLE, PacketObservation, PacketSlice,
-    PacketSource, PollReason, Route, SliceKind, WorkPacket, WorkspaceIdentity,
-    reservation_for_limits, route, spoken_line,
+    JudgePrompt, Look, LookHost, LookStop, MAX_RECENT_ACTIONS, MIN_IDLE, PacketObservation,
+    PacketSlice, PacketSource, Route, SliceKind, WorkPacket, WorkspaceIdentity,
+    reservation_for_limits, route, spoken_line, workspace_kind,
 };
 use contracts::{
     AttentionEvent, AttentionEventKind, Budget, DocumentId, Issue, OutputGrade, TargetAnchor,
@@ -189,12 +189,6 @@ pub fn build_packet(look: &Look, input: &PacketInput) -> WorkPacket {
         recent_actions: input.recent_actions.clone(),
         said_recently: look.prompt.said_recently.clone(),
     }
-}
-
-fn workspace_kind(app: &str) -> Option<String> {
-    let id = app.to_ascii_lowercase();
-    (id.contains("winword") || id.contains("microsoft word") || id == "word")
-        .then(|| "word".to_owned())
 }
 
 fn reader_context(input: &PacketInput) -> ReaderContext {
@@ -384,7 +378,7 @@ pub fn spawn_look(
                 JudgeStatus::Ready(agent) => agent,
                 JudgeStatus::Unavailable(reason) => {
                     eprintln!("tweakie: proactive look skipped: {reason}");
-                    lock(&host).abandon(look_at);
+                    lock(&host).stop_look(look_at, LookStop::JudgeUnavailable);
                     return;
                 }
             };
@@ -400,7 +394,7 @@ pub fn spawn_look(
                 .unwrap_or_default();
             if remaining.is_zero() {
                 eprintln!("tweakie: proactive look skipped: the packet expired before the call");
-                lock(&host).abandon(look_at);
+                lock(&host).stop_look(look_at, LookStop::PacketExpired);
                 return;
             }
             let output_limit = budgets.oneshot_model_max_tokens.max(1);
@@ -427,7 +421,7 @@ pub fn spawn_look(
                 eprintln!(
                     "tweakie: proactive look skipped: capture or front changed before the call"
                 );
-                lock(&host).abandon(look_at);
+                lock(&host).stop_look(look_at, LookStop::FrontChanged);
                 return;
             }
             // Reserve the declared input budget plus the output ceiling before the packet is
@@ -445,15 +439,9 @@ pub fn spawn_look(
                 eprintln!(
                     "tweakie: proactive look skipped: the hour could not reserve {needed} tokens"
                 );
-                let mut host = lock(&host);
-                let session = lock(&state.session);
-                host.note_skip(
-                    SystemTime::now(),
-                    PollReason::OverBudget,
-                    session.ledger(),
-                    &proactive_rules,
-                );
-                host.abandon(look_at);
+                // The due poll already recorded the hour's budget; this is the stop that
+                // followed it, not a second poll.
+                lock(&host).stop_look(look_at, LookStop::OverBudget);
                 return;
             };
             // The packet is built here, after the front re-check, so the slice describes what is
@@ -467,12 +455,13 @@ pub fn spawn_look(
                 lock(&state.session)
                     .ledger_mut()
                     .release_reservation(reservation);
-                lock(&host).abandon(look_at);
+                lock(&host).stop_look(look_at, LookStop::PacketOverBudget);
                 return;
             }
-            {
+            let recorded = {
                 let mut host = lock(&host);
                 host.note_packet(
+                    look_at,
                     SystemTime::now(),
                     PacketObservation {
                         chars: rendered.chars,
@@ -482,21 +471,24 @@ pub fn spawn_look(
                         hash: rendered.hash,
                         truncated: rendered.truncated,
                     },
+                )
+            };
+            // Size, hash and version only; the packet's text never reaches a log. A stale worker's
+            // packet belongs to no tracked check, so its line would only mislead.
+            if recorded {
+                eprintln!(
+                    "tweakie: proactive packet: {} chars, ~{} tokens, reserved {}, nodes {}, hash {:016x}, target {:?}",
+                    rendered.chars,
+                    rendered.tokens,
+                    rendered.reservation,
+                    rendered.nodes,
+                    rendered.hash,
+                    built.target_version.as_ref().map(|version| (
+                        version.target_anchor.0.as_str(),
+                        version.target_hash.0.as_str()
+                    )),
                 );
             }
-            // Size, hash and version only; the packet's text never reaches a log.
-            eprintln!(
-                "tweakie: proactive packet: {} chars, ~{} tokens, reserved {}, nodes {}, hash {:016x}, target {:?}",
-                rendered.chars,
-                rendered.tokens,
-                rendered.reservation,
-                rendered.nodes,
-                rendered.hash,
-                built.target_version.as_ref().map(|version| (
-                    version.target_anchor.0.as_str(),
-                    version.target_hash.0.as_str()
-                )),
-            );
             look.prompt.digest = rendered.text;
             // The said-recently lines travel in the packet text now; the separate prompt field
             // is cleared so the model is told once and the usage estimate counts them once.
@@ -516,7 +508,7 @@ pub fn spawn_look(
                 lock(&state.session)
                     .ledger_mut()
                     .release_reservation(reservation);
-                lock(&host).abandon(look_at);
+                lock(&host).stop_look(look_at, LookStop::PacketExpired);
                 return;
             }
             let budget = Budget {
@@ -730,7 +722,7 @@ pub fn spawn_look(
         });
     if let Err(error) = spawned {
         let _ = running.compare_exchange(generation, 0, Ordering::Release, Ordering::Acquire);
-        lock(&unstarted_host).abandon(look_at);
+        lock(&unstarted_host).stop_look(look_at, LookStop::WorkerFailed);
         eprintln!("tweakie: could not start the proactive judge: {error}");
     }
 }

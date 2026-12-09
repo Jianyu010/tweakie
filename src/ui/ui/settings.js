@@ -859,6 +859,47 @@ async function revokeGrant(grant) {
 
 /* ---- Proactive ------------------------------------------------------------ */
 
+/** @param {string} name @param {string} text */
+function downloadText(name, text) {
+  const url = URL.createObjectURL(new Blob([text], { type: "application/x-ndjson" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  // WebKit ignores a click on an anchor that is not in the document, and revoking the blob
+  // URL before the save commits can cancel it; mount the anchor first and free the URL later.
+  link.hidden = true;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
+/** @param {string} command @param {string} name */
+async function downloadEval(command, name) {
+  const note = $("eval-status");
+  UI.status(note, "", "muted");
+  try {
+    const text = await invoke(command);
+    downloadText(name, text);
+    UI.status(
+      note,
+      t("settings.proactive.eval.downloaded", "The metadata file was downloaded."),
+      "muted",
+    );
+  } catch (e) {
+    UI.status(
+      note,
+      tf(t("settings.proactive.eval.failed", "Could not export the metadata: {error}"), {
+        error: String(e),
+      }),
+      "warn",
+    );
+  }
+}
+
+$("eval-looks").onclick = () => downloadEval("export_look_timeline", "tweakie-look-timeline.jsonl");
+$("eval-loop").onclick = () => downloadEval("export_loop_metrics", "tweakie-word-loop.jsonl");
+
 /** @param {string} id */
 function fieldNumber(id) {
   return Number(/** @type {HTMLInputElement} */ ($(id)).value) || 0;
