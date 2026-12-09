@@ -1473,48 +1473,57 @@ fn observe_target(
         NodeAction::Toggle => {
             observation.toggled = read
                 .then(|| {
-                    // SAFETY: pattern lookup and state read on a live element; no state is
-                    // changed.
+                    // SAFETY: pattern lookup on a live element; no state is changed.
                     unsafe {
                         element
                             .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
                     }
                     .ok()
-                    .and_then(|pattern| unsafe { pattern.CurrentToggleState() }.ok())
                 })
                 .flatten()
+                .and_then(|pattern| {
+                    ready(deadline)?;
+                    // SAFETY: state read on a live element; no state is changed.
+                    unsafe { pattern.CurrentToggleState() }.ok()
+                })
                 .and_then(toggle_state);
         }
         NodeAction::Select => {
             observation.selected = read
                 .then(|| {
-                    // SAFETY: pattern lookup and state read on a live element; no state is
-                    // changed.
+                    // SAFETY: pattern lookup on a live element; no state is changed.
                     unsafe {
                         element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
                             UIA_SelectionItemPatternId,
                         )
                     }
                     .ok()
-                    .and_then(|pattern| unsafe { pattern.CurrentIsSelected() }.ok())
                 })
                 .flatten()
+                .and_then(|pattern| {
+                    ready(deadline)?;
+                    // SAFETY: state read on a live element; no state is changed.
+                    unsafe { pattern.CurrentIsSelected() }.ok()
+                })
                 .map(|selected| selected.as_bool());
         }
         NodeAction::Expand | NodeAction::Collapse => {
             observation.expanded = read
                 .then(|| {
-                    // SAFETY: pattern lookup and state read on a live element; no state is
-                    // changed.
+                    // SAFETY: pattern lookup on a live element; no state is changed.
                     unsafe {
                         element.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
                             UIA_ExpandCollapsePatternId,
                         )
                     }
                     .ok()
-                    .and_then(|pattern| unsafe { pattern.CurrentExpandCollapseState() }.ok())
                 })
                 .flatten()
+                .and_then(|pattern| {
+                    ready(deadline)?;
+                    // SAFETY: state read on a live element; no state is changed.
+                    unsafe { pattern.CurrentExpandCollapseState() }.ok()
+                })
                 .and_then(expand_state);
         }
     }
