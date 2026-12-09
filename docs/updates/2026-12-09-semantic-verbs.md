@@ -17,10 +17,12 @@
   channel and the verbs it may name.
 
   The snapshot already records which semantic actions each interactive node advertises.
-  `ActTools` checks that record before Guard or the driver runs: a verb the node does not advertise
-  is refused as `Unsupported` with no side effect, no budget spent and no offer to act further.
-  The driver checks again after re-resolving the node by identity: a missing pattern is refused
-  by name, so an outdated or incomplete snapshot cannot cause a guessed action.
+  `ActTools` checks that record before Guard or the driver runs: a verb missing from a completed
+  probe is refused as `Unsupported` with no side effect, no budget spent and no offer to act
+  further. An empty set is unknown rather than unsupported — a platform that does not probe yet,
+  a non-interactive role or a walk cut by its budget — so it falls through to the driver, which
+  checks again after re-resolving the node by identity: a missing pattern is refused by name, so
+  an outdated or incomplete snapshot cannot cause a guessed action.
 
   Verification reuses the action observation: after the result is reported, the driver re-reads
   only the acted verb's own state within the existing short deadline — the toggle state, the

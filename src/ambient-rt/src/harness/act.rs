@@ -237,16 +237,20 @@ impl ToolDispatchPort for ActTools {
                 );
             }
         };
-        // The snapshot already recorded which semantic actions the node advertises. A verb it
-        // does not declare is refused here, before Guard or the driver: an unknown capability is
-        // never tried in the hope a pattern exists.
-        if let Some(verb) = contracts::NodeVerb::parse(&request.verb) {
-            let declared = resolved.0.node(&resolved.1).is_some_and(|node| {
-                node.actions
-                    .iter()
-                    .filter_map(|kind| kind.verb())
-                    .any(|known| known == verb)
-            });
+        // A completed probe that recorded the node's actions proves which verbs it supports. A
+        // verb missing from that set is refused here, before Guard or the driver: it is never
+        // tried in the hope a pattern exists. An empty set means unknown or unprobed (another
+        // platform, a non-interactive role or a cut walk), so it falls through to the driver's
+        // own pattern check instead of being read as "unsupported".
+        if let Some(verb) = contracts::NodeVerb::parse(&request.verb)
+            && let Some(node) = resolved.0.node(&resolved.1)
+            && !node.actions.is_empty()
+        {
+            let declared = node
+                .actions
+                .iter()
+                .filter_map(|kind| kind.verb())
+                .any(|known| known == verb);
             if !declared {
                 return self.refused(
                     call,
@@ -691,6 +695,22 @@ mod tests {
             tools.take_offer().is_some(),
             "the refusal is visible in the panel"
         );
+    }
+
+    #[test]
+    fn an_unprobed_action_set_is_unknown_and_falls_through_to_the_driver() {
+        // An empty action set is "unknown", not "unsupported": a platform without probing or a
+        // truncated walk still reaches the driver, whose pattern lookup is the real check.
+        let resolution = NodeResolution::Found {
+            snapshot: snapshot_with(Vec::new()),
+            node: NodeId("uia-rt:1.2".into()),
+        };
+        let (tools, control) = tools(policy(&["toggle"], &[]), resolution);
+        let result = tools.call(&act_call(node_request("toggle")), &Cancel::default());
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
+        assert_eq!(control.calls.load(Ordering::SeqCst), 1);
+        let summary = result.action.expect("an act result carries a summary");
+        assert!(summary.dispatched);
     }
 
     #[test]
