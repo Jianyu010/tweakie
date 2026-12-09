@@ -4,22 +4,28 @@
   budget shows the policy-wide allowance the gate applies. The list comes from the same policy
   object the action gate reads on each check, so it follows hand edits to the file and a grant
   written by an "always" authorization appears without a restart. An unreadable or fail-closed
-  policy shows its note above the list instead of presenting an empty grant set as the whole
-  story.
+  policy shows its note above the list, and the list itself says it is unavailable instead of
+  presenting an empty grant set as the whole story.
 
   Each row has Revoke. The revoke runs under the same policy-change lock as the allowlist edits
   and the final provider send, then writes the policy through the guard, so the file and the
   live gate agree before the call returns. The grant is audited, the conversation's copy of the
   same app, verbs and mode is dropped, and outstanding confirmations for those verbs are
-  cancelled; the next action that needs the permission asks for authorization again. Revoking a
-  verb the grant does not cover, or repeating a revoke, is a no-op, and a missing policy file is
-  not created. Executed actions are not rolled back, and the e-stop state is untouched. The
-  command returns the fresh list, so the page renders what the store holds rather than assuming
-  the removal. Listing and revoking dispatch no actions and do not take focus.
+  cancelled; the next action that needs the permission asks for authorization again. A
+  confirmation card for the withdrawn grant is dropped with its ticket, so the panel never offers
+  a Confirm that cannot run. Revoking a verb the grant does not cover, or repeating a revoke, is
+  a no-op, and a missing policy file is not created; a no-op does not pin the store's memo, so a
+  concurrent hand edit is still seen on the next read. An empty verb set withdraws the whole
+  grant, which is how a hand-written grant with no usable verb is removed; a grant with no app is
+  not listed because it can never cover an action. Executed actions are not rolled back, and the
+  e-stop state is untouched. The command returns the fresh list, so the page renders what the
+  store holds rather than assuming the removal. Listing and revoking dispatch no actions and do
+  not take focus.
 
-  Unit tests cover the store revoke (only the named verbs, grant removal when empty, wrong mode,
+  Unit tests cover the store revoke (only the named verbs, whole-grant removal, wrong mode,
   missing file, idempotence), targeted cancellation of confirmation tickets by grant, the
-  session-copy removal through the guard, and the camelCase settings payload. The local format,
+  session-copy removal through the guard, and the camelCase settings payload with blank app and
+  verb filtering. The local format,
   lint, workspace test, layer, i18n and use-case gates pass. This is a settings surface only; no
   live desktop claim is made.
   - Closes [#522](https://github.com/Jianyu010/tweakie/issues/522).

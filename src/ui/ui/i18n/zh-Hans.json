@@ -105,6 +105,7 @@
   "settings.access.grants.title": "长期动作授权",
   "settings.access.grants.note": "这些应用无需询问即可执行动作，范围限于所列动词和预算。撤销后，下一次此类动作会重新询问。",
   "settings.access.grants.empty": "还没有长期动作授权。当你选择“始终”允许某个应用后，它会显示在这里。",
+  "settings.access.grants.unavailable": "在策略文件可读取之前，无法显示授权列表。",
   "settings.access.grants.revoke": "撤销",
   "settings.access.grants.revoke-label": "撤销为 {app} 允许的动作",
   "settings.access.grants.verbs": "动词：{verbs}",

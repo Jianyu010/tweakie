@@ -53,12 +53,13 @@ impl TicketBook {
     }
 
     /// Cancels the confirmations issued under the grant for `app` in `mode` covering `verbs`;
-    /// a confirmation for another grant keeps waiting.
+    /// an empty `verbs` cancels every confirmation for that app and mode. A confirmation for
+    /// another grant keeps waiting.
     pub(crate) fn clear_grant(&mut self, app: &str, mode: ActMode, verbs: &[String]) {
         self.pending.retain(|_, pending| {
             !(pending.app == app
                 && pending.mode == mode
-                && verbs.iter().any(|verb| verb == &pending.verb))
+                && (verbs.is_empty() || verbs.iter().any(|verb| verb == &pending.verb)))
         });
     }
 
@@ -255,6 +256,19 @@ mod tests {
         // The other app's delete and the same app's click still confirm.
         book.consume(&kept_ticket, &kept_print, now).unwrap();
         book.consume(&other_ticket, &other_print, now).unwrap();
+    }
+
+    #[test]
+    fn an_empty_verb_list_cancels_every_confirmation_for_the_grant() {
+        let mut book = TicketBook::default();
+        let now = Instant::now();
+        for (verb, app) in [("click", "app-a"), ("delete", "app-a"), ("click", "app-b")] {
+            let request = request(verb, serde_json::json!({}));
+            let print = ticket_fingerprint(app, ActMode::Inline, &request);
+            book.issue(print, app, ActMode::Inline, verb, now);
+        }
+        book.clear_grant("app-a", ActMode::Inline, &[]);
+        assert_eq!(book.pending.len(), 1);
     }
 
     #[test]

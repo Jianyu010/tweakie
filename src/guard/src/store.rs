@@ -309,13 +309,12 @@ impl ActionPolicyPort for PolicyStore {
     }
 
     /// Removes `verbs` from the standing grant for `app` in `mode`, dropping the grant when no
-    /// verb is left. A missing file or a grant that is already gone is an idempotent success: the
-    /// user asked for the permission to be absent, and it is.
+    /// verb is left; an empty `verbs` removes the whole grant. A missing file or a grant that is
+    /// already gone is an idempotent success: the user asked for the permission to be absent, and
+    /// it is. A no-op leaves the memo alone, so the next `policy()` re-checks the file instead of
+    /// pinning content read before a hand edit.
     fn revoke_grant(&self, app: &str, verbs: &[String], mode: ActMode) -> Result<(), Issue> {
-        if app.trim().is_empty()
-            || verbs.is_empty()
-            || verbs.iter().any(|verb| verb.trim().is_empty())
-        {
+        if app.trim().is_empty() || verbs.iter().any(|verb| verb.trim().is_empty()) {
             return Err(Issue::new(
                 IssueKind::PermissionDenied,
                 "the revoke names an empty app or verb",
@@ -346,6 +345,11 @@ impl ActionPolicyPort for PolicyStore {
             if existing.app != app || granted_mode(existing) != mode {
                 continue;
             }
+            if verbs.is_empty() {
+                emptied.push(index);
+                changed = true;
+                continue;
+            }
             let before = existing.verbs.len();
             existing
                 .verbs
@@ -360,13 +364,13 @@ impl ActionPolicyPort for PolicyStore {
                 stored.grants.remove(index);
             }
             Self::write(&self.path, &stored)?;
+            *loaded = Loaded {
+                policy: stored,
+                stamp: Self::stamp(&self.path).ok().flatten(),
+                note: None,
+                stale: false,
+            };
         }
-        *loaded = Loaded {
-            policy: stored,
-            stamp: Self::stamp(&self.path).ok().flatten(),
-            note: None,
-            stale: false,
-        };
         Ok(())
     }
 }
@@ -777,6 +781,19 @@ mod tests {
             )
             .unwrap();
         assert_eq!(store.policy(), granted());
+
+        // A hand-written grant with a blank verb grants nothing from that verb, but it can still
+        // be withdrawn whole: an empty verb list removes the grant.
+        let mut hand = granted();
+        hand.grants[0].verbs = vec!["click".into(), String::new()];
+        PolicyStore::write(&path, &hand).unwrap();
+        store
+            .revoke_grant("com.apple.TextEdit", &[], ActMode::Inline)
+            .unwrap();
+        assert!(store.policy().grants.is_empty());
+        let (reopened, note) = PolicyStore::open(path.clone());
+        assert!(note.is_none());
+        assert!(reopened.policy().grants.is_empty());
 
         // With no file there is nothing to revoke, and the revoke does not create one.
         let missing = TempDir::new("revoke-missing");

@@ -99,8 +99,9 @@ pub trait ActionPolicyPort: Send + Sync {
     }
 
     /// Removes `verbs` from the standing grant for `app` in `mode`, and removes the grant when no
-    /// verb is left. The write must take effect for the next [`Self::policy`] call; a source that
-    /// cannot edit grants returns an issue.
+    /// verb is left. An empty `verbs` removes the whole grant, so a hand-written grant with no
+    /// usable verb can still be withdrawn. The write must take effect for the next
+    /// [`Self::policy`] call; a source that cannot edit grants returns an issue.
     fn revoke_grant(&self, _app: &str, _verbs: &[String], _mode: ActMode) -> Result<(), Issue> {
         Err(Issue::new(
             IssueKind::Unsupported,
@@ -305,24 +306,26 @@ impl Guard {
         Ok(grant)
     }
 
-    /// Withdraws `verbs` from the standing grant for `app` in `mode`. The policy write happens
+    /// Withdraws `verbs` from the standing grant for `app` in `mode`; an empty `verbs` withdraws
+    /// the whole grant. The policy write happens
     /// under the book lock so it cannot interleave with a check: the next action sees the grant
     /// gone, its outstanding confirmation dies with it, and a session grant for the same verbs is
     /// dropped too. Executed actions are not touched. The e-stop state is independent.
     pub fn revoke_grant(&self, app: &str, verbs: &[String], mode: ActMode) -> Result<(), Issue> {
-        if app.trim().is_empty()
-            || verbs.is_empty()
-            || verbs.iter().any(|verb| verb.trim().is_empty())
-        {
+        if app.trim().is_empty() || verbs.iter().any(|verb| verb.trim().is_empty()) {
             return Err(Issue::new(
                 IssueKind::PermissionDenied,
                 "the revoke names an empty app or verb",
             ));
         }
         let mut book = self.book();
+        let what = if verbs.is_empty() {
+            "the whole grant".to_owned()
+        } else {
+            format!("`{}`", verbs.join("`, `"))
+        };
         self.audit_event(&format!(
-            "the user revoked `{}` for `{app}` in {} mode",
-            verbs.join("`, `"),
+            "the user revoked {what} for `{app}` in {} mode",
             grants::mode_name(mode),
         ))?;
         if let Err(issue) = self.policy.revoke_grant(app, verbs, mode) {
@@ -334,6 +337,9 @@ impl Guard {
         book.session_grants.retain_mut(|existing| {
             if existing.app != app || grants::granted_mode(existing) != mode {
                 return true;
+            }
+            if verbs.is_empty() {
+                return false;
             }
             existing
                 .verbs
@@ -707,6 +713,9 @@ mod tests {
             policy.grants.retain_mut(|grant| {
                 if grant.app != app || grants::granted_mode(grant) != mode {
                     return true;
+                }
+                if verbs.is_empty() {
+                    return false;
                 }
                 grant
                     .verbs
@@ -1653,6 +1662,18 @@ mod tests {
                 .iter()
                 .any(|event| event.message.contains("the user revoked"))
         );
+    }
+
+    #[test]
+    fn an_empty_verb_list_revokes_the_whole_grant() {
+        let (guard, policy_port, _) = guard(policy(&["click"], budget(5, 5)));
+        guard
+            .revoke_grant("com.apple.TextEdit", &[], ActMode::Inline)
+            .unwrap();
+        assert!(policy_port.policy().grants.is_empty());
+        // A blank app is still not a grant to withdraw.
+        let issue = guard.revoke_grant("  ", &[], ActMode::Inline).unwrap_err();
+        assert_eq!(issue.kind, IssueKind::PermissionDenied);
     }
 
     #[test]

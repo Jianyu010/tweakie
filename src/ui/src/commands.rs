@@ -1034,6 +1034,27 @@ pub fn revoke_action_grant(
         .guard
         .revoke_grant(&app, &verbs, mode)
         .map_err(|issue| issue.message)?;
+    // A confirmation card for the withdrawn grant can no longer run; drop it like an e-stop,
+    // instead of leaving a Confirm button whose ticket Guard just cancelled.
+    let withdrawn = {
+        let action = lock(&state.action);
+        matches!(
+            &action.pending,
+            Some(PendingCard::Action(pending))
+                if revoke_covers(
+                    &pending.offer.app,
+                    pending.offer.mode,
+                    &pending.offer.request.verb,
+                    &app,
+                    &verbs,
+                    mode,
+                )
+        )
+    };
+    if withdrawn {
+        state.cancel_tools();
+        clear_action(&state);
+    }
     emit_panel(&handle);
     Ok(grant_views(&state.guard.policy()))
 }
@@ -2052,15 +2073,41 @@ pub struct GrantBudget {
     per_hour: u32,
 }
 
+/// Whether revoking `app` + `verbs` + `mode` withdraws the grant behind an offered action. An
+/// empty verb list is the whole grant.
+fn revoke_covers(
+    app: &str,
+    mode: ActMode,
+    verb: &str,
+    revoked_app: &str,
+    revoked_verbs: &[String],
+    revoked_mode: ActMode,
+) -> bool {
+    app == revoked_app
+        && mode == revoked_mode
+        && (revoked_verbs.is_empty() || revoked_verbs.iter().any(|revoked| revoked == verb))
+}
+
 fn grant_views(policy: &ActionPolicy) -> Vec<GrantView> {
     policy
         .grants
         .iter()
+        // A grant with no app can never cover an action (`check` denies a blank app before any
+        // lookup), so it is not a standing permission the user can act on.
+        .filter(|grant| !grant.app.trim().is_empty())
         .map(|grant| {
             let budget = grant.budget.unwrap_or(policy.budget);
             GrantView {
                 app: grant.app.clone(),
-                verbs: grant.verbs.clone(),
+                // A blank verb grants nothing, and sending it would make the whole revoke
+                // request invalid; the remaining verbs (or the whole grant when none remain)
+                // are what the row offers to withdraw.
+                verbs: grant
+                    .verbs
+                    .iter()
+                    .filter(|verb| !verb.trim().is_empty())
+                    .cloned()
+                    .collect(),
                 mode: grant.mode.unwrap_or_default(),
                 budget: GrantBudget {
                     per_session: budget.per_session,
@@ -4876,7 +4923,7 @@ mod tests {
             grants: vec![
                 contracts::ActionGrant {
                     app: "com.example.editor".into(),
-                    verbs: vec!["invoke".into(), "set-value".into()],
+                    verbs: vec!["invoke".into(), String::new(), "set-value".into()],
                     mode: None,
                     budget: Some(contracts::ActionBudget {
                         per_session: 3,
@@ -4889,11 +4936,20 @@ mod tests {
                     mode: Some(ActMode::Background),
                     budget: None,
                 },
+                contracts::ActionGrant {
+                    app: "  ".into(),
+                    verbs: vec!["click".into()],
+                    mode: None,
+                    budget: None,
+                },
             ],
             ..ActionPolicy::default()
         };
         let json = serde_json::to_value(grant_views(&policy)).unwrap();
+        // A blank app grants nothing and is not a row; a blank verb is not offered.
+        assert_eq!(json.as_array().unwrap().len(), 2);
         assert_eq!(json[0]["app"], "com.example.editor");
+        assert_eq!(json[0]["verbs"].as_array().unwrap().len(), 2);
         assert_eq!(json[0]["verbs"][1], "set-value");
         // A hand-written grant without a mode is the inline grant it means.
         assert_eq!(json[0]["mode"], "inline");

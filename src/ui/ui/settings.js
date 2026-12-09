@@ -403,7 +403,7 @@ async function refresh() {
     staleApps = s.staleApps;
     renderAllowedApps();
   }
-  renderGrants(s.grants ?? []);
+  renderGrants(s.grants ?? [], Boolean(s.grantsNote));
   const grantsNote = s.grantsNote ?? "";
   $("grants-note").hidden = grantsNote === "";
   $("grants-note").textContent = grantsNote;
@@ -703,17 +703,22 @@ function grantDetail(grant) {
   return parts.join(" · ");
 }
 
-/** @param {GrantView[]} grants */
-function renderGrants(grants) {
+/** @param {GrantView[]} grants @param {boolean} unavailable */
+function renderGrants(grants, unavailable) {
   const list = $("grants");
   if (grants.length === 0) {
     list.replaceChildren(
       Object.assign(document.createElement("div"), {
         className: "row status",
-        textContent: t(
-          "settings.access.grants.empty",
-          'No standing action grants. One appears here after you allow an app "always".',
-        ),
+        textContent: unavailable
+          ? t(
+              "settings.access.grants.unavailable",
+              "Grants are unavailable until the policy file can be read.",
+            )
+          : t(
+              "settings.access.grants.empty",
+              'No standing action grants. One appears here after you allow an app "always".',
+            ),
       }),
     );
     return;
@@ -764,7 +769,7 @@ async function revokeGrant(grant, button) {
       verbs: grant.verbs,
       mode: grant.mode,
     });
-    renderGrants(next);
+    renderGrants(next, false);
     UI.status(
       note,
       tf(
