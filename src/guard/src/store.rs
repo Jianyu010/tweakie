@@ -309,7 +309,8 @@ impl ActionPolicyPort for PolicyStore {
     }
 
     /// Removes `verbs` from the standing grant for `app` in `mode`, dropping the grant when no
-    /// verb is left; an empty `verbs` removes the matching grants that have no usable verb. A
+    /// usable verb is left; an empty `verbs` removes the matching grants that have no usable
+    /// verb. A
     /// missing file or a grant that is
     /// already gone is an idempotent success: the user asked for the permission to be absent, and
     /// it is. A no-op leaves the memo alone, so the next `policy()` re-checks the file instead of
@@ -361,7 +362,9 @@ impl ActionPolicyPort for PolicyStore {
                 .verbs
                 .retain(|verb| !verbs.iter().any(|revoked| revoked == verb));
             changed |= existing.verbs.len() != before;
-            if before > 0 && existing.verbs.is_empty() {
+            // The row lists only usable verbs, so a blank leftover like ["click", ""] would
+            // otherwise survive as a verb-less row that one Revoke was supposed to remove.
+            if existing.verbs.iter().all(|verb| verb.trim().is_empty()) {
                 emptied.push(index);
             }
         }
@@ -766,6 +769,27 @@ mod tests {
         store
             .revoke_grant("com.apple.TextEdit", &["type".into()], ActMode::Inline)
             .unwrap();
+        let (reopened, note) = PolicyStore::open(path);
+        assert!(note.is_none());
+        assert!(reopened.policy().grants.is_empty());
+    }
+
+    #[test]
+    fn a_revoke_that_leaves_only_blank_verbs_drops_the_grant() {
+        let dir = TempDir::new("revoke-mixed");
+        let path = dir.join("policy.json");
+        let mut policy = granted();
+        policy.grants[0].verbs = vec!["click".into(), String::new()];
+        PolicyStore::write(&path, &policy).unwrap();
+        let (store, note) = PolicyStore::open(path.clone());
+        assert!(note.is_none());
+
+        // The row lists only the usable verb, so the UI revokes `click`; the blank leftover must
+        // not keep the grant alive as a verb-less row.
+        store
+            .revoke_grant("com.apple.TextEdit", &["click".into()], ActMode::Inline)
+            .unwrap();
+        assert!(store.policy().grants.is_empty());
         let (reopened, note) = PolicyStore::open(path);
         assert!(note.is_none());
         assert!(reopened.policy().grants.is_empty());

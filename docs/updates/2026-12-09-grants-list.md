@@ -19,14 +19,16 @@
   a no-op, and a missing policy file is not created; a no-op does not pin the store's memo, so a
   concurrent hand edit is still seen on the next read. A row with no usable verb (a hand-written
   grant whose verbs are all blank) withdraws that grant alone and touches neither another grant
-  for the same app and mode nor any confirmation, since it never covered an action; a grant with
+  for the same app and mode nor any confirmation, since it never covered an action; a
+  hand-written grant that mixes usable and blank verbs is withdrawn whole when its last usable
+  verb is revoked, rather than surviving as a verb-less row; a grant with
   no app is not listed because it can never cover an action either. Executed actions are not rolled back, and the
   e-stop state is untouched. The command returns the fresh list, so the page renders what the
   store holds rather than assuming the removal. Listing and revoking dispatch no actions and do
   not take focus.
 
-  Unit tests cover the store revoke (only the named verbs, whole-grant removal, wrong mode,
-  missing file, idempotence), targeted cancellation of confirmation tickets by grant, the
+  Unit tests cover the store revoke (only the named verbs, whole-grant removal including a blank
+  leftover, wrong mode, missing file, idempotence), targeted cancellation of confirmation tickets by grant, the
   session-copy removal through the guard, and the camelCase settings payload with blank app and
   verb filtering. The local format,
   lint, workspace test, layer, i18n and use-case gates pass. This is a settings surface only; no

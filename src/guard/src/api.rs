@@ -347,7 +347,8 @@ impl Guard {
             existing
                 .verbs
                 .retain(|verb| !verbs.iter().any(|revoked| revoked == verb));
-            !existing.verbs.is_empty()
+            // A copy left with only blank verbs covers nothing, like its standing grant did.
+            !existing.verbs.iter().all(|verb| verb.trim().is_empty())
         });
         Ok(())
     }
@@ -725,7 +726,7 @@ mod tests {
                 grant
                     .verbs
                     .retain(|verb| !verbs.iter().any(|revoked| revoked == verb));
-                !grant.verbs.is_empty()
+                !grant.verbs.iter().all(|verb| verb.trim().is_empty())
             });
             Ok(())
         }
