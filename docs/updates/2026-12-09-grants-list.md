@@ -33,7 +33,8 @@
   verb is revoked, rather than surviving as a verb-less row; a grant with
   no app is not listed because it can never cover an action either. Executed actions are not rolled back, and the
   e-stop state is untouched. The command returns the fresh list, so the page renders what the
-  store holds rather than assuming the removal. The page allows one revoke at a time, so two
+  store holds rather than assuming the removal, and reports whether a stored grant actually
+  changed, so a no-op says the list is already up to date instead of claiming a revocation. The page allows one revoke at a time, so two
   overlapping responses cannot repaint a list that still contains a grant the other request
   removed; the grants Refresh button is disabled while a revoke runs, and a state refresh that
   started before the policy write cannot repaint the older list — it re-reads once the revoke

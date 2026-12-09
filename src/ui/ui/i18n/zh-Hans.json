@@ -113,6 +113,7 @@
   "settings.access.grants.mode-background": "后台",
   "settings.access.grants.budget": "每次对话 {session} 次 · 每小时 {hour} 次",
   "settings.access.grants.revoked": "已撤销 {app} 的 {verbs}。下一次此类动作会重新询问。",
+  "settings.access.grants.unchanged": "{app} 没有可撤销的 {verbs} 授权；列表已是最新。",
   "settings.access.grants.revoked-unaudited": "已撤销 {app} 的 {verbs}，但审计记录写入失败：{error}。下一次此类动作会重新询问。",
   "settings.access.grants.failed": "无法撤销授权：{error}",
   "settings.access.app-access.blind-until": "在你启用之前，Tweakie 看不到任何应用，包括之后打开的应用。",

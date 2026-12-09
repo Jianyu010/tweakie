@@ -20,7 +20,7 @@ const UI = SettingsUI;
  * @typedef {{ id: string, label: string, windows: number | null, running: boolean }} AppAccessRow
  * @typedef {{ perSession: number, perHour: number }} GrantBudget
  * @typedef {{ app: string, verbs: string[], mode: string, budget: GrantBudget | null }} GrantView
- * @typedef {{ grants: GrantView[], warning: string | null }} GrantsRevokeView
+ * @typedef {{ grants: GrantView[], changed: boolean, warning: string | null }} GrantsRevokeView
  * @typedef {{ language: string, activeLanguage: string, systemLanguage: string,
  *   agent: string, agents: Choice[], provider: string | null,
  *   baseUrl: string | null, model: string | null, supportsImages: boolean,
@@ -795,25 +795,40 @@ async function revokeGrant(grant) {
     });
     // The store write already happened; an audit failure is a warning, not a failed revoke.
     renderGrants(next.grants ?? [], false);
-    UI.status(
-      note,
-      next.warning
-        ? tf(
-            t(
-              "settings.access.grants.revoked-unaudited",
-              "Revoked {verbs} for {app}, but the audit line could not be written: {error}. The next such action will ask again.",
-            ),
-            { verbs: grant.verbs.join(", "), app: grant.app, error: next.warning },
-          )
-        : tf(
-            t(
-              "settings.access.grants.revoked",
-              "Revoked {verbs} for {app}. The next such action will ask again.",
-            ),
-            { verbs: grant.verbs.join(", "), app: grant.app },
+    if (!next.changed) {
+      // A repeat, or a row whose verbs the store no longer holds: do not claim a revocation.
+      UI.status(
+        note,
+        tf(
+          t(
+            "settings.access.grants.unchanged",
+            "{app} had no stored grant for {verbs}; the list is up to date.",
           ),
-      next.warning ? "warn" : "muted",
-    );
+          { verbs: grant.verbs.join(", ") || "—", app: grant.app },
+        ),
+        next.warning ? "warn" : "muted",
+      );
+    } else {
+      UI.status(
+        note,
+        next.warning
+          ? tf(
+              t(
+                "settings.access.grants.revoked-unaudited",
+                "Revoked {verbs} for {app}, but the audit line could not be written: {error}. The next such action will ask again.",
+              ),
+              { verbs: grant.verbs.join(", "), app: grant.app, error: next.warning },
+            )
+          : tf(
+              t(
+                "settings.access.grants.revoked",
+                "Revoked {verbs} for {app}. The next such action will ask again.",
+              ),
+              { verbs: grant.verbs.join(", "), app: grant.app },
+            ),
+        next.warning ? "warn" : "muted",
+      );
+    }
   } catch (e) {
     UI.status(
       note,

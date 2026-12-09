@@ -1054,6 +1054,7 @@ pub fn revoke_action_grant(
     // never a failed revoke that leaves the row looking still in force.
     Ok(GrantsRevokeView {
         grants: grant_views(&state.guard.policy()),
+        changed: outcome.changed,
         warning: outcome.issue.map(|issue| issue.message),
     })
 }
@@ -2058,6 +2059,8 @@ fn proactive_switch_refusal(recording: bool, can_record: bool) -> Option<String>
 #[serde(rename_all = "camelCase")]
 pub struct GrantsRevokeView {
     grants: Vec<GrantView>,
+    /// A stored grant changed; `false` means the request matched no standing grant.
+    changed: bool,
     warning: Option<String>,
 }
 
