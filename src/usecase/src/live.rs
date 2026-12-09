@@ -356,7 +356,7 @@ impl Live {
                          snapshot, so `{name}` was not verified"
                     )
                 })?;
-                match nodes_named(container, name, role).as_slice() {
+                match descendants_named(container, name, role).as_slice() {
                     [target] if target.id.is_some() && !target.id_is_fallback => {}
                     [] => {
                         return Err(format!("no node named `{name}` is in the renewed snapshot"));
@@ -590,10 +590,11 @@ fn node_with_id<'a>(
         .find_map(|child| node_with_id(child, id))
 }
 
-/// Every node in `root` named `name` whose role matches `role` when one is given, stopping at
-/// two: the caller only distinguishes none, one and several.
-fn nodes_named<'a>(
-    root: &'a driver::UiNode,
+/// Every descendant of `container` named `name` whose role matches `role` when one is given,
+/// stopping at two: the caller only distinguishes none, one and several. The container itself is
+/// not a candidate, matching the driver's descendant search.
+fn descendants_named<'a>(
+    container: &'a driver::UiNode,
     name: &str,
     role: Option<&str>,
 ) -> Vec<&'a driver::UiNode> {
@@ -617,7 +618,9 @@ fn nodes_named<'a>(
         }
     }
     let mut found = Vec::new();
-    walk(root, name, role, &mut found);
+    for child in &container.children {
+        walk(child, name, role, &mut found);
+    }
     found
 }
 

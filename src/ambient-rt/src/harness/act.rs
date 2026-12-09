@@ -234,7 +234,7 @@ fn apply_scroll_to_match(request: &ActionRequest, report: &mut ActionReport, ren
         ));
         return;
     };
-    let matches = named_nodes(container, name, role);
+    let matches = descendants_named(container, name, role);
     match matches.as_slice() {
         [node] => {
             report.receipt.verified = true;
@@ -281,10 +281,11 @@ fn node_with_id<'a>(root: &'a driver::UiNode, id: &NodeId) -> Option<&'a driver:
         .find_map(|child| node_with_id(child, id))
 }
 
-/// Every node in `root` named `name` whose role matches `role` when one is given. Stops at two:
-/// the caller only distinguishes none, one and several.
-fn named_nodes<'a>(
-    root: &'a driver::UiNode,
+/// Every descendant of `container` named `name` whose role matches `role` when one is given,
+/// stopping at two: the caller only distinguishes none, one and several. The container itself is
+/// not a candidate, matching the driver's descendant search.
+fn descendants_named<'a>(
+    container: &'a driver::UiNode,
     name: &str,
     role: Option<&str>,
 ) -> Vec<&'a driver::UiNode> {
@@ -308,7 +309,9 @@ fn named_nodes<'a>(
         }
     }
     let mut found = Vec::new();
-    walk(root, name, role, &mut found);
+    for child in &container.children {
+        walk(child, name, role, &mut found);
+    }
     found
 }
 
@@ -1422,6 +1425,25 @@ mod tests {
         assert!(!summary.verified);
         assert_eq!(result.issues[0].kind, IssueKind::Downgraded);
         assert!(result.issues[0].message.contains("container"));
+    }
+
+    #[test]
+    fn a_scroll_to_does_not_verify_the_container_itself() {
+        let (tools, control, _) =
+            tools_with_state(policy(&["scroll-to"], &[]), found(), Some(binding()));
+        let mut container = tree_with_container(vec![named_list_item("Something else", None)]);
+        container.name = Some("Fixture target".into());
+        *control.tree.lock().unwrap() = tree_with(vec![container]);
+        let mut request = scroll_to_request();
+        request.args = serde_json::json!({
+            "name": "Fixture target",
+            "direction": "down",
+        });
+        let result = tools.call(&act_call(request), &Cancel::default());
+        let summary = result.action.expect("an act result carries a summary");
+        assert!(summary.dispatched);
+        assert!(!summary.verified);
+        assert_eq!(result.issues[0].kind, IssueKind::Expired);
     }
 
     #[test]
