@@ -304,9 +304,12 @@ impl Live {
             .action
             .as_ref()
             .ok_or("the act returned no summary")?;
+        // A successful renewal may carry a `Downgraded` truncation note; a read treats that as
+        // compatible with its success expectation too, and it says nothing about the action.
         let issues: Vec<&str> = result
             .issues
             .iter()
+            .filter(|issue| issue.kind != IssueKind::Downgraded)
             .map(|issue| kind_name(issue.kind))
             .collect();
         if !issues.is_empty() {

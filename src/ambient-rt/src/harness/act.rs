@@ -112,6 +112,10 @@ impl ScrollRenewal {
     /// keeping the old tree resolvable. One bounded local read, no retry.
     fn renew(&self) -> Result<Renewed, Issue> {
         self.snapshots.expire();
+        // The action passed the gate before it ran, but this read happens after it; re-run the
+        // same capture gates `desktop.read`'s refresh does, so an allowance revoked, a pause
+        // turned on or a window changed during the action is not read around.
+        self.gate.check()?;
         let Some(binding) = self.gate.binding() else {
             return Err(Issue::new(
                 IssueKind::PermissionDenied,
@@ -1057,6 +1061,28 @@ mod tests {
         assert_eq!(report.receipt.issues.len(), 1);
         assert_eq!(report.receipt.issues[0].kind, IssueKind::Downgraded);
         assert!(store.replacements.lock().unwrap().is_empty());
+        assert_eq!(
+            store.resolve(&reference()),
+            NodeResolution::Expired(Expiry::NoSnapshot)
+        );
+    }
+
+    #[test]
+    fn a_renewal_refused_by_a_closed_gate_reads_nothing_and_leaves_the_references_expired() {
+        let (tools, control, store) =
+            tools_with_state(policy(&["scroll"], &[]), found(), Some(binding()));
+        // The scroll itself passed the gate; the pause lands during the action, so only the
+        // renewal read sees it.
+        control.paused.store(true, Ordering::SeqCst);
+        let renewal = tools.scroll_renewal();
+        let request = scroll_request();
+        let mut report = dispatched_report(&request);
+        renewal.renew_report(&request, &mut report);
+        assert_eq!(control.tree_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(store.expired.load(Ordering::SeqCst), 1);
+        assert!(store.replacements.lock().unwrap().is_empty());
+        assert_eq!(report.receipt.issues.len(), 1);
+        assert_eq!(report.receipt.issues[0].kind, IssueKind::Downgraded);
         assert_eq!(
             store.resolve(&reference()),
             NodeResolution::Expired(Expiry::NoSnapshot)
