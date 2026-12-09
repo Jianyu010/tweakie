@@ -136,6 +136,11 @@ pub trait Host {
     fn open(&self, app: &str, file: &Path) -> Result<(), String>;
     /// Brings a running app to the front.
     fn front(&self, app: &str) -> Result<(), String>;
+    /// The top-level window this run opened for `app`, when the platform names one. A live case
+    /// binds only that window: the foreground app alone can be another window of the same app.
+    fn launched_window(&self, _app: &str) -> Option<driver::WindowId> {
+        None
+    }
     /// Closes the documents of `app` at `file`, nothing else of the app. An error is a note on
     /// the attempt, never a hang: macOS asks once for Automation permission before an app can be
     /// told to close a document, and an unanswered prompt must not stall the run.
@@ -530,7 +535,7 @@ fn steps(
             }
             Step::Wait(seconds) => host.pump(Duration::from_secs_f64(*seconds).min(left)),
             Step::Snapshot(label) => {
-                live_tools(&mut live, case, driver, workdir)?
+                live_tools(&mut live, case, driver, host, workdir)?
                     .snapshot(label)
                     .map_err(|reason| format!("step {}: {reason}", i + 1))?;
             }
@@ -539,7 +544,7 @@ fn steps(
                 node,
                 expect,
             } => {
-                live_tools(&mut live, case, driver, workdir)?
+                live_tools(&mut live, case, driver, host, workdir)?
                     .read(snapshot, node, expect)
                     .map_err(|reason| format!("step {}: {reason}", i + 1))?;
             }
@@ -553,7 +558,7 @@ fn steps(
                 expect,
             } => {
                 if case.file.setup.binding.is_some() {
-                    live_tools(&mut live, case, driver, workdir)?
+                    live_tools(&mut live, case, driver, host, workdir)?
                         .act(
                             snapshot.as_deref(),
                             node,
@@ -603,10 +608,17 @@ fn live_tools<'a>(
     live: &'a mut Option<Live>,
     case: &Case,
     driver: &Arc<dyn OsDriver>,
+    host: &dyn Host,
     workdir: &Path,
 ) -> Result<&'a mut Live, String> {
     if live.is_none() {
-        *live = Some(Live::open(case, driver, workdir)?);
+        let launched = case
+            .file
+            .setup
+            .binding
+            .as_deref()
+            .and_then(|app| host.launched_window(app));
+        *live = Some(Live::open(case, driver, workdir, launched)?);
     }
     live.as_mut()
         .ok_or_else(|| "the live ladder did not build".into())
@@ -1030,7 +1042,7 @@ fn wait_front(driver: &Arc<dyn OsDriver>, host: &dyn Host, app: &str) -> Result<
 /// Whether the frontmost app is `app`: its display name (macOS and Windows), its executable's
 /// stem, or its full path. Windows cases name the executable (`notepad.exe`) while the driver
 /// reports the version resource's name ("Notepad").
-fn front_is(app: &str, focused: &driver::FocusedApp) -> bool {
+pub(crate) fn front_is(app: &str, focused: &driver::FocusedApp) -> bool {
     // Both separators, because the case tree is checked on Linux too, where `Path` treats only
     // `/` as one and a Windows path's "file name" is the whole string.
     fn key(s: &str) -> String {

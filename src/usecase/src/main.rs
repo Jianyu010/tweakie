@@ -759,6 +759,25 @@ mod windows_host {
             front_window(window, app)
         }
 
+        /// The window recorded for this run's launch, while it is still ours. A recycled handle
+        /// or another process's window is not the one the case opened, so it is not offered.
+        fn launched_window(&self, app: &str) -> Option<driver::WindowId> {
+            let all = self.launched.lock().unwrap();
+            let launched = all.iter().rev().find(|l| same_app(&l.app, app))?;
+            let window = launched.window?;
+            let pid = launched.child.id();
+            let name = launched
+                .file
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase());
+            let ours = match name.as_deref() {
+                Some(name) => is_our_window(window, pid, name),
+                // SAFETY: the handle is only tested for validity.
+                None => unsafe { IsWindow(Some(window)).as_bool() },
+            };
+            ours.then_some(driver::WindowId(window.0 as usize as u64))
+        }
+
         fn close(&self, app: &str, file: &Path) -> Result<(), String> {
             let launched = {
                 let mut all = self.launched.lock().unwrap();

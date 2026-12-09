@@ -620,7 +620,27 @@ fn shape(file: &CaseFile) -> Result<(), String> {
                         i + 1
                     ));
                 }
+                Step::Read { snapshot, .. } if !earlier.contains(snapshot.as_str()) => {
+                    return Err(format!(
+                        "step {}: `read.snapshot` `{snapshot}` is not an earlier `snapshot` label",
+                        i + 1
+                    ));
+                }
                 _ => {}
+            }
+        }
+    } else {
+        // Without a binding every act is the literal refusal path; an expected outcome belongs
+        // to a live case. An act with no literal snapshot was already rejected as a live step.
+        for (i, step) in file.steps.iter().enumerate() {
+            if let Step::Act {
+                expect: Some(_), ..
+            } = step
+            {
+                return Err(format!(
+                    "step {}: `act.expect` needs a live case with `setup.binding`",
+                    i + 1
+                ));
             }
         }
     }
@@ -1089,8 +1109,11 @@ mod tests {
             error.contains("needs `expect` or `expect_issue`"),
             "{error}"
         );
-        let outcome = with(r#"act = { node = "n", verb = "toggle", expect = "verified" }"#);
+        let outcome =
+            with(r#"act = { snapshot = "s", node = "n", verb = "toggle", expect = "verified" }"#);
         assert!(numbers(&outcome).is_ok());
+        let error = shape(&outcome).unwrap_err();
+        assert!(error.contains("needs a live case"), "{error}");
         let unknown = with(r#"act = { node = "n", verb = "toggle", expect = "maybe" }"#);
         let error = numbers(&unknown).unwrap_err();
         assert!(error.contains("act.expect"), "{error}");

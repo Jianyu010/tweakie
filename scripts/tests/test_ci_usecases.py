@@ -412,6 +412,23 @@ def test_a_live_act_names_an_earlier_snapshot_label(tmp_path):
     text = LIVE_CASE.replace('snapshot = "first", node', 'snapshot = "missing", node')
     found = problems(live_tree(tmp_path, text))
     assert any("`act.snapshot` `missing` is not an earlier `snapshot` label" in p for p in found)
+    text = LIVE_CASE.replace(
+        'act = { snapshot = "first", node = "toggle", verb = "toggle", expect_issue = "expired" }',
+        'read = { snapshot = "missing", node = "toggle", expect = "recovered" }',
+    )
+    found = problems(live_tree(tmp_path / "read", text))
+    assert any("`read.snapshot` `missing` is not an earlier `snapshot` label" in p for p in found)
+
+
+def test_a_non_live_act_with_an_outcome_is_rejected(tmp_path):
+    ask = '[[steps]]\nask = "what is this?"'
+    with_act = (
+        '[[steps]]\nact = { snapshot = "snapshot-absent", node = "uia:1.1", '
+        'verb = "toggle", expect = "verified" }\n\n' + ask
+    )
+    text = case().replace(ask, with_act, 1)
+    found = problems(tree(tmp_path, ("one", text)))
+    assert any("`act.expect` needs a live case with `setup.binding`" in p for p in found)
 
 
 def test_a_non_utf8_snapshot_fixture_is_reported_not_crashed(tmp_path):

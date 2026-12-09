@@ -42,9 +42,15 @@ pub struct Live {
 
 impl Live {
     /// Builds the live tools for `case` after the fixture app is in front, copying the case's
-    /// policy fixture into the run's own guard directory. A front app other than the case's
-    /// binding is refused, so a run never acts in a window it did not bind.
-    pub fn open(case: &Case, driver: &Arc<dyn OsDriver>, workdir: &Path) -> Result<Self, String> {
+    /// policy fixture into the run's own guard directory. The app in front must match the case's
+    /// binding with the same rule `wait_front` accepts, and when the host names the window it
+    /// opened it must be that window, so a run never acts in another window of the app.
+    pub fn open(
+        case: &Case,
+        driver: &Arc<dyn OsDriver>,
+        workdir: &Path,
+        launched: Option<driver::WindowId>,
+    ) -> Result<Self, String> {
         let binding_id = case
             .file
             .setup
@@ -54,14 +60,13 @@ impl Live {
         let app = driver
             .focused_app()
             .map_err(|error| format!("the driver could not name the app in front: {error}"))?;
-        let matches = app
-            .id
-            .as_deref()
-            .is_some_and(|id| id.eq_ignore_ascii_case(binding_id));
-        if !matches {
+        if !crate::run::front_is(binding_id, &app) {
             return Err(format!(
                 "the app in front is not the case's binding `{binding_id}`"
             ));
+        }
+        if launched.is_some_and(|expected| app.window != Some(expected)) {
+            return Err("the app in front is not the window this case opened".into());
         }
         let (Some(pid), Some(window)) = (app.pid, app.window) else {
             return Err("the bound app exposes no process or top-level window".into());

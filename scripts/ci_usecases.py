@@ -577,7 +577,8 @@ def check_live_inputs(where: str, c: Case, setup: dict) -> list[str]:
         if not isinstance(setup.get("snapshot"), str) or not setup["snapshot"].strip():
             out.append(f"{where}: a live step needs `setup.snapshot`, its control fixture")
     if binding:
-        # In a live case `act.snapshot` names a label an earlier `snapshot` step recorded.
+        # In a live case `act.snapshot` and `read.snapshot` name a label an earlier `snapshot`
+        # step recorded.
         labels: set[str] = set()
         for i, step in enumerate(steps, 1):
             if not isinstance(step, dict):
@@ -591,6 +592,22 @@ def check_live_inputs(where: str, c: Case, setup: dict) -> list[str]:
                         f"{where}: step {i} `act.snapshot` `{act['snapshot']}` is not an "
                         f"earlier `snapshot` label"
                     )
+            read = step.get("read")
+            if isinstance(read, dict) and isinstance(read.get("snapshot"), str):
+                if read["snapshot"] not in labels:
+                    out.append(
+                        f"{where}: step {i} `read.snapshot` `{read['snapshot']}` is not an "
+                        f"earlier `snapshot` label"
+                    )
+    else:
+        # An expected outcome belongs to a live case; without a binding every act is the
+        # literal refusal path.
+        for i, step in enumerate(steps, 1):
+            act = step.get("act") if isinstance(step, dict) else None
+            if isinstance(act, dict) and "expect" in act:
+                out.append(
+                    f"{where}: step {i} `act.expect` needs a live case with `setup.binding`"
+                )
     policy = setup.get("policy")
     if isinstance(policy, str) and policy.strip():
         try:
