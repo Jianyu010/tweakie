@@ -156,6 +156,17 @@ pub struct SwitchOutcome {
     pub issue: Option<Issue>,
 }
 
+/// What a grant revoke achieved. The store write and its audit line can fail apart: once the
+/// store changed, a failed audit line does not undo it, so `issue` is reported separately rather
+/// than as a failed revoke.
+#[derive(Clone, Debug)]
+pub struct RevokeOutcome {
+    /// A stored grant changed.
+    pub changed: bool,
+    /// The audit line could not be written; the revocation still stands.
+    pub issue: Option<Issue>,
+}
+
 /// The one policy gate every action invoke passes (P6, ADR-0004). The default policy grants
 /// nothing, so an unconfigured Guard refuses every action.
 pub struct Guard {
@@ -314,9 +325,15 @@ impl Guard {
     /// under the book lock so it cannot interleave with a check: the next action sees the grant
     /// gone, its outstanding confirmation dies with it, and a session grant for the same verbs is
     /// dropped too. Executed actions are not touched. The e-stop state is independent.
-    /// `Ok(true)` means a stored grant changed; the audit names a no-op as such instead of
-    /// claiming a revocation.
-    pub fn revoke_grant(&self, app: &str, verbs: &[String], mode: ActMode) -> Result<bool, Issue> {
+    /// `Ok` reports whether a stored grant changed; the audit names a no-op as such instead of
+    /// claiming a revocation. An audit failure is returned in the outcome, never as a failed
+    /// revoke, because the store write already happened.
+    pub fn revoke_grant(
+        &self,
+        app: &str,
+        verbs: &[String],
+        mode: ActMode,
+    ) -> Result<RevokeOutcome, Issue> {
         if app.trim().is_empty() || verbs.iter().any(|verb| verb.trim().is_empty()) {
             return Err(Issue::new(
                 IssueKind::PermissionDenied,
@@ -370,8 +387,10 @@ impl Guard {
             existing.verbs.len() == before
                 || !existing.verbs.iter().all(|verb| verb.trim().is_empty())
         });
-        audit?;
-        Ok(changed)
+        Ok(RevokeOutcome {
+            changed,
+            issue: audit.err(),
+        })
     }
 
     /// May `subject` run now? `Allow` spends one action; `NeedsConfirmation` issues a ticket and
@@ -1662,6 +1681,7 @@ mod tests {
                     ActMode::Inline,
                 )
                 .unwrap()
+                .changed
         );
 
         // The standing grant is gone from the store, and so is the session copy, so the next
@@ -1684,11 +1704,13 @@ mod tests {
             !guard
                 .revoke_grant("com.apple.TextEdit", &["click".into()], ActMode::Background)
                 .unwrap()
+                .changed
         );
         assert!(
             !guard
                 .revoke_grant("com.apple.TextEdit", &["click".into()], ActMode::Inline)
                 .unwrap()
+                .changed
         );
         let events = audit.events.lock().unwrap();
         assert!(
@@ -1773,14 +1795,15 @@ mod tests {
         };
 
         audit.fail.store(true, Ordering::SeqCst);
-        let issue = guard
+        let outcome = guard
             .revoke_grant(
                 "com.apple.TextEdit",
                 &["click".into(), "delete".into()],
                 ActMode::Inline,
             )
-            .unwrap_err();
-        assert_eq!(issue.kind, IssueKind::Failed);
+            .unwrap();
+        assert!(outcome.changed);
+        assert_eq!(outcome.issue.unwrap().kind, IssueKind::Failed);
 
         // The policy write already happened, so the in-memory copies must die with it even
         // though the revoke reports the audit failure.

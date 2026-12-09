@@ -14,8 +14,9 @@
   grant that was just withdrawn. A real removal is audited as a revocation; a revoke that
   matches no standing grant is audited as such instead of overstating the change. If the audit
   cannot be written after the policy write, the revoke still drops the conversation copy and
-  cancels the outstanding confirmations before reporting the audit error, so a failed audit never
-  leaves the store and the gate disagreeing. The conversation's copy of the same app, verbs and
+  cancels the outstanding confirmations, and the command still returns the fresh list with the
+  audit failure as a warning, so a failed audit never leaves the store and the gate disagreeing
+  or the page claiming a revoke that took effect did not happen. The conversation's copy of the same app, verbs and
   mode is dropped, and outstanding confirmations for those verbs are cancelled; the next action
   that needs the permission asks for authorization again. The panel's pending card is dropped when it is the offer the revoked grant backed — an
   action card with its ticket, a content write card with the authorization its click would
@@ -41,7 +42,8 @@
   Unit tests cover the store revoke (only the named verbs, whole-grant removal including a blank
   leftover, wrong mode, missing file, idempotence), the store reporting whether anything changed,
   targeted cancellation of confirmation tickets by grant, the session-copy removal through the
-  guard, the same cleanup when the audit write fails after the policy write, dropping the pending
+  guard, the same cleanup when the audit write fails after the policy write (reported as the
+  change plus an audit issue, not a failed revoke), dropping the pending
   card for both an action offer and a content write, and the
   camelCase settings payload with blank app and verb filtering. The local format,
   lint, workspace test, layer, i18n and use-case gates pass. This is a settings surface only; no

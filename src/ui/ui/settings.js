@@ -20,6 +20,7 @@ const UI = SettingsUI;
  * @typedef {{ id: string, label: string, windows: number | null, running: boolean }} AppAccessRow
  * @typedef {{ perSession: number, perHour: number }} GrantBudget
  * @typedef {{ app: string, verbs: string[], mode: string, budget: GrantBudget | null }} GrantView
+ * @typedef {{ grants: GrantView[], warning: string | null }} GrantsRevokeView
  * @typedef {{ language: string, activeLanguage: string, systemLanguage: string,
  *   agent: string, agents: Choice[], provider: string | null,
  *   baseUrl: string | null, model: string | null, supportsImages: boolean,
@@ -786,23 +787,32 @@ async function revokeGrant(grant) {
   const note = $("grant-note");
   UI.status(note, "", "muted");
   try {
-    /** @type {GrantView[]} */
+    /** @type {GrantsRevokeView} */
     const next = await invoke("revoke_action_grant", {
       app: grant.app,
       verbs: grant.verbs,
       mode: grant.mode,
     });
-    renderGrants(next, false);
+    // The store write already happened; an audit failure is a warning, not a failed revoke.
+    renderGrants(next.grants ?? [], false);
     UI.status(
       note,
-      tf(
-        t(
-          "settings.access.grants.revoked",
-          "Revoked {verbs} for {app}. The next such action will ask again.",
-        ),
-        { verbs: grant.verbs.join(", "), app: grant.app },
-      ),
-      "muted",
+      next.warning
+        ? tf(
+            t(
+              "settings.access.grants.revoked-unaudited",
+              "Revoked {verbs} for {app}, but the audit line could not be written: {error}. The next such action will ask again.",
+            ),
+            { verbs: grant.verbs.join(", "), app: grant.app, error: next.warning },
+          )
+        : tf(
+            t(
+              "settings.access.grants.revoked",
+              "Revoked {verbs} for {app}. The next such action will ask again.",
+            ),
+            { verbs: grant.verbs.join(", "), app: grant.app },
+          ),
+      next.warning ? "warn" : "muted",
     );
   } catch (e) {
     UI.status(

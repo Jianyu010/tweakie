@@ -1028,9 +1028,9 @@ pub fn revoke_action_grant(
     app: String,
     verbs: Vec<String>,
     mode: ActMode,
-) -> Result<Vec<GrantView>, String> {
+) -> Result<GrantsRevokeView, String> {
     let _change = lock(&state.policy_change);
-    state
+    let outcome = state
         .guard
         .revoke_grant(&app, &verbs, mode)
         .map_err(|issue| issue.message)?;
@@ -1050,7 +1050,12 @@ pub fn revoke_action_grant(
         clear_action(&state);
     }
     emit_panel(&handle);
-    Ok(grant_views(&state.guard.policy()))
+    // The store write already happened; a failed audit line is a warning on the fresh list,
+    // never a failed revoke that leaves the row looking still in force.
+    Ok(GrantsRevokeView {
+        grants: grant_views(&state.guard.policy()),
+        warning: outcome.issue.map(|issue| issue.message),
+    })
 }
 
 /// The panel's Dismiss: the offered action never runs. The card records that the user said no
@@ -2045,6 +2050,15 @@ fn proactive_switch_refusal(recording: bool, can_record: bool) -> Option<String>
             "Proactive looks need Recent Activity, which this platform cannot record yet.",
         )
     })
+}
+
+/// A revoke's fresh list plus the audit failure, if any. The revocation stands when the warning
+/// is present, so the page must not present it as a failure.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantsRevokeView {
+    grants: Vec<GrantView>,
+    warning: Option<String>,
 }
 
 /// One standing grant as Settings shows it. Display only: the gate re-reads the policy on every
