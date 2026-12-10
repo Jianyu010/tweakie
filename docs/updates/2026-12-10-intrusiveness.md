@@ -55,6 +55,6 @@
   The local gates pass after merging current `main`: `cargo fmt --all --check`; `cargo clippy
   --workspace --all-targets --locked -- -D warnings`; `cargo test --workspace --locked` (2,410
   passed); and, with `PYTHONUTF8=1 py -3.12`, `scripts/ci_layers.py` (19 crates),
-  `scripts/ci_i18n.py` (616 keys), `scripts/ci_usecases.py` (7 scenarios, 48 cases) and the
+  `scripts/ci_i18n.py` (618 keys), `scripts/ci_usecases.py` (7 scenarios, 50 cases) and the
   script tests (366 passed).
   - Closes [#553](https://github.com/Jianyu010/tweakie/issues/553); refs #443.
