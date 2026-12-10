@@ -501,8 +501,13 @@ fn apply_run_step(
             }
             *pending_tool = Some(call);
         }
-        // The closed tool set travels in the next round's notice; nothing to apply here.
-        RunStep::Finalize { .. } => {}
+        // The closed tool set travels in the next round's notice. A round whose call was
+        // refused at a limit still did tool work; count it before its usage arrives (#546 F4).
+        RunStep::Finalize { refused_call, .. } => {
+            if refused_call && !lock(&state.session).note_tool_call(run) {
+                return StepOutcome::Finished;
+            }
+        }
         RunStep::Done => {
             finish_run(handle, state, run);
             return StepOutcome::Finished;

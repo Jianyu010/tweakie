@@ -629,7 +629,8 @@ impl Session {
         match output {
             AgentOutput::Text(chunk) => {
                 self.status = None;
-                self.round_spoke = true;
+                // A newline before a tool block is not speaking; only visible text is.
+                self.round_spoke |= !chunk.trim().is_empty();
                 self.answer += &chunk;
             }
             AgentOutput::Status(status) => self.status = Some(status),
@@ -1754,6 +1755,23 @@ mod tests {
             (1, 0, 1),
             "a tool round is work, and only a round with no text and no tool is silent"
         );
+    }
+
+    #[test]
+    fn whitespace_text_does_not_make_a_round_speak() {
+        let mut s = session();
+        let run = s.begin("q").unwrap();
+        s.note_round(run, 0);
+        // Models often emit a newline before a tool block; that is not visible text.
+        s.apply(run, AgentOutput::Text("\n".into()));
+        assert!(s.note_tool_call(run));
+        assert!(s.charge_round(run, 0, 100, 20));
+        assert_eq!(s.ledger().last().unwrap().outcome, UsageOutcome::Tool);
+
+        s.note_round(run, 1);
+        s.apply(run, AgentOutput::Text(" \n\t".into()));
+        assert!(s.charge_round(run, 1, 100, 1));
+        assert_eq!(s.ledger().last().unwrap().outcome, UsageOutcome::Silent);
     }
 
     #[test]

@@ -4,9 +4,10 @@
 
   A round that ended in a tool call with no visible text was charged as `Silent`, because the
   outcome was decided from the turn's cumulative answer. The session now tracks the text and the
-  tool call of the current round, and the ledger records `tool` for a tool-only round. The
-  Settings usage line shows `{count} tool rounds` instead of `{count} silent`; a genuinely empty
-  round is still silent. The persisted usage schema is v2: `usage_hours` gains `tool INTEGER NOT
+  tool call of the current round, and the ledger records `tool` for a tool-only round. Only
+  visible text counts as speaking, and a call the run refuses at a round, tool, time or token
+  limit still marks the round as tool work. The Settings usage line shows `{count} tool rounds`
+  instead of `{count} silent`; a genuinely empty or whitespace-only round is still silent. The persisted usage schema is v2: `usage_hours` gains `tool INTEGER NOT
   NULL DEFAULT 0`, and a v1 file migrates in place, reading back existing rows with zero tool
   rounds.
 

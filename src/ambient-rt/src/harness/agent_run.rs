@@ -89,6 +89,9 @@ pub enum RunStep {
     Issue(Issue),
     Finalize {
         reason: FinalizeReason,
+        /// The round's model output ended in a tool call the run would not execute, so the
+        /// round still counts as tool work even though no `ToolCall` step follows (#546 F4).
+        refused_call: bool,
     },
     Done,
     Failed(Issue),
@@ -365,23 +368,23 @@ impl AgentRun {
         }
         self.note_repeat(&call.tool);
         if self.repeat_run >= 3 {
-            return self.finalize(FinalizeReason::RepeatedTool);
+            return self.finalize_refused(FinalizeReason::RepeatedTool);
         }
         if self.tool_calls_used >= self.limits.max_tool_calls {
-            return self.finalize(FinalizeReason::ToolLimit);
+            return self.finalize_refused(FinalizeReason::ToolLimit);
         }
         if self.round >= self.limits.max_rounds {
-            return self.finalize(FinalizeReason::RoundLimit);
+            return self.finalize_refused(FinalizeReason::RoundLimit);
         }
         if self
             .limits
             .max_tokens
             .is_some_and(|max| self.total_tokens >= max)
         {
-            return self.finalize(FinalizeReason::TokenLimit);
+            return self.finalize_refused(FinalizeReason::TokenLimit);
         }
         if elapsed >= self.limits.max_wall {
-            return self.finalize(FinalizeReason::WallLimit);
+            return self.finalize_refused(FinalizeReason::WallLimit);
         }
         self.tool_calls_used += 1;
         self.pending_call = Some(call.clone());
@@ -399,9 +402,21 @@ impl AgentRun {
     }
 
     fn finalize(&mut self, reason: FinalizeReason) -> Vec<RunStep> {
+        self.finalize_with(reason, false)
+    }
+
+    /// The call is refused, but the model still made it: the round did tool work (#546 F4).
+    fn finalize_refused(&mut self, reason: FinalizeReason) -> Vec<RunStep> {
+        self.finalize_with(reason, true)
+    }
+
+    fn finalize_with(&mut self, reason: FinalizeReason, refused_call: bool) -> Vec<RunStep> {
         self.tools_closed = true;
         self.state = RunState::Finalizing;
-        vec![RunStep::Finalize { reason }]
+        vec![RunStep::Finalize {
+            reason,
+            refused_call,
+        }]
     }
 
     /// The stream ended. In `AwaitingTool` a tool call completed the phase, so there is nothing
@@ -655,7 +670,8 @@ mod tests {
         assert_eq!(
             steps,
             vec![RunStep::Finalize {
-                reason: FinalizeReason::ToolLimit
+                reason: FinalizeReason::ToolLimit,
+                refused_call: true,
             }]
         );
 
@@ -690,7 +706,8 @@ mod tests {
         assert_eq!(
             steps,
             vec![RunStep::Finalize {
-                reason: FinalizeReason::RoundLimit
+                reason: FinalizeReason::RoundLimit,
+                refused_call: true,
             }]
         );
         let final_round = run.take_round().expect("the forced final round");
@@ -720,7 +737,8 @@ mod tests {
         assert_eq!(
             steps,
             vec![RunStep::Finalize {
-                reason: FinalizeReason::WallLimit
+                reason: FinalizeReason::WallLimit,
+                refused_call: true,
             }]
         );
     }
@@ -755,7 +773,8 @@ mod tests {
         assert_eq!(
             steps,
             vec![RunStep::Finalize {
-                reason: FinalizeReason::TokenLimit
+                reason: FinalizeReason::TokenLimit,
+                refused_call: true,
             }]
         );
         assert_eq!(run.tokens_used(), 110);
@@ -802,7 +821,8 @@ mod tests {
         assert_eq!(
             steps,
             vec![RunStep::Finalize {
-                reason: FinalizeReason::RepeatedTool
+                reason: FinalizeReason::RepeatedTool,
+                refused_call: true,
             }]
         );
         assert!(run.take_round().expect("final round").tools.is_empty());
@@ -823,7 +843,8 @@ mod tests {
         assert!(matches!(
             steps.as_slice(),
             [RunStep::Finalize {
-                reason: FinalizeReason::ToolLimit
+                reason: FinalizeReason::ToolLimit,
+                refused_call: true,
             }]
         ));
         run.take_round().expect("final round");
@@ -1015,7 +1036,8 @@ mod tests {
         assert_eq!(
             steps,
             vec![RunStep::Finalize {
-                reason: FinalizeReason::ActionUsed
+                reason: FinalizeReason::ActionUsed,
+                refused_call: false,
             }]
         );
         let closing = run.take_round().expect("the closing round");
@@ -1130,7 +1152,8 @@ mod tests {
         assert_eq!(
             steps,
             vec![RunStep::Finalize {
-                reason: FinalizeReason::ActionUsed
+                reason: FinalizeReason::ActionUsed,
+                refused_call: false,
             }]
         );
     }
@@ -1157,7 +1180,8 @@ mod tests {
         assert_eq!(
             steps,
             vec![RunStep::Finalize {
-                reason: FinalizeReason::ActionUsed
+                reason: FinalizeReason::ActionUsed,
+                refused_call: false,
             }]
         );
     }
@@ -1172,7 +1196,8 @@ mod tests {
         assert_eq!(
             steps,
             vec![RunStep::Finalize {
-                reason: FinalizeReason::ActionUsed
+                reason: FinalizeReason::ActionUsed,
+                refused_call: false,
             }],
             "a write waiting for the panel closes the run instead of allowing a second apply"
         );
