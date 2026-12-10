@@ -9,9 +9,9 @@
   comes from the driver's listen-only foreground watch (`EVENT_SYSTEM_FOREGROUND` on Windows);
   `cursor_moves` from its listen-only pointer watch, which reports at most about once per 50 ms
   while the pointer moves; `modal_dialogs` is the number of visible, non-minimized, enabled
-  top-level windows in the app's working set whose owner is disabled and whose process is the
-  app in front as the ask starts — Windows' own sign of an open modal dialog — with Tweakie's own
-  windows and cloaked or tool surfaces left out. `blocked_keys` stays `null`: the input hook never
+  top-level windows whose owner is disabled and whose process is the app in front as the ask
+  starts — Windows' own sign of an open modal dialog — with Tweakie's own windows and cloaked or
+  tool surfaces left out. `blocked_keys` stays `null`: the input hook never
   sees keyboard events, so the runner reports it unknown rather than inventing a zero. Every
   count that the platform cannot observe is likewise `null`, never guessed, including the modal
   count when the app in front cannot be read.
@@ -28,7 +28,7 @@
   time, then prints the three counts and releases the watches. It never changes focus, moves the
   pointer, sends or blocks a key, and prints no app name, window title or other text. `--pid`
   narrows the modal count; without it the app in front at the start is used, as the runner uses
-  the captured app.
+  the captured app, and the count is unknown when that app cannot be read.
 
   **Sample (Windows 11, 2026-12-10).** Three attempts of the existing `read-screen/notepad-text`
   case through the local OpenAI-compatible gateway (a local-only shim in front of the Responses

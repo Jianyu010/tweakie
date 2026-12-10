@@ -248,21 +248,11 @@ unsafe extern "system" fn collect_modal(window: HWND, param: LPARAM) -> BOOL {
     {
         return BOOL(1);
     }
-    // Same working-set filters as `collect_visible`: cloaked and tool windows are secondary
-    // surfaces, and helpers below 160x120 logical points are not dialogs anyone reads.
+    // Cloaked and tool windows are secondary surfaces, never modal. No size floor here: a
+    // compact confirmation box is a real dialog, and the disabled owner below is what
+    // distinguishes a dialog from a helper.
     let style = unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32;
     if style & WS_EX_TOOLWINDOW.0 != 0 || is_system_window(window) || is_cloaked(window) {
-        return BOOL(1);
-    }
-    let Some(frame) = window_frame(window) else {
-        return BOOL(1);
-    };
-    // SAFETY: a plain window-to-monitor lookup; no borrowed state.
-    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
-    let scale = monitor_scale(monitor);
-    if f64::from(frame.right - frame.left) / scale < 160.0
-        || f64::from(frame.bottom - frame.top) / scale < 120.0
-    {
         return BOOL(1);
     }
     if let Ok(owner) = (unsafe { GetWindow(window, GW_OWNER) })

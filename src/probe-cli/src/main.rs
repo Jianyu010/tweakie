@@ -2576,7 +2576,8 @@ fn intrusion(args: Vec<String>) -> ExitCode {
     let target = pid.or_else(|| driver.focused_app().ok().and_then(|app| app.pid));
     println!("intrusion: sampling {seconds} s; work as usual");
     std::thread::sleep(Duration::from_secs(seconds));
-    let modal = driver.modal_dialogs(target).ok();
+    // No app means no count: a session-wide fallback would attribute other apps' dialogs.
+    let modal = target.and_then(|pid| driver.modal_dialogs(Some(pid)).ok());
     let show = |count: Option<usize>| count.map_or_else(|| "unknown".into(), |n| n.to_string());
     println!(
         "intrusion: focus_changes={} cursor_moves={} modal_dialogs={}",
