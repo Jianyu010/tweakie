@@ -42,10 +42,18 @@ use super::live::{document_identity, fresh_guards, run_bounded, target_path};
 
 mod com;
 mod content;
+mod excel_edit;
 
 pub use content::{
-    ExcelContentRead, ExcelContentReader, ExcelContentResult, ExcelTarget, MAX_EXCEL_CELL_CHARS,
+    ExcelContentApplied, ExcelContentApply, ExcelContentEdit, ExcelContentRead, ExcelContentReader,
+    ExcelContentResult, ExcelContentRoundTrip, ExcelTarget, MAX_EXCEL_CELL_CHARS,
     MAX_EXCEL_CELL_NODES, excel_cursor, excel_ref,
+};
+pub use excel_edit::{
+    EXCEL_WRITE_TIMEOUT, ExcelEdit, ExcelEditEffects, ExcelEditOutcome, ExcelEditReason,
+    ExcelEditReceipt, ExcelEditRefusal, ExcelEditor, ExcelFillOutcome, ExcelFillReceipt,
+    ExcelFillRoundTrip, ExcelRegionFill, ExcelRoundTrip, ExcelUndo, ExcelUndoOutcome,
+    ExcelUndoReceipt, MAX_EXCEL_FILL_CELLS,
 };
 
 /// The opener property the saved flag comes from; rendered as `source.dirty_source`.

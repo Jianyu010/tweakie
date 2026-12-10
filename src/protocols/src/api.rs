@@ -4,9 +4,14 @@ pub use crate::adapters::notepad::{
     NOTEPAD_LINE_TEXT_CHARS, NOTEPAD_TIMEOUT, NotepadPositionProvider,
 };
 pub use crate::adapters::office::{
-    EXCEL_WORKSPACE_ID, ExcelContentRead, ExcelContentReader, ExcelContentResult, ExcelTarget,
-    ExcelWorkspaceRead, ExcelWorkspaceReader, MAX_EXCEL_CELL_CHARS, MAX_EXCEL_CELL_NODES,
-    OFFICE_COM_TIMEOUT, OFFICE_DIRTY_SOURCE, OfficePositionProvider, excel_cursor, excel_ref,
+    EXCEL_WORKSPACE_ID, EXCEL_WRITE_TIMEOUT, ExcelContentApplied, ExcelContentApply,
+    ExcelContentEdit, ExcelContentRead, ExcelContentReader, ExcelContentResult,
+    ExcelContentRoundTrip, ExcelEdit, ExcelEditEffects, ExcelEditOutcome, ExcelEditReason,
+    ExcelEditReceipt, ExcelEditRefusal, ExcelEditor, ExcelFillOutcome, ExcelFillReceipt,
+    ExcelFillRoundTrip, ExcelRegionFill, ExcelRoundTrip, ExcelTarget, ExcelUndo, ExcelUndoOutcome,
+    ExcelUndoReceipt, ExcelWorkspaceRead, ExcelWorkspaceReader, MAX_EXCEL_CELL_CHARS,
+    MAX_EXCEL_CELL_NODES, MAX_EXCEL_FILL_CELLS, OFFICE_COM_TIMEOUT, OFFICE_DIRTY_SOURCE,
+    OfficePositionProvider, excel_cursor, excel_ref,
 };
 pub use crate::adapters::word_live::content::{
     MAX_CONTENT_NODE_CHARS, WordContentApplied, WordContentApply, WordContentEdit, WordContentRead,
@@ -23,7 +28,8 @@ pub use crate::adapters::word_live::{
     WordWorkspaceReader, selection_hash,
 };
 pub use crate::adapters::workspace::{
-    OfficeContentRead, OfficeContentReader, OfficeWorkspaceRead, OfficeWorkspaceReader,
+    OfficeContentApply, OfficeContentEdit, OfficeContentRead, OfficeContentReader,
+    OfficeWorkspaceRead, OfficeWorkspaceReader,
 };
 pub use crate::adapters::wps::{WPS_DIRTY_SOURCE, WPS_TIMEOUT, WpsPositionProvider};
 pub use crate::cdp::{

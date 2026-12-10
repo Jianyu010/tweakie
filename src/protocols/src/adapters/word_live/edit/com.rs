@@ -19,13 +19,7 @@ mod binding {
 
     use common::Cancel;
     use contracts::{Issue, IssueKind};
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::Input::Ime::{
-        GCS_COMPSTR, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     use windows::core::GUID;
 
     use crate::adapters::dispatch::{self, Object, Session};
@@ -353,47 +347,13 @@ mod binding {
     }
 
     /// Whether the user is composing with an input method in Word, checked on the window that
-    /// holds Word's keyboard focus. An IME service that cannot report a context has no
-    /// composition to commit.
+    /// holds Word's keyboard focus. The IME rules are shared with Excel so the two edits cannot
+    /// disagree on what counts as a composition.
     fn ime_composing(window: &Object) -> bool {
         let Ok(raw) = window.integer("Hwnd") else {
             return false;
         };
-        if raw == 0 {
-            return false;
-        }
-        let word = HWND(raw as isize as *mut core::ffi::c_void);
-        // SAFETY: the handle came from Word's own `Hwnd` property.
-        let thread = unsafe { GetWindowThreadProcessId(word, None) };
-        let mut info = GUITHREADINFO {
-            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-            ..GUITHREADINFO::default()
-        };
-        // SAFETY: `info.cbSize` is set and the thread id is the one the window reported.
-        let focus = if thread != 0
-            && unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok()
-            && !info.hwndFocus.0.is_null()
-        {
-            info.hwndFocus
-        } else {
-            word
-        };
-        composing_at(focus) || (focus != word && composing_at(word))
-    }
-
-    fn composing_at(hwnd: HWND) -> bool {
-        // SAFETY: `hwnd` is a live window handle; the context is released before returning.
-        let context = unsafe { ImmGetContext(hwnd) };
-        if context.0.is_null() {
-            return false;
-        }
-        // SAFETY: a null buffer asks only for the length of the composition string.
-        let length = unsafe { ImmGetCompositionStringW(context, GCS_COMPSTR, None, 0) };
-        // SAFETY: the context came from `ImmGetContext` and is released exactly once.
-        unsafe {
-            let _ = ImmReleaseContext(hwnd, context);
-        }
-        length > 0
+        raw != 0 && crate::adapters::live::ime_composing(raw as isize)
     }
 
     /// Ends the custom record on every path, including a refusal after it started and a failed
