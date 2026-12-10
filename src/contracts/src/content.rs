@@ -115,6 +115,9 @@ pub enum ContentTarget {
     Selection,
     Paragraph,
     Page,
+    /// The whole region a grid workspace reports holding content, such as a spreadsheet's used
+    /// range. Word-like workspaces have no region target.
+    Region,
 }
 
 impl ContentTarget {
@@ -123,6 +126,7 @@ impl ContentTarget {
             Self::Selection => "selection",
             Self::Paragraph => "paragraph",
             Self::Page => "page",
+            Self::Region => "region",
         }
     }
 
@@ -131,6 +135,7 @@ impl ContentTarget {
             "selection" => Some(Self::Selection),
             "paragraph" => Some(Self::Paragraph),
             "page" => Some(Self::Page),
+            "region" => Some(Self::Region),
             _ => None,
         }
     }

@@ -103,14 +103,6 @@ impl WordTarget {
             Self::Page => contracts::ContentKind::Page,
         }
     }
-
-    pub const fn from_target(target: contracts::ContentTarget) -> Self {
-        match target {
-            contracts::ContentTarget::Selection => Self::Selection,
-            contracts::ContentTarget::Paragraph => Self::Paragraph,
-            contracts::ContentTarget::Page => Self::Page,
-        }
-    }
 }
 
 /// The raw read from the platform: one target's bounds and the fetched chunk.

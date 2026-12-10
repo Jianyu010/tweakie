@@ -4,13 +4,14 @@
 //! `PowerPoint.Application` through the Windows ROT (`GetActiveObject`) and reads only
 //! properties: the document's `FullName`, display name, `Saved` flag, the current
 //! page/sheet/slide, totals and selection metadata. It never starts an app, opens, saves,
-//! closes, activates or modifies a document, and never reads document text or cell contents.
+//! closes, activates or modifies a document, and reads no document text. The Excel content
+//! channel reads only the bounded cell page `content.read` asks for.
 //!
 //! The reader consumes this adapter through [`DocumentPositionProvider`]; [`ExcelWorkspaceReader`]
 //! reuses the same snapshot for `workspace.current`, answering with the workbook's identity,
-//! sheet and range metadata only. This module does not import the document-family reader. Reads
-//! run on a short-lived STA thread because Office
-//! automation objects are apartment-bound. The caller's deadline (capped at
+//! sheet and range metadata only, and [`ExcelContentReader`] reads a bounded page of cell text
+//! through a sibling COM read. This module does not import the document-family reader. Reads
+//! run on a short-lived STA thread because Office automation objects are apartment-bound. The caller's deadline (capped at
 //! [`OFFICE_COM_TIMEOUT`]) and cancellation bound the wait; a worker that outlives a deadline is
 //! detached and a per-app busy flag stops a second worker for the same app until it finishes, so
 //! a wedged Office cannot grow threads without bound and does not gate the other two apps.
@@ -40,6 +41,12 @@ use super::live::{bounded_count, counted, same_path, select_document};
 use super::live::{document_identity, fresh_guards, run_bounded, target_path};
 
 mod com;
+mod content;
+
+pub use content::{
+    ExcelContentRead, ExcelContentReader, ExcelContentResult, ExcelTarget, MAX_EXCEL_CELL_CHARS,
+    MAX_EXCEL_CELL_NODES, excel_cursor, excel_ref,
+};
 
 /// The opener property the saved flag comes from; rendered as `source.dirty_source`.
 pub const OFFICE_DIRTY_SOURCE: &str = "office-com.Saved";
@@ -319,19 +326,12 @@ impl Default for ExcelWorkspaceReader {
 /// sheet and range addresses are display metadata, never cell contents. Only `read` is declared
 /// until an edit channel exists.
 fn into_workspace(snapshot: &OfficeSnapshot) -> WorkspaceInfo {
-    let identity = document_identity(&snapshot.full_name, "", &snapshot.name);
-    let document_id = identity
-        .path
-        .as_ref()
-        .map(|path| path.to_string_lossy().into_owned())
-        .or_else(|| identity.url.clone())
-        .or_else(|| identity.display_name.clone())
-        .unwrap_or_else(|| snapshot.name.clone());
+    let (document_id, label) = workbook_identity(&snapshot.full_name, &snapshot.name);
     WorkspaceInfo {
         workspace_id: WorkspaceId(EXCEL_WORKSPACE_ID.into()),
-        document_id: DocumentId(document_id.clone()),
+        document_id: DocumentId(document_id),
         kind: ContentKind::Document,
-        label: identity.display_name.filter(|name| name != &document_id),
+        label,
         dirty: snapshot.saved.map(|saved| !saved),
         // Both write-state properties must say the workbook is writable; an unreadable one is
         // reported as secure, so the model never sees a write capability the workbook did not
@@ -344,6 +344,21 @@ fn into_workspace(snapshot: &OfficeSnapshot) -> WorkspaceInfo {
         actions: vec![ContentAction::Read],
         source: ContentSource::Com,
     }
+}
+
+/// The workbook's document id and display label: the saved path, a web location, or the display
+/// name of an unsaved workbook. The id is never a fabricated path.
+pub(super) fn workbook_identity(full_name: &str, name: &str) -> (String, Option<String>) {
+    let identity = document_identity(full_name, "", name);
+    let document_id = identity
+        .path
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned())
+        .or_else(|| identity.url.clone())
+        .or_else(|| identity.display_name.clone())
+        .unwrap_or_else(|| name.to_owned());
+    let label = identity.display_name.filter(|label| label != &document_id);
+    (document_id, label)
 }
 
 /// The Office automation server behind the focused app, from its executable name, AppUserModelID

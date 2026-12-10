@@ -3,7 +3,7 @@
 //! `cargo run -p probe-cli -- daemon [--port <port>] [--allow <stable-id>]... [--remember-text]`
 //! `cargo run -p probe-cli -- word-gate [--replacement <text>] [--runs <1-15>] [--accept]`
 //! `cargo run -p probe-cli -- workspace-gate [--app word|excel] [--runs <1-50>]`
-//! `cargo run -p probe-cli -- content-gate [--runs <1-50>]`
+//! `cargo run -p probe-cli -- content-gate [--app word|excel] [--runs <1-50>]`
 //! `cargo run -p probe-cli -- desktop-ref`
 //! `cargo run -p probe-cli -- node-actions`
 //! `cargo run -p probe-cli -- look-replay <timeline.jsonl>`
@@ -59,12 +59,12 @@ use probe::api::{
     TextSamplerHandle, assemble_payload, capture_readers_from, extract_context, image_part,
 };
 use protocols::api::{
-    AccessibleTextReader, AudioReader, DocumentReader, LivePositionProviders,
-    NotepadPositionProvider, OfficePositionProvider, OfficeWorkspaceRead, OfficeWorkspaceReader,
-    PdfReader, ReaderApp, ReaderContext, ReaderRegistry, VideoReader, WebPageReader,
-    WordContentRead, WordContentReader, WordEdit, WordEditOutcome, WordEditor, WordLiveRead,
-    WordRoundTrip, WordSelectionReader, WordTarget, WordUndoOutcome, WpsPositionProvider,
-    word_cursor, word_ref,
+    AccessibleTextReader, AudioReader, DocumentReader, ExcelContentRead, ExcelContentReader,
+    ExcelTarget, LivePositionProviders, MAX_EXCEL_CELL_NODES, NotepadPositionProvider,
+    OfficePositionProvider, OfficeWorkspaceRead, OfficeWorkspaceReader, PdfReader, ReaderApp,
+    ReaderContext, ReaderRegistry, VideoReader, WebPageReader, WordContentRead, WordContentReader,
+    WordEdit, WordEditOutcome, WordEditor, WordLiveRead, WordRoundTrip, WordSelectionReader,
+    WordTarget, WordUndoOutcome, WpsPositionProvider, word_cursor, word_ref,
 };
 use recorder::api::Recorder;
 use rules::DebounceRules;
@@ -880,17 +880,23 @@ fn describe_metadata(value: &Option<String>) -> String {
     }
 }
 
-/// The live bounded-read gate: reads the active Word selection `--runs` times, follows a returned
-/// cursor once, and reads the current page through a ref. Prints bounds, counts, flags and timings
-/// only — never the document path, name or text.
+/// The live bounded-read gate. `--app` picks the channel; each one reads its target `--runs`
+/// times, follows a returned cursor and re-reads through a ref, and checks the other channel's
+/// refusal. Prints bounds, counts, flags and timings only — never paths, names, sheet names or
+/// text.
 fn content_gate(args: Vec<String>) -> ExitCode {
     let mut runs = 10usize;
+    let mut app = "word".to_owned();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--runs" => match args.next().and_then(|value| value.parse().ok()) {
                 Some(value) => runs = value,
                 None => return usage(),
+            },
+            "--app" => match args.next().as_deref() {
+                Some(value @ ("word" | "excel")) => app = value.to_owned(),
+                _ => return usage(),
             },
             _ => return usage(),
         }
@@ -906,6 +912,15 @@ fn content_gate(args: Vec<String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if app == "excel" {
+        return excel_content_gate(&apps, runs);
+    }
+    word_content_gate(&apps, runs)
+}
+
+/// The Word bounded-read gate: reads the active selection, follows a returned cursor once, and
+/// reads the current page through a ref.
+fn word_content_gate(apps: &[RunningApp], runs: usize) -> ExitCode {
     let reader = WordContentReader::new();
     let cancel = Cancel::default();
     let mut samples = Vec::new();
@@ -1068,6 +1083,219 @@ fn content_gate(args: Vec<String>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// The Excel bounded-read gate: reads the selection and the used region, follows a cursor,
+/// re-reads a cell through its ref and checks the non-Excel case. A region page must stay within
+/// the node cap; a large region must page instead of returning the whole sheet.
+fn excel_content_gate(apps: &[RunningApp], runs: usize) -> ExitCode {
+    let Some(excel) = apps.iter().find(|app| is_excel_app(app)) else {
+        println!("content gate: Excel is not running; start it with a workbook");
+        return ExitCode::FAILURE;
+    };
+    let context = ReaderContext {
+        app: Some(ReaderApp {
+            id: Some(excel.id.clone()),
+            name: Some(excel.label.clone()),
+            ..ReaderApp::default()
+        }),
+        ..ReaderContext::default()
+    };
+    let reader = ExcelContentReader::new();
+    let cancel = Cancel::default();
+    let mut samples = Vec::new();
+    let mut first = None;
+    for run in 1..=runs {
+        let started = Instant::now();
+        let read = match reader.read(
+            &context,
+            Some(ExcelTarget::Selection),
+            None,
+            None,
+            None,
+            &cancel,
+        ) {
+            Ok(read) => read,
+            Err(issue) => {
+                println!("content gate: the selection read failed: {}", issue.message);
+                return ExitCode::FAILURE;
+            }
+        };
+        match read {
+            ExcelContentRead::Cells(result) => {
+                samples.push(started.elapsed());
+                if run == 1 {
+                    let chars: usize = result
+                        .nodes
+                        .iter()
+                        .filter_map(|node| node.text.as_deref())
+                        .map(|text| text.chars().count())
+                        .sum();
+                    println!(
+                        "content gate: selection page of {} cells, {} chars, redacted={}, \
+                         continues={}, dirty={}",
+                        result.nodes.len(),
+                        chars,
+                        result.redacted,
+                        result.cursor.is_some(),
+                        match result.dirty {
+                            Some(true) => "yes",
+                            Some(false) => "no",
+                            None => "unknown",
+                        }
+                    );
+                    first = Some(result);
+                }
+            }
+            ExcelContentRead::Empty => {
+                println!(
+                    "content gate: the selection has no non-empty cell (run {run}); select a \
+                     range and rerun"
+                );
+                return ExitCode::FAILURE;
+            }
+            ExcelContentRead::NoDocument => {
+                println!("content gate: Excel is running with no open workbook");
+                return ExitCode::FAILURE;
+            }
+            ExcelContentRead::NotExcel => {
+                println!("content gate: an Excel app was selected but the read answered not-Excel");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let first = first.expect("the loop read at least once");
+    if first.nodes.len() > MAX_EXCEL_CELL_NODES {
+        println!("content gate: the selection page exceeded the node cap");
+        return ExitCode::FAILURE;
+    }
+    if let Some(cursor) = first.cursor.clone() {
+        match reader.read(
+            &context,
+            Some(ExcelTarget::Selection),
+            None,
+            Some(&cursor),
+            None,
+            &cancel,
+        ) {
+            Ok(ExcelContentRead::Cells(result)) if result.nodes.len() <= MAX_EXCEL_CELL_NODES => {
+                println!(
+                    "content gate: the cursor continued with {} cells; no whole target was \
+                     returned",
+                    result.nodes.len()
+                );
+            }
+            Ok(other) => {
+                println!(
+                    "content gate: the cursor did not continue the selection ({})",
+                    describe_excel_read(&other)
+                );
+                return ExitCode::FAILURE;
+            }
+            Err(issue) => {
+                println!("content gate: the cursor read failed: {}", issue.message);
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        println!("content gate: the selection fits one page; no cursor was offered");
+    }
+    if first.nodes.is_empty() {
+        println!("content gate: the first page scanned only empty cells; the ref case was skipped");
+    } else {
+        let reference = first.nodes[0].reference.0.clone();
+        match reader.read(&context, None, Some(&reference), None, None, &cancel) {
+            Ok(ExcelContentRead::Cells(result))
+                if result
+                    .nodes
+                    .first()
+                    .is_some_and(|node| node.reference.0 == reference) =>
+            {
+                println!("content gate: the cell ref re-read the cell it named");
+            }
+            Ok(other) => {
+                println!(
+                    "content gate: the cell ref did not re-read the cell ({})",
+                    describe_excel_read(&other)
+                );
+                return ExitCode::FAILURE;
+            }
+            Err(issue) => {
+                println!("content gate: the cell ref read failed: {}", issue.message);
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let region_started = Instant::now();
+    match reader.read(
+        &context,
+        Some(ExcelTarget::Region),
+        None,
+        None,
+        None,
+        &cancel,
+    ) {
+        Ok(ExcelContentRead::Cells(result)) => {
+            samples.push(region_started.elapsed());
+            if result.nodes.len() > MAX_EXCEL_CELL_NODES {
+                println!("content gate: the used region page exceeded the node cap");
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "content gate: used region page of {} cells, continues={}",
+                result.nodes.len(),
+                result.cursor.is_some()
+            );
+        }
+        Ok(ExcelContentRead::Empty) => println!("content gate: the used region is empty"),
+        Ok(other) => {
+            println!(
+                "content gate: the used region answered {}",
+                describe_excel_read(&other)
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(issue) => {
+            println!(
+                "content gate: the used region read failed: {}",
+                issue.message
+            );
+            return ExitCode::FAILURE;
+        }
+    }
+    // The non-Excel case must cost no COM read and answer distinctly from "no workbook".
+    if let Some(app) = apps.iter().find(|app| !is_excel_app(app)) {
+        let context = ReaderContext {
+            app: Some(ReaderApp {
+                id: Some(app.id.clone()),
+                name: Some(app.label.clone()),
+                ..ReaderApp::default()
+            }),
+            ..ReaderContext::default()
+        };
+        match reader.read(&context, None, None, None, None, &cancel) {
+            Ok(ExcelContentRead::NotExcel) => {
+                println!("content gate: a non-Excel app answers not-a-workspace")
+            }
+            Ok(_) => {
+                println!("content gate: a non-Excel app answered content; the detection disagrees");
+                return ExitCode::FAILURE;
+            }
+            Err(issue) => {
+                println!("content gate: the non-Excel read failed: {}", issue.message);
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        println!("content gate: no non-Excel app is running; the non-Excel case was not checked");
+    }
+    let (p50, p95) = percentiles(samples);
+    println!(
+        "content gate: read p50={:.1} ms p95={:.1} ms",
+        millis(p50),
+        millis(p95)
+    );
+    ExitCode::SUCCESS
+}
+
 /// A digest of the document id, not the id itself: the probe prints no document path or name.
 fn digest(id: &str) -> String {
     protocols::api::selection_hash(id, "", 0, 0, false)
@@ -1099,6 +1327,17 @@ fn is_word_app(app: &RunningApp) -> bool {
         || id == "com.microsoft.word"
         || app.label.eq_ignore_ascii_case("microsoft word")
         || app.label.eq_ignore_ascii_case("word")
+}
+
+/// A short description of an Excel read that never formats a node, so cell text can never reach
+/// the gate's output through a diagnostic.
+fn describe_excel_read(read: &ExcelContentRead) -> String {
+    match read {
+        ExcelContentRead::Cells(result) => format!("a cell page of {} cells", result.nodes.len()),
+        ExcelContentRead::Empty => "an empty target".into(),
+        ExcelContentRead::NoDocument => "no open workbook".into(),
+        ExcelContentRead::NotExcel => "not Excel".into(),
+    }
 }
 
 fn is_excel_app(app: &RunningApp) -> bool {
@@ -2109,7 +2348,7 @@ fn usage() -> ExitCode {
          \x20      probe-cli daemon [--port <port>] [--allow <stable-id>]... [--remember-text]\n\
          \x20      probe-cli word-gate [--replacement <text>] [--runs <1-15>] [--accept]\n\
          \x20      probe-cli workspace-gate [--app word|excel] [--runs <1-50>]\n\
-         \x20      probe-cli content-gate [--runs <1-50>]\n\
+         \x20      probe-cli content-gate [--app word|excel] [--runs <1-50>]\n\
          \x20      probe-cli desktop-ref\n\
          \x20      probe-cli node-actions\n\
          \x20      probe-cli node-state\n\

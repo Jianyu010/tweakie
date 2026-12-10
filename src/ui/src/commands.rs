@@ -128,7 +128,7 @@ fn write_ready(
 /// idle time before it reads or writes.
 struct LiveWorkspace {
     reader: protocols::api::OfficeWorkspaceReader,
-    content: protocols::api::WordContentReader,
+    content: protocols::api::OfficeContentReader,
     editor: protocols::api::WordEditor,
     context: protocols::api::ReaderContext,
     driver: Arc<dyn driver::OsDriver>,
@@ -143,7 +143,7 @@ impl LiveWorkspace {
     ) -> Self {
         Self {
             reader: protocols::api::OfficeWorkspaceReader::new(),
-            content: protocols::api::WordContentReader::new(),
+            content: protocols::api::OfficeContentReader::new(),
             editor: protocols::api::WordEditor::new(),
             context: protocols::api::context_from_capture(packet, None),
             driver,
@@ -172,7 +172,7 @@ impl ContentReadPort for LiveWorkspace {
     fn read(&self, request: &ContentReadRequest, cancel: &Cancel) -> ContentRead {
         let read = self.content.read(
             &self.context,
-            request.target.map(protocols::api::WordTarget::from_target),
+            request.target,
             request
                 .reference
                 .as_ref()
@@ -182,7 +182,9 @@ impl ContentReadPort for LiveWorkspace {
             cancel,
         );
         match read {
-            Ok(protocols::api::WordContentRead::Slice(slice)) => {
+            Ok(protocols::api::OfficeContentRead::Word(
+                protocols::api::WordContentRead::Slice(slice),
+            )) => {
                 let dirty = slice.document.saved.map(|saved| !saved);
                 let next = slice.next;
                 let cursor = next.map(|next| protocols::api::word_cursor(slice.target, next));
@@ -194,9 +196,33 @@ impl ContentReadPort for LiveWorkspace {
                     dirty,
                 })
             }
-            Ok(protocols::api::WordContentRead::Empty) => ContentRead::Empty,
-            Ok(protocols::api::WordContentRead::NoDocument) => ContentRead::NoDocument,
-            Ok(protocols::api::WordContentRead::NotWord) => ContentRead::NotWorkspace,
+            Ok(protocols::api::OfficeContentRead::Word(protocols::api::WordContentRead::Empty)) => {
+                ContentRead::Empty
+            }
+            Ok(protocols::api::OfficeContentRead::Word(
+                protocols::api::WordContentRead::NoDocument,
+            )) => ContentRead::NoDocument,
+            Ok(protocols::api::OfficeContentRead::Word(
+                protocols::api::WordContentRead::NotWord,
+            ))
+            | Ok(protocols::api::OfficeContentRead::NotWorkspace) => ContentRead::NotWorkspace,
+            Ok(protocols::api::OfficeContentRead::Excel(
+                protocols::api::ExcelContentRead::Cells(result),
+            )) => ContentRead::Nodes(ContentReadResult {
+                nodes: result.nodes,
+                cursor: result.cursor,
+                redacted: result.redacted,
+                dirty: result.dirty,
+            }),
+            Ok(protocols::api::OfficeContentRead::Excel(
+                protocols::api::ExcelContentRead::Empty,
+            )) => ContentRead::Empty,
+            Ok(protocols::api::OfficeContentRead::Excel(
+                protocols::api::ExcelContentRead::NoDocument,
+            )) => ContentRead::NoDocument,
+            Ok(protocols::api::OfficeContentRead::Excel(
+                protocols::api::ExcelContentRead::NotExcel,
+            )) => ContentRead::NotWorkspace,
             Err(issue) => ContentRead::Failed(issue),
         }
     }
