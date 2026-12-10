@@ -560,9 +560,10 @@ function showDraft(draft) {
   draftCard.hidden = openedDraft === null;
   if (!openedDraft) {
     // The card was the only reason the invitation chips were hidden; dismissing it restores
-    // the fresh-panel view even when no state push follows.
+    // the fresh-panel view even when no state push follows. Re-measure in every case: with a
+    // conversation shown the suggestion row does not flip, so `updateComposer` would not.
     if (state) updateComposer();
-    else fit();
+    fit();
     return;
   }
   draftCommentary.textContent = text(openedDraft.commentary);
