@@ -36,6 +36,8 @@ const { listen } = TAURI.event;
  *   mode: string, agentLoopAvailable: boolean, agentLoopReason: string | null,
  *   runUsage: RunUsage | null, action: ActionView | null,
  *   actionsStopped: boolean }} PanelState
+ * @typedef {{ body: string, subject: string, recipient: string, context: string,
+ *   source: string, commentary: string }} DraftCard
  * @typedef {{ id: string, title: string, turns: number, updatedAt: number | null }} HistoryItem
  */
 
@@ -78,6 +80,21 @@ const actionDismiss = /** @type {HTMLButtonElement} */ ($("action-dismiss"));
 const actionsBtn = /** @type {HTMLButtonElement} */ ($("actions-btn"));
 const actionsStopIcon = $("actions-stop-icon");
 const actionsResumeIcon = $("actions-resume-icon");
+const draftCard = $("draft-card");
+const draftCommentary = $("draft-commentary");
+const draftMeta = $("draft-meta");
+const draftRecipientRow = $("draft-recipient-row");
+const draftRecipient = $("draft-recipient");
+const draftSubjectRow = $("draft-subject-row");
+const draftSubject = $("draft-subject");
+const draftContextRow = $("draft-context-row");
+const draftContext = $("draft-context");
+const draftSourceRow = $("draft-source-row");
+const draftSource = $("draft-source");
+const draftBody = $("draft-body");
+const draftCopy = /** @type {HTMLButtonElement} */ ($("draft-copy"));
+const draftDismiss = /** @type {HTMLButtonElement} */ ($("draft-dismiss"));
+const draftStatus = $("draft-status");
 
 /** @type {PanelState | null} */
 let state = null;
@@ -94,6 +111,9 @@ let detailsKey = "";
 /** Why the last mode switch was refused; the panel state does not carry a refusal. */
 /** @type {string | null} */
 let modeError = null;
+/** The draft card shown by this open; only its body is ever copied. */
+/** @type {DraftCard | null} */
+let openedDraft = null;
 
 /** @param {PanelState} next */
 function render(next) {
@@ -528,6 +548,43 @@ function renderSuggestions(/** @type {ContextSummary} */ c) {
   );
 }
 
+/**
+ * Shows the structured draft a tray item opened. The card is not part of the conversation
+ * state: any new open, ask, history view or close replaces it. A payload without a visible body
+ * is not a draft, so it shows no card and no copy button.
+ * @param {DraftCard | null} draft
+ */
+function showDraft(draft) {
+  const text = (/** @type {unknown} */ value) => (typeof value === "string" ? value : "");
+  openedDraft = draft && text(draft.body).trim() !== "" ? draft : null;
+  draftCard.hidden = openedDraft === null;
+  if (!openedDraft) {
+    fit();
+    return;
+  }
+  draftCommentary.textContent = text(openedDraft.commentary);
+  draftCommentary.hidden = draftCommentary.textContent === "";
+  /** @param {HTMLElement} row @param {HTMLElement} valueEl @param {unknown} value */
+  const field = (row, valueEl, value) => {
+    const content = text(value);
+    valueEl.textContent = content;
+    row.hidden = content === "";
+  };
+  field(draftRecipientRow, draftRecipient, openedDraft.recipient);
+  field(draftSubjectRow, draftSubject, openedDraft.subject);
+  field(draftContextRow, draftContext, openedDraft.context);
+  field(draftSourceRow, draftSource, openedDraft.source);
+  draftMeta.hidden = [draftRecipientRow, draftSubjectRow, draftContextRow, draftSourceRow].every(
+    (row) => row.hidden,
+  );
+  draftBody.textContent = openedDraft.body;
+  draftCopy.textContent = t("panel.draft.copy", "Copy text");
+  draftCopy.disabled = false;
+  draftStatus.textContent = "";
+  draftStatus.className = "draft-status";
+  fit();
+}
+
 function updateComposer() {
   const busy = state?.busy === true;
   const readOnly = state?.readOnly === true;
@@ -572,6 +629,7 @@ function updateComposer() {
       !readOnly &&
       !submitPending &&
       !state.error &&
+      openedDraft === null &&
       (state.turns?.length ?? 0) === 0 &&
       state.pending == null &&
       text === "",
@@ -776,6 +834,7 @@ function submitQuestion(/** @type {string} */ wanted) {
   if (!state || state.busy || state.readOnly || !question) return;
   showingHistory = false;
   setDetails(false);
+  showDraft(null);
   submitPending = true;
   input.value = "";
   updateComposer();
@@ -791,6 +850,7 @@ function stopAnswer() {
 
 async function showHistory() {
   setDetails(false);
+  showDraft(null);
   /** @type {HistoryItem[]} */
   const items = await invoke("history");
   if (items.length === 0) {
@@ -878,6 +938,7 @@ function close() {
   composing = false;
   showingHistory = false;
   setDetails(false);
+  showDraft(null);
   invoke("close_panel");
 }
 
@@ -886,6 +947,7 @@ function newConversation() {
   composing = false;
   showingHistory = false;
   setDetails(false);
+  showDraft(null);
   input.value = "";
   invoke("new_conversation");
   focusComposer();
@@ -977,6 +1039,29 @@ actionsBtn.onclick = () => {
   // The command emits a fresh panel state, which switches the button to its next action.
   invoke("set_action_estop", { stopped: !stopped }).catch(() => {});
 };
+draftCopy.onclick = async () => {
+  if (!openedDraft) return;
+  draftCopy.disabled = true;
+  try {
+    // Only the body leaves this page; the commentary and metadata stay on the card.
+    await invoke("copy_draft", { text: openedDraft.body });
+    draftCopy.textContent = t("panel.draft.copied", "Copied");
+    draftStatus.textContent = t("panel.draft.copied-note", "The draft body is on your clipboard.");
+    draftStatus.className = "draft-status done";
+  } catch (error) {
+    const message = typeof error === "string" ? error : String(error);
+    draftCopy.textContent = t("panel.draft.copy", "Copy text");
+    draftStatus.textContent = tf(t("panel.draft.copy-failed", "Could not copy: {error}"), { error: message });
+    draftStatus.className = "draft-status warn";
+  } finally {
+    draftCopy.disabled = false;
+    fit();
+  }
+};
+draftDismiss.onclick = () => {
+  showDraft(null);
+  focusComposer();
+};
 $("history-btn").onclick = () => {
   if (showingHistory) {
     showingHistory = false;
@@ -1020,7 +1105,7 @@ for (const type of ["pointerdown", "keydown", "wheel"]) {
   document.addEventListener(type, noteActivity, { passive: true });
 }
 
-listen("panel-opened", (/** @type {{ payload: { prefill?: string | null, side?: string } | null }} */ e) => {
+listen("panel-opened", (/** @type {{ payload: { prefill?: string | null, draft?: DraftCard | null, side?: string } | null }} */ e) => {
   const opened = e.payload ?? {};
   composing = false;
   showingHistory = false;
@@ -1035,12 +1120,14 @@ listen("panel-opened", (/** @type {{ payload: { prefill?: string | null, side?: 
   live.textContent = "";
   // `panel-state` is emitted before this event; re-render so a history view from the previous
   // open cannot survive into the new conversation.
+  showDraft(opened.draft ?? null);
   if (state) render(state);
   else {
     updateComposer();
     fit();
   }
-  focusComposer();
+  if (openedDraft) draftCopy.focus();
+  else focusComposer();
 });
 // The card follows the cat; when it flips to another side near a display edge, the tail flips too.
 listen("panel-side", (/** @type {{ payload: string }} */ e) => setSide(e.payload));

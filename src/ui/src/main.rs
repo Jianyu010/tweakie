@@ -6,6 +6,7 @@
 //! `Unsupported`: the panel shows those notes, and the tray's "Ask Tweakie" item still opens it.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod clipboard;
 mod commands;
 mod companion;
 mod export;
@@ -1324,14 +1325,45 @@ fn panel_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     Ok(window)
 }
 
-/// Payload for `panel-opened`: the prefilled question and the side of the cat the panel is on.
+/// Payload for `panel-opened`: the prefilled question, an optional structured draft card, and
+/// the side of the cat the panel is on.
 #[derive(Clone, Serialize)]
 struct PanelOpened {
     prefill: Option<String>,
+    draft: Option<DraftCard>,
     side: &'static str,
 }
 
+/// What the panel draws for a draft. The body is the copy target; the other fields are shown
+/// around it and never travel to the clipboard.
+#[derive(Clone, Serialize)]
+struct DraftCard {
+    body: String,
+    subject: String,
+    recipient: String,
+    context: String,
+    source: String,
+    commentary: String,
+}
+
+impl From<contracts::DraftPayload> for DraftCard {
+    fn from(draft: contracts::DraftPayload) -> Self {
+        Self {
+            body: draft.body,
+            subject: draft.subject,
+            recipient: draft.recipient,
+            context: draft.context,
+            source: draft.source,
+            commentary: draft.commentary,
+        }
+    }
+}
+
 fn show_panel_with_prefill(app: &AppHandle, prefill: Option<String>) {
+    show_panel_opened(app, prefill, None);
+}
+
+fn show_panel_opened(app: &AppHandle, prefill: Option<String>, draft: Option<DraftCard>) {
     let panel = match panel_window(app) {
         Ok(p) => p,
         Err(e) => return eprintln!("tweakie: could not create the panel: {e}"),
@@ -1389,6 +1421,7 @@ fn show_panel_with_prefill(app: &AppHandle, prefill: Option<String>) {
         "panel-opened",
         PanelOpened {
             prefill,
+            draft,
             side: side.as_str(),
         },
     );
@@ -3097,7 +3130,10 @@ fn start_companion_loop(app: AppHandle) {
                                 previous,
                                 "proactive",
                                 None,
-                                &text,
+                                contracts::DraftPayload {
+                                    body: text,
+                                    ..contracts::DraftPayload::default()
+                                },
                                 DraftSource::Degraded,
                             )
                     })
@@ -3608,10 +3644,9 @@ fn open_draft(app: &AppHandle) {
     if !draft_workspace_allowed(draft.workspace.as_deref(), |id| state.capture_allows(id)) {
         return;
     }
-    // The same opening as every other ask (hotkey, avatar, bubble Expand): fresh capture, a new
-    // session payload and a cleared action card, so the draft becomes a proper new ask rather
-    // than text in a stale conversation.
-    ask_with_prefill(app.clone(), Some(draft.text));
+    // The draft is shown as its own card, not pasted into a new ask: it has no external effect,
+    // so opening it captures nothing and spends no turn.
+    show_panel_opened(app, None, Some(DraftCard::from(draft.draft)));
 }
 
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
@@ -3795,6 +3830,7 @@ fn main() {
             commands::set_export_dir,
             commands::open_export_folder,
             commands::close_panel,
+            commands::copy_draft,
             commands::new_conversation,
             commands::set_mode,
             commands::set_default_mode,
@@ -4061,6 +4097,28 @@ fn main() {
             #[cfg(debug_assertions)]
             if std::env::var_os("TWEAKIE_OPEN_SETTINGS").is_some() {
                 open_settings(handle);
+            }
+
+            // Debug builds: `TWEAKIE_SMOKE_DRAFT=1` opens a synthetic structured draft, for the
+            // card and clipboard UI check. The text is fixed sample data and is never logged.
+            #[cfg(debug_assertions)]
+            if std::env::var_os("TWEAKIE_SMOKE_DRAFT").is_some() {
+                let handle = handle.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    show_panel_opened(
+                        &handle,
+                        None,
+                        Some(DraftCard {
+                            body: "Thanks — Thursday at 10 works for me.".into(),
+                            subject: "Re: planning".into(),
+                            recipient: "Priya".into(),
+                            context: "Answering the planning thread".into(),
+                            source: "Mail · planning".into(),
+                            commentary: "A short reply you can send.".into(),
+                        }),
+                    );
+                });
             }
 
             // Debug builds: `TWEAKIE_SMOKE_QUESTION=...` opens the panel and types the question

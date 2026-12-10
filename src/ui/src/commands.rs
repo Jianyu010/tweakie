@@ -1958,6 +1958,13 @@ pub fn close_panel(app: AppHandle) {
     crate::hide_panel(&app);
 }
 
+/// Copies one draft body after the user presses the card's copy button. The page sends only the
+/// body it shows; nothing here reads the clipboard, and no model or automatic path reaches it.
+#[tauri::command]
+pub fn copy_draft(text: String) -> Result<(), String> {
+    crate::clipboard::write(&text)
+}
+
 #[tauri::command]
 pub fn new_conversation(app: AppHandle, state: State<'_, App>) {
     state.cancel_tails();

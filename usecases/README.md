@@ -171,6 +171,7 @@ Family `proactive` · floor `weekly` · status `active` · guards #210
 
 | Case | UC | Title | Tier | Status | Platforms | Judge |
 |---|---|---|---|---|---|---|
+| [`draft-copy-card`](proactive/cases/draft-copy-card/case.toml) |  | A tool-generated draft opens as a card and only its body is copied | weekly | documented | macos, windows | no |
 | [`look-verdict-macos`](proactive/cases/look-verdict-macos/case.toml) |  | A due look makes one structured judge call over the interval the recorder kept | weekly | probation | macos | no |
 | [`look-verdict-windows`](proactive/cases/look-verdict-windows/case.toml) |  | A due look makes one structured judge call over the interval the recorder kept | weekly | probation | windows | no |
 | [`silence-is-the-common-answer`](proactive/cases/silence-is-the-common-answer/case.toml) |  | A quiet page ends in silence, with nothing shown and nothing deduplicated | weekly | documented | macos, windows | no |
