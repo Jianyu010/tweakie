@@ -228,8 +228,8 @@ mod platform {
             Ok(true) => {}
             // Another process owns the focus; that is a finding, not a probe failure.
             Ok(false) => return report(PatternMode::CrossProcess, None),
-            // The walker could not be created, so the focus cannot be blamed; say what failed.
-            Err(error) => return failed(&format!("RawViewWalker failed: {error}")),
+            // The walk broke before it could place the focus, so the focus cannot be blamed.
+            Err(error) => return failed(&format!("the accessibility walk failed: {error}")),
         }
         // A password field must not be read even when it exposes a text pattern.
         let password = match unsafe { focused.CurrentIsPassword() } {
