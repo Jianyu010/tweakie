@@ -4,6 +4,7 @@
 //! agent and the judge. No keystrokes, no tray UI.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -18,7 +19,7 @@ use contracts::{
     IssueKind, NodeId, NodeRef, SnapshotId, ToolCall, ToolCallId, TweakieTool, Verdict,
 };
 use driver::{
-    Exclusion, OsDriver, PauseReason, SnapshotPublisher, SnapshotResolver, SnapshotStore,
+    Exclusion, OsDriver, PauseReason, SnapshotPublisher, SnapshotResolver, SnapshotStore, WatchId,
 };
 use engines::api::{Engines, QuietNodeEngine, quiet_rung};
 use guard::api::{AuditLog, Guard, PolicyStore};
@@ -482,6 +483,63 @@ enum Done {
 
 /// Runs the steps up to and including the case's decision step: `ask`'s capture, or the `look`
 /// the caller executes against the still-running recorder.
+/// What the ask's capture disturbs while it runs (#553): foreground changes and pointer moves,
+/// from the driver's listen-only watches. A platform without a watch leaves that count unknown
+/// instead of zero, and the input hook never sees keyboard events, so blocked keys stay unknown.
+struct Intrusion {
+    driver: Arc<dyn OsDriver>,
+    focus: Arc<AtomicUsize>,
+    moves: Arc<AtomicUsize>,
+    focus_watch: Option<WatchId>,
+    motion_watch: Option<WatchId>,
+}
+
+impl Intrusion {
+    fn start(driver: &Arc<dyn OsDriver>) -> Self {
+        let focus = Arc::new(AtomicUsize::new(0));
+        let moves = Arc::new(AtomicUsize::new(0));
+        let counter = focus.clone();
+        let focus_watch = driver
+            .watch_focus(Arc::new(move |_pid| {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }))
+            .ok();
+        let counter = moves.clone();
+        let motion_watch = driver
+            .watch_motion(Arc::new(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }))
+            .ok();
+        Self {
+            driver: driver.clone(),
+            focus,
+            moves,
+            focus_watch,
+            motion_watch,
+        }
+    }
+
+    fn focus_changes(&self) -> Option<usize> {
+        self.focus_watch.map(|_| self.focus.load(Ordering::Relaxed))
+    }
+
+    fn cursor_moves(&self) -> Option<usize> {
+        self.motion_watch
+            .map(|_| self.moves.load(Ordering::Relaxed))
+    }
+}
+
+impl Drop for Intrusion {
+    fn drop(&mut self) {
+        if let Some(watch) = self.focus_watch.take() {
+            let _ = self.driver.unwatch_focus(watch);
+        }
+        if let Some(watch) = self.motion_watch.take() {
+            let _ = self.driver.unwatch_motion(watch);
+        }
+    }
+}
+
 fn steps(
     case: &Case,
     driver: &Arc<dyn OsDriver>,
@@ -599,16 +657,25 @@ fn steps(
                 }
             }
             Step::Ask(_) => {
+                // Watches start before the timer, so registering them is not mistaken for
+                // intrusion by the capture itself.
+                let intrusion = Intrusion::start(driver);
                 let started = Instant::now();
                 let (packet, clip) = capture_scene(driver.as_ref(), || {
                     recorder.map(|recorder| recorder.snapshot(attention_window))
                 });
+                let capture_seconds = started.elapsed().as_secs_f64();
+                let pid = driver.focused_app().ok().and_then(|app| app.pid);
                 let metrics = Metrics {
-                    capture_seconds: Some(started.elapsed().as_secs_f64()),
+                    capture_seconds: Some(capture_seconds),
                     earlier_screens: Some(packet.earlier_frames.len()),
                     clip_frames: clip.as_ref().map(|c| c.frames.len()),
+                    focus_changes: intrusion.focus_changes(),
+                    cursor_moves: intrusion.cursor_moves(),
+                    modal_dialogs: driver.modal_dialogs(pid).ok(),
                     ..Default::default()
                 };
+                drop(intrusion);
                 return Ok(Done::Ask(Box::new(packet), metrics));
             }
             Step::Look { .. } => return Ok(Done::Look),
@@ -1159,6 +1226,15 @@ mod tests {
     use driver::*;
     use std::ffi::{OsStr, OsString};
     use std::sync::Mutex;
+
+    #[test]
+    fn a_driver_without_watches_leaves_intrusiveness_unknown() {
+        let driver: Arc<dyn OsDriver> = Arc::new(UnsupportedDriver);
+        let intrusion = Intrusion::start(&driver);
+        assert_eq!(intrusion.focus_changes(), None);
+        assert_eq!(intrusion.cursor_moves(), None);
+        assert_eq!(driver.modal_dialogs(None).ok(), None);
+    }
 
     #[test]
     fn cleanup_notes_keep_the_hunts_notes() {

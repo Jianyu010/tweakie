@@ -183,6 +183,14 @@ pub trait OsDriver: Send + Sync {
         Err(DriverError::unsupported("visible_windows", self.platform()))
     }
 
+    /// How many visible top-level windows are modal dialogs right now, counted as a visible,
+    /// enabled window whose owner is disabled. `pid` narrows the count to one app; `None` counts
+    /// the session. Read-only; the default is unsupported.
+    fn modal_dialogs(&self, pid: Option<u32>) -> Result<usize> {
+        let _ = pid;
+        Err(DriverError::unsupported("modal_dialogs", self.platform()))
+    }
+
     /// Watch window geometry without changing it. `on_change` runs on a driver-owned thread when
     /// a window moved, was resized, shown, hidden, closed or reordered, so a caller that scores
     /// occlusion from [`OsDriver::visible_windows`] re-reads it on change instead of on a timer.
