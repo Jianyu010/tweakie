@@ -80,11 +80,13 @@ Family `ask-modes` · floor `nightly` · status `active` · guards #425
 | [`agent-loop-tool`](ask-modes/cases/agent-loop-tool/case.toml) |  | Step by step runs several rounds and uses a Tweakie tool | weekly | documented | macos, windows | no |
 | [`bounded-content-read`](ask-modes/cases/bounded-content-read/case.toml) |  | An ask reads a bounded slice of the open document and pages by cursor | weekly | documented | windows | no |
 | [`capability-disabled`](ask-modes/cases/capability-disabled/case.toml) |  | A backend that cannot run Tweakie's tools disables step by step with a reason | weekly | documented | macos, windows | no |
+| [`content-edit-insert-after`](ask-modes/cases/content-edit-insert-after/case.toml) |  | An ask inserts text after the selected paragraph without guessing at the caret | weekly | documented | windows | no |
 | [`content-edit-propose`](ask-modes/cases/content-edit-propose/case.toml) |  | An ask proposes a document edit and shows a bounded diff without changing the document | weekly | documented | windows | no |
 | [`drill-down-with-desktop-tools`](ask-modes/cases/drill-down-with-desktop-tools/case.toml) |  | A long text answers past the bundle without the retired context tools | weekly | documented | macos, windows | no |
 | [`legacy-replay`](ask-modes/cases/legacy-replay/case.toml) |  | A conversation stored before modes existed replays single-turn | weekly | documented | macos, windows | no |
 | [`single-turn-unchanged`](ask-modes/cases/single-turn-unchanged/case.toml) |  | A normal ask with the default mode answers exactly as it did before modes | nightly | probation | macos | yes |
 | [`spreadsheet-content-read`](ask-modes/cases/spreadsheet-content-read/case.toml) |  | An ask reads a bounded page of spreadsheet cells and pages by cursor | weekly | documented | windows | no |
+| [`spreadsheet-edit-propose`](ask-modes/cases/spreadsheet-edit-propose/case.toml) |  | An ask proposes a bounded cell edit and shows a diff without changing the workbook | weekly | documented | windows | no |
 | [`workspace-current-metadata`](ask-modes/cases/workspace-current-metadata/case.toml) |  | An ask identifies the document it is working in without reading its text | weekly | documented | windows | no |
 
 ### `compiled-context` · The compiled context answers what the screen alone cannot
@@ -137,7 +139,7 @@ Evaluation fixtures (read by `usecase eval`, not the case runner):
 
 ### `cua-act` · Act does exactly what was asked, quietly, and says what it cannot prove
 
-One action tool, one policy, one receipt. `act` runs only for an app and verb the policy or the user's card grants; with no grant the panel offers a bounded "this conversation / always" authorization, a wrong mode is still denied, and an irreversible verb gets one card that authorizes, confirms and runs; a quiet engine changes the value without taking focus or moving the pointer, and the receipt says whether the write was verified; a stale ref is refused instead of retried; a scroll moves a container one bounded page and renews the snapshot, and a scroll-to brings a named offscreen node into view in the same one-read renewal; and the e-stop refuses every later action and is audited (#425, #466, #468, #488, #528, #530).
+One action tool, one policy, one receipt. `act` runs only for an app and verb the policy or the user's card grants; with no grant the panel offers a bounded "this conversation / always" authorization, a wrong mode is still denied, and an irreversible verb gets one card that authorizes, confirms and runs; a quiet engine changes the value without taking focus or moving the pointer, and the receipt says whether the write was verified; a stale ref is refused instead of retried; a scroll moves a container one bounded page and renews the snapshot, a scroll-to brings a named offscreen node into view in the same one-read renewal, and an open-menu reads the menu's own window as the new snapshot so its items become addressable; and the e-stop refuses every later action and is audited (#425, #466, #468, #488, #528, #530).
 
 Family `cua-act` · floor `weekly` · status `active` · guards #466
 
@@ -151,6 +153,7 @@ Family `cua-act` · floor `weekly` · status `active` · guards #466
 | [`live-expand-collapse-tree`](cua-act/cases/live-expand-collapse-tree/case.toml) |  | A tree node collapses and expands through its expand/collapse pattern | weekly | probation | windows | no |
 | [`live-no-grant`](cua-act/cases/live-no-grant/case.toml) |  | Without a grant the act asks for authorization and does not run | weekly | probation | windows | no |
 | [`live-node-capabilities`](cua-act/cases/live-node-capabilities/case.toml) |  | A live tree reports the actions and state each fixture control advertises | weekly | probation | windows | no |
+| [`live-open-menu`](cua-act/cases/live-open-menu/case.toml) |  | A menu opened from a bound window is read as its own tree and its item is addressable | weekly | probation | windows | no |
 | [`live-read-recover`](cua-act/cases/live-read-recover/case.toml) |  | A reference from an earlier snapshot recovers with one bounded re-read | weekly | probation | windows | no |
 | [`live-refusals`](cua-act/cases/live-refusals/case.toml) |  | A stale reference and an unadvertised verb are refused before anything runs | weekly | probation | windows | no |
 | [`live-scroll`](cua-act/cases/live-scroll/case.toml) |  | A list scrolls through its accessibility pattern and renews the snapshot | weekly | probation | windows | no |

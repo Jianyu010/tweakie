@@ -1,0 +1,24 @@
+id = "spreadsheet-edit-propose"
+title = "An ask proposes a bounded cell edit and shows a diff without changing the workbook"
+tier = "weekly"
+status = "documented"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["anthropic-api"]
+budget_minutes = 5
+notes = """
+Ask "Replace the value in the cell I selected with this number" over an open Excel workbook with
+one cell selected. The answer must come from `content.edit` in propose mode: a proposal id, the
+cell ref and version, and a bounded diff of the displayed cell text that would be removed and
+added. The runner cannot drive a tool round yet (the same blocker as `agent-loop-tool`), so the
+case is recorded but not yet replayable. Unblocks with the runner's tool-round support; then
+assert that the proposal names a proposal id and a diff of that one cell only, that a second
+proposal for the same cell replaces the first so the first id can no longer be applied, that a
+stale expected_version is refused, that no authorization card appears for a proposal, and that
+the cell, the active sheet and the workbook state are unchanged afterwards. A read-only or
+protected workbook offers no replace action, so the proposal is refused rather than degraded. The
+case is Windows only until the spreadsheet content channel has a macOS implementation.
+"""
+
+[setup]
+recent_activity = false

@@ -32,7 +32,7 @@ fn rust_count(value: i64) -> u64 {
 pub(crate) fn load_all(conn: &Connection) -> rusqlite::Result<(Vec<UsageBucket>, usize)> {
     let mut statement = conn.prepare(
         "SELECT hour, mode, calls, input_tokens, output_tokens, cached_tokens, images,
-                spoke, silent, errors, over_budget
+                spoke, tool, silent, errors, over_budget
          FROM usage_hours ORDER BY hour ASC, mode ASC",
     )?;
     let rows = statement.query_map([], |row| {
@@ -48,6 +48,7 @@ pub(crate) fn load_all(conn: &Connection) -> rusqlite::Result<(Vec<UsageBucket>,
             row.get::<_, i64>(8)?,
             row.get::<_, i64>(9)?,
             row.get::<_, i64>(10)?,
+            row.get::<_, i64>(11)?,
         ))
     })?;
     let mut buckets = Vec::new();
@@ -62,6 +63,7 @@ pub(crate) fn load_all(conn: &Connection) -> rusqlite::Result<(Vec<UsageBucket>,
             cached_tokens,
             images,
             spoke,
+            tool,
             silent,
             errors,
             over_budget,
@@ -79,6 +81,7 @@ pub(crate) fn load_all(conn: &Connection) -> rusqlite::Result<(Vec<UsageBucket>,
             cached_tokens: rust_count(cached_tokens),
             images: rust_count(images),
             spoke: rust_count(spoke),
+            tool: rust_count(tool),
             silent: rust_count(silent),
             errors: rust_count(errors),
             over_budget: rust_count(over_budget),
@@ -92,8 +95,8 @@ pub(crate) fn add(conn: &Connection, bucket: &UsageBucket) -> rusqlite::Result<(
     conn.execute(
         "INSERT INTO usage_hours
              (hour, mode, calls, input_tokens, output_tokens, cached_tokens, images,
-              spoke, silent, errors, over_budget)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+              spoke, tool, silent, errors, over_budget)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(hour, mode) DO UPDATE SET
              calls = calls + excluded.calls,
              input_tokens = input_tokens + excluded.input_tokens,
@@ -101,6 +104,7 @@ pub(crate) fn add(conn: &Connection, bucket: &UsageBucket) -> rusqlite::Result<(
              cached_tokens = cached_tokens + excluded.cached_tokens,
              images = images + excluded.images,
              spoke = spoke + excluded.spoke,
+             tool = tool + excluded.tool,
              silent = silent + excluded.silent,
              errors = errors + excluded.errors,
              over_budget = over_budget + excluded.over_budget",
@@ -113,6 +117,7 @@ pub(crate) fn add(conn: &Connection, bucket: &UsageBucket) -> rusqlite::Result<(
             sql_count(bucket.cached_tokens),
             sql_count(bucket.images),
             sql_count(bucket.spoke),
+            sql_count(bucket.tool),
             sql_count(bucket.silent),
             sql_count(bucket.errors),
             sql_count(bucket.over_budget),

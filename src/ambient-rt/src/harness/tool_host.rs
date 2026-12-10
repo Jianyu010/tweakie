@@ -13,7 +13,7 @@ use driver::{CapturePolicy, OsDriver, SnapshotStore};
 use engines::api::{Engines, QuietNodeEngine, quiet_rung};
 use guard::api::Guard;
 
-use crate::harness::act::{ActTools, ActionOffer, ScrollRenewal};
+use crate::harness::act::{ActTools, ActionOffer, ActionRenewal};
 use crate::harness::content::{
     ContentOffer, ContentReadPort, ContentTools, ContentWritePort, WorkspaceReadPort,
 };
@@ -87,10 +87,10 @@ impl ToolHost {
         self.gate.clone()
     }
 
-    /// The store and gates a scroll renewal needs, so a confirmed or authorized scroll — which
-    /// the panel dispatches through the registry directly — still expires the old tree.
-    pub fn scroll_renewal(&self) -> ScrollRenewal {
-        self.act.scroll_renewal()
+    /// The store and gates a renewal needs, so a confirmed or authorized scroll or open-menu —
+    /// which the panel dispatches through the registry directly — still renews the same store.
+    pub fn action_renewal(&self) -> ActionRenewal {
+        self.act.action_renewal()
     }
 
     /// The action report waiting for the user's confirmation, for the panel only.

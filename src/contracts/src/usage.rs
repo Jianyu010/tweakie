@@ -38,6 +38,9 @@ pub enum UsageTrigger {
 pub enum UsageOutcome {
     /// The model produced an answer or a bubble.
     Spoke,
+    /// The call ended in a tool call: a step-by-step round that asked for a tool and said
+    /// nothing visible. It is real work, not the model choosing to stay quiet.
+    Tool,
     /// The model chose to stay quiet.
     #[default]
     Silent,
@@ -98,6 +101,8 @@ pub struct UsageBucket {
     pub cached_tokens: u64,
     pub images: u64,
     pub spoke: u64,
+    /// Calls that ended in a tool call without visible text (step-by-step rounds).
+    pub tool: u64,
     pub silent: u64,
     pub errors: u64,
     /// Calls the local budget refused. They spend no tokens and do not count as calls.

@@ -62,9 +62,20 @@ ACT_OUTCOMES = {
     "needs-authorization",
     "renewed",
     "in-view",
+    "opened",
 }
 # The keys and codes `FixtureControl` accepts (src/usecase/src/tree.rs).
-FIXTURE_KEYS = {"alias", "role", "name", "index", "actions", "toggled", "selected", "expanded"}
+FIXTURE_KEYS = {
+    "alias",
+    "role",
+    "name",
+    "index",
+    "actions",
+    "toggled",
+    "selected",
+    "expanded",
+    "optional",
+}
 FIXTURE_ACTIONS = {"invoke", "value", "toggle", "select", "expand", "collapse", "scroll"}
 FIXTURE_STATES = {
     "toggled": {"on", "off", "indeterminate"},
@@ -817,6 +828,12 @@ def check_live_inputs(where: str, c: Case, setup: dict) -> list[str]:
                     out.append(
                         f"{where}: `setup.snapshot` fixture `{snapshot}` control "
                         f"`{control['alias']}` has an unknown `{state}` code"
+                    )
+                    break
+                if "optional" in control and not isinstance(control["optional"], bool):
+                    out.append(
+                        f"{where}: `setup.snapshot` fixture `{snapshot}` control "
+                        f"`{control['alias']}` has a non-boolean `optional`"
                     )
                     break
                 if control["alias"] in aliases:
