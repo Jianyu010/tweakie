@@ -201,7 +201,7 @@ mod platform {
             }
             Err(error) => return failed(&format!("GetFocusedElement failed: {error}")),
         };
-        if !belongs_to(&focused, pid) {
+        if !belongs_to(automation, &focused, pid) {
             return report(PatternMode::CrossProcess, None);
         }
         // A password field must not be read even when it exposes a text pattern.
@@ -257,27 +257,43 @@ mod platform {
         report
     }
 
-    /// The focused element must be the checked browser's: either the browser process itself or an
-    /// element whose nearest window belongs to it (embedded web content runs in a helper process).
-    fn belongs_to(element: &IUIAutomationElement, pid: u32) -> bool {
-        // SAFETY: reads a property of a live element; no state is changed.
-        let element_pid = unsafe { element.CurrentProcessId() }
-            .ok()
-            .and_then(|element_pid| u32::try_from(element_pid).ok());
-        if element_pid == Some(pid) {
-            return true;
-        }
-        // SAFETY: reads a property of a live element; no state is changed.
-        let Ok(window) = (unsafe { element.CurrentNativeWindowHandle() }) else {
-            return false;
+    /// The focused element must be the checked browser's: the browser process itself, an element
+    /// inside one of its windows, or a renderer element whose parent chain reaches one. Chromium's
+    /// page content runs in a helper process and reports no window handle of its own, so the walk
+    /// is what ties it to the browser the user is looking at.
+    fn belongs_to(automation: &IUIAutomation, element: &IUIAutomationElement, pid: u32) -> bool {
+        let walker = match unsafe { automation.RawViewWalker() } {
+            Ok(walker) => walker,
+            Err(_) => return false,
         };
-        if window == HWND(std::ptr::null_mut()) {
-            return false;
+        let mut current = Some(element.clone());
+        // Real trees are a handful deep; the cap only bounds a provider that misreports parents.
+        for _ in 0..30 {
+            let Some(element) = current else {
+                break;
+            };
+            // SAFETY: reads a property of a live element; no state is changed.
+            let element_pid = unsafe { element.CurrentProcessId() }
+                .ok()
+                .and_then(|element_pid| u32::try_from(element_pid).ok());
+            if element_pid == Some(pid) {
+                return true;
+            }
+            // SAFETY: reads a property of a live element; no state is changed.
+            if let Ok(window) = (unsafe { element.CurrentNativeWindowHandle() })
+                && window != HWND(std::ptr::null_mut())
+            {
+                let mut owner = 0u32;
+                // SAFETY: plain state query on a window handle the element reported.
+                unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
+                if owner == pid {
+                    return true;
+                }
+            }
+            // SAFETY: reads the parent from a live walker; no state is changed.
+            current = unsafe { walker.GetParentElement(&element) }.ok();
         }
-        let mut owner = 0u32;
-        // SAFETY: plain state query on a window handle the element reported.
-        unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
-        owner == pid
+        false
     }
 }
 

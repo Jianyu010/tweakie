@@ -1495,6 +1495,13 @@ fn web_gate_windows(target: BrowserTarget, runs: usize, wait_seconds: u64) -> Ex
         println!("web gate: the foreground browser has no bound process");
         return ExitCode::FAILURE;
     };
+    let Some(id) = focused.id.clone() else {
+        println!("web gate: the foreground browser has no stable id to allow");
+        return ExitCode::FAILURE;
+    };
+    // The driver reads only apps on Tweakie's allowlist. This diagnostic asks for one app for
+    // its own process, the same way the user would allow the browser it is measuring.
+    driver.set_allowed_apps(vec![id]);
     println!("web gate: {name} is in the foreground (pid bound); runs={runs}");
 
     let probe = match web_probe::PatternProbe::new() {
