@@ -88,20 +88,32 @@ pub fn write(text: &str) -> Result<(), String> {
         .stdin(Stdio::piped())
         .spawn()
         .map_err(|error| format!("could not open the clipboard: {error}"))?;
-    child
-        .stdin
-        .take()
-        .ok_or_else(|| "could not open the clipboard".to_string())?
-        .write_all(text.as_bytes())
-        .map_err(|error| format!("could not write the clipboard: {error}"))?;
-    let status = child
-        .wait()
-        .map_err(|error| format!("could not write the clipboard: {error}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err("could not write the clipboard".into())
+    let Some(mut stdin) = child.stdin.take() else {
+        reap(&mut child);
+        return Err("could not open the clipboard".into());
+    };
+    if let Err(error) = stdin.write_all(text.as_bytes()) {
+        // `pbcopy` may have exited early; an unreaped child stays a zombie in a tray app that
+        // copies many times. Close the pipe, then reap it.
+        drop(stdin);
+        reap(&mut child);
+        return Err(format!("could not write the clipboard: {error}"));
     }
+    drop(stdin);
+    match child.wait() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(_) => Err("could not write the clipboard".into()),
+        Err(error) => {
+            reap(&mut child);
+            Err(format!("could not write the clipboard: {error}"))
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn reap(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]

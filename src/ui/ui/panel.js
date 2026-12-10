@@ -559,7 +559,10 @@ function showDraft(draft) {
   openedDraft = draft && text(draft.body).trim() !== "" ? draft : null;
   draftCard.hidden = openedDraft === null;
   if (!openedDraft) {
-    fit();
+    // The card was the only reason the invitation chips were hidden; dismissing it restores
+    // the fresh-panel view even when no state push follows.
+    if (state) updateComposer();
+    else fit();
     return;
   }
   draftCommentary.textContent = text(openedDraft.commentary);
@@ -582,7 +585,8 @@ function showDraft(draft) {
   draftCopy.disabled = false;
   draftStatus.textContent = "";
   draftStatus.className = "draft-status";
-  fit();
+  if (state) updateComposer();
+  else fit();
 }
 
 function updateComposer() {
@@ -1041,6 +1045,9 @@ actionsBtn.onclick = () => {
 };
 draftCopy.onclick = async () => {
   if (!openedDraft) return;
+  // Disabling the focused button moves focus to the document body; remember it so a keyboard
+  // user comes back to the card instead of the top of the page.
+  const hadFocus = document.activeElement === draftCopy;
   draftCopy.disabled = true;
   try {
     // Only the body leaves this page; the commentary and metadata stay on the card.
@@ -1055,6 +1062,7 @@ draftCopy.onclick = async () => {
     draftStatus.className = "draft-status warn";
   } finally {
     draftCopy.disabled = false;
+    if (hadFocus && openedDraft) draftCopy.focus();
     fit();
   }
 };
@@ -1128,6 +1136,14 @@ listen("panel-opened", (/** @type {{ payload: { prefill?: string | null, draft?:
   }
   if (openedDraft) draftCopy.focus();
   else focusComposer();
+});
+// A policy or proactive change has dropped the draft this card came from. The card may show
+// text captured under rules that no longer hold, so it is closed even though the backend no
+// longer holds the text.
+listen("draft-revoked", () => {
+  if (!openedDraft) return;
+  showDraft(null);
+  focusComposer();
 });
 // The card follows the cat; when it flips to another side near a display edge, the tail flips too.
 listen("panel-side", (/** @type {{ payload: string }} */ e) => setSide(e.payload));

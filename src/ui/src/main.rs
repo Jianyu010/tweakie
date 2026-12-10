@@ -261,6 +261,9 @@ pub struct App {
     proactive_item: OnceLock<CheckMenuItem<Wry>>,
     /// The tray's draft item; enabled only while a draft is waiting.
     draft_item: OnceLock<MenuItem<Wry>>,
+    /// The app handle, set once during setup so a policy change made off the main thread can
+    /// tell an open panel to drop a card it already took from the lane.
+    handle: OnceLock<AppHandle>,
     pub companion: Mutex<CompanionCoordinator>,
     /// The side the open cat-anchored chatbox is on; `None` while it is closed.
     pub chatbox_side: Mutex<Option<ChatboxSide>>,
@@ -748,11 +751,11 @@ impl App {
             // the conversation reset.
             self.guard.reset_session();
             commands::clear_action(self);
-            // The tray and an on-screen remark may hold text captured under the revoked policy;
-            // neither may outlive it, and a later focus change must not migrate the remark.
-            lock(&self.drafts).discard();
+            // The tray, an open card and an on-screen remark may hold text captured under the
+            // revoked policy; none may outlive it, and a later focus change must not migrate the
+            // remark.
+            revoke_draft(self);
             lock(&self.companion).drop_proactive_bubble();
-            sync_draft_item(self);
         }
     }
 
@@ -800,11 +803,13 @@ impl App {
                 )
             });
         }
-        // A draft belongs to the proactive switch: turning it off drops whatever is waiting.
+        // A draft belongs to the proactive switch: turning it off drops whatever is waiting and
+        // any card the panel already opened from it.
         if !lock(&self.gate).delivery_allowed() {
-            lock(&self.drafts).discard();
+            revoke_draft(self);
+        } else {
+            sync_draft_item(self);
         }
-        sync_draft_item(self);
         if let Some(tray) = app.tray_by_id(TRAY) {
             let tooltip = if on && cfg!(target_os = "macos") {
                 tr(
@@ -3612,6 +3617,17 @@ fn open_settings_page(app: &AppHandle, page: Option<&str>) -> bool {
     }
 }
 
+/// Drops the waiting draft and closes any card the panel opened from it. A policy or proactive
+/// change lets text captured under the old rules outlive them otherwise: the card is panel-local
+/// once the tray takes the draft, so the lane alone cannot reach it.
+pub(crate) fn revoke_draft(state: &App) {
+    lock(&state.drafts).discard();
+    sync_draft_item(state);
+    if let Some(app) = state.handle.get() {
+        let _ = app.emit("draft-revoked", ());
+    }
+}
+
 /// Shows or hides the tray's draft item. It is enabled only while a draft is waiting; the label
 /// never carries the text, because a system menu is not one of Tweakie's own excluded windows.
 pub(crate) fn sync_draft_item(state: &App) {
@@ -3632,8 +3648,7 @@ fn draft_workspace_allowed(workspace: Option<&str>, allows: impl Fn(&str) -> boo
 fn open_draft(app: &AppHandle) {
     let state = app.state::<App>();
     if !lock(&state.gate).delivery_allowed() {
-        lock(&state.drafts).discard();
-        sync_draft_item(&state);
+        revoke_draft(&state);
         return;
     }
     let draft = lock(&state.drafts).take(SystemTime::now());
@@ -4041,6 +4056,7 @@ fn main() {
                 record_item: OnceLock::new(),
                 proactive_item: OnceLock::new(),
                 draft_item: OnceLock::new(),
+                handle: OnceLock::new(),
                 companion: Mutex::new(companion),
                 chatbox_side: Mutex::new(None),
                 chatbox_size: Mutex::new((PANEL_WIDTH, PANEL_COMPACT_HEIGHT)),
@@ -4051,6 +4067,7 @@ fn main() {
                 loop_metrics: Arc::new(Mutex::new(LoopMetrics::new())),
                 last_export: Mutex::new(None),
             });
+            app.state::<App>().handle.set(app.handle().clone()).ok();
 
             let handle = app.handle();
             build_tray(handle)?;
