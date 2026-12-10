@@ -26,14 +26,19 @@ impl Schema {
         match self {
             Self::History => 2,
             Self::Media => 2,
-            Self::Usage => 1,
+            // v2 adds the tool-round counter (#546): a step-by-step call that ends in a tool
+            // call is work, not the model staying silent.
+            Self::Usage => 2,
         }
     }
 
     /// Whether this build knows how to upgrade `from` to [`Self::version`]. An unknown
     /// intermediate version is left untouched rather than guessed at (ADR-0007).
     pub(crate) fn can_migrate(self, from: i64) -> bool {
-        matches!((self, from), (Self::History, 1) | (Self::Media, 1))
+        matches!(
+            (self, from),
+            (Self::History, 1) | (Self::Media, 1) | (Self::Usage, 1)
+        )
     }
 }
 
@@ -48,6 +53,8 @@ pub(crate) fn migrate(conn: &Connection, schema: Schema, from: i64) -> rusqlite:
         // v2 adds the content-addressed artifact index (#220); the metadata tables and their
         // FTS triggers are unchanged.
         (Schema::Media, 1) => conn.execute_batch(ARTIFACTS),
+        // v2 adds the tool-round counter; existing rows read it as zero.
+        (Schema::Usage, 1) => conn.execute_batch(USAGE_V2_TOOL),
         (schema, from) => Err(rusqlite::Error::InvalidParameterName(format!(
             "no migration for {schema:?} schema version {from}"
         ))),
@@ -137,6 +144,7 @@ fn apply_usage(conn: &Connection) -> rusqlite::Result<()> {
             cached_tokens INTEGER NOT NULL DEFAULT 0,
             images        INTEGER NOT NULL DEFAULT 0,
             spoke         INTEGER NOT NULL DEFAULT 0,
+            tool          INTEGER NOT NULL DEFAULT 0,
             silent        INTEGER NOT NULL DEFAULT 0,
             errors        INTEGER NOT NULL DEFAULT 0,
             over_budget   INTEGER NOT NULL DEFAULT 0,
@@ -147,6 +155,10 @@ fn apply_usage(conn: &Connection) -> rusqlite::Result<()> {
         ",
     )
 }
+
+/// Usage v1 → v2: counts the calls that ended in a tool call, so a step-by-step tool round is
+/// not reported as silence (#546).
+const USAGE_V2_TOOL: &str = "ALTER TABLE usage_hours ADD COLUMN tool INTEGER NOT NULL DEFAULT 0";
 
 /// History v1 → v2: a conversation remembers the answer mode the user picked. `NULL` is
 /// "never chosen" and replays as a single-turn answer.

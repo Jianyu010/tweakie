@@ -91,6 +91,8 @@ impl QuietNodeEngine {
             // and neither is a state the target reports back. A scroll-to target is verified by
             // finding it in the renewed snapshot, which the handler does, not here.
             NodeVerb::Scroll | NodeVerb::ScrollTo => None,
+            // The menu window is the postcondition, and the handler reads it.
+            NodeVerb::OpenMenu => None,
         }
     }
 
@@ -103,7 +105,9 @@ impl QuietNodeEngine {
             ));
         };
         match verb {
-            NodeVerb::Invoke => Ok(NodeAction::Invoke),
+            // A menu button is pressed through the same invoke pattern; the runtime then reads
+            // the popup window it opened.
+            NodeVerb::Invoke | NodeVerb::OpenMenu => Ok(NodeAction::Invoke),
             NodeVerb::SetValue => request
                 .args
                 .get("value")

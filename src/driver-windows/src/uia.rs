@@ -21,8 +21,9 @@ use std::time::{Duration, Instant};
 
 use driver::{
     CaretField, CaretRequest, DriverError, ExpandedState, NodeAction, NodeActionKind,
-    NodeActionResult, NodeId, NodeObservation, NodeRef, NodeState, Rect, Result, ScrollDirection,
-    TextCaret, ToggleState, UiNode, UiRole, UiTreeRequest, snapshot_name_matches,
+    NodeActionResult, NodeId, NodeObservation, NodeRef, NodeState, PopupTree, PopupTreeRequest,
+    Rect, Result, ScrollDirection, TextCaret, ToggleState, UiNode, UiRole, UiTreeRequest,
+    snapshot_name_matches,
 };
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Com::{
@@ -71,6 +72,8 @@ const ELEMENT_AT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Stop walking before the caller's timeout, so a slow provider yields a partial tree instead of
 /// an error and the worker is free again for the next request.
 const UI_TREE_WALK_BUDGET: Duration = Duration::from_secs(8);
+/// A popup read waits for the menu window, then walks it inside the same budget.
+const POPUP_TREE_TIMEOUT: Duration = Duration::from_secs(12);
 /// A quiet action should stay low-latency: locate the node within this budget or refuse.
 const NODE_ACTION_TIMEOUT: Duration = Duration::from_secs(5);
 const NODE_ACTION_WALK_BUDGET: Duration = Duration::from_secs(3);
@@ -145,6 +148,12 @@ enum Request {
         window: isize,
         reply: Sender<Result<UiNode>>,
     },
+    PopupTree {
+        request: PopupTreeRequest,
+        /// The bound window the menu was opened from.
+        window: isize,
+        reply: Sender<Result<PopupTree>>,
+    },
     TextCaret {
         request: CaretRequest,
         /// The window the policy check resolved; the focused element must still sit inside it.
@@ -206,6 +215,20 @@ impl Uia {
             },
             UI_TREE_TIMEOUT,
             "ui_tree",
+        )
+    }
+
+    /// Finds the menu window `window` just opened and reads it as its own tree. The lookup is
+    /// bounded by [`PopupTreeRequest::wait`]; the tree walk uses the same limits as `ui_tree`.
+    pub(crate) fn popup_tree(&self, request: PopupTreeRequest, window: isize) -> Result<PopupTree> {
+        self.request(
+            |reply| Request::PopupTree {
+                request,
+                window,
+                reply,
+            },
+            POPUP_TREE_TIMEOUT,
+            "popup_tree",
         )
     }
 
@@ -486,6 +509,15 @@ fn serve(automation: &IUIAutomation, request: Request) {
         } => {
             let result = catch_unwind(AssertUnwindSafe(|| ui_tree(automation, request, window)))
                 .unwrap_or_else(|_| Err(os("ui_tree", "UI Automation panicked".into())));
+            let _ = reply.send(result);
+        }
+        Request::PopupTree {
+            request,
+            window,
+            reply,
+        } => {
+            let result = catch_unwind(AssertUnwindSafe(|| popup_tree(automation, request, window)))
+                .unwrap_or_else(|_| Err(os("popup_tree", "UI Automation panicked".into())));
             let _ = reply.send(result);
         }
         Request::TextCaret {
@@ -1919,6 +1951,52 @@ fn ui_tree(automation: &IUIAutomation, request: UiTreeRequest, window: isize) ->
     };
     let mut remaining = max_nodes;
     Ok(walk.node(&root, 0, "r", &mut remaining))
+}
+
+/// Find the menu window the bound window opened and read it with `ui_tree`'s walk. The caller
+/// resolved and checked the bound window; the menu must belong to the same process.
+fn popup_tree(
+    automation: &IUIAutomation,
+    popup: PopupTreeRequest,
+    window: isize,
+) -> Result<PopupTree> {
+    let owner = HWND(window as *mut _);
+    if owner.is_invalid() {
+        return Err(DriverError::Expired {
+            operation: "popup_tree",
+            message: "the window the menu was opened from is gone".into(),
+        });
+    }
+    let menu = crate::process::menu_window(popup.expected_pid, owner, popup.wait, &popup.before)?;
+    // A menu dismissed between discovery and the walk is an expired read, not a system failure.
+    if !crate::process::window_alive(menu, popup.expected_pid) {
+        return Err(DriverError::Expired {
+            operation: "popup_tree",
+            message: "the menu window closed before its tree could be read".into(),
+        });
+    }
+    let root = match ui_tree(
+        automation,
+        UiTreeRequest {
+            max_depth: popup.max_depth,
+            max_nodes: popup.max_nodes,
+            ..UiTreeRequest::default()
+        },
+        menu.0 as usize as isize,
+    ) {
+        Ok(root) => root,
+        Err(error) => {
+            return Err(if crate::process::window_alive(menu, popup.expected_pid) {
+                error
+            } else {
+                DriverError::Expired {
+                    operation: "popup_tree",
+                    message: "the menu window closed before its tree could be read".into(),
+                }
+            });
+        }
+    };
+    Ok(PopupTree { window: menu, root })
 }
 
 /// The caps a caller asked for, clamped to what the driver is willing to spend.

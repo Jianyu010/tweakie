@@ -9,6 +9,7 @@
         "select",
         "expand",
         "collapse",
+        "open-menu",
         "scroll",
         "scroll-to"
       ],
