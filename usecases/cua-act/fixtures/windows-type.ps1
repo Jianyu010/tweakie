@@ -13,7 +13,7 @@ $window.WindowStartupLocation = 'CenterScreen'
 
 $field = New-Object System.Windows.Controls.TextBox
 $field.Name = 'FixtureTypeField'
-$field.Text = 'fixture'
+$field.Text = ''
 $field.Width = 340
 $field.Margin = '20,20,0,0'
 $field.VerticalAlignment = 'Top'

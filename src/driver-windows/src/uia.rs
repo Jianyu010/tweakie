@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 
 use driver::{
     CaretField, CaretRequest, DriverError, ExpandedState, NodeAction, NodeActionKind,
-    NodeActionResult, NodeId, NodeObservation, NodeRef, NodeState, Platform, PopupTree,
-    PopupTreeRequest, Rect, Result, ScrollDirection, TextCaret, ToggleState, UiNode, UiRole,
-    UiTreeRequest, snapshot_name_matches,
+    NodeActionResult, NodeId, NodeObservation, NodeRef, NodeState, PopupTree, PopupTreeRequest,
+    Rect, Result, ScrollDirection, TextCaret, ToggleState, UiNode, UiRole, UiTreeRequest,
+    snapshot_name_matches,
 };
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Com::{
@@ -1300,6 +1300,7 @@ fn node_action(
                 result: NodeActionResult {
                     dispatched: true,
                     observed_value: None,
+                    value_before: None,
                     state: NodeState::default(),
                     observation: NodeObservation::default(),
                 },
@@ -1337,6 +1338,7 @@ fn node_action(
                 result: NodeActionResult {
                     dispatched: true,
                     observed_value: None,
+                    value_before: None,
                     state: NodeState::default(),
                     observation: NodeObservation::default(),
                 },
@@ -1469,8 +1471,10 @@ fn node_action(
             Ok(acted_for_observation(element, window))
         }
         NodeAction::Type(text) => {
-            type_into(&element, window, text)?;
-            Ok(acted_for_observation(element, window))
+            let value_before = type_into(automation, &element, window, pid, text)?;
+            let mut acted = acted_for_observation(element, window);
+            acted.result.value_before = value_before;
+            Ok(acted)
         }
     }
 }
@@ -1482,7 +1486,13 @@ fn node_action(
 /// case the bound window is restored to the foreground. Any other app in front aborts without
 /// typing, and recent user input in the bound window aborts too, because the user is working
 /// there. The text never appears in an error message.
-fn type_into(element: &IUIAutomationElement, window: HWND, text: &str) -> Result<()> {
+fn type_into(
+    automation: &IUIAutomation,
+    element: &IUIAutomationElement,
+    window: HWND,
+    pid: u32,
+    text: &str,
+) -> Result<Option<String>> {
     // SAFETY: property and pattern reads on a live element; no state is changed.
     if !unsafe { element.CurrentIsKeyboardFocusable() }.is_ok_and(|focusable| focusable.as_bool()) {
         return Err(os(
@@ -1550,13 +1560,43 @@ fn type_into(element: &IUIAutomationElement, window: HWND, text: &str) -> Result
             "the field did not take keyboard focus; nothing was typed".into(),
         ));
     }
+    // Keys go to whatever holds keyboard focus inside the foreground window, and the node's
+    // own password check never saw a field a document hands focus to. Fail closed: the read
+    // must succeed, stay in the bound app, and not be a password field.
+    let focused = match unsafe { automation.GetFocusedElement() } {
+        Ok(focused) => focused,
+        Err(_) => {
+            return Err(os(
+                "act_on_node",
+                "the focused field could not be read; nothing was typed".into(),
+            ));
+        }
+    };
+    if !belongs_to(&focused, pid) {
+        return Err(os(
+            "act_on_node",
+            "keyboard focus left the target app; nothing was typed".into(),
+        ));
+    }
+    if is_password(&focused) {
+        return Err(os(
+            "act_on_node",
+            "the focused field is a password field; nothing was typed".into(),
+        ));
+    }
+    // The driver's own before read is what verification compares against: a snapshot omits an
+    // empty value, so it cannot tell an empty field from an unreadable one. An unreadable read
+    // stays `None` and leaves the action unverified rather than guessing.
+    let before =
+        try_read_value(element).map(|value| bounded_verbatim(&value, MAX_ACTION_VALUE_CHARS));
     match crate::send_text::send_text(text) {
-        Ok(()) => Ok(()),
-        // Nothing was typed, so the platform's refusal is the honest answer.
-        Err(crate::send_text::SendError::Refused) => Err(DriverError::Unsupported {
-            operation: "type",
-            platform: Platform::Windows,
-        }),
+        Ok(()) => Ok(before),
+        // Input injection was blocked (an elevated or UIPI-restricted foreground): the target
+        // is reachable but refused, so this is a failure, not an unsupported verb.
+        Err(crate::send_text::SendError::Refused) => Err(os(
+            "act_on_node",
+            "the system refused the synthetic input; nothing was typed".into(),
+        )),
         Err(crate::send_text::SendError::Partial) => Err(os(
             "act_on_node",
             "the system accepted only part of the text input".into(),
@@ -1615,6 +1655,10 @@ fn foreground_relative(bound: HWND) -> TypingForeground {
 /// How recently the user must have touched the keyboard or mouse for a type in the bound window
 /// to be refused: the user is working there and synthetic input would race them.
 const TYPE_IDLE_GUARD: Duration = Duration::from_millis(500);
+
+/// How long the observation waits before reading a type's value back, so a target that has not
+/// processed the queued keys yet is not misreported as unchanged.
+const TYPE_SETTLE: Duration = Duration::from_millis(25);
 
 /// Whether recent input in the bound window pauses typing. An unreadable idle time is no signal,
 /// like the content write's guard; the panel case is exempt because its click is the go-ahead.
@@ -1806,6 +1850,7 @@ fn acted_for_observation(element: IUIAutomationElement, window: HWND) -> Acted {
         result: NodeActionResult {
             dispatched: true,
             observed_value: None,
+            value_before: None,
             state: NodeState::default(),
             observation: NodeObservation::default(),
         },
@@ -1877,24 +1922,17 @@ fn observe_target(
                 .map(|value| bounded_verbatim(&value.to_string(), MAX_ACTION_VALUE_CHARS));
         }
         NodeAction::Type(_) => {
-            // The same bounded value read a value write gets, so the engine can decide whether
-            // the text changed. A control without a value pattern leaves it unknown.
+            // A short settle lets a busy target drain the queued keystrokes before the provider
+            // answers; the read uses the same value-then-text fallback as the before read, so
+            // a TextPattern-only editor can still verify.
+            std::thread::sleep(TYPE_SETTLE);
             observation.value = read
                 .then(|| {
-                    // SAFETY: pattern lookup on a live element; no state is changed.
-                    unsafe {
-                        element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                    }
-                    .ok()
+                    ready(deadline)?;
+                    try_read_value(element)
                 })
                 .flatten()
-                .and_then(|pattern| {
-                    ready(deadline)?;
-                    // SAFETY: value read on a live element and a held pattern; no state is
-                    // changed.
-                    unsafe { pattern.CurrentValue() }.ok()
-                })
-                .map(|value| bounded_verbatim(&value.to_string(), MAX_ACTION_VALUE_CHARS));
+                .map(|value| bounded_verbatim(&value, MAX_ACTION_VALUE_CHARS));
         }
         NodeAction::Toggle => {
             observation.toggled = read
@@ -2801,12 +2839,18 @@ fn normalize_rect(rect: RECT, display: RECT) -> Option<Rect> {
 }
 
 fn read_value(element: &IUIAutomationElement) -> String {
+    try_read_value(element).unwrap_or_default()
+}
+
+/// The value through ValuePattern, or the document text through TextPattern. `None` only when
+/// neither pattern answers, so an empty field is `Some("")` rather than unknown.
+fn try_read_value(element: &IUIAutomationElement) -> Option<String> {
     // SAFETY: reads the Edit's value; the address bar exposes it through ValuePattern.
     if let Ok(pattern) =
         unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
         && let Ok(value) = unsafe { pattern.CurrentValue() }
     {
-        return value.to_string();
+        return Some(value.to_string());
     }
     // SAFETY: fallback for providers that expose text but not a value.
     if let Ok(pattern) =
@@ -2814,9 +2858,9 @@ fn read_value(element: &IUIAutomationElement) -> String {
         && let Ok(range) = unsafe { pattern.DocumentRange() }
         && let Ok(text) = unsafe { range.GetText(MAX_VALUE_CHARS as i32) }
     {
-        return text.to_string();
+        return Some(text.to_string());
     }
-    String::new()
+    None
 }
 
 fn property(value: windows::core::Result<windows::core::BSTR>) -> String {

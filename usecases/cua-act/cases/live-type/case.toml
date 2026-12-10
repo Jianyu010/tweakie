@@ -9,10 +9,12 @@ repeats = 1
 budget_minutes = 2
 notes = """
 Live on the committed WPF fixture app; there is no nightly Windows desktop, so this runs
-when a person selects it on Windows. The field advertises `text`, so a granted `type` still asks
-for confirmation and nothing runs: the receipt says needs-confirmation and reports no dispatch.
-The confirmed action focuses the field in the bound window, sends the text as key events without
-touching the clipboard, and verifies it by the changed value; the result carries no text.
+when a person selects it on Windows. The field starts empty and advertises `text`, so a granted
+`type` still asks for confirmation and nothing runs: the receipt says needs-confirmation and
+reports no dispatch. The confirmed action focuses the field in the bound window, sends the text
+as key events without touching the clipboard, and verifies it by the changed value, which also
+proves the empty before state is read rather than mistaken for unknown; the result carries no
+text.
 """
 
 [setup]

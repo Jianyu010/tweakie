@@ -239,6 +239,13 @@ pub trait OsDriver: Send + Sync {
         false
     }
 
+    /// Whether this driver can send text into a focused node. `type` is refused before Guard
+    /// when it cannot, so a platform without input synthesis answers `Unsupported` instead of
+    /// offering a confirmation card for an action that cannot run. The default is `false`.
+    fn supports_input(&self) -> bool {
+        false
+    }
+
     /// The popup windows visible now, for the baseline an `open-menu` read compares against. The
     /// caller samples this before the action and passes it as [`PopupTreeRequest::before`]. The
     /// default reports [`DriverError::Unsupported`].
@@ -1366,6 +1373,11 @@ pub struct NodeObservation {
 pub struct NodeActionResult {
     pub dispatched: bool,
     pub observed_value: Option<String>,
+    /// The target's value read immediately before an input verb sent keys, bounded like
+    /// [`Self::observed_value`]. A snapshot omits an empty value, so only this read can tell an
+    /// empty field from an unreadable one; a caller comparing it with the after read knows the
+    /// text changed. `None` for every other verb and when the read failed.
+    pub value_before: Option<String>,
     /// The target node's state after the action. Only facets the caller consumes are read, and
     /// only from the target element — never a tree re-read or a screenshot. A `set-value` reads
     /// back its value and reports it here as well as in `observed_value`; an `invoke` reads no

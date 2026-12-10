@@ -70,6 +70,7 @@ impl QuietNodeEngine {
         request: &ActionRequest,
         before: Option<&NodeState>,
         after: &NodeState,
+        before_value: Option<&str>,
         observed_value: Option<&str>,
     ) -> Option<bool> {
         match NodeVerb::parse(&request.verb)? {
@@ -99,10 +100,25 @@ impl QuietNodeEngine {
             NodeVerb::Scroll | NodeVerb::ScrollTo => None,
             // The menu window is the postcondition, and the handler reads it.
             NodeVerb::OpenMenu => None,
-            // A type is verified only by a value that was read both before and after and
-            // changed. An unreadable side leaves it undecided, never guessed, and an unchanged
-            // value disproves it.
-            NodeVerb::Type => Some(before?.value.as_deref()? != observed_value?),
+            // A type is verified only by the driver's own read of the value immediately before
+            // and after the keys: a snapshot omits an empty value, so its before side cannot
+            // tell an empty field from an unreadable one. An unreadable side leaves it
+            // undecided, never guessed. A differing read proves the change; an equal one
+            // disproves it only when both reads are complete, because a read at the cap may
+            // stop before the typed text.
+            NodeVerb::Type => {
+                let before = before_value?;
+                let after = observed_value?;
+                if before != after {
+                    Some(true)
+                } else if before.chars().count() >= driver::ACTION_VALUE_READ_CAP
+                    || after.chars().count() >= driver::ACTION_VALUE_READ_CAP
+                {
+                    None
+                } else {
+                    Some(false)
+                }
+            }
         }
     }
 
@@ -302,6 +318,7 @@ impl ActionEngine for QuietNodeEngine {
                     request,
                     before.as_ref(),
                     &result.state,
+                    result.value_before.as_deref(),
                     result.observed_value.as_deref(),
                 );
                 let verified = postcondition == Some(true);
@@ -688,6 +705,7 @@ mod tests {
                 result: Ok(NodeActionResult {
                     dispatched: true,
                     observed_value: observed.map(str::to_string),
+                    value_before: None,
                     state: Default::default(),
                     observation: driver::NodeObservation {
                         target_present: Some(true),
@@ -705,6 +723,7 @@ mod tests {
                 result: Ok(NodeActionResult {
                     dispatched: true,
                     observed_value: Some(value),
+                    value_before: None,
                     state: Default::default(),
                     observation: driver::NodeObservation {
                         target_present: Some(true),
@@ -941,10 +960,11 @@ mod tests {
         }
     }
 
-    fn type_result(observed: &str, focused: bool) -> NodeActionResult {
+    fn type_result(before: &str, observed: &str, focused: bool) -> NodeActionResult {
         NodeActionResult {
             dispatched: true,
             observed_value: Some(observed.into()),
+            value_before: Some(before.into()),
             state: NodeState {
                 value: Some(observed.into()),
                 ..NodeState::default()
@@ -960,7 +980,7 @@ mod tests {
 
     #[test]
     fn a_type_focuses_the_field_and_a_changed_value_verifies_it() {
-        let driver = Arc::new(FakeDriver::with(type_result("hello", true)));
+        let driver = Arc::new(FakeDriver::with(type_result("", "hello", true)));
         let engine = QuietNodeEngine::new(
             driver.clone(),
             Arc::new(FakeSnapshots(text_found(Some(""), false))),
@@ -991,7 +1011,7 @@ mod tests {
     #[test]
     fn a_type_is_never_verified_without_a_changed_value_or_outside_inline_mode() {
         let engine = QuietNodeEngine::new(
-            Arc::new(FakeDriver::with(type_result("same", true))),
+            Arc::new(FakeDriver::with(type_result("same", "same", true))),
             Arc::new(FakeSnapshots(text_found(Some("same"), true))),
             "uia",
         );
@@ -1023,6 +1043,35 @@ mod tests {
             ActionOutcome::NotDone(issue) if issue.kind == IssueKind::Unsupported
         ));
         assert!(driver.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_type_whose_reads_both_reach_the_cap_is_not_decided() {
+        // Equal prefixes at the cap may hide a change past the read window, so the receipt says
+        // unverified instead of unchanged.
+        let cap = "a".repeat(driver::ACTION_VALUE_READ_CAP);
+        let engine = QuietNodeEngine::new(
+            Arc::new(FakeDriver::with(type_result(&cap, &cap, true))),
+            Arc::new(FakeSnapshots(text_found(Some("same"), true))),
+            "uia",
+        );
+        let report = engine.invoke(
+            &request(
+                "type",
+                serde_json::json!({ "text": "a" }),
+                Some(ActionTarget::Node(reference())),
+            ),
+            ActMode::Inline,
+        );
+        assert!(matches!(
+            report.outcome,
+            ActionOutcome::Done {
+                verified: false,
+                ..
+            }
+        ));
+        assert_eq!(report.receipt.observation.postcondition, None);
+        assert!(!report.receipt.effects.text_changed);
     }
 
     #[test]
@@ -1146,7 +1195,7 @@ mod tests {
             observed: Option<&str>,
         ) -> Option<bool> {
             let request = request(verb, serde_json::json!({}), None);
-            QuietNodeEngine::postcondition(&request, before, after, observed)
+            QuietNodeEngine::postcondition(&request, before, after, None, observed)
         }
         let on = NodeState {
             toggled: Some(ToggleState::On),
@@ -1241,7 +1290,7 @@ mod tests {
         );
         let set = |value: &str| request("set-value", serde_json::json!({ "value": value }), None);
         let post_set = |request: &ActionRequest, observed: Option<&str>| {
-            QuietNodeEngine::postcondition(request, None, &NodeState::default(), observed)
+            QuietNodeEngine::postcondition(request, None, &NodeState::default(), None, observed)
         };
         assert_eq!(post_set(&set("hello"), Some("hello")), Some(true));
         assert_eq!(post_set(&set("hello"), Some("other")), Some(false));
@@ -1288,6 +1337,7 @@ mod tests {
         let driver = Arc::new(FakeDriver::with(NodeActionResult {
             dispatched: true,
             observed_value: None,
+            value_before: None,
             state: NodeState {
                 toggled: Some(ToggleState::Off),
                 ..NodeState::default()
@@ -1337,6 +1387,7 @@ mod tests {
         let driver = Arc::new(FakeDriver::with(NodeActionResult {
             dispatched: true,
             observed_value: None,
+            value_before: None,
             state: NodeState {
                 toggled: Some(ToggleState::Off),
                 ..NodeState::default()

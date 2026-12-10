@@ -750,6 +750,19 @@ impl ToolDispatchPort for ActTools {
             );
         }
         let verb = NodeVerb::parse(&request.verb);
+        // A platform without input synthesis answers before the confirmation card: offering a
+        // card for an action that cannot run would ask the user to authorize nothing.
+        if verb == Some(NodeVerb::Type) && !self.gate.driver().supports_input() {
+            return self.refused(
+                call,
+                request,
+                ActMode::Inline,
+                Issue::new(
+                    IssueKind::Unsupported,
+                    "this platform cannot type into the foreground window, so type was not run",
+                ),
+            );
+        }
         // A platform that cannot read a popup is refused before the press: pressing and then
         // reporting Unsupported would leave a menu open that nothing can address.
         if verb == Some(NodeVerb::OpenMenu) && !self.gate.driver().supports_popup_tree() {
@@ -1025,6 +1038,8 @@ mod tests {
         popup: Arc<Mutex<Option<driver::PopupTree>>>,
         /// Whether the driver claims the popup read capability.
         popup_supported: Arc<AtomicBool>,
+        /// Whether the driver claims it can send text.
+        input_supported: Arc<AtomicBool>,
         /// Popups visible before the press, the baseline the read must exclude.
         popup_before: Arc<Mutex<Vec<driver::WindowId>>>,
         /// The baseline the popup read was actually given.
@@ -1049,6 +1064,7 @@ mod tests {
         popup_reads: Arc<AtomicUsize>,
         popup: Arc<Mutex<Option<driver::PopupTree>>>,
         popup_supported: Arc<AtomicBool>,
+        input_supported: Arc<AtomicBool>,
         popup_before: Arc<Mutex<Vec<driver::WindowId>>>,
         menu_before_seen: Arc<Mutex<Vec<driver::WindowId>>>,
         act_windows: Arc<Mutex<Vec<Option<driver::WindowId>>>>,
@@ -1155,6 +1171,10 @@ mod tests {
             self.popup_supported.load(Ordering::SeqCst)
         }
 
+        fn supports_input(&self) -> bool {
+            self.input_supported.load(Ordering::SeqCst)
+        }
+
         fn popup_windows(
             &self,
             _: &driver::PopupWindowRequest,
@@ -1184,6 +1204,7 @@ mod tests {
             Ok(driver::NodeActionResult {
                 dispatched: true,
                 observed_value: None,
+                value_before: None,
                 state: driver::NodeState::default(),
                 observation: driver::NodeObservation::default(),
             })
@@ -1256,6 +1277,7 @@ mod tests {
             popup_reads: Arc::new(AtomicUsize::new(0)),
             popup: Arc::new(Mutex::new(None)),
             popup_supported: Arc::new(AtomicBool::new(true)),
+            input_supported: Arc::new(AtomicBool::new(true)),
             popup_before: Arc::new(Mutex::new(Vec::new())),
             menu_before_seen: Arc::new(Mutex::new(Vec::new())),
             act_windows: Arc::new(Mutex::new(Vec::new())),
@@ -1273,6 +1295,7 @@ mod tests {
             popup_reads: Arc::clone(&control.popup_reads),
             popup: Arc::clone(&control.popup),
             popup_supported: Arc::clone(&control.popup_supported),
+            input_supported: Arc::clone(&control.input_supported),
             popup_before: Arc::clone(&control.popup_before),
             menu_before_seen: Arc::clone(&control.menu_before_seen),
             act_windows: Arc::clone(&control.act_windows),
@@ -2173,6 +2196,26 @@ mod tests {
     }
 
     #[test]
+    fn a_platform_without_input_synthesis_answers_before_the_card() {
+        let (tools, control, _) = tools_with_state(
+            policy(&["type"], &[]),
+            found_in(text_snapshot(Some(""), false)),
+            Some(binding()),
+        );
+        control.input_supported.store(false, Ordering::SeqCst);
+        let result = tools.call(&act_call(type_request("hello")), &Cancel::default());
+        assert_eq!(result.issues[0].kind, IssueKind::Unsupported);
+        assert!(result.issues[0].message.contains("type"));
+        // The refusal is recorded, but it is not a card: nothing asks the user to authorize it.
+        let offer = tools.take_offer().expect("the panel records the refusal");
+        assert!(matches!(
+            offer.report.outcome,
+            ActionOutcome::NotDone(ref issue) if issue.kind == IssueKind::Unsupported
+        ));
+        assert_eq!(control.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn a_type_needs_a_confirmation_then_focuses_and_reports_its_effects() {
         let (tools, control, _) = tools_with_state(
             policy(&["type"], &[]),
@@ -2182,6 +2225,7 @@ mod tests {
         *control.type_result.lock().unwrap() = Some(driver::NodeActionResult {
             dispatched: true,
             observed_value: Some("hello".into()),
+            value_before: Some(String::new()),
             state: driver::NodeState {
                 value: Some("hello".into()),
                 ..driver::NodeState::default()
@@ -2239,6 +2283,7 @@ mod tests {
         *control.type_result.lock().unwrap() = Some(driver::NodeActionResult {
             dispatched: true,
             observed_value: Some("same".into()),
+            value_before: Some("same".into()),
             state: driver::NodeState {
                 value: Some("same".into()),
                 ..driver::NodeState::default()

@@ -2497,7 +2497,7 @@ fn node_actions(args: Vec<String>) -> ExitCode {
         totals.unaddressable
     );
     let codes = [
-        "invoke", "value", "toggle", "select", "expand", "collapse", "scroll",
+        "invoke", "value", "text", "toggle", "select", "expand", "collapse", "scroll",
     ];
     for (role, counts) in &stats {
         let mut line = format!("node actions gate: {role} {} nodes", counts[0]);

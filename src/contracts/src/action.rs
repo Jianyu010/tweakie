@@ -1,15 +1,35 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{EvidenceHandle, Issue, NodeRef};
 
 /// What the agent asks Tweakie's `act` tool to do (ADR-0004). The Tweaker's normalizer turns it
 /// into the engine-neutral form its router reads.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActionRequest {
     /// What to do, e.g. "click", "type", "set-value".
     pub verb: String,
     pub target: Option<ActionTarget>,
     pub args: serde_json::Value,
+}
+
+impl fmt::Debug for ActionRequest {
+    /// Input text stays out of every debug log, including when the request sits inside an
+    /// `ActionOffer`; the verb, target and the other arguments still print.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut args = self.args.clone();
+        if let Some(object) = args.as_object_mut()
+            && object.contains_key("text")
+        {
+            object.insert("text".into(), "<redacted>".into());
+        }
+        f.debug_struct("ActionRequest")
+            .field("verb", &self.verb)
+            .field("target", &self.target)
+            .field("args", &args)
+            .finish()
+    }
 }
 
 /// The verbs `desktop.act` accepts for a snapshot node. All but `type` act through the node's
@@ -294,6 +314,19 @@ mod tests {
         }
         assert_eq!(NodeVerb::parse("click"), None);
         assert_eq!(NodeVerb::parse(""), None);
+    }
+
+    #[test]
+    fn the_request_debug_never_carries_input_text() {
+        let request = ActionRequest {
+            verb: "type".into(),
+            target: None,
+            args: serde_json::json!({"text": "a secret note", "count": 2}),
+        };
+        let rendered = format!("{request:?}");
+        assert!(!rendered.contains("a secret note"), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+        assert!(rendered.contains("count"), "{rendered}");
     }
 
     #[test]

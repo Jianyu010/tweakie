@@ -600,6 +600,7 @@ pub fn act_on_node(
                 AXError::Success => Ok(NodeActionResult {
                     dispatched: true,
                     observed_value: None,
+                    value_before: None,
                     // State and target observation are Windows-only for now; unknown here.
                     state: NodeState::default(),
                     observation: NodeObservation::default(),
@@ -662,6 +663,7 @@ pub fn act_on_node(
             Ok(NodeActionResult {
                 dispatched: true,
                 observed_value: observed,
+                value_before: None,
                 // State and target observation are Windows-only for now; unknown here.
                 state: NodeState::default(),
                 observation: NodeObservation::default(),
