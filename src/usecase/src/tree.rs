@@ -117,6 +117,10 @@ pub struct FixtureControl {
     pub selected: Option<String>,
     #[serde(default)]
     pub expanded: Option<String>,
+    /// The control lives in a menu window that only exists after an `open-menu`, so a snapshot
+    /// of the bound window skips it instead of failing.
+    #[serde(default)]
+    pub optional: bool,
 }
 
 /// The snapshot fixture a live case names: the stable identities of its fixture app's controls.
@@ -578,13 +582,14 @@ fn numbers(file: &CaseFile) -> Result<(), String> {
 }
 
 /// The outcomes an `act` step's receipt may be held to.
-pub const ACT_OUTCOMES: [&str; 6] = [
+pub const ACT_OUTCOMES: [&str; 7] = [
     "verified",
     "dispatched",
     "unverified",
     "needs-authorization",
     "renewed",
     "in-view",
+    "opened",
 ];
 
 /// The step shape a runnable case must have, independent of the numbers: exactly one decision

@@ -621,8 +621,12 @@ fn action_mode(mode: ActMode) -> String {
 /// The engine writes its result audit line at dispatch, before the runtime verifies a scroll-to
 /// against the renewed snapshot; record the final verdict as its own line. A failed append is
 /// only a log gap: the action already ran and its result line exists.
-fn record_verified_scroll_to(pending: &PendingAction, report: &ActionReport) {
-    if pending.offer.request.verb == NodeVerb::ScrollTo.as_str() && report.receipt.verified {
+fn record_verified_renewal(pending: &PendingAction, report: &ActionReport) {
+    let renewed = matches!(
+        NodeVerb::parse(&pending.offer.request.verb),
+        Some(NodeVerb::ScrollTo | NodeVerb::OpenMenu)
+    );
+    if renewed && report.receipt.verified {
         let _ = pending.engines.record_verification(
             &pending.offer.request,
             &pending.offer.app,
@@ -787,21 +791,29 @@ pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
                 kind: issue_kind(&issue),
                 message: issue.message,
             },
-            Ok(()) => {
-                let mut report = pending.engines.invoke_confirmed(
-                    &pending.offer.request,
-                    &pending.offer.app,
-                    pending.offer.mode,
-                    &ConfirmTicket(ticket),
-                );
-                // A scroll confirmed here moves the tree under every reference; renew the store
-                // the model's references came from, as the inline path does.
-                pending
-                    .renewal
-                    .renew_report(&pending.offer.request, &mut report);
-                record_verified_scroll_to(&pending, &report);
-                action_outcome_view(&report)
-            }
+            Ok(()) => match pending.renewal.menu_baseline(&pending.offer.request) {
+                // Without the baseline an older popup could be read as the menu the press
+                // opened, so the press is refused instead of risking that.
+                Err(issue) => ActionOutcomeView::NotDone {
+                    kind: issue_kind(&issue),
+                    message: issue.message,
+                },
+                Ok(menu_before) => {
+                    let mut report = pending.engines.invoke_confirmed(
+                        &pending.offer.request,
+                        &pending.offer.app,
+                        pending.offer.mode,
+                        &ConfirmTicket(ticket),
+                    );
+                    // A scroll confirmed here moves the tree under every reference; renew the
+                    // store the model's references came from, as the inline path does.
+                    pending
+                        .renewal
+                        .renew_report(&pending.offer.request, &mut report, &menu_before);
+                    record_verified_renewal(&pending, &report);
+                    action_outcome_view(&report)
+                }
+            },
         };
         let state = app.state::<App>();
         {
@@ -900,6 +912,29 @@ fn run_authorized_action(
 ) {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<App>();
+        // Sampled before the press, so an older popup cannot be read as the menu it opened.
+        let menu_before = match pending.renewal.menu_baseline(&pending.offer.request) {
+            Ok(before) => before,
+            Err(issue) => {
+                let mut action = lock(&state.action);
+                if action.epoch != epoch {
+                    return;
+                }
+                action.pending = None;
+                action.last = Some(ActionView {
+                    outcome: Some(ActionOutcomeView::NotDone {
+                        kind: issue_kind(&issue),
+                        message: issue.message,
+                    }),
+                    ticket: None,
+                    needs_authorization: false,
+                    ..action_view_of(&pending.offer)
+                });
+                drop(action);
+                emit_panel(&app);
+                return;
+            }
+        };
         let mut report = match pending.gate.check() {
             Err(issue) => {
                 let mut action = lock(&state.action);
@@ -932,8 +967,8 @@ fn run_authorized_action(
         // model's references came from, as the inline path does.
         pending
             .renewal
-            .renew_report(&pending.offer.request, &mut report);
-        record_verified_scroll_to(&pending, &report);
+            .renew_report(&pending.offer.request, &mut report, &menu_before);
+        record_verified_renewal(&pending, &report);
         // Compare and write under the same lock the clear uses, so an outcome finishing as the
         // card is dropped cannot draw itself into the conversation after it.
         let mut action = lock(&state.action);
@@ -1759,7 +1794,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                                                     offer,
                                                     engines,
                                                     gate,
-                                                    renewal: tools.scroll_renewal(),
+                                                    renewal: tools.action_renewal(),
                                                     generation: state.guard.session_generation(),
                                                     always_refused: false,
                                                 },
