@@ -1560,9 +1560,14 @@ fn type_into(
             "the field did not take keyboard focus; nothing was typed".into(),
         ));
     }
-    // Keys go to whatever holds keyboard focus inside the foreground window, and the node's
-    // own password check never saw a field a document hands focus to. Fail closed: the read
-    // must succeed, stay in the bound app, and not be a password field.
+    // The driver's own before read is what verification compares against: a snapshot omits an
+    // empty value, so it cannot tell an empty field from an unreadable one. An unreadable read
+    // stays `None` and leaves the action unverified rather than guessing.
+    let before =
+        try_read_value(element).map(|value| bounded_verbatim(&value, MAX_ACTION_VALUE_CHARS));
+    // Read the focus owner last, immediately before the keys go out: keys follow whatever holds
+    // keyboard focus, and a document can hand it to a field the node check never saw. Fail
+    // closed: the read must succeed, stay in the bound app, and not be a password field.
     let focused = match unsafe { automation.GetFocusedElement() } {
         Ok(focused) => focused,
         Err(_) => {
@@ -1584,11 +1589,6 @@ fn type_into(
             "the focused field is a password field; nothing was typed".into(),
         ));
     }
-    // The driver's own before read is what verification compares against: a snapshot omits an
-    // empty value, so it cannot tell an empty field from an unreadable one. An unreadable read
-    // stays `None` and leaves the action unverified rather than guessing.
-    let before =
-        try_read_value(element).map(|value| bounded_verbatim(&value, MAX_ACTION_VALUE_CHARS));
     match crate::send_text::send_text(text) {
         Ok(()) => Ok(before),
         // Input injection was blocked (an elevated or UIPI-restricted foreground): the target
@@ -1599,7 +1599,7 @@ fn type_into(
         )),
         Err(crate::send_text::SendError::Partial) => Err(os(
             "act_on_node",
-            "the system accepted only part of the text input".into(),
+            "the system accepted only part of the text input; some text may have been typed".into(),
         )),
     }
 }
@@ -1924,8 +1924,11 @@ fn observe_target(
         NodeAction::Type(_) => {
             // A short settle lets a busy target drain the queued keystrokes before the provider
             // answers; the read uses the same value-then-text fallback as the before read, so
-            // a TextPattern-only editor can still verify.
-            std::thread::sleep(TYPE_SETTLE);
+            // a TextPattern-only editor can still verify. A spent budget skips the wait so the
+            // shared worker is not held for a read that will not run.
+            if read && ready(deadline).is_some() {
+                std::thread::sleep(TYPE_SETTLE);
+            }
             observation.value = read
                 .then(|| {
                     ready(deadline)?;

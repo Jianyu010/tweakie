@@ -107,16 +107,25 @@ impl QuietNodeEngine {
             // disproves it only when both reads are complete, because a read at the cap may
             // stop before the typed text.
             NodeVerb::Type => {
+                let typed = request.args.get("text").and_then(|text| text.as_str())?;
                 let before = before_value?;
                 let after = observed_value?;
-                if before != after {
+                if after == before {
+                    // Equal reads at the cap may hide a change past the read window.
+                    if before.chars().count() >= driver::ACTION_VALUE_READ_CAP {
+                        None
+                    } else {
+                        Some(false)
+                    }
+                } else if after.contains(typed) {
+                    // The whole typed string is present: the common insert and the
+                    // selection-replacing type both verify this way.
                     Some(true)
-                } else if before.chars().count() >= driver::ACTION_VALUE_READ_CAP
-                    || after.chars().count() >= driver::ACTION_VALUE_READ_CAP
-                {
-                    None
                 } else {
-                    Some(false)
+                    // Changed, but not by the requested text: an input filter, a length cap or
+                    // an input method may have shortened or transformed it. Undecided, never a
+                    // claim that the text landed.
+                    None
                 }
             }
         }
@@ -1059,6 +1068,34 @@ mod tests {
             &request(
                 "type",
                 serde_json::json!({ "text": "a" }),
+                Some(ActionTarget::Node(reference())),
+            ),
+            ActMode::Inline,
+        );
+        assert!(matches!(
+            report.outcome,
+            ActionOutcome::Done {
+                verified: false,
+                ..
+            }
+        ));
+        assert_eq!(report.receipt.observation.postcondition, None);
+        assert!(!report.receipt.effects.text_changed);
+    }
+
+    #[test]
+    fn a_type_that_lands_only_part_of_the_text_is_not_verified() {
+        // The target transformed or shortened the input: the value changed, but the requested
+        // text is not present, so the receipt stays unverified.
+        let engine = QuietNodeEngine::new(
+            Arc::new(FakeDriver::with(type_result("abc", "ab", true))),
+            Arc::new(FakeSnapshots(text_found(Some("abc"), true))),
+            "uia",
+        );
+        let report = engine.invoke(
+            &request(
+                "type",
+                serde_json::json!({ "text": "xyz" }),
                 Some(ActionTarget::Node(reference())),
             ),
             ActMode::Inline,

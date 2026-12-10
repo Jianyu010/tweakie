@@ -532,6 +532,14 @@ impl Guard {
     ) -> Result<GuardVerdict, Issue> {
         self.refuse_unavailable()?;
         let (request, app, mode) = action_parts(subject)?;
+        // An input verb types only in the foreground. Refuse another mode before any grant or
+        // card, so no session grant and no ticket can carry it into the engine.
+        if contracts::always_confirmed(&request.verb) && mode != ActMode::Inline {
+            return Err(Issue::new(
+                IssueKind::Unsupported,
+                "the input verb runs only inline, in the foreground",
+            ));
+        }
         let mut book = self.book();
         // Read the policy under the book lock: a revoke holds the same lock while it writes and
         // clears, so this check cannot resume on a grant the user just withdrew. The port call
@@ -592,6 +600,14 @@ impl Guard {
     ) -> Result<GuardVerdict, Issue> {
         self.refuse_unavailable()?;
         let (request, app, mode) = action_parts(subject)?;
+        // A ticket for an input verb can only have been issued for the foreground; enforcing it
+        // again here keeps a hand-built or replayed background ticket out of the engine.
+        if contracts::always_confirmed(&request.verb) && mode != ActMode::Inline {
+            return Err(Issue::new(
+                IssueKind::Unsupported,
+                "the input verb runs only inline, in the foreground",
+            ));
+        }
         let mut book = self.book();
         // Read the policy under the book lock, like `check_at_instant`, so a confirmation
         // cannot run on a grant a concurrent revoke just withdrew.
@@ -1034,6 +1050,21 @@ mod tests {
                 .unwrap(),
             GuardVerdict::Allow
         );
+    }
+
+    #[test]
+    fn a_background_input_verb_is_refused_before_any_ticket() {
+        // No grant, session grant or card lets an input verb run outside the foreground.
+        let (guard, _, _) = guard(policy(&["type"], budget(1, 1)));
+        let request = ActionRequest {
+            verb: "type".into(),
+            target: None,
+            args: serde_json::json!({ "text": "hello" }),
+        };
+        let issue = guard
+            .check_at(action(&request, ActMode::Background), t0())
+            .unwrap_err();
+        assert_eq!(issue.kind, IssueKind::Unsupported);
     }
 
     #[test]

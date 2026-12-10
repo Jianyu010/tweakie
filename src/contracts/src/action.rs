@@ -14,16 +14,24 @@ pub struct ActionRequest {
     pub args: serde_json::Value,
 }
 
+/// Replace every string leaf with a marker. The arguments carry the payload an input verb sends,
+/// and a future argument shape or a misplaced key must not print it, so the redaction is by
+/// value rather than by a list of key names.
+fn redact_strings(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => *text = "<redacted>".into(),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_strings),
+        serde_json::Value::Object(map) => map.values_mut().for_each(redact_strings),
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
 impl fmt::Debug for ActionRequest {
     /// Input text stays out of every debug log, including when the request sits inside an
-    /// `ActionOffer`; the verb, target and the other arguments still print.
+    /// `ActionOffer`; the verb, target and the argument structure still print.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut args = self.args.clone();
-        if let Some(object) = args.as_object_mut()
-            && object.contains_key("text")
-        {
-            object.insert("text".into(), "<redacted>".into());
-        }
+        redact_strings(&mut args);
         f.debug_struct("ActionRequest")
             .field("verb", &self.verb)
             .field("target", &self.target)
@@ -321,10 +329,17 @@ mod tests {
         let request = ActionRequest {
             verb: "type".into(),
             target: None,
-            args: serde_json::json!({"text": "a secret note", "count": 2}),
+            args: serde_json::json!({
+                "text": "a secret note",
+                "count": 2,
+                "nested": {"input": {"text": "a nested secret"}},
+                "list": ["a listed secret"]
+            }),
         };
         let rendered = format!("{request:?}");
-        assert!(!rendered.contains("a secret note"), "{rendered}");
+        for secret in ["a secret note", "a nested secret", "a listed secret"] {
+            assert!(!rendered.contains(secret), "{rendered}");
+        }
         assert!(rendered.contains("<redacted>"), "{rendered}");
         assert!(rendered.contains("count"), "{rendered}");
     }
