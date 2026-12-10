@@ -264,9 +264,17 @@ mod platform {
         // SAFETY: reads from a live pattern; no copy, focus or scroll is triggered.
         match unsafe { pattern.GetSelection() } {
             Ok(ranges) => {
-                report.selection_ranges = (unsafe { ranges.Length() }.ok().unwrap_or(0).max(0)
-                    as usize)
-                    .min(super::MAX_SELECTION_RANGES);
+                // A failed count must not read as an empty selection; it is the same kind of
+                // provider error the range reads below carry out.
+                match unsafe { ranges.Length() } {
+                    Ok(length) => {
+                        report.selection_ranges =
+                            (length.max(0) as usize).min(super::MAX_SELECTION_RANGES);
+                    }
+                    Err(error) => {
+                        failures.push(format!("the selection range count failed: {error}"))
+                    }
+                }
                 for index in 0..report.selection_ranges {
                     let range = match unsafe { ranges.GetElement(index as i32) } {
                         Ok(range) => range,
