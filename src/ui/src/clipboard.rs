@@ -57,9 +57,9 @@ pub fn write(text: &str) -> Result<(), String> {
     let _close = Close;
 
     // SAFETY: the block owns one moveable allocation; the clipboard takes it only when
-    // `SetClipboardData` succeeds, and the error path frees it.
+    // `SetClipboardData` succeeds, and the error path frees it. The allocation and copy happen
+    // before the clipboard is cleared, so a failed copy leaves what the user had intact.
     unsafe {
-        EmptyClipboard().map_err(|error| format!("could not clear the clipboard: {error}"))?;
         let handle = GlobalAlloc(GMEM_MOVEABLE, bytes)
             .map_err(|error| format!("could not allocate clipboard memory: {error}"))?;
         let pointer = GlobalLock(handle) as *mut u16;
@@ -69,6 +69,10 @@ pub fn write(text: &str) -> Result<(), String> {
         }
         std::ptr::copy_nonoverlapping(wide.as_ptr(), pointer, wide.len());
         let _ = GlobalUnlock(handle);
+        if let Err(error) = EmptyClipboard() {
+            let _ = GlobalFree(Some(handle));
+            return Err(format!("could not clear the clipboard: {error}"));
+        }
         let handle: HANDLE = HANDLE(handle.0);
         if let Err(error) = SetClipboardData(CF_UNICODETEXT.0 as u32, Some(handle)) {
             let _ = GlobalFree(Some(HGLOBAL(handle.0)));
@@ -117,7 +121,8 @@ fn reap(child: &mut std::process::Child) {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-pub fn write(_: &str) -> Result<(), String> {
+pub fn write(text: &str) -> Result<(), String> {
+    check_body(text)?;
     Err("copying to the clipboard is not supported on this platform".into())
 }
 
