@@ -233,8 +233,11 @@ impl ProposalStore {
         now: Instant,
     ) -> String {
         self.prune(now);
+        // The ref names the read target, so one cell read through a selection and through the
+        // used region has two refs. Comparing the version's document and anchor instead keeps
+        // one live proposal per cell.
         self.entries
-            .retain(|proposal| proposal.reference != reference);
+            .retain(|proposal| !same_cell(&proposal.version, &version));
         while self.entries.len() >= MAX_PROPOSALS {
             self.entries.pop_front();
         }
@@ -269,16 +272,24 @@ impl ProposalStore {
         self.entries.remove(at)
     }
 
-    /// Drop every proposal for a target that has just been written: their versions are stale.
-    fn invalidate(&mut self, reference: &ContentRef) {
+    /// Drop every proposal for a cell that has just been written: their versions are stale,
+    /// whichever read target produced the ref.
+    fn invalidate(&mut self, version: &TargetVersion) {
         self.entries
-            .retain(|proposal| &proposal.reference != reference);
+            .retain(|proposal| !same_cell(&proposal.version, version));
     }
 
     fn prune(&mut self, now: Instant) {
         self.entries
             .retain(|proposal| now.saturating_duration_since(proposal.created_at) < PROPOSAL_TTL);
     }
+}
+
+/// The physical cell a version names, independent of the target it was read through.
+fn same_cell(left: &TargetVersion, right: &TargetVersion) -> bool {
+    left.workspace_id == right.workspace_id
+        && left.document_id == right.document_id
+        && left.target_anchor == right.target_anchor
 }
 
 /// Reads one bounded slice of the ask's bound workspace. The adapter owns paging and the
@@ -709,6 +720,7 @@ impl ContentTools {
             )
         };
         let (reference, op, value, expected_version, proposal_id) = resolved;
+        let written = expected_version.clone();
         let apply_request = ContentApplyRequest {
             reference: reference.clone(),
             op,
@@ -729,7 +741,7 @@ impl ContentTools {
                     if let Some(id) = &proposal_id {
                         proposals.take(id, now);
                     }
-                    proposals.invalidate(&reference);
+                    proposals.invalidate(&written);
                 }
                 let text = apply_receipt(applied, op, proposal_id.as_deref());
                 let mut issues = Vec::new();
@@ -2209,18 +2221,60 @@ mod tests {
             version.clone(),
             now,
         );
-        store.invalidate(&ContentRef("r-2".into()));
-        assert!(store.take(&held, now).is_none(), "the target was written");
+        store.invalidate(&version);
+        assert!(store.take(&held, now).is_none(), "the cell was written");
         for index in 0..=MAX_PROPOSALS {
+            // Each proposal names a different cell; one cell would replace the previous one.
+            let mut cell = version.clone();
+            cell.target_anchor = TargetAnchor(format!("cell-{index}"));
             store.insert(
                 ContentRef(format!("r-3-{index}")),
                 EditOp::Replace,
                 "v".into(),
-                version.clone(),
+                cell,
                 now,
             );
         }
         assert_eq!(store.entries.len(), MAX_PROPOSALS);
+    }
+
+    #[test]
+    fn one_cell_read_through_two_targets_keeps_one_proposal() {
+        let mut store = ProposalStore::new();
+        let now = Instant::now();
+        let version = node_version();
+        let through_selection = store.insert(
+            ContentRef("excel:book:selection:Sheet1!A1".into()),
+            EditOp::Replace,
+            "first".into(),
+            version.clone(),
+            now,
+        );
+        let through_region = store.insert(
+            ContentRef("excel:book:region:Sheet1!A1".into()),
+            EditOp::Replace,
+            "second".into(),
+            version.clone(),
+            now,
+        );
+        assert!(
+            store.take(&through_selection, now).is_none(),
+            "the newer proposal supersedes the same cell read through another target"
+        );
+        assert!(store.take(&through_region, now).is_some());
+
+        let held = store.insert(
+            ContentRef("excel:book:region:Sheet1!A1".into()),
+            EditOp::Replace,
+            "third".into(),
+            version.clone(),
+            now,
+        );
+        store.invalidate(&version);
+        assert!(
+            store.take(&held, now).is_none(),
+            "a write to the cell drops every proposal for it"
+        );
     }
 
     fn write_tools(read: ContentRead, write: Arc<FakeWrite>) -> ContentTools {
