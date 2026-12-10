@@ -212,6 +212,46 @@ mod tests {
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
+    /// v1 counts read back with zero tool rounds after the migration adds the column (#546).
+    #[test]
+    fn a_v1_usage_database_gains_the_tool_column() {
+        let path = temp_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE usage_hours (
+                    hour          INTEGER NOT NULL,
+                    mode          TEXT NOT NULL,
+                    calls         INTEGER NOT NULL DEFAULT 0,
+                    input_tokens  INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    cached_tokens INTEGER NOT NULL DEFAULT 0,
+                    images        INTEGER NOT NULL DEFAULT 0,
+                    spoke         INTEGER NOT NULL DEFAULT 0,
+                    silent        INTEGER NOT NULL DEFAULT 0,
+                    errors        INTEGER NOT NULL DEFAULT 0,
+                    over_budget   INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (hour, mode)
+                );
+                INSERT INTO usage_hours (hour, mode, calls, spoke, silent)
+                VALUES (3600, 'dialogue', 3, 2, 1);
+                PRAGMA user_version = 1;
+                ",
+            )
+            .unwrap();
+        }
+
+        let store = UsageStore::open(&path);
+        let (loaded, issues) = store.load();
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].tool, 0);
+        assert_eq!((loaded[0].spoke, loaded[0].silent), (2, 1));
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
     /// A corrupted or future row must not make the whole ledger unreadable.
     #[test]
     fn an_unknown_mode_row_is_skipped_and_reported() {
