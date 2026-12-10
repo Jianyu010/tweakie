@@ -391,8 +391,18 @@ impl AgentProvider for AnthropicProvider {
 
     /// The Messages API takes `tools`, returns `tool_use`, and accepts `tool_result` in the next
     /// user turn; the adapter below parses each call into the typed surface (#431).
+    ///
+    /// A relay can speak the Messages API without translating its model's tools: a non-Claude
+    /// model behind an OpenAI-style relay may write its own tool markup as text (DeepSeek DSML,
+    /// #546). Only the official endpoint and Claude model ids are known to use the protocol, so
+    /// only they advertise the loop; everything else answers single-turn with the reason in the
+    /// mode picker instead of streaming markup as an answer.
     fn tool_support(&self) -> ToolSupport {
-        ToolSupport::TweakieTools
+        if self.is_official() || self.model.to_ascii_lowercase().contains("claude") {
+            ToolSupport::TweakieTools
+        } else {
+            ToolSupport::Unsupported
+        }
     }
 
     fn ask(&self, request: AskRequest) -> AnswerStream {
@@ -444,11 +454,16 @@ async fn stream(api: ApiRequest, sink: Sink) -> Result<(), AgentError> {
     let mut input_tokens = None;
     let mut output_tokens = None;
     let mut tools = ToolStream::default();
+    let mut guard = TextGuard::default();
     while let Some(chunk) = bytes.next().await {
         let chunk = chunk.map_err(|e| AgentError::Api(e.to_string()))?;
         for line in lines.push(&chunk) {
             match sse::parse(&line) {
-                Some(sse::Event::Text(text)) => sink.text(text),
+                Some(sse::Event::Text(text)) => match guard.push(&text) {
+                    Ok(ready) if !ready.is_empty() => sink.text(ready),
+                    Ok(_) => {}
+                    Err(()) => return Err(AgentError::Protocol(TOOL_MARKUP_MESSAGE.into())),
+                },
                 Some(sse::Event::ToolStart {
                     index,
                     id,
@@ -492,6 +507,11 @@ async fn stream(api: ApiRequest, sink: Sink) -> Result<(), AgentError> {
             }
         }
     }
+    // Text held back only to catch a marker split across deltas is still the answer's tail.
+    let tail = guard.finish();
+    if !tail.is_empty() {
+        sink.text(tail);
+    }
     // A block whose stop (or the rest of the message) was lost is still a call the model made:
     // answer it instead of dropping the request silently (#431 review F4).
     if let Some(call) = tools.finish() {
@@ -501,6 +521,59 @@ async fn stream(api: ApiRequest, sink: Sink) -> Result<(), AgentError> {
         sink.usage(input, output);
     }
     Ok(())
+}
+
+const TOOL_MARKUP_MESSAGE: &str = "The model wrote tool calls as text instead of using the tool protocol. Step-by-step cannot \
+     continue; retry, or choose an agent that supports Tweakie's tools.";
+
+/// Visible text of one stream, held back by a few characters so a tool-call marker split across
+/// deltas is still caught. A model that has no tool protocol of its own (DeepSeek behind an
+/// Anthropic-compatible relay) writes markup like `<｜DSML｜...` as ordinary text; forwarding it
+/// would show and save the markup as the answer (#546).
+#[derive(Default)]
+struct TextGuard {
+    held: String,
+}
+
+impl TextGuard {
+    /// The text that is safe to show now, or `Err` once the stream carries tool-call markup.
+    /// At most [`GUARD_TAIL`] characters stay behind, so no prose is delayed noticeably.
+    fn push(&mut self, text: &str) -> Result<String, ()> {
+        self.held.push_str(text);
+        if carries_tool_markup(&self.held) {
+            return Err(());
+        }
+        let cut = tail_start(&self.held);
+        let ready = self.held[..cut].to_owned();
+        self.held.drain(..cut);
+        Ok(ready)
+    }
+
+    /// The held tail after a clean end of stream.
+    fn finish(&mut self) -> String {
+        std::mem::take(&mut self.held)
+    }
+}
+
+/// Characters kept back across deltas: longer than any marker, so a marker split at any point
+/// is completed in the buffer before it is checked.
+const GUARD_TAIL: usize = 10;
+
+/// Whether the text contains a tool-call markup opener. Both the full-width and ASCII bar
+/// spellings are seen in practice; matching the opener plus `DSML` avoids failing an answer that
+/// merely discusses the format.
+fn carries_tool_markup(text: &str) -> bool {
+    ["<｜DSML", "<｜｜DSML", "<|DSML", "<||DSML"]
+        .iter()
+        .any(|marker| text.contains(marker))
+}
+
+/// The byte index where the last [`GUARD_TAIL`] characters start.
+fn tail_start(text: &str) -> usize {
+    text.char_indices()
+        .rev()
+        .nth(GUARD_TAIL - 1)
+        .map_or(0, |(index, _)| index)
 }
 
 /// One `tool_use` content block being streamed in: the id and name arrive at the block start and
@@ -778,6 +851,61 @@ mod tests {
     fn text_delta() {
         let line = r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}"#;
         assert_eq!(parse(line), Some(Event::Text("Hello".into())));
+    }
+
+    /// Drives the guard the way `stream` drives it with text deltas.
+    fn forward(chunks: &[&str]) -> Result<String, ()> {
+        let mut guard = TextGuard::default();
+        let mut out = String::new();
+        for chunk in chunks {
+            out += &guard.push(chunk)?;
+        }
+        out += &guard.finish();
+        Ok(out)
+    }
+
+    #[test]
+    fn prose_is_forwarded_intact_despite_the_guard_tail() {
+        let text = "The paragraph says hello and keeps going.";
+        let chunks: Vec<String> = text.chars().map(|c| c.to_string()).collect();
+        let refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
+        assert_eq!(forward(&refs), Ok(text.to_owned()));
+    }
+
+    #[test]
+    fn a_dsml_tool_call_split_across_deltas_is_refused() {
+        // The marker arrives in fragments, as text deltas do.
+        let result = forward(&["Let me edit. ", "<｜｜", "DSML｜｜", " calls>", "..."]);
+        assert_eq!(result, Err(()));
+    }
+
+    #[test]
+    fn an_answer_that_merely_names_dsml_is_forwarded() {
+        assert!(forward(&["DSML is a text format. "]).is_ok());
+    }
+
+    #[test]
+    fn only_proven_tool_protocols_advertise_the_loop() {
+        let official = AnthropicProvider::new("k");
+        assert_eq!(official.tool_support(), ToolSupport::TweakieTools);
+
+        let relay_claude = AnthropicProvider {
+            base_url: "https://relay.example/v1".into(),
+            model: "claude-sonnet-5".into(),
+            ..AnthropicProvider::new("k")
+        };
+        assert_eq!(relay_claude.tool_support(), ToolSupport::TweakieTools);
+
+        let relay_other = AnthropicProvider {
+            base_url: "https://relay.example/v1".into(),
+            model: "DeepSeek-V4.1-Flash-1017".into(),
+            ..AnthropicProvider::new("k")
+        };
+        assert_eq!(
+            relay_other.tool_support(),
+            ToolSupport::Unsupported,
+            "a non-Claude model has not proven the tool protocol; it must not be offered the loop"
+        );
     }
 
     #[test]
