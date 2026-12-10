@@ -235,26 +235,24 @@ const MENU_POLL: Duration = Duration::from_millis(25);
 
 /// The menu window the app opened from `owner`: exactly one visible top-level window of `pid`
 /// that is a classic `#32768` menu, a framework popup class (WinForms, WPF, WinUI), or a
-/// `WS_POPUP` window owned by `owner`. Polls until `wait` elapses, because a provider creates the
-/// menu after the invoke returns; none by the deadline is `Expired`, several are `Ambiguous`.
+/// `WS_POPUP` window owned by `owner`, and was not visible before the action (`before`). Polls
+/// until `wait` elapses, because a provider creates the menu after the invoke returns; none by
+/// the deadline is `Expired`, several are `Ambiguous`.
 ///
 /// The tree is only read once a window is found; the caller rejects one with no menu role.
-pub(crate) fn menu_window(pid: u32, owner: HWND, wait: Duration) -> Result<WindowId> {
+pub(crate) fn menu_window(
+    pid: u32,
+    owner: HWND,
+    wait: Duration,
+    before: &[WindowId],
+) -> Result<WindowId> {
     let deadline = Instant::now() + wait;
     loop {
-        let mut search = MenuSearch {
-            pid,
-            owner,
-            found: Vec::new(),
-        };
-        // SAFETY: the callback only touches `search` during this synchronous call.
-        unsafe {
-            let _ = EnumWindows(
-                Some(find_menu),
-                LPARAM(&mut search as *mut MenuSearch as isize),
-            );
-        }
-        match search.found.as_slice() {
+        let found: Vec<WindowId> = popup_windows(pid, owner)
+            .into_iter()
+            .filter(|window| !before.contains(window))
+            .collect();
+        match found.as_slice() {
             [window] => return Ok(*window),
             [] if Instant::now() >= deadline => {
                 return Err(DriverError::Expired {
@@ -271,6 +269,24 @@ pub(crate) fn menu_window(pid: u32, owner: HWND, wait: Duration) -> Result<Windo
             }
         }
     }
+}
+
+/// The popup windows of `pid` visible now, in the same shape `menu_window` accepts. Sampled
+/// before an action so its read can exclude windows that were already open.
+pub(crate) fn popup_windows(pid: u32, owner: HWND) -> Vec<WindowId> {
+    let mut search = MenuSearch {
+        pid,
+        owner,
+        found: Vec::new(),
+    };
+    // SAFETY: the callback only touches `search` during this synchronous call.
+    unsafe {
+        let _ = EnumWindows(
+            Some(find_menu),
+            LPARAM(&mut search as *mut MenuSearch as isize),
+        );
+    }
+    search.found
 }
 
 struct MenuSearch {

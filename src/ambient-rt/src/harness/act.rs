@@ -16,8 +16,8 @@ use contracts::{
     NodeId, NodeVerb, SideEffect, SnapshotId, ToolCall, ToolResult, TweakieTool,
 };
 use driver::{
-    NodeResolution, PopupTreeRequest, SnapshotPublisher, UiSnapshot, UiTreeRequest,
-    snapshot_name_matches,
+    NodeResolution, PopupTreeRequest, PopupWindowRequest, SnapshotPublisher, UiSnapshot,
+    UiTreeRequest, snapshot_name_matches,
 };
 use engines::api::Engines;
 use model_call::api::AgentToolSpec;
@@ -179,11 +179,40 @@ impl ActionRenewal {
         })
     }
 
+    /// The popup windows visible before an `open-menu` press, so its read can accept only a
+    /// window that appeared after it. Every other verb has no baseline. A failed sample refuses
+    /// the press: without it a window that was already open could be installed as the menu.
+    pub fn menu_baseline(&self, request: &ActionRequest) -> Result<Vec<driver::WindowId>, Issue> {
+        if NodeVerb::parse(&request.verb) != Some(NodeVerb::OpenMenu) {
+            return Ok(Vec::new());
+        }
+        self.gate.check()?;
+        let Some(binding) = self.gate.binding() else {
+            return Err(Issue::new(
+                IssueKind::PermissionDenied,
+                "this conversation captured no app to read a menu from",
+            ));
+        };
+        let Some(owner) = binding.window else {
+            return Err(Issue::new(
+                IssueKind::Expired,
+                "the snapshot was not bound to a window, so no menu could be found",
+            ));
+        };
+        let mut sample = PopupWindowRequest::new(binding.pid, owner);
+        sample.expected_started_at = binding.started_at;
+        self.gate
+            .driver()
+            .popup_windows(&sample)
+            .map_err(|error| error.issue())
+    }
+
     /// The menu window an `open-menu` opened, read as the one addressable tree. Unlike a scroll,
     /// a failed read leaves the bound window's snapshot in place: the menu opened outside it and
     /// is not evidence that its tree changed. Only a tree with a menu role installs, so a popup
-    /// without one is refused instead of replacing the bound window.
-    fn renew_menu(&self) -> Result<Renewed, Issue> {
+    /// without one is refused instead of replacing the bound window. `before` are the popup
+    /// windows that were already visible before the press.
+    fn renew_menu(&self, before: &[driver::WindowId]) -> Result<Renewed, Issue> {
         self.gate.check()?;
         let Some(binding) = self.gate.binding() else {
             return Err(Issue::new(
@@ -201,12 +230,22 @@ impl ActionRenewal {
         let mut request =
             PopupTreeRequest::new(binding.pid, owner, defaults.max_depth, defaults.max_nodes);
         request.expected_started_at = binding.started_at;
+        request.before = before.to_vec();
         let popup = self
             .gate
             .driver()
             .popup_tree(&request)
             .map_err(|error| error.issue())?;
         if !has_menu_role(&popup.root) {
+            // A cut walk never reached a menu role; that is an unread menu, not a window that
+            // is not a menu.
+            if any_truncated(&popup.root) {
+                return Err(Issue::new(
+                    IssueKind::Expired,
+                    "the menu window was read only in part, so no menu role was reached and it \
+                     was not installed",
+                ));
+            }
             return Err(Issue::new(
                 IssueKind::Unsupported,
                 "the window that opened carries no menu role, so it was not installed as a menu",
@@ -251,7 +290,12 @@ impl ActionRenewal {
     /// the report as a note on the completed action, never a failure; its references are already
     /// expired. A scroll-to's target is then looked up in the renewed tree. An open-menu that
     /// found no menu keeps the bound snapshot and reports the read's own issue kind.
-    pub fn renew_report(&self, request: &ActionRequest, report: &mut ActionReport) {
+    pub fn renew_report(
+        &self,
+        request: &ActionRequest,
+        report: &mut ActionReport,
+        menu_before: &[driver::WindowId],
+    ) {
         let verb = NodeVerb::parse(&request.verb);
         if !report.receipt.dispatched {
             return;
@@ -271,7 +315,7 @@ impl ActionRenewal {
                     )),
                 }
             }
-            Some(NodeVerb::OpenMenu) => match self.renew_menu() {
+            Some(NodeVerb::OpenMenu) => match self.renew_menu(menu_before) {
                 Ok(_) => mark_menu_verified(report),
                 Err(issue) => report.receipt.issues.push(Issue::new(
                     issue.kind,
@@ -549,8 +593,8 @@ impl ActTools {
         self.action_renewal().renew(keep_tree)
     }
 
-    fn renew_after_menu(&self) -> Result<Renewed, Issue> {
-        ActionRenewal::renew_menu(&self.action_renewal())
+    fn renew_after_menu(&self, before: &[driver::WindowId]) -> Result<Renewed, Issue> {
+        ActionRenewal::renew_menu(&self.action_renewal(), before)
     }
 
     /// The follow-up audit line for an action a renewal verified. A log gap is a note on a
@@ -705,12 +749,31 @@ impl ToolDispatchPort for ActTools {
                 ),
             );
         }
+        let verb = NodeVerb::parse(&request.verb);
+        // A platform that cannot read a popup is refused before the press: pressing and then
+        // reporting Unsupported would leave a menu open that nothing can address.
+        if verb == Some(NodeVerb::OpenMenu) && !self.gate.driver().supports_popup_tree() {
+            return self.refused(
+                call,
+                request,
+                ActMode::Inline,
+                Issue::new(
+                    IssueKind::Unsupported,
+                    "this platform cannot read the menu window an action opens, so open-menu was \
+                     not run",
+                ),
+            );
+        }
+        // Sampled before the press; the read accepts only a window absent here.
+        let menu_before = match self.action_renewal().menu_baseline(request) {
+            Ok(before) => before,
+            Err(issue) => return self.refused(call, request, ActMode::Inline, issue),
+        };
         // One quiet rung, inline mode: the window the ask captured, never a background window
         // the user did not show Tweakie.
         let mut report = self.engines.invoke(request, &app, ActMode::Inline);
         // Only a dispatched scroll or scroll-to can move the tree. A failed renewal is a note on
         // a completed action, never a failure: the old references are already expired.
-        let verb = NodeVerb::parse(&request.verb);
         let scroll_to = verb == Some(NodeVerb::ScrollTo);
         let renewed = match verb {
             Some(NodeVerb::Scroll | NodeVerb::ScrollTo) if report.receipt.dispatched => {
@@ -738,7 +801,7 @@ impl ToolDispatchPort for ActTools {
                 }
             }
             Some(NodeVerb::OpenMenu) if report.receipt.dispatched => {
-                match self.renew_after_menu() {
+                match self.renew_after_menu(&menu_before) {
                     Ok(renewed) => {
                         mark_menu_verified(&mut report);
                         self.record_verification(&mut report, request, &app);
@@ -931,6 +994,12 @@ mod tests {
         popup_reads: Arc<AtomicUsize>,
         /// `None` is a menu window that never appeared.
         popup: Arc<Mutex<Option<driver::PopupTree>>>,
+        /// Whether the driver claims the popup read capability.
+        popup_supported: Arc<AtomicBool>,
+        /// Popups visible before the press, the baseline the read must exclude.
+        popup_before: Arc<Mutex<Vec<driver::WindowId>>>,
+        /// The baseline the popup read was actually given.
+        menu_before_seen: Arc<Mutex<Vec<driver::WindowId>>>,
         /// The window each node action was addressed to.
         act_windows: Arc<Mutex<Vec<Option<driver::WindowId>>>>,
         paused: Arc<AtomicBool>,
@@ -946,6 +1015,9 @@ mod tests {
         tree_fails: Arc<AtomicBool>,
         popup_reads: Arc<AtomicUsize>,
         popup: Arc<Mutex<Option<driver::PopupTree>>>,
+        popup_supported: Arc<AtomicBool>,
+        popup_before: Arc<Mutex<Vec<driver::WindowId>>>,
+        menu_before_seen: Arc<Mutex<Vec<driver::WindowId>>>,
         act_windows: Arc<Mutex<Vec<Option<driver::WindowId>>>>,
         paused: Arc<AtomicBool>,
         foreground: Arc<AtomicBool>,
@@ -1028,8 +1100,12 @@ mod tests {
             Ok(self.tree.lock().unwrap().clone())
         }
 
-        fn popup_tree(&self, _: &driver::PopupTreeRequest) -> driver::Result<driver::PopupTree> {
+        fn popup_tree(
+            &self,
+            request: &driver::PopupTreeRequest,
+        ) -> driver::Result<driver::PopupTree> {
             self.popup_reads.fetch_add(1, Ordering::SeqCst);
+            *self.menu_before_seen.lock().unwrap() = request.before.clone();
             self.popup
                 .lock()
                 .unwrap()
@@ -1038,6 +1114,17 @@ mod tests {
                     operation: "popup_tree",
                     message: "the app opened no menu window".into(),
                 })
+        }
+
+        fn supports_popup_tree(&self) -> bool {
+            self.popup_supported.load(Ordering::SeqCst)
+        }
+
+        fn popup_windows(
+            &self,
+            _: &driver::PopupWindowRequest,
+        ) -> driver::Result<Vec<driver::WindowId>> {
+            Ok(self.popup_before.lock().unwrap().clone())
         }
 
         fn perform(&self, _: &driver::InputAction) -> driver::Result<()> {
@@ -1127,6 +1214,9 @@ mod tests {
             tree_fails: Arc::new(AtomicBool::new(false)),
             popup_reads: Arc::new(AtomicUsize::new(0)),
             popup: Arc::new(Mutex::new(None)),
+            popup_supported: Arc::new(AtomicBool::new(true)),
+            popup_before: Arc::new(Mutex::new(Vec::new())),
+            menu_before_seen: Arc::new(Mutex::new(Vec::new())),
             act_windows: Arc::new(Mutex::new(Vec::new())),
             paused: Arc::new(AtomicBool::new(false)),
             foreground: Arc::new(AtomicBool::new(true)),
@@ -1139,6 +1229,9 @@ mod tests {
             tree_fails: Arc::clone(&control.tree_fails),
             popup_reads: Arc::clone(&control.popup_reads),
             popup: Arc::clone(&control.popup),
+            popup_supported: Arc::clone(&control.popup_supported),
+            popup_before: Arc::clone(&control.popup_before),
+            menu_before_seen: Arc::clone(&control.menu_before_seen),
             act_windows: Arc::clone(&control.act_windows),
             paused: Arc::clone(&control.paused),
             foreground: Arc::clone(&control.foreground),
@@ -1334,6 +1427,63 @@ mod tests {
     }
 
     #[test]
+    fn a_truncated_popup_with_no_menu_role_is_an_unread_menu_not_unsupported() {
+        let (tools, control, snapshots) =
+            tools_with_state(policy(&["open-menu"], &[]), found(), Some(binding()));
+        let mut popup = menu_tree(driver::WindowId(8));
+        popup.root.role = driver::UiRole::Group;
+        popup.root.children.clear();
+        popup.root.truncated = true;
+        *control.popup.lock().unwrap() = Some(popup);
+        let result = tools.call(&act_call(node_request("open-menu")), &Cancel::default());
+        let summary = result.action.expect("an act result carries a summary");
+        assert!(summary.dispatched);
+        assert!(!summary.verified);
+        assert!(summary.snapshot.is_none());
+        // A cut walk never reached a menu role; that is an unread menu, not a window that is
+        // not a menu.
+        assert!(
+            result
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Expired
+                    && issue.message.contains("read only in part")),
+            "{:?}",
+            result.issues
+        );
+        assert!(snapshots.replacements.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn open_menu_is_refused_before_press_when_the_driver_cannot_read_popups() {
+        let (tools, control) = tools(policy(&["open-menu"], &[]), found());
+        control.popup_supported.store(false, Ordering::SeqCst);
+        let result = tools.call(&act_call(node_request("open-menu")), &Cancel::default());
+        assert_eq!(result.issues[0].kind, IssueKind::Unsupported);
+        assert!(
+            result.issues[0]
+                .message
+                .contains("cannot read the menu window")
+        );
+        // Nothing was pressed and no popup was read.
+        assert_eq!(control.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(control.popup_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn the_menu_read_excludes_popups_that_were_open_before_the_press() {
+        let (tools, control) = tools(policy(&["open-menu"], &[]), found());
+        *control.popup_before.lock().unwrap() = vec![driver::WindowId(5), driver::WindowId(6)];
+        *control.popup.lock().unwrap() = Some(menu_tree(driver::WindowId(8)));
+        let result = tools.call(&act_call(node_request("open-menu")), &Cancel::default());
+        assert!(result.action.expect("a summary").verified);
+        assert_eq!(
+            *control.menu_before_seen.lock().unwrap(),
+            vec![driver::WindowId(5), driver::WindowId(6)]
+        );
+    }
+
+    #[test]
     fn an_action_on_the_menu_snapshot_is_addressed_to_the_menu_window() {
         let resolution = NodeResolution::Found {
             snapshot: snapshot_at(driver::WindowId(8)),
@@ -1495,7 +1645,7 @@ mod tests {
         let mut report = dispatched_report(&request);
         // The panel's confirmed or authorized click runs the registry directly; it holds this
         // renewal so the old reference still expires and one new read is installed.
-        renewal.renew_report(&request, &mut report);
+        renewal.renew_report(&request, &mut report, &[]);
         assert_eq!(control.tree_reads.load(Ordering::SeqCst), 1);
         assert_eq!(store.expired.load(Ordering::SeqCst), 1);
         assert_eq!(store.replacements.lock().unwrap().len(), 1);
@@ -1518,7 +1668,7 @@ mod tests {
         let renewal = tools.action_renewal();
         let request = node_request("open-menu");
         let mut report = dispatched_report(&request);
-        renewal.renew_report(&request, &mut report);
+        renewal.renew_report(&request, &mut report, &[]);
         assert_eq!(control.popup_reads.load(Ordering::SeqCst), 1);
         assert_eq!(store.expired.load(Ordering::SeqCst), 0);
         assert_eq!(store.replacements.lock().unwrap().len(), 1);
@@ -1542,7 +1692,7 @@ mod tests {
         let renewal = tools.action_renewal();
         let request = scroll_request();
         let mut report = dispatched_report(&request);
-        renewal.renew_report(&request, &mut report);
+        renewal.renew_report(&request, &mut report, &[]);
         assert_eq!(report.receipt.issues.len(), 1);
         assert_eq!(report.receipt.issues[0].kind, IssueKind::Downgraded);
         assert!(store.replacements.lock().unwrap().is_empty());
@@ -1562,7 +1712,7 @@ mod tests {
         let renewal = tools.action_renewal();
         let request = scroll_request();
         let mut report = dispatched_report(&request);
-        renewal.renew_report(&request, &mut report);
+        renewal.renew_report(&request, &mut report, &[]);
         assert_eq!(control.tree_reads.load(Ordering::SeqCst), 0);
         assert_eq!(store.expired.load(Ordering::SeqCst), 1);
         assert!(store.replacements.lock().unwrap().is_empty());
@@ -1581,11 +1731,11 @@ mod tests {
         let renewal = tools.action_renewal();
         let invoke = node_request("invoke");
         let mut invoked = dispatched_report(&invoke);
-        renewal.renew_report(&invoke, &mut invoked);
+        renewal.renew_report(&invoke, &mut invoked, &[]);
         let scroll = scroll_request();
         let mut unrun = dispatched_report(&scroll);
         unrun.receipt.dispatched = false;
-        renewal.renew_report(&scroll, &mut unrun);
+        renewal.renew_report(&scroll, &mut unrun, &[]);
         assert_eq!(control.tree_reads.load(Ordering::SeqCst), 0);
         assert_eq!(store.expired.load(Ordering::SeqCst), 0);
         assert!(invoked.receipt.issues.is_empty() && unrun.receipt.issues.is_empty());
@@ -1846,7 +1996,7 @@ mod tests {
         let renewal = tools.action_renewal();
         let request = scroll_to_request();
         let mut report = dispatched_report(&request);
-        renewal.renew_report(&request, &mut report);
+        renewal.renew_report(&request, &mut report, &[]);
         assert!(
             report.receipt.issues.is_empty(),
             "{:?}",

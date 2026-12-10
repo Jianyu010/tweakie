@@ -1967,8 +1967,15 @@ fn popup_tree(
             message: "the window the menu was opened from is gone".into(),
         });
     }
-    let menu = crate::process::menu_window(popup.expected_pid, owner, popup.wait)?;
-    let root = ui_tree(
+    let menu = crate::process::menu_window(popup.expected_pid, owner, popup.wait, &popup.before)?;
+    // A menu dismissed between discovery and the walk is an expired read, not a system failure.
+    if !crate::process::window_alive(menu, popup.expected_pid) {
+        return Err(DriverError::Expired {
+            operation: "popup_tree",
+            message: "the menu window closed before its tree could be read".into(),
+        });
+    }
+    let root = match ui_tree(
         automation,
         UiTreeRequest {
             max_depth: popup.max_depth,
@@ -1976,7 +1983,19 @@ fn popup_tree(
             ..UiTreeRequest::default()
         },
         menu.0 as usize as isize,
-    )?;
+    ) {
+        Ok(root) => root,
+        Err(error) => {
+            return Err(if crate::process::window_alive(menu, popup.expected_pid) {
+                error
+            } else {
+                DriverError::Expired {
+                    operation: "popup_tree",
+                    message: "the menu window closed before its tree could be read".into(),
+                }
+            });
+        }
+    };
     Ok(PopupTree { window: menu, root })
 }
 

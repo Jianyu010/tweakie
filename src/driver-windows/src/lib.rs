@@ -39,9 +39,9 @@ use driver::{
     CapturePolicy, CaretRequest, CursorPosition, DisplayId, DriverError, FocusCallback, FocusedApp,
     GeometryCallback, HotKey, HotKeyCallback, HotKeyId, InputAction, InputEventCallback,
     MotionCallback, NodeActionRequest, NodeActionResult, OsDriver, PauseReason, Permission,
-    PermissionStatus, Platform, PopupTree, PopupTreeRequest, ProcessIdentity, Rect, Result,
-    Screenshot, ScreenshotRequest, SystemProxy, TextCaret, UiNode, UiTreeRequest, VisibleWindow,
-    WatchId, WindowId,
+    PermissionStatus, Platform, PopupTree, PopupTreeRequest, PopupWindowRequest, ProcessIdentity,
+    Rect, Result, Screenshot, ScreenshotRequest, SystemProxy, TextCaret, UiNode, UiTreeRequest,
+    VisibleWindow, WatchId, WindowId,
 };
 
 #[derive(Debug)]
@@ -227,7 +227,43 @@ impl OsDriver for WindowsDriver {
                 message: "the app is not in the capture allowlist".into(),
             });
         }
-        self.uia.popup_tree(*request, owner.0 as isize)
+        self.uia.popup_tree(request.clone(), owner.0 as isize)
+    }
+
+    fn supports_popup_tree(&self) -> bool {
+        true
+    }
+
+    // The popup windows visible now, sampled before an open-menu press. The same binding,
+    // policy and pause checks as the read, but no tree walk: it only lists the candidates the
+    // read must exclude.
+    fn popup_windows(&self, request: &PopupWindowRequest) -> Result<Vec<WindowId>> {
+        let owner = HWND(request.owner.0 as usize as *mut std::ffi::c_void);
+        process::verify_bound_window(
+            request.owner,
+            Some(request.expected_pid),
+            request.expected_started_at,
+            "popup_windows",
+        )?;
+        if let Some(reason) = pause::pause()? {
+            return Err(DriverError::Skipped {
+                operation: "popup_windows",
+                message: format!("the session is paused ({reason:?})"),
+            });
+        }
+        let (_, path) = process::window_app(owner);
+        let id = path.map(|path| path.to_string_lossy().into_owned());
+        if self
+            .policy
+            .exclusion_parts(id.as_deref(), Some(request.expected_pid))
+            != driver::Exclusion::Allowed
+        {
+            return Err(DriverError::Os {
+                operation: "popup_windows",
+                message: "the app is not in the capture allowlist".into(),
+            });
+        }
+        Ok(process::popup_windows(request.expected_pid, owner))
     }
 
     // UI Automation TextPattern on the focused element (GetCaretRange, or a collapsed selection
