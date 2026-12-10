@@ -1843,6 +1843,8 @@ fn web_gate_windows(target: BrowserTarget, runs: usize, wait_seconds: u64) -> Ex
 /// The web gate's recommendation and whether any channel returned readable text. Success follows
 /// text, not the mere presence of a channel: a text pattern that returns nothing does not hide a
 /// working tree or shared selection, and it is not success by itself when every channel is empty.
+/// Only the Windows gate calls it, but the tests pin the rule on every platform.
+#[cfg(any(windows, test))]
 fn web_conclusion(
     pattern_present: bool,
     pattern_selection_chars: usize,
