@@ -293,6 +293,7 @@ impl LiveWorkspace {
             reference: request.reference.0.clone(),
             op: request.op,
             value: request.value.clone(),
+            position: request.position,
             expected: request.expected_version.clone(),
         };
         match self
@@ -500,8 +501,13 @@ fn apply_run_step(
             }
             *pending_tool = Some(call);
         }
-        // The closed tool set travels in the next round's notice; nothing to apply here.
-        RunStep::Finalize { .. } => {}
+        // The closed tool set travels in the next round's notice. A round whose call was
+        // refused at a limit still did tool work; count it before its usage arrives (#546 F4).
+        RunStep::Finalize { refused_call, .. } => {
+            if refused_call && !lock(&state.session).note_tool_call(run) {
+                return StepOutcome::Finished;
+            }
+        }
         RunStep::Done => {
             finish_run(handle, state, run);
             return StepOutcome::Finished;
@@ -4596,6 +4602,7 @@ mod tests {
                 reference: ContentRef("word:ref:selection:120".into()),
                 op: contracts::EditOp::Replace,
                 value: "secret replacement".into(),
+                position: contracts::InsertPosition::Before,
                 expected_version: TargetVersion {
                     workspace_id: WorkspaceId("word".into()),
                     document_id: DocumentId("C:/docs/report.docx".into()),
@@ -5279,6 +5286,7 @@ mod tests {
                     reference: ContentRef("ref:1".into()),
                     op: contracts::EditOp::Replace,
                     value: "replacement".into(),
+                    position: contracts::InsertPosition::Before,
                     expected_version: TargetVersion {
                         workspace_id: WorkspaceId("word".into()),
                         document_id: DocumentId("doc".into()),

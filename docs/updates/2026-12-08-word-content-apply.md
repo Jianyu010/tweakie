@@ -13,9 +13,9 @@
   their own refusal reason instead of reading as "not body text", and a target whose bounds moved
   since the read comes back as the same `TargetChanged` refusal as any other stale version rather
   than as a read error. A replace writes the slice's
-  own span; an insert writes an empty span immediately before the slice's text, and its gate
-  hashes the slice beside it rather than an empty span, so text that moved after the read cannot
-  match. The editor uses a detached `Range`, never the live
+  own span; an insert writes an empty span before the slice's text by default, or at its end when
+  `position=after` names that side (#546), and its gate hashes the slice beside it rather than an
+  empty span, so text that moved after the read cannot match. The editor uses a detached `Range`, never the live
   selection, so a user selection elsewhere no longer refuses a content apply; the span hash,
   document identity, body story and IME check still gate it, before and after the undo record
   opens. `WordEdit` gains `require_selection` and `continues`: the first turns off only the

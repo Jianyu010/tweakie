@@ -52,7 +52,8 @@ const UI = SettingsUI;
  * @typedef {{ persist: boolean, retainDays: number, detailKeep: number, showCost: boolean,
  *   pricePerMInput: number | null, pricePerMOutput: number | null }} UsageRules
  * @typedef {{ calls: number, inputTokens: number, outputTokens: number, cachedTokens: number,
- *   images: number, spoke: number, silent: number, errors: number, overBudget: number }} UsageTotals
+ *   images: number, spoke: number, tool: number, silent: number, errors: number,
+ *   overBudget: number }} UsageTotals
  * @typedef {{ dialogue: UsageTotals, proactive: UsageTotals }} UsageSides
  * @typedef {{ at: number, mode: string, trigger: string, outcome: string,
  *   inputTokens: number, outputTokens: number, images: number, bodyChars: number,
@@ -1308,6 +1309,7 @@ const USAGE_TRIGGERS = {
 };
 const USAGE_OUTCOMES = {
   spoke: ["usage.outcome.spoke", "spoke"],
+  tool: ["usage.outcome.tool", "tool"],
   silent: ["usage.outcome.silent", "silent"],
   error: ["usage.outcome.error", "error"],
   "over-budget": ["usage.outcome.over-budget", "over budget"],
@@ -1381,6 +1383,11 @@ function usageSide(totals, kind) {
   if (kind === "proactive") {
     parts.push(
       tn("settings.usage.bubbles", totals.spoke, `${totals.spoke} bubble`, `${totals.spoke} bubbles`),
+    );
+  }
+  if (totals.tool) {
+    parts.push(
+      tf(t("settings.usage.tool", "{count} tool rounds"), { count: totals.tool }),
     );
   }
   if (totals.silent) {
