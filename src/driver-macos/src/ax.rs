@@ -668,8 +668,11 @@ pub fn act_on_node(
             })
         }
         // The semantic state verbs are not implemented on this platform yet. Reporting
-        // Unsupported keeps the interface identical and lets the ladder fall through.
-        NodeAction::Toggle
+        // Unsupported keeps the interface identical and lets the ladder fall through. The input
+        // verb never reaches this function — the driver refuses it before it walks the tree —
+        // but the match still names it so the arm stays exhaustive.
+        NodeAction::Type(_)
+        | NodeAction::Toggle
         | NodeAction::Select
         | NodeAction::Expand
         | NodeAction::Collapse
