@@ -527,12 +527,16 @@ fn select_node<'a>(
 
 /// The one error node a control's identity resolves to, held to the actions and state the
 /// fixture declares. A missing, ambiguous or unaddressable control fails the snapshot step.
-/// Whether no node in `root` matches the control's role and name, so an optional control is
-/// simply absent. A node that matches but fails the rest of `resolve_control` is not absence.
+/// Whether the optional control's target is simply absent: no node matches its role and name,
+/// or fewer nodes match than its `index` names. A node that matches but fails the rest of
+/// `resolve_control` is not absence.
 fn optional_absent(root: &driver::UiNode, control: &FixtureControl) -> bool {
     let mut found = Vec::new();
     collect_matches(root, control, &mut found);
-    found.is_empty()
+    match control.index {
+        Some(index) => found.len() <= index,
+        None => found.is_empty(),
+    }
 }
 
 fn resolve_control(root: &driver::UiNode, control: &FixtureControl) -> Result<NodeId, String> {
@@ -778,6 +782,20 @@ mod tests {
         // absence: the step must not skip it and report success.
         let unadvertised = checkbox("Fixture toggle", vec![NodeActionKind::Invoke]);
         assert!(!optional_absent(&unadvertised, &optional));
+
+        // An index-based control is absent when the tree holds fewer role matches than the
+        // index names, even though it matches.
+        let mut indexed = optional.clone();
+        indexed.index = Some(2);
+        let one = checkbox("Fixture toggle", vec![NodeActionKind::Toggle]);
+        assert!(optional_absent(&one, &indexed));
+        let mut two = checkbox("Fixture toggle", vec![NodeActionKind::Toggle]);
+        two.children = vec![checkbox("Fixture toggle", vec![NodeActionKind::Toggle])];
+        let mut three = two.clone();
+        three
+            .children
+            .push(checkbox("Fixture toggle", vec![NodeActionKind::Toggle]));
+        assert!(!optional_absent(&three, &indexed));
     }
 
     #[test]
