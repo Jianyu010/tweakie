@@ -1,0 +1,284 @@
+//! A one-shot accessibility probe for a foreground browser (#550).
+//!
+//! The driver's selection read returns text or `None`, which cannot tell an empty selection from a
+//! missing text pattern. This probe owns a small UI Automation client of its own and reports which
+//! pattern the focused element exposes, how many ranges it selects and how much document text it
+//! can return within a fixed cap. It reads only: no focus, selection, scroll or clipboard change.
+//! The text itself never leaves this module; callers see counts.
+
+/// What the focused element exposed on this run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PatternMode {
+    Text,
+    Text2,
+    NoPattern,
+    NoFocus,
+    CrossProcess,
+    Password,
+    #[default]
+    Failed,
+}
+
+impl PatternMode {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Text => "text pattern",
+            Self::Text2 => "text pattern 2",
+            Self::NoPattern => "no text pattern",
+            Self::NoFocus => "no focused element",
+            Self::CrossProcess => "focused element in another process",
+            Self::Password => "password field",
+            Self::Failed => "probe failed",
+        }
+    }
+
+    pub(crate) const fn present(self) -> bool {
+        matches!(self, Self::Text | Self::Text2)
+    }
+}
+
+/// Counts from one probe. `detail` carries a platform error, never page content.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PatternReport {
+    pub mode: PatternMode,
+    pub selection_ranges: usize,
+    pub selected_chars: usize,
+    pub document_chars: usize,
+    pub detail: String,
+}
+
+/// How much document text a probe may ask for. The adapter will choose its own bound; this one
+/// only proves the range is readable.
+pub(crate) const DOCUMENT_PROBE_CHARS: usize = 2_000;
+
+mod platform {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::thread;
+    use std::time::Duration;
+
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize,
+    };
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
+        IUIAutomationTextPattern, IUIAutomationTextPattern2, UIA_TextPattern2Id, UIA_TextPatternId,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    use windows::core::{IUnknown, Interface};
+
+    use super::{DOCUMENT_PROBE_CHARS, PatternMode, PatternReport};
+
+    const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+
+    enum Request {
+        Probe {
+            pid: u32,
+            reply: Sender<PatternReport>,
+        },
+        Stop,
+    }
+
+    /// A dedicated UI Automation client. COM objects are apartment-bound, so one worker thread
+    /// creates and owns the client; callers only send a pid and wait for counts.
+    pub(crate) struct PatternProbe {
+        tx: Sender<Request>,
+    }
+
+    impl PatternProbe {
+        pub(crate) fn new() -> Result<Self, String> {
+            let (tx, rx) = mpsc::channel();
+            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+            thread::Builder::new()
+                .name("web-probe-uia".into())
+                .spawn(move || worker(rx, ready_tx))
+                .map_err(|error| format!("could not start the probe worker: {error}"))?;
+            match ready_rx.recv() {
+                Ok(Ok(())) => Ok(Self { tx }),
+                Ok(Err(error)) => Err(error),
+                Err(_) => Err("the probe worker stopped before it was ready".into()),
+            }
+        }
+
+        pub(crate) fn probe(&self, pid: u32) -> PatternReport {
+            let (reply, answer) = mpsc::channel();
+            if self.tx.send(Request::Probe { pid, reply }).is_err() {
+                return failed("the probe worker is gone");
+            }
+            match answer.recv_timeout(REPLY_TIMEOUT) {
+                Ok(report) => report,
+                Err(_) => failed("the probe did not answer within 5 s"),
+            }
+        }
+    }
+
+    impl Drop for PatternProbe {
+        fn drop(&mut self) {
+            let _ = self.tx.send(Request::Stop);
+        }
+    }
+
+    fn failed(detail: &str) -> PatternReport {
+        PatternReport {
+            mode: PatternMode::Failed,
+            detail: detail.into(),
+            ..PatternReport::default()
+        }
+    }
+
+    fn worker(rx: Receiver<Request>, ready: mpsc::SyncSender<Result<(), String>>) {
+        // SAFETY: a fresh thread with no COM apartment; MTA is what UI Automation wants here.
+        let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if initialized.is_err() {
+            let _ = ready.send(Err(format!("CoInitializeEx failed: {initialized:?}")));
+            return;
+        }
+        // SAFETY: CUIAutomation8 is an in-process COM class; `None` asks for a local instance.
+        let automation = match unsafe {
+            CoCreateInstance::<_, IUIAutomation>(
+                &CUIAutomation8,
+                None::<&IUnknown>,
+                CLSCTX_INPROC_SERVER,
+            )
+        } {
+            Ok(automation) => automation,
+            Err(error) => {
+                let _ = ready.send(Err(format!(
+                    "could not create the UI Automation client: {error}"
+                )));
+                // SAFETY: balances the successful CoInitializeEx above.
+                unsafe { CoUninitialize() };
+                return;
+            }
+        };
+        harden(&automation);
+        if ready.send(Ok(())).is_err() {
+            drop(automation);
+            // SAFETY: balances CoInitializeEx.
+            unsafe { CoUninitialize() };
+            return;
+        }
+        while let Ok(request) = rx.recv() {
+            match request {
+                Request::Probe { pid, reply } => {
+                    // A provider panic must not kill later runs.
+                    let report = catch_unwind(AssertUnwindSafe(|| query(&automation, pid)))
+                        .unwrap_or_else(|_| failed("the accessibility probe panicked"));
+                    let _ = reply.send(report);
+                }
+                Request::Stop => break,
+            }
+        }
+        drop(automation);
+        // SAFETY: balances CoInitializeEx on this thread.
+        unsafe { CoUninitialize() };
+    }
+
+    /// Timeouts and no focus changes, matching the driver's client.
+    fn harden(automation: &IUIAutomation) {
+        let Ok(automation) = automation.cast::<IUIAutomation2>() else {
+            return;
+        };
+        // SAFETY: setters on a live client created above.
+        unsafe {
+            let _ = automation.SetTransactionTimeout(2_000);
+            let _ = automation.SetConnectionTimeout(1_000);
+            let _ = automation.SetAutoSetFocus(false);
+        }
+    }
+
+    fn query(automation: &IUIAutomation, pid: u32) -> PatternReport {
+        // SAFETY: reads the focused element from a live client; no state is changed.
+        let focused = match unsafe { automation.GetFocusedElement() } {
+            Ok(focused) => focused,
+            Err(error)
+                if error.code().0 as u32
+                    == windows::Win32::UI::Accessibility::UIA_E_ELEMENTNOTAVAILABLE =>
+            {
+                return report(PatternMode::NoFocus, None);
+            }
+            Err(error) => return failed(&format!("GetFocusedElement failed: {error}")),
+        };
+        if !belongs_to(&focused, pid) {
+            return report(PatternMode::CrossProcess, None);
+        }
+        // A password field must not be read even when it exposes a text pattern.
+        let password = match unsafe { focused.CurrentIsPassword() } {
+            Ok(password) => password.as_bool(),
+            Err(_) => true,
+        };
+        if password {
+            return report(PatternMode::Password, None);
+        }
+        // SAFETY: pattern lookups on a live element; a provider may expose only one of the two.
+        if let Ok(pattern) =
+            unsafe { focused.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
+        {
+            return report(PatternMode::Text, Some(&pattern));
+        }
+        if let Ok(pattern) =
+            unsafe { focused.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id) }
+        {
+            return report(PatternMode::Text2, Some(&pattern));
+        }
+        report(PatternMode::NoPattern, None)
+    }
+
+    /// The selected ranges and the readable document range, counted only.
+    fn report(mode: PatternMode, pattern: Option<&IUIAutomationTextPattern>) -> PatternReport {
+        let mut report = PatternReport {
+            mode,
+            ..PatternReport::default()
+        };
+        let Some(pattern) = pattern else {
+            return report;
+        };
+        // SAFETY: reads from a live pattern; no copy, focus or scroll is triggered.
+        if let Ok(ranges) = unsafe { pattern.GetSelection() } {
+            report.selection_ranges = unsafe { ranges.Length() }.ok().unwrap_or(0).max(0) as usize;
+            for index in 0..report.selection_ranges {
+                let Ok(range) = (unsafe { ranges.GetElement(index as i32) }) else {
+                    continue;
+                };
+                let Ok(text) = (unsafe { range.GetText(DOCUMENT_PROBE_CHARS as i32) }) else {
+                    continue;
+                };
+                report.selected_chars += text.to_string().chars().count();
+            }
+        }
+        // SAFETY: reads the document range, capped; no state is changed.
+        if let Ok(range) = unsafe { pattern.DocumentRange() }
+            && let Ok(text) = unsafe { range.GetText(DOCUMENT_PROBE_CHARS as i32) }
+        {
+            report.document_chars = text.to_string().chars().count();
+        }
+        report
+    }
+
+    /// The focused element must be the checked browser's: either the browser process itself or an
+    /// element whose nearest window belongs to it (embedded web content runs in a helper process).
+    fn belongs_to(element: &IUIAutomationElement, pid: u32) -> bool {
+        // SAFETY: reads a property of a live element; no state is changed.
+        let element_pid = unsafe { element.CurrentProcessId() }
+            .ok()
+            .and_then(|element_pid| u32::try_from(element_pid).ok());
+        if element_pid == Some(pid) {
+            return true;
+        }
+        // SAFETY: reads a property of a live element; no state is changed.
+        let Ok(window) = (unsafe { element.CurrentNativeWindowHandle() }) else {
+            return false;
+        };
+        if window == HWND(std::ptr::null_mut()) {
+            return false;
+        }
+        let mut owner = 0u32;
+        // SAFETY: plain state query on a window handle the element reported.
+        unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
+        owner == pid
+    }
+}
+
+pub(crate) use platform::PatternProbe;
