@@ -1,5 +1,5 @@
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use super::*;
 use crate::readers::ReaderApp;
@@ -20,6 +20,8 @@ struct FakeContentBackend {
     protected: bool,
     read_only: bool,
     saved: Option<bool>,
+    /// Reads fail once set, as a busy Word makes the post-write re-read fail.
+    unreadable: AtomicBool,
     calls: AtomicUsize,
     last: Mutex<Option<(WordTarget, Option<u32>)>>,
 }
@@ -38,6 +40,7 @@ impl FakeContentBackend {
             protected: false,
             read_only: false,
             saved: Some(true),
+            unreadable: AtomicBool::new(false),
             calls: AtomicUsize::new(0),
             last: Mutex::new(None),
         })
@@ -69,6 +72,9 @@ impl WordContentBackend for FakeContentBackend {
         _: &common::Cancel,
     ) -> Result<Option<WordContentSnapshot>, Issue> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.unreadable.load(Ordering::SeqCst) {
+            return Err(Issue::new(IssueKind::Failed, "Word is busy"));
+        }
         *self.last.lock().unwrap() = Some((target, from));
         let current = self.current();
         let from = from.unwrap_or(self.start()).clamp(self.start(), self.end());
@@ -903,6 +909,8 @@ fn a_recognized_word_app_reports_the_content_channel_unsupported() {
 struct FakeEditBackend {
     content: Arc<FakeContentBackend>,
     refusal: Option<edit::WordEditReason>,
+    /// Make the document unreadable once the write lands, as a busy Word would.
+    unreadable_after: AtomicBool,
     seen: Mutex<Option<edit::WordEdit>>,
     calls: AtomicUsize,
 }
@@ -912,6 +920,7 @@ impl FakeEditBackend {
         Arc::new(Self {
             content: Arc::clone(content),
             refusal: None,
+            unreadable_after: AtomicBool::new(false),
             seen: Mutex::new(None),
             calls: AtomicUsize::new(0),
         })
@@ -963,6 +972,9 @@ impl edit::WordEditBackend for FakeEditBackend {
             edit.replacement.clone()
         };
         *self.content.applied.lock().unwrap() = Some(written);
+        if self.unreadable_after.load(Ordering::SeqCst) {
+            self.content.unreadable.store(true, Ordering::SeqCst);
+        }
         Ok(edit::WordEditOutcome::Applied(edit::WordEditReceipt {
             document_id: edit.document_id.clone(),
             start: edit.start,
@@ -1309,4 +1321,38 @@ fn an_insert_after_the_slice_writes_at_its_end_and_still_hashes_the_slice() {
         "the gate still verifies the slice the version named"
     );
     assert_eq!(seen.replacement, " world");
+}
+
+#[test]
+fn a_failed_re_read_after_an_insert_names_the_ref_the_reader_issued() {
+    // The post-write re-read can fail (Word busy). The receipt's ref must still name the
+    // position the reader recorded; an insert-after write starts at the slice's end, which no
+    // read issued, so handing that back would make the next read refuse the ref (#546 review F2).
+    let (reader, content, editor, backend, slice, reference) = apply_setup("hello");
+    backend.unreadable_after.store(true, Ordering::SeqCst);
+    let request = WordContentEdit {
+        reference,
+        op: contracts::EditOp::Insert,
+        value: " world".into(),
+        position: contracts::InsertPosition::After,
+        expected: version_of(&slice),
+    };
+    let outcome = reader
+        .apply(
+            &word_context(),
+            &editor,
+            &request,
+            None,
+            &common::Cancel::default(),
+        )
+        .expect("the fake write");
+    let WordContentApply::Applied(applied) = outcome else {
+        panic!("expected an applied insert, got {outcome:?}");
+    };
+    assert_eq!(content.current(), "hello world");
+    assert_eq!(
+        applied.chunk_start, slice.chunk_start,
+        "the ref names the start the read issued, not the write offset"
+    );
+    assert!(applied.hash.is_none(), "no fresh version without a re-read");
 }

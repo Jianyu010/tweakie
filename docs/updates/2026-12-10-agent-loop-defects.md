@@ -14,7 +14,8 @@
   as ordinary text instead of a `tool_use` block. Visible text is now held back by a few
   characters while it streams and checked for the DSML opener; when the markup appears, the
   stream ends with a visible protocol error instead of rendering the markup or saving it into
-  history. The Anthropic adapter also advertises the tool loop only for the official endpoint and
+  history. The held tail is forwarded before a tool call, so a preamble the model writes ahead
+  of the call is not lost when the run starts waiting on the tool. The Anthropic adapter also advertises the tool loop only for the official endpoint and
   Claude model ids: a relay serving another model answers single-turn, with the existing reason in
   the mode picker, until its tool protocol is proven. An answer that merely names DSML is not
   affected.

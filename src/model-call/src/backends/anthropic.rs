@@ -451,76 +451,105 @@ async fn stream(api: ApiRequest, sink: Sink) -> Result<(), AgentError> {
 
     let mut bytes = response.bytes_stream();
     let mut lines = LineBuffer::default();
-    let mut input_tokens = None;
-    let mut output_tokens = None;
-    let mut tools = ToolStream::default();
-    let mut guard = TextGuard::default();
+    let mut pump = MessagePump::default();
     while let Some(chunk) = bytes.next().await {
         let chunk = chunk.map_err(|e| AgentError::Api(e.to_string()))?;
         for line in lines.push(&chunk) {
-            match sse::parse(&line) {
-                Some(sse::Event::Text(text)) => match guard.push(&text) {
-                    Ok(ready) if !ready.is_empty() => sink.text(ready),
-                    Ok(_) => {}
-                    Err(()) => return Err(AgentError::Protocol(TOOL_MARKUP_MESSAGE.into())),
-                },
-                Some(sse::Event::ToolStart {
-                    index,
-                    id,
-                    name,
-                    input,
-                }) => {
-                    if let Some(call) = tools.on_start(index, id, name, input) {
-                        sink.tool_call(call);
-                    }
-                }
-                Some(sse::Event::ToolJson { index, partial }) => {
-                    tools.on_json(index, &partial);
-                }
-                Some(sse::Event::ToolStop { index }) => {
-                    if let Some(call) = tools.on_stop(index) {
-                        sink.tool_call(call);
-                    }
-                }
-                Some(sse::Event::Start {
-                    input_tokens: reported,
-                }) => input_tokens = Some(reported),
-                Some(sse::Event::Delta {
-                    stop_reason,
-                    input_tokens: reported_input,
-                    output_tokens: reported_output,
-                }) => {
-                    // Some Anthropic-compatible relays report the prompt cost only here, with
-                    // zeros in `message_start`; when both say, the final event wins.
-                    if let Some(reported) = reported_input {
-                        input_tokens = Some(reported);
-                    }
-                    if let Some(reported) = reported_output {
-                        output_tokens = Some(reported);
-                    }
-                    if stop_reason.as_deref() == Some("refusal") {
-                        return Err(AgentError::Refusal);
-                    }
-                }
-                Some(sse::Event::Error(message)) => return Err(AgentError::Api(message)),
-                _ => {}
+            if let Some(event) = sse::parse(&line) {
+                pump.on_event(event, &sink)?;
             }
         }
     }
-    // Text held back only to catch a marker split across deltas is still the answer's tail.
-    let tail = guard.finish();
-    if !tail.is_empty() {
-        sink.text(tail);
-    }
-    // A block whose stop (or the rest of the message) was lost is still a call the model made:
-    // answer it instead of dropping the request silently (#431 review F4).
-    if let Some(call) = tools.finish() {
-        sink.tool_call(call);
-    }
-    if let (Some(input), Some(output)) = (input_tokens, output_tokens) {
-        sink.usage(input, output);
-    }
+    pump.finish(&sink);
     Ok(())
+}
+
+/// The per-message state of an SSE stream: guarded text, tool blocks and usage. Split from the
+/// HTTP loop so a test can replay a whole message without a server (#546 review F1).
+#[derive(Default)]
+struct MessagePump {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    tools: ToolStream,
+    guard: TextGuard,
+}
+
+impl MessagePump {
+    fn on_event(&mut self, event: sse::Event, sink: &Sink) -> Result<(), AgentError> {
+        match event {
+            sse::Event::Text(text) => match self.guard.push(&text) {
+                Ok(ready) if !ready.is_empty() => sink.text(ready),
+                Ok(_) => {}
+                Err(()) => return Err(AgentError::Protocol(TOOL_MARKUP_MESSAGE.into())),
+            },
+            sse::Event::ToolStart {
+                index,
+                id,
+                name,
+                input,
+            } => {
+                self.flush_text(sink);
+                if let Some(call) = self.tools.on_start(index, id, name, input) {
+                    sink.tool_call(call);
+                }
+            }
+            sse::Event::ToolJson { index, partial } => {
+                self.tools.on_json(index, &partial);
+            }
+            sse::Event::ToolStop { index } => {
+                self.flush_text(sink);
+                if let Some(call) = self.tools.on_stop(index) {
+                    sink.tool_call(call);
+                }
+            }
+            sse::Event::Start {
+                input_tokens: reported,
+            } => self.input_tokens = Some(reported),
+            sse::Event::Delta {
+                stop_reason,
+                input_tokens: reported_input,
+                output_tokens: reported_output,
+            } => {
+                // Some Anthropic-compatible relays report the prompt cost only here, with
+                // zeros in `message_start`; when both say, the final event wins.
+                if let Some(reported) = reported_input {
+                    self.input_tokens = Some(reported);
+                }
+                if let Some(reported) = reported_output {
+                    self.output_tokens = Some(reported);
+                }
+                if stop_reason.as_deref() == Some("refusal") {
+                    return Err(AgentError::Refusal);
+                }
+            }
+            sse::Event::Error(message) => return Err(AgentError::Api(message)),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The text a tool call ends. It must reach the sink before the call: the agent run drops
+    /// text once it is waiting on the tool, so a guarded tail flushed later would be lost
+    /// (#546 review F1).
+    fn flush_text(&mut self, sink: &Sink) {
+        let tail = self.guard.finish();
+        if !tail.is_empty() {
+            sink.text(tail);
+        }
+    }
+
+    /// Text held back only to catch a marker split across deltas is still the answer's tail. A
+    /// block whose stop (or the rest of the message) was lost is still a call the model made:
+    /// answer it instead of dropping the request silently (#431 review F4).
+    fn finish(&mut self, sink: &Sink) {
+        self.flush_text(sink);
+        if let Some(call) = self.tools.finish() {
+            sink.tool_call(call);
+        }
+        if let (Some(input), Some(output)) = (self.input_tokens, self.output_tokens) {
+            sink.usage(input, output);
+        }
+    }
 }
 
 const TOOL_MARKUP_MESSAGE: &str = "The model wrote tool calls as text instead of using the tool protocol. Step-by-step cannot \
@@ -882,6 +911,48 @@ mod tests {
     #[test]
     fn an_answer_that_merely_names_dsml_is_forwarded() {
         assert!(forward(&["DSML is a text format. "]).is_ok());
+    }
+
+    /// A round that writes a preamble and then calls a tool must deliver the text first: the
+    /// agent run drops text once it is waiting on the tool (#546 review F1).
+    #[tokio::test]
+    async fn text_before_a_tool_call_reaches_the_sink_before_the_call() {
+        for preamble in ["Let me read that. ", "Reading."] {
+            let (sink, mut outputs) = Sink::test_pair();
+            let mut pump = MessagePump::default();
+            let lines = [
+                format!(
+                    r#"data: {{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"{preamble}"}}}}"#
+                ),
+                r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"content.read","input":{}}}"#.into(),
+                r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"ref\":\"r-1\"}"}}"#.into(),
+                r#"data: {"type":"content_block_stop","index":1}"#.into(),
+            ];
+            for line in &lines {
+                let event = parse(line).expect("a parsed event");
+                pump.on_event(event, &sink).expect("no protocol error");
+            }
+            pump.finish(&sink);
+            drop(sink);
+
+            let mut text = String::new();
+            let mut called = false;
+            while let Some(item) = outputs.recv().await {
+                match item.expect("no error") {
+                    AgentOutput::Text(chunk) => {
+                        assert!(!called, "text arrived after the tool call");
+                        text += &chunk;
+                    }
+                    AgentOutput::ToolCall(call) => {
+                        called = true;
+                        assert_eq!(call.id, ToolCallId("toolu_1".into()));
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            assert!(called, "the call is still delivered");
+            assert_eq!(text, preamble);
+        }
     }
 
     #[test]

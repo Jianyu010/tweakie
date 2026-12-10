@@ -679,7 +679,10 @@ impl WordContentReader {
                 slice.chunk_start,
                 slice.chunk_end,
             ),
-            _ => (None, None, start, receipt.end),
+            // The ref names the position the reader recorded. An insert-after write starts at
+            // `chunk_end`, which a non-truncated read never issues, so the fallback would hand
+            // back a ref the next read refuses (#546 review F2).
+            _ => (None, None, slice.chunk_start, receipt.end),
         };
         Ok(WordContentApply::Applied(WordContentApplied {
             document_id: receipt.document_id,
