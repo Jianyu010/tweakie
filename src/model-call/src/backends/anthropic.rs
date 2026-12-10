@@ -407,12 +407,14 @@ impl AgentProvider for AnthropicProvider {
 
     fn ask(&self, request: AskRequest) -> AnswerStream {
         let api = self.make_request(&request);
-        AnswerStream::spawn(|sink| stream(api, sink))
+        // No tools are offered, so an answer may name the markup without it being a call.
+        AnswerStream::spawn(|sink| stream(api, sink, false))
     }
 
     fn ask_round(&self, round: AgentRound) -> AnswerStream {
+        let tools_offered = !round.tools.is_empty();
         let api = self.make_round_request(&round);
-        AnswerStream::spawn(|sink| stream(api, sink))
+        AnswerStream::spawn(|sink| stream(api, sink, tools_offered))
     }
 
     fn structured(&self) -> Result<Arc<dyn StructuredAgent>, contracts::Issue> {
@@ -428,7 +430,7 @@ impl AgentProvider for AnthropicProvider {
     }
 }
 
-async fn stream(api: ApiRequest, sink: Sink) -> Result<(), AgentError> {
+async fn stream(api: ApiRequest, sink: Sink, tools_offered: bool) -> Result<(), AgentError> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(600))
         .build()
@@ -451,7 +453,10 @@ async fn stream(api: ApiRequest, sink: Sink) -> Result<(), AgentError> {
 
     let mut bytes = response.bytes_stream();
     let mut lines = LineBuffer::default();
-    let mut pump = MessagePump::default();
+    let mut pump = MessagePump {
+        guard_text: tools_offered,
+        ..MessagePump::default()
+    };
     while let Some(chunk) = bytes.next().await {
         let chunk = chunk.map_err(|e| AgentError::Api(e.to_string()))?;
         for line in lines.push(&chunk) {
@@ -472,11 +477,15 @@ struct MessagePump {
     output_tokens: Option<u64>,
     tools: ToolStream,
     guard: TextGuard,
+    /// Whether this round offered Tweakie's tools. Only then is text-shaped markup an
+    /// unsupported call; a single-turn answer may legitimately quote it (#546 review F3).
+    guard_text: bool,
 }
 
 impl MessagePump {
     fn on_event(&mut self, event: sse::Event, sink: &Sink) -> Result<(), AgentError> {
         match event {
+            sse::Event::Text(text) if !self.guard_text => sink.text(text),
             sse::Event::Text(text) => match self.guard.push(&text) {
                 Ok(ready) if !ready.is_empty() => sink.text(ready),
                 Ok(_) => {}
@@ -532,6 +541,9 @@ impl MessagePump {
     /// text once it is waiting on the tool, so a guarded tail flushed later would be lost
     /// (#546 review F1).
     fn flush_text(&mut self, sink: &Sink) {
+        if !self.guard_text {
+            return;
+        }
         let tail = self.guard.finish();
         if !tail.is_empty() {
             sink.text(tail);
@@ -919,7 +931,10 @@ mod tests {
     async fn text_before_a_tool_call_reaches_the_sink_before_the_call() {
         for preamble in ["Let me read that. ", "Reading."] {
             let (sink, mut outputs) = Sink::test_pair();
-            let mut pump = MessagePump::default();
+            let mut pump = MessagePump {
+                guard_text: true,
+                ..MessagePump::default()
+            };
             let lines = [
                 format!(
                     r#"data: {{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"{preamble}"}}}}"#
@@ -953,6 +968,27 @@ mod tests {
             assert!(called, "the call is still delivered");
             assert_eq!(text, preamble);
         }
+    }
+
+    /// A single-turn answer has no tools to call, so markup it quotes is prose, not a call that
+    /// must be refused with a step-by-step message (#546 review F3).
+    #[test]
+    fn a_single_turn_answer_may_quote_the_markup() {
+        let (sink, mut outputs) = Sink::test_pair();
+        let mut pump = MessagePump::default();
+        let text = "<｜DSML｜ tool_calls> is how DeepSeek writes a call.";
+        pump.on_event(Event::Text(text.into()), &sink)
+            .expect("no tools were offered");
+        pump.finish(&sink);
+        drop(sink);
+        let mut answer = String::new();
+        while let Ok(item) = outputs.try_recv() {
+            match item.expect("no error") {
+                AgentOutput::Text(chunk) => answer += &chunk,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(answer, text);
     }
 
     #[test]

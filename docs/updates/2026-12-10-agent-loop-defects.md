@@ -15,10 +15,11 @@
   characters while it streams and checked for the DSML opener; when the markup appears, the
   stream ends with a visible protocol error instead of rendering the markup or saving it into
   history. The held tail is forwarded before a tool call, so a preamble the model writes ahead
-  of the call is not lost when the run starts waiting on the tool. The Anthropic adapter also advertises the tool loop only for the official endpoint and
-  Claude model ids: a relay serving another model answers single-turn, with the existing reason in
-  the mode picker, until its tool protocol is proven. An answer that merely names DSML is not
-  affected.
+  of the call is not lost when the run starts waiting on the tool. The markup check runs only on
+  a round that offered Tweakie's tools, so a single-turn answer may quote the format. The
+  Anthropic adapter also advertises the tool loop only for the official endpoint and Claude model
+  ids: a relay serving another model answers single-turn, with the existing reason in the mode
+  picker, until its tool protocol is proven. An answer that merely names DSML is not affected.
 
   `content.edit(op=insert)` was defined as an empty span immediately before the read slice, with
   no caret or after position. The request now carries an optional `position` (`before`, the
