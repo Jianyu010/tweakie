@@ -2496,12 +2496,9 @@ fn node_actions(args: Vec<String>) -> ExitCode {
         totals.with_actions,
         totals.unaddressable
     );
-    let codes = [
-        "invoke", "value", "text", "toggle", "select", "expand", "collapse", "scroll",
-    ];
     for (role, counts) in &stats {
         let mut line = format!("node actions gate: {role} {} nodes", counts[0]);
-        for (index, code) in codes.iter().enumerate() {
+        for (index, (code, _)) in ACTION_CODES.iter().enumerate() {
             let count = counts[index + 1];
             if count > 0 {
                 line.push_str(&format!(", {code} {count}"));
@@ -2561,17 +2558,25 @@ fn count_actions(
     }
 }
 
+/// One ordered table for the action counters: the label a bucket prints and the bucket a kind
+/// counts into cannot drift apart. `counts[0]` is the node count, so a kind's bucket is its
+/// index plus one.
+const ACTION_CODES: [(&str, NodeActionKind); 8] = [
+    ("invoke", NodeActionKind::Invoke),
+    ("value", NodeActionKind::Value),
+    ("toggle", NodeActionKind::Toggle),
+    ("select", NodeActionKind::Select),
+    ("expand", NodeActionKind::Expand),
+    ("collapse", NodeActionKind::Collapse),
+    ("scroll", NodeActionKind::Scroll),
+    ("text", NodeActionKind::Text),
+];
+
 fn action_index(action: NodeActionKind) -> usize {
-    match action {
-        NodeActionKind::Invoke => 0,
-        NodeActionKind::Value => 1,
-        NodeActionKind::Toggle => 2,
-        NodeActionKind::Select => 3,
-        NodeActionKind::Expand => 4,
-        NodeActionKind::Collapse => 5,
-        NodeActionKind::Scroll => 6,
-        NodeActionKind::Text => 7,
-    }
+    ACTION_CODES
+        .iter()
+        .position(|(_, kind)| *kind == action)
+        .expect("every action kind has a bucket")
 }
 
 /// The live node-state gate: snapshots the window in front and prints, per interactive role,
@@ -3133,6 +3138,13 @@ mod tests {
         };
         assert_eq!(count_tree_nodes(&root), 5);
         assert_eq!(count_tree_nodes(&UiNode::default()), 1);
+    }
+
+    #[test]
+    fn every_action_counts_into_the_bucket_its_label_prints() {
+        for (index, (_, kind)) in ACTION_CODES.iter().enumerate() {
+            assert_eq!(action_index(*kind), index);
+        }
     }
 
     #[test]

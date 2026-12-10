@@ -15,8 +15,9 @@ use driver::{
 use guard::api::{AuthorizationScope, Guard, GuardVerdict, Subject};
 
 /// The most characters one `type` sends. Input is injected one keystroke per unit, so a bound
-/// keeps a mangled request from holding the desktop for an unbounded interval.
-const MAX_TYPE_TEXT_CHARS: usize = 4_096;
+/// keeps a mangled request from holding the desktop for an unbounded interval; it is the
+/// driver's read window, so a request this engine accepts can be verified.
+const MAX_TYPE_TEXT_CHARS: usize = driver::MAX_INPUT_TEXT_CHARS;
 
 /// An engine the Tweaker can act through: one rung of its ladder.
 pub trait ActionEngine: Send + Sync {
@@ -32,8 +33,8 @@ pub trait ActionEngine: Send + Sync {
 /// writes the clipboard; `type` is the one verb that changes focus and sends text, and it runs
 /// only inline. Verification is the verb's postcondition over the target-only observation the
 /// driver returned: a `set-value` needs the re-read value below the cap, a `type` an unchanged
-/// pair of reads disproves and a changed pair verifies, and `invoke` has no generic
-/// postcondition and is never verified.
+/// pair of reads disproves and a changed pair verifies only when it contains the typed text, and
+/// `invoke` has no generic postcondition and is never verified.
 pub struct QuietNodeEngine {
     driver: Arc<dyn OsDriver>,
     snapshots: Arc<dyn SnapshotResolver>,
@@ -112,7 +113,7 @@ impl QuietNodeEngine {
                 let after = observed_value?;
                 if after == before {
                     // Equal reads at the cap may hide a change past the read window.
-                    if before.chars().count() >= driver::ACTION_VALUE_READ_CAP {
+                    if before.chars().count() >= driver::MAX_INPUT_TEXT_CHARS {
                         None
                     } else {
                         Some(false)
@@ -1058,7 +1059,7 @@ mod tests {
     fn a_type_whose_reads_both_reach_the_cap_is_not_decided() {
         // Equal prefixes at the cap may hide a change past the read window, so the receipt says
         // unverified instead of unchanged.
-        let cap = "a".repeat(driver::ACTION_VALUE_READ_CAP);
+        let cap = "a".repeat(driver::MAX_INPUT_TEXT_CHARS);
         let engine = QuietNodeEngine::new(
             Arc::new(FakeDriver::with(type_result(&cap, &cap, true))),
             Arc::new(FakeSnapshots(text_found(Some("same"), true))),
@@ -1081,6 +1082,32 @@ mod tests {
         ));
         assert_eq!(report.receipt.observation.postcondition, None);
         assert!(!report.receipt.effects.text_changed);
+    }
+
+    #[test]
+    fn a_type_longer_than_the_value_read_cap_can_still_verify() {
+        // The verification window is the input bound, not the shorter value-write cap: a type
+        // that fits the field is found in the after read instead of staying unverifiable by
+        // construction.
+        let typed = "b".repeat(driver::ACTION_VALUE_READ_CAP + 1);
+        let engine = QuietNodeEngine::new(
+            Arc::new(FakeDriver::with(type_result("", &typed, true))),
+            Arc::new(FakeSnapshots(text_found(Some(""), true))),
+            "uia",
+        );
+        let report = engine.invoke(
+            &request(
+                "type",
+                serde_json::json!({ "text": typed }),
+                Some(ActionTarget::Node(reference())),
+            ),
+            ActMode::Inline,
+        );
+        assert!(matches!(
+            report.outcome,
+            ActionOutcome::Done { verified: true, .. }
+        ));
+        assert_eq!(report.receipt.observation.postcondition, Some(true));
     }
 
     #[test]

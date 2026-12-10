@@ -85,6 +85,9 @@ const NODE_ACTION_WALK_BUDGET: Duration = Duration::from_secs(3);
 const NODE_OBSERVATION_TIMEOUT: Duration = Duration::from_millis(500);
 /// The re-read value a set-value action reports back; the caller only compares it.
 const MAX_ACTION_VALUE_CHARS: usize = driver::ACTION_VALUE_READ_CAP;
+/// A type is verified against its own request, so its reads use the input window rather than
+/// the shorter value-write cap.
+const MAX_INPUT_VALUE_CHARS: usize = driver::MAX_INPUT_TEXT_CHARS;
 /// Hard caps even when a caller asks for more: an accessibility tree can be enormous and every
 /// node costs provider calls.
 const MAX_TREE_DEPTH: u32 = 16;
@@ -1564,7 +1567,7 @@ fn type_into(
     // empty value, so it cannot tell an empty field from an unreadable one. An unreadable read
     // stays `None` and leaves the action unverified rather than guessing.
     let before =
-        try_read_value(element).map(|value| bounded_verbatim(&value, MAX_ACTION_VALUE_CHARS));
+        try_read_value(element).map(|value| bounded_verbatim(&value, MAX_INPUT_VALUE_CHARS));
     // Read the focus owner last, immediately before the keys go out: keys follow whatever holds
     // keyboard focus, and a document can hand it to a field the node check never saw. Fail
     // closed: the read must succeed, stay in the bound app, and not be a password field.
@@ -1581,6 +1584,18 @@ fn type_into(
         return Err(os(
             "act_on_node",
             "keyboard focus left the target app; nothing was typed".into(),
+        ));
+    }
+    // Keys follow focus, so the focused element must still be the node this call focused. A
+    // control in the same app can take focus during the before read; identity, not just the
+    // process, is what tells the two apart.
+    let focused_is_target = unsafe { automation.CompareElements(&focused, element) }
+        .map(|same| same.as_bool())
+        .unwrap_or(false);
+    if !focused_is_target {
+        return Err(os(
+            "act_on_node",
+            "keyboard focus moved to another control; nothing was typed".into(),
         ));
     }
     if is_password(&focused) {
@@ -1935,7 +1950,7 @@ fn observe_target(
                     try_read_value(element)
                 })
                 .flatten()
-                .map(|value| bounded_verbatim(&value, MAX_ACTION_VALUE_CHARS));
+                .map(|value| bounded_verbatim(&value, MAX_INPUT_VALUE_CHARS));
         }
         NodeAction::Toggle => {
             observation.toggled = read

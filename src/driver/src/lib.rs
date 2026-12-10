@@ -1354,8 +1354,9 @@ pub struct NodeObservation {
     pub window_exists: Option<bool>,
     /// The target held keyboard focus after the action.
     pub focused: Option<bool>,
-    /// The target's value after the action, bounded by [`ACTION_VALUE_READ_CAP`]. Read only for
-    /// a value write; `None` is unknown, never an empty value.
+    /// The target's value after the action, bounded by [`ACTION_VALUE_READ_CAP`], or by
+    /// [`MAX_INPUT_TEXT_CHARS`] for a `type`, whose verification window must cover its own
+    /// request. Read only for a value write or a type; `None` is unknown, never an empty value.
     pub value: Option<String>,
     /// The target's selection state after the action. Read only for `select`.
     pub selected: Option<bool>,
@@ -1373,10 +1374,11 @@ pub struct NodeObservation {
 pub struct NodeActionResult {
     pub dispatched: bool,
     pub observed_value: Option<String>,
-    /// The target's value read immediately before an input verb sent keys, bounded like
-    /// [`Self::observed_value`]. A snapshot omits an empty value, so only this read can tell an
-    /// empty field from an unreadable one; a caller comparing it with the after read knows the
-    /// text changed. `None` for every other verb and when the read failed.
+    /// The target's value read immediately before an input verb sent keys, bounded by
+    /// [`MAX_INPUT_TEXT_CHARS`] rather than [`ACTION_VALUE_READ_CAP`], so the verification window
+    /// covers everything the verb could have sent. A snapshot omits an empty value, so only this
+    /// read can tell an empty field from an unreadable one; a caller comparing it with the after
+    /// read knows the text changed. `None` for every other verb and when the read failed.
     pub value_before: Option<String>,
     /// The target node's state after the action. Only facets the caller consumes are read, and
     /// only from the target element — never a tree re-read or a screenshot. A `set-value` reads
@@ -1392,6 +1394,13 @@ pub struct NodeActionResult {
 /// to this cap (never normalized), so a caller comparing it with the requested value knows that
 /// an observation shorter than the cap is complete and one at the cap may be a prefix.
 pub const ACTION_VALUE_READ_CAP: usize = 2_048;
+
+/// The most characters one `type` may send, and the widest read its before/after verification
+/// uses. The two bounds are one number on purpose: a typed string longer than the read window
+/// could never be found in it, so a type that would always stay unverifiable is refused at the
+/// request instead. A field already longer than this window can still hide the text past it,
+/// which stays an honest undecided, never a claim that nothing changed.
+pub const MAX_INPUT_TEXT_CHARS: usize = 4_096;
 
 // ---- hotkey types ----------------------------------------------------------------------
 
