@@ -940,9 +940,25 @@ impl edit::WordEditBackend for FakeEditBackend {
             )));
         }
         let end = edit.start + edit.replacement.encode_utf16().count() as u32;
-        // An insert writes an empty span before the slice's text; a replace rewrites the slice.
+        // An insert writes an empty span at its offset; a replace rewrites the slice.
         let written = if edit.start == edit.end {
-            format!("{}{}", edit.replacement, self.content.current())
+            let current = self.content.current();
+            let offset = edit.start.saturating_sub(self.content.start());
+            let mut out = String::new();
+            let mut units = 0;
+            let mut inserted = false;
+            for ch in current.chars() {
+                if !inserted && units >= offset {
+                    out.push_str(&edit.replacement);
+                    inserted = true;
+                }
+                out.push(ch);
+                units += ch.len_utf16() as u32;
+            }
+            if !inserted {
+                out.push_str(&edit.replacement);
+            }
+            out
         } else {
             edit.replacement.clone()
         };
@@ -1016,6 +1032,7 @@ fn an_apply_with_a_matching_version_writes_the_slice_and_returns_the_new_version
         reference: reference.clone(),
         op: contracts::EditOp::Replace,
         value: "world".into(),
+        position: contracts::InsertPosition::Before,
         expected: version_of(&slice),
     };
     let outcome = reader
@@ -1074,6 +1091,7 @@ fn a_stale_version_or_anchor_is_not_done_before_any_write() {
                 reference: reference.clone(),
                 op: contracts::EditOp::Replace,
                 value: "world".into(),
+                position: contracts::InsertPosition::Before,
                 expected: stale,
             },
             None,
@@ -1095,6 +1113,7 @@ fn a_stale_version_or_anchor_is_not_done_before_any_write() {
                 reference,
                 op: contracts::EditOp::Replace,
                 value: "world".into(),
+                position: contracts::InsertPosition::Before,
                 expected: wrong_anchor,
             },
             None,
@@ -1124,6 +1143,7 @@ fn a_target_that_moved_between_the_read_and_the_apply_is_not_done_without_a_writ
                 reference,
                 op: contracts::EditOp::Replace,
                 value: "world".into(),
+                position: contracts::InsertPosition::Before,
                 expected: version_of(&slice),
             },
             None,
@@ -1162,6 +1182,7 @@ fn a_read_only_slice_and_a_gate_refusal_are_not_done() {
                 reference: reference.clone(),
                 op: contracts::EditOp::Replace,
                 value: "world".into(),
+                position: contracts::InsertPosition::Before,
                 expected: version_of(&read_only_slice),
             },
             None,
@@ -1193,6 +1214,7 @@ fn a_read_only_slice_and_a_gate_refusal_are_not_done() {
                 reference: composing_reference,
                 op: contracts::EditOp::Replace,
                 value: "world".into(),
+                position: contracts::InsertPosition::Before,
                 expected: version_of(&composing_slice),
             },
             None,
@@ -1212,6 +1234,7 @@ fn an_insert_writes_an_empty_span_before_the_slice_text() {
         reference,
         op: contracts::EditOp::Insert,
         value: "> ".into(),
+        position: contracts::InsertPosition::Before,
         expected: version_of(&slice),
     };
     let outcome = reader
@@ -1242,4 +1265,48 @@ fn an_insert_writes_an_empty_span_before_the_slice_text() {
         .expect("the editor saw");
     assert_eq!((seen.start, seen.end), (120, 120));
     assert_eq!(seen.replacement, "> ");
+}
+
+#[test]
+fn an_insert_after_the_slice_writes_at_its_end_and_still_hashes_the_slice() {
+    let (reader, content, editor, backend, slice, reference) = apply_setup("hello");
+    let request = WordContentEdit {
+        reference,
+        op: contracts::EditOp::Insert,
+        value: " world".into(),
+        position: contracts::InsertPosition::After,
+        expected: version_of(&slice),
+    };
+    let outcome = reader
+        .apply(
+            &word_context(),
+            &editor,
+            &request,
+            None,
+            &common::Cancel::default(),
+        )
+        .expect("the fake write");
+    let WordContentApply::Applied(applied) = outcome else {
+        panic!("expected an applied insert, got {outcome:?}");
+    };
+    assert!(applied.verified);
+    assert_eq!(content.current(), "hello world");
+    assert_eq!(applied.chunk_start, 120);
+    let seen = backend
+        .seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the editor saw");
+    assert_eq!(
+        (seen.start, seen.end),
+        (125, 125),
+        "an after insert writes an empty span at the slice's end"
+    );
+    assert_eq!(
+        (seen.check_start, seen.check_end),
+        (120, 125),
+        "the gate still verifies the slice the version named"
+    );
+    assert_eq!(seen.replacement, " world");
 }

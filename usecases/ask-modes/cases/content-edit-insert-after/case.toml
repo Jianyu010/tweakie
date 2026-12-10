@@ -1,0 +1,21 @@
+id = "content-edit-insert-after"
+title = "An ask inserts text after the selected paragraph without guessing at the caret"
+tier = "weekly"
+status = "documented"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["anthropic-api"]
+budget_minutes = 5
+notes = """
+Ask "Add a sentence after the paragraph I selected" over an open Word document. The answer must
+use `content.edit` with `op=insert` and `position=after` against the ref `content.read` returned;
+the new text must follow the read slice, not precede it. The runner cannot drive a tool round yet
+(the same blocker as `agent-loop-tool`), so the case is recorded but not yet replayable. Unblocks
+with the runner's tool-round support; then assert that the inserted text sits after the slice,
+that the receipt names `position: after`, that a stale expected_version is refused before any
+write, and that omitting `position` still inserts before. Windows only until the Word content
+adapter has a macOS channel.
+"""
+
+[setup]
+recent_activity = false

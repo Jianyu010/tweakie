@@ -293,6 +293,7 @@ impl LiveWorkspace {
             reference: request.reference.0.clone(),
             op: request.op,
             value: request.value.clone(),
+            position: request.position,
             expected: request.expected_version.clone(),
         };
         match self
@@ -4561,6 +4562,7 @@ mod tests {
                 reference: ContentRef("word:ref:selection:120".into()),
                 op: contracts::EditOp::Replace,
                 value: "secret replacement".into(),
+                position: contracts::InsertPosition::Before,
                 expected_version: TargetVersion {
                     workspace_id: WorkspaceId("word".into()),
                     document_id: DocumentId("C:/docs/report.docx".into()),
@@ -5244,6 +5246,7 @@ mod tests {
                     reference: ContentRef("ref:1".into()),
                     op: contracts::EditOp::Replace,
                     value: "replacement".into(),
+                    position: contracts::InsertPosition::Before,
                     expected_version: TargetVersion {
                         workspace_id: WorkspaceId("word".into()),
                         document_id: DocumentId("doc".into()),

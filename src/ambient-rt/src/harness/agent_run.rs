@@ -500,9 +500,9 @@ mod tests {
     use super::*;
     use contracts::{
         ActionEffects, ActionSummary, CaptureMethod, Confidence, ContentEditRequest, ContentRef,
-        DocumentId, EditOp, Evidence, EvidenceContent, EvidenceHandle, Provenance, Redaction,
-        RedactionStatus, TargetAnchor, TargetHash, TargetVersion, Tier, ToolCallId, Trust,
-        WorkspaceId,
+        DocumentId, EditOp, Evidence, EvidenceContent, EvidenceHandle, InsertPosition, Provenance,
+        Redaction, RedactionStatus, TargetAnchor, TargetHash, TargetVersion, Tier, ToolCallId,
+        Trust, WorkspaceId,
     };
 
     fn tool_specs() -> Vec<AgentToolSpec> {
@@ -1046,6 +1046,7 @@ mod tests {
                     op: EditOp::Replace,
                     value: "new".into(),
                     mode,
+                    position: InsertPosition::Before,
                     expected_version: Some(TargetVersion {
                         workspace_id: WorkspaceId("word".into()),
                         document_id: DocumentId("d-1".into()),

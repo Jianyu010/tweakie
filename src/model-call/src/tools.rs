@@ -5,8 +5,8 @@
 use serde_json::{Map, Value};
 
 use contracts::{
-    ContentEditRequest, ContentRef, ContentTarget, DESKTOP_ACT, EditMode, EditOp, NodeRef,
-    SnapshotScope, TargetVersion, ToolName, TweakieTool, WorkspaceId,
+    ContentEditRequest, ContentRef, ContentTarget, DESKTOP_ACT, EditMode, EditOp, InsertPosition,
+    NodeRef, SnapshotScope, TargetVersion, ToolName, TweakieTool, WorkspaceId,
 };
 
 /// The arguments a provider sees for a call.
@@ -54,6 +54,9 @@ pub(crate) fn tool_input(tool: &TweakieTool) -> Value {
                 }
                 .into(),
             );
+            if request.op == EditOp::Insert {
+                object.insert("position".into(), request.position.as_str().into());
+            }
             if let Some(version) = &request.expected_version {
                 object.insert(
                     "expected_version".into(),
@@ -181,6 +184,15 @@ fn parse_content_edit(input: &Value) -> Option<TweakieTool> {
         "apply" => EditMode::Apply,
         _ => return None,
     };
+    let position = match object.get("position") {
+        None | Some(Value::Null) => InsertPosition::Before,
+        Some(Value::String(value)) => match value.as_str() {
+            "before" => InsertPosition::Before,
+            "after" => InsertPosition::After,
+            _ => return None,
+        },
+        Some(_) => return None,
+    };
     let expected_version = match object.get("expected_version") {
         None | Some(Value::Null) => None,
         Some(value) => {
@@ -198,6 +210,7 @@ fn parse_content_edit(input: &Value) -> Option<TweakieTool> {
             op,
             value,
             mode,
+            position,
             expected_version,
             proposal_id,
         },
@@ -418,11 +431,40 @@ mod tests {
     }
 
     #[test]
+    fn content_edit_parses_an_insert_position_and_defaults_to_before() {
+        let after = parse_tool(
+            "content.edit",
+            &serde_json::json!({
+                "ref": "r-1", "op": "insert", "value": "x", "mode": "propose",
+                "position": "after"
+            }),
+        );
+        let TweakieTool::ContentEdit { request } = &after else {
+            panic!("content.edit parsed to {after:?}");
+        };
+        assert_eq!(request.position, InsertPosition::After);
+        assert_eq!(tool_input(&after)["position"], "after");
+
+        let default = parse_tool(
+            "content.edit",
+            &serde_json::json!({ "ref": "r-1", "op": "insert", "value": "x", "mode": "propose" }),
+        );
+        let TweakieTool::ContentEdit { request } = &default else {
+            panic!("content.edit parsed to {default:?}");
+        };
+        assert_eq!(request.position, InsertPosition::Before);
+        assert_eq!(tool_input(&default)["position"], "before");
+    }
+
+    #[test]
     fn a_malformed_content_edit_is_unknown() {
         for input in [
             serde_json::json!({}),
             serde_json::json!({ "ref": "r-1", "op": "replace", "value": "x" }),
             serde_json::json!({ "ref": "r-1", "op": "move", "value": "x", "mode": "propose" }),
+            serde_json::json!({
+                "ref": "r-1", "op": "insert", "value": "x", "mode": "propose", "position": "caret"
+            }),
             serde_json::json!({ "ref": "r-1", "op": "replace", "value": 7, "mode": "propose" }),
             serde_json::json!({ "ref": " ", "op": "replace", "value": "x", "mode": "propose" }),
             serde_json::json!({
