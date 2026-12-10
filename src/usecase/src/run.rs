@@ -650,6 +650,7 @@ fn steps(
                         node,
                         verb,
                         value.as_deref(),
+                        text.as_deref(),
                         direction.as_deref(),
                         name.as_deref(),
                         role.as_deref(),
@@ -1042,8 +1043,8 @@ fn act_tools(driver: &Arc<dyn OsDriver>, workdir: &Path) -> ActTools {
 /// target never resolves in a case run, so the call cannot dispatch; the step passes only when
 /// the result carries exactly one issue, of that kind. A refusal is one issue by contract, so a
 /// second issue of any kind means the result is not the refusal the case claims.
-/// Arguments are built exactly as the live path builds them, so a scroll or scroll-to case that
-/// loads also reaches the engine with the verb's own fields.
+/// Arguments are built exactly as the live path builds them, so a `type`, scroll or scroll-to
+/// case that loads also reaches the engine with the verb's own fields.
 #[allow(clippy::too_many_arguments)] // one call site already holds the case's fields
 fn run_act(
     tools: &ActTools,
@@ -1051,6 +1052,7 @@ fn run_act(
     node: &str,
     verb: &str,
     value: Option<&str>,
+    text: Option<&str>,
     direction: Option<&str>,
     name: Option<&str>,
     role: Option<&str>,
@@ -1062,6 +1064,9 @@ fn run_act(
     let mut args = serde_json::Map::new();
     if let Some(value) = value {
         args.insert("value".into(), value.into());
+    }
+    if let Some(text) = text {
+        args.insert("text".into(), text.into());
     }
     if let Some(direction) = direction {
         args.insert("direction".into(), direction.into());
@@ -1451,6 +1456,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 "expired"
             )
             .is_ok()
@@ -1460,6 +1466,7 @@ mod tests {
             "snapshot-absent",
             "uia:1.1",
             "set-value",
+            None,
             None,
             None,
             None,
@@ -1478,6 +1485,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 "gone"
             )
             .is_err()
@@ -1489,6 +1497,7 @@ mod tests {
                 "snapshot-absent",
                 "uia:1.1",
                 "scroll-to",
+                None,
                 None,
                 Some("down"),
                 Some("Target"),
