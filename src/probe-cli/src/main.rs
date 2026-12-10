@@ -1148,6 +1148,23 @@ impl ContentWritePort for ProposalWrite {
     }
 }
 
+/// The issue that refuses a proposal, if any. A truncated diff is still a successful proposal:
+/// the id names the full value, so its `Downgraded` note belongs beside a receipt, not in place
+/// of one.
+fn proposal_refusal(issues: &[Issue]) -> Option<&Issue> {
+    issues
+        .iter()
+        .find(|issue| issue.kind != IssueKind::Downgraded)
+}
+
+/// The receipt's diff section, after the field block. Only the bounded diff is measured.
+fn receipt_diff_chars(receipt: &str) -> usize {
+    receipt
+        .split_once("diff:\n")
+        .map(|(_, diff)| diff.chars().count())
+        .unwrap_or(0)
+}
+
 /// The Excel bounded-read gate: reads the selection and the used region, follows a cursor,
 /// re-reads a cell through its ref, proposes an edit, and checks the non-Excel case. A region page
 /// must stay within the node cap; a large region must page instead of returning the whole sheet.
@@ -1318,14 +1335,17 @@ fn excel_content_gate(apps: &[RunningApp], runs: usize) -> ExitCode {
             },
             &cancel,
         );
-        samples.push(started.elapsed());
-        if !result.issues.is_empty() {
+        let proposal_elapsed = started.elapsed();
+        // A truncated diff is still a successful proposal: the id names the full value, and
+        // apply would write it whole. Only a refusal or an unmet receipt fails the gate.
+        if let Some(issue) = proposal_refusal(&result.issues) {
             println!(
                 "content gate: the proposal was refused: {:?}: {}",
-                result.issues[0].kind, result.issues[0].message
+                issue.kind, issue.message
             );
             return ExitCode::FAILURE;
         }
+        let truncated = !result.issues.is_empty();
         let receipt = result
             .bundle
             .evidence
@@ -1356,10 +1376,19 @@ fn excel_content_gate(apps: &[RunningApp], runs: usize) -> ExitCode {
                         && node.version.target_hash == cell.version.target_hash
                 }) =>
             {
+                let diff_chars = receipt_diff_chars(receipt);
                 println!(
-                    "content gate: the proposal returned a bounded diff of {} chars, no action, \
-                     and the cell did not change",
-                    receipt.chars().count()
+                    "content gate: the proposal returned a bounded diff of {diff_chars} chars{}, \
+                     no action, and the cell did not change",
+                    if truncated {
+                        " (cut at the size cap)"
+                    } else {
+                        ""
+                    }
+                );
+                println!(
+                    "content gate: the proposal took {} ms",
+                    proposal_elapsed.as_millis()
                 );
             }
             Ok(other) => {
@@ -2622,6 +2651,39 @@ fn wait(for_: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_truncated_proposal_diff_is_not_a_refusal() {
+        let truncated = [Issue::new(
+            IssueKind::Downgraded,
+            "the diff was cut at its size limit",
+        )];
+        assert!(
+            proposal_refusal(&truncated).is_none(),
+            "a bounded diff still names a proposal an apply could use"
+        );
+        let refused = [
+            Issue::new(IssueKind::Downgraded, "the diff was cut"),
+            Issue::new(IssueKind::Unsupported, "the cell is read-only"),
+        ];
+        assert_eq!(
+            proposal_refusal(&refused).map(|issue| issue.kind),
+            Some(IssueKind::Unsupported),
+            "a real refusal beside a truncation is still reported"
+        );
+        assert!(proposal_refusal(&[]).is_none());
+    }
+
+    #[test]
+    fn the_reported_diff_size_skips_the_receipt_header() {
+        let receipt = "schema: x\nproposal.id: proposal-1\neffects: none\ndiff:\n-a\n+b\n";
+        assert_eq!(
+            receipt_diff_chars(receipt),
+            6,
+            "only the lines after the marker are counted"
+        );
+        assert_eq!(receipt_diff_chars("schema: x\n"), 0);
+    }
 
     #[test]
     fn the_node_actions_gate_counts_only_interactive_roles() {
