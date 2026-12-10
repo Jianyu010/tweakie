@@ -3,7 +3,9 @@
 //! One read returns at most [`MAX_EXCEL_CELL_NODES`] non-empty cells from one target — the
 //! active sheet's selection, or its used region — and a cursor when the target continues. Cells
 //! are rendered exactly as the sheet displays them, never as formula source, and the read never
-//! starts Excel, activates a workbook or sheet, moves the selection or writes. A page scans at
+//! starts Excel, activates a workbook or sheet, moves the selection or writes. A cell from a
+//! workbook that confirmed it accepts changes declares `replace` beside `read`, so a proposal
+//! can be made against it; a read-only or protected workbook offers `read` only. A page scans at
 //! most [`SCAN_CELLS_PER_READ`] cells, so a sparse used region is paged without one COM call per
 //! empty cell in the whole sheet, and stays under [`MAX_EXCEL_PAGE_TOKENS`] so the model-facing
 //! token cap never drops a node and strands the cursor.
@@ -99,6 +101,9 @@ pub struct ExcelContentSnapshot {
     pub full_name: String,
     pub name: String,
     pub saved: Option<bool>,
+    /// Whether the workbook confirmed it accepts changes: not read-only and not protected. An
+    /// unreadable state is `false`, so no capability is offered the workbook did not confirm.
+    pub writable: bool,
     pub sheet: String,
     pub target: ExcelTarget,
     /// The target's absolute 1-based bounds: top row, left column, bottom row, right column.
@@ -443,12 +448,18 @@ impl ExcelContentReader {
                 break;
             }
             spent += cost;
+            // A cell can be proposed against only when the workbook confirmed it accepts
+            // changes; a read-only or protected workbook offers no write capability at all.
+            let mut actions = vec![ContentAction::Read];
+            if snapshot.writable {
+                actions.push(ContentAction::Replace);
+            }
             nodes.push(ContentNode {
                 reference: ContentRef(reference),
                 kind: ContentKind::Cell,
                 text: Some(text),
                 value: None,
-                actions: vec![ContentAction::Read],
+                actions,
                 version: TargetVersion {
                     workspace_id: WorkspaceId(EXCEL_WORKSPACE_ID.into()),
                     document_id: DocumentId(document_id.clone()),
@@ -745,6 +756,7 @@ mod tests {
             full_name: full_name.into(),
             name: "book.xlsx".into(),
             saved: Some(false),
+            writable: true,
             sheet: "Data".into(),
             target: ExcelTarget::Selection,
             bounds,
@@ -799,7 +811,10 @@ mod tests {
         let node = &result.nodes[0];
         assert_eq!(node.kind, ContentKind::Cell);
         assert_eq!(node.text.as_deref(), Some("alpha"));
-        assert_eq!(node.actions, vec![ContentAction::Read]);
+        assert_eq!(
+            node.actions,
+            vec![ContentAction::Read, ContentAction::Replace]
+        );
         assert_eq!(node.source, ContentSource::Com);
         assert_eq!(node.version.workspace_id, WorkspaceId("excel".into()));
         assert_eq!(node.version.document_id.0, r"C:\docs\book.xlsx");
@@ -814,6 +829,15 @@ mod tests {
             vec![(ExcelTarget::Selection, None)],
             "the default target is the selection"
         );
+    }
+
+    #[test]
+    fn a_read_only_workbook_offers_no_write_capability() {
+        let mut snapshot = snapshot(&[(1, 1, "alpha")], None, (1, 1, 1, 1));
+        snapshot.writable = false;
+        let reader = ExcelContentReader::with_backend(FakeExcel::new(vec![Some(snapshot)]));
+        let result = cells(read(&reader, None, None, None).unwrap());
+        assert_eq!(result.nodes[0].actions, vec![ContentAction::Read]);
     }
 
     #[test]
