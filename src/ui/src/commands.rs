@@ -155,8 +155,11 @@ impl LiveWorkspace {
 impl WorkspaceReadPort for LiveWorkspace {
     fn current(&self, cancel: &Cancel) -> WorkspaceRead {
         match self.reader.read(&self.context, None, cancel) {
-            Ok(protocols::api::OfficeWorkspaceRead::Document(workspace)) => {
-                WorkspaceRead::Found(workspace)
+            Ok(protocols::api::OfficeWorkspaceRead::Document { workspace, issues }) => {
+                WorkspaceRead::Found {
+                    info: *workspace,
+                    issues,
+                }
             }
             Ok(protocols::api::OfficeWorkspaceRead::NoDocument) => WorkspaceRead::NoDocument,
             Ok(protocols::api::OfficeWorkspaceRead::NotWorkspace) => WorkspaceRead::NotWorkspace,

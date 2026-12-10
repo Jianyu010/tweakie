@@ -324,9 +324,15 @@ mod binding {
                         .and_then(|areas| areas.integer("Count"));
                     let address = selection.text("Address");
                     match (areas, address) {
-                        (Ok(areas), _) if areas > 1 => {
-                            snapshot.selection = Some(counted(areas, "area"));
-                        }
+                        // A multi-area selection has no single range address; a count dressed as
+                        // an address would read as a location the model could use.
+                        (Ok(areas), _) if areas > 1 => notes.push(Issue::new(
+                            IssueKind::Downgraded,
+                            format!(
+                                "the active Excel selection has {areas} areas; no single range \
+                                 address was read"
+                            ),
+                        )),
                         (_, Ok(address)) => snapshot.selection = Some(address),
                         // A selected chart or shape has no cell address; that is not a failure
                         // of the sheet metadata that was already read.

@@ -248,10 +248,15 @@ impl DocumentPositionProvider for OfficePositionProvider {
 pub const EXCEL_WORKSPACE_ID: &str = "excel";
 
 /// What one workbook metadata read found. `Workbook` carries nothing but metadata: no cell
-/// contents are read.
+/// contents are read. Its `issues` are the adapter's non-fatal notes, so a partial read reaches
+/// the model beside the metadata it degraded. The metadata block is boxed so the common
+/// no-document answers stay small.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExcelWorkspaceRead {
-    Workbook(WorkspaceInfo),
+    Workbook {
+        workspace: Box<WorkspaceInfo>,
+        issues: Vec<Issue>,
+    },
     NoDocument,
     NotExcel,
 }
@@ -291,7 +296,10 @@ impl ExcelWorkspaceReader {
             .provider
             .read_snapshot(OfficeApp::Excel, context, deadline, cancel)?
         {
-            Some(snapshot) => Ok(ExcelWorkspaceRead::Workbook(into_workspace(&snapshot))),
+            Some(snapshot) => Ok(ExcelWorkspaceRead::Workbook {
+                workspace: Box::new(into_workspace(&snapshot)),
+                issues: snapshot.notes.clone(),
+            }),
             None => Ok(ExcelWorkspaceRead::NoDocument),
         }
     }
@@ -746,12 +754,12 @@ mod tests {
         )
     }
 
-    fn workbook(reader: &ExcelWorkspaceReader) -> WorkspaceInfo {
+    fn workbook(reader: &ExcelWorkspaceReader) -> (WorkspaceInfo, Vec<Issue>) {
         let read = reader
             .read(&context("excel.exe", None), None, &Cancel::default())
             .expect("the fake backend reads");
         match read {
-            ExcelWorkspaceRead::Workbook(workspace) => workspace,
+            ExcelWorkspaceRead::Workbook { workspace, issues } => (*workspace, issues),
             other => panic!("expected a workbook, got {other:?}"),
         }
     }
@@ -770,7 +778,8 @@ mod tests {
             has_password: Some(false),
             ..OfficeSnapshot::default()
         });
-        let workspace = workbook(&reader);
+        let (workspace, issues) = workbook(&reader);
+        assert!(issues.is_empty());
         assert_eq!(workspace.workspace_id.0, EXCEL_WORKSPACE_ID);
         assert_eq!(
             workspace.document_id.0,
@@ -789,6 +798,23 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_workbook_read_carries_its_notes() {
+        let note = Issue::new(
+            IssueKind::Downgraded,
+            "the active Excel selection is not a cell range; its address was not read",
+        );
+        let (reader, _) = excel_reader(OfficeSnapshot {
+            full_name: "Book1".into(),
+            name: "Book1".into(),
+            notes: vec![note.clone()],
+            ..OfficeSnapshot::default()
+        });
+        let (workspace, issues) = workbook(&reader);
+        assert_eq!(issues, vec![note]);
+        assert_eq!(workspace.document_id.0, "Book1");
+    }
+
+    #[test]
     fn a_web_hosted_workbook_identifies_by_url_and_is_not_unsaved() {
         let (reader, _) = excel_reader(OfficeSnapshot {
             full_name: "https://example.sharepoint.com/sites/team/Book1.xlsx".into(),
@@ -796,7 +822,8 @@ mod tests {
             saved: Some(true),
             ..OfficeSnapshot::default()
         });
-        let workspace = workbook(&reader);
+        let (workspace, issues) = workbook(&reader);
+        assert!(issues.is_empty());
         assert_eq!(
             workspace.document_id.0,
             "https://example.sharepoint.com/sites/team/Book1.xlsx"
@@ -814,7 +841,8 @@ mod tests {
             sheet: Some("Sheet1".into()),
             ..OfficeSnapshot::default()
         });
-        let workspace = workbook(&reader);
+        let (workspace, issues) = workbook(&reader);
+        assert!(issues.is_empty());
         assert_eq!(workspace.document_id.0, "Book1");
         assert_eq!(workspace.label, None);
         assert_eq!(workspace.dirty, Some(true));
@@ -838,7 +866,7 @@ mod tests {
                 ..OfficeSnapshot::default()
             });
             assert_eq!(
-                workbook(&reader).secure,
+                workbook(&reader).0.secure,
                 secure,
                 "read_only={read_only:?} has_password={has_password:?}"
             );

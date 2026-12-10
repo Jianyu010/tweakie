@@ -15,10 +15,15 @@ use super::word_live::{WordWorkspaceRead, WordWorkspaceReader};
 use crate::readers::ReaderContext;
 
 /// What one workspace read found. An absent workspace or document is an ordinary answer; only
-/// an unreadable app is an error.
+/// an unreadable app is an error. The metadata block is boxed so the common no-document answers
+/// stay small.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OfficeWorkspaceRead {
-    Document(WorkspaceInfo),
+    /// An open document and the channel's non-fatal notes; a partial read carries both.
+    Document {
+        workspace: Box<WorkspaceInfo>,
+        issues: Vec<Issue>,
+    },
     NoDocument,
     NotWorkspace,
 }
@@ -52,15 +57,16 @@ impl OfficeWorkspaceReader {
     ) -> Result<OfficeWorkspaceRead, Issue> {
         match office_app(context) {
             Some(OfficeApp::Word) => match self.word.read(context, deadline, cancel)? {
-                WordWorkspaceRead::Document(workspace) => {
-                    Ok(OfficeWorkspaceRead::Document(workspace.into()))
-                }
+                WordWorkspaceRead::Document(workspace) => Ok(OfficeWorkspaceRead::Document {
+                    workspace: Box::new(workspace.into()),
+                    issues: Vec::new(),
+                }),
                 WordWorkspaceRead::NoDocument => Ok(OfficeWorkspaceRead::NoDocument),
                 WordWorkspaceRead::NotWord => Ok(OfficeWorkspaceRead::NotWorkspace),
             },
             Some(OfficeApp::Excel) => match self.excel.read(context, deadline, cancel)? {
-                ExcelWorkspaceRead::Workbook(workspace) => {
-                    Ok(OfficeWorkspaceRead::Document(workspace))
+                ExcelWorkspaceRead::Workbook { workspace, issues } => {
+                    Ok(OfficeWorkspaceRead::Document { workspace, issues })
                 }
                 ExcelWorkspaceRead::NoDocument => Ok(OfficeWorkspaceRead::NoDocument),
                 ExcelWorkspaceRead::NotExcel => Ok(OfficeWorkspaceRead::NotWorkspace),
@@ -221,7 +227,10 @@ mod tests {
     #[test]
     fn a_word_capture_answers_from_the_word_channel_only() {
         let (reader, word, excel) = workspace_reader(Some(word_snapshot()), Some(excel_snapshot()));
-        let OfficeWorkspaceRead::Document(info) = read(&reader, "winword.exe").unwrap() else {
+        let OfficeWorkspaceRead::Document {
+            workspace: info, ..
+        } = read(&reader, "winword.exe").unwrap()
+        else {
             panic!("an open Word document answers a workspace");
         };
         assert_eq!(info.workspace_id, WorkspaceId("word".into()));
@@ -232,7 +241,10 @@ mod tests {
     #[test]
     fn an_excel_capture_answers_from_the_excel_channel_only() {
         let (reader, word, excel) = workspace_reader(Some(word_snapshot()), Some(excel_snapshot()));
-        let OfficeWorkspaceRead::Document(info) = read(&reader, "excel.exe").unwrap() else {
+        let OfficeWorkspaceRead::Document {
+            workspace: info, ..
+        } = read(&reader, "excel.exe").unwrap()
+        else {
             panic!("an open workbook answers a workspace");
         };
         assert_eq!(info.workspace_id, WorkspaceId("excel".into()));
@@ -240,6 +252,19 @@ mod tests {
         assert_eq!(info.selection_address.as_deref(), Some("$B$2:$D$8"));
         assert_eq!(word.calls(), 0);
         assert_eq!(excel.calls(), 1);
+    }
+
+    #[test]
+    fn an_excel_channel_note_reaches_the_dispatched_answer() {
+        let note = Issue::new(IssueKind::Downgraded, "the selection was not read");
+        let mut snapshot = excel_snapshot();
+        snapshot.notes = vec![note.clone()];
+        let (reader, _, _) = workspace_reader(Some(word_snapshot()), Some(snapshot));
+        let OfficeWorkspaceRead::Document { issues, .. } = read(&reader, "excel.exe").unwrap()
+        else {
+            panic!("an open workbook answers a workspace");
+        };
+        assert_eq!(issues, vec![note]);
     }
 
     #[test]

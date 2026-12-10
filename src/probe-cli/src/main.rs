@@ -707,54 +707,63 @@ fn workspace_gate(args: Vec<String>) -> ExitCode {
     let cancel = Cancel::default();
     let mut samples = Vec::new();
     let mut no_document = false;
-    let Some(found) = apps.iter().find(|app| target.matches(app)) else {
+    // A missing target still runs the not-a-workspace check below, so one run can demonstrate
+    // both answers; the target failure is reported after that check.
+    let found = apps.iter().find(|app| target.matches(app));
+    let mut missing = false;
+    if found.is_none() {
         println!("workspace gate: {} is not running", target.label());
-        return ExitCode::FAILURE;
-    };
-    let context = ReaderContext {
-        app: Some(ReaderApp {
-            id: Some(found.id.clone()),
-            name: Some(found.label.clone()),
-            ..ReaderApp::default()
-        }),
-        ..ReaderContext::default()
-    };
-    for run in 1..=runs {
-        let started = Instant::now();
-        let read = match reader.read(&context, None, &cancel) {
-            Ok(read) => read,
-            Err(issue) => {
-                println!(
-                    "workspace gate: the metadata read failed: {}",
-                    issue.message
-                );
-                return ExitCode::FAILURE;
-            }
+        missing = true;
+    }
+    if let Some(found) = found {
+        let context = ReaderContext {
+            app: Some(ReaderApp {
+                id: Some(found.id.clone()),
+                name: Some(found.label.clone()),
+                ..ReaderApp::default()
+            }),
+            ..ReaderContext::default()
         };
-        match read {
-            OfficeWorkspaceRead::Document(info) => {
-                // Only a document read is metadata evidence; a "no document" answer times a
-                // failed lookup, not the read the gate measures.
-                samples.push(started.elapsed());
-                if run == 1 {
-                    print_workspace(&info);
+        for run in 1..=runs {
+            let started = Instant::now();
+            let read = match reader.read(&context, None, &cancel) {
+                Ok(read) => read,
+                Err(issue) => {
+                    println!(
+                        "workspace gate: the metadata read failed: {}",
+                        issue.message
+                    );
+                    return ExitCode::FAILURE;
                 }
-            }
-            OfficeWorkspaceRead::NoDocument => {
-                println!(
-                    "workspace gate: {} is running with no open document (run {run})",
-                    target.label()
-                );
-                no_document = true;
-                break;
-            }
-            OfficeWorkspaceRead::NotWorkspace => {
-                println!(
-                    "workspace gate: a {} app was selected but the read answered \
-                     not-a-workspace",
-                    target.label()
-                );
-                return ExitCode::FAILURE;
+            };
+            match read {
+                OfficeWorkspaceRead::Document { workspace, issues } => {
+                    // Only a document read is metadata evidence; a "no document" answer times a
+                    // failed lookup, not the read the gate measures.
+                    samples.push(started.elapsed());
+                    if run == 1 {
+                        print_workspace(&workspace);
+                        for issue in &issues {
+                            println!("workspace gate: note [{:?}]: {}", issue.kind, issue.message);
+                        }
+                    }
+                }
+                OfficeWorkspaceRead::NoDocument => {
+                    println!(
+                        "workspace gate: {} is running with no open document (run {run})",
+                        target.label()
+                    );
+                    no_document = true;
+                    break;
+                }
+                OfficeWorkspaceRead::NotWorkspace => {
+                    println!(
+                        "workspace gate: a {} app was selected but the read answered \
+                         not-a-workspace",
+                        target.label()
+                    );
+                    return ExitCode::FAILURE;
+                }
             }
         }
     }
@@ -797,6 +806,9 @@ fn workspace_gate(args: Vec<String>) -> ExitCode {
             "workspace gate: no app without a document channel is running; the \
              not-a-workspace case was not checked"
         );
+    }
+    if missing {
+        return ExitCode::FAILURE;
     }
     if no_document {
         println!(
