@@ -358,6 +358,7 @@ fn issue_from(error: DriverError) -> Issue {
         // A stale binding is not a platform failure (#418): the capture it names is gone.
         DriverError::Expired { .. } => IssueKind::Expired,
         DriverError::Skipped { .. } => IssueKind::Downgraded,
+        DriverError::Ambiguous { .. } => IssueKind::Ambiguous,
         DriverError::HotKeyTaken(_) | DriverError::Os { .. } => IssueKind::Failed,
     };
     Issue::new(kind, error.to_string())

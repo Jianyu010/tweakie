@@ -16,9 +16,9 @@ use ambient_rt::api::{
 use contracts::{
     ActMode, ActionOutcome, ActionPolicy, ActionReport, ActionRequest, ActionTarget, Budget,
     ConfirmTicket, ContentAction, ContentNode, ContentRef, ContentSource, ContextBundle,
-    DocumentId, EvidenceContent, ImageConsent, Issue, IssueKind, TargetAnchor, TargetHash,
-    TargetModel, TargetVersion, ToolCall, ToolName, ToolResult, UsageMode, UsageOutcome,
-    UsageTrigger, WorkspaceId,
+    DocumentId, EvidenceContent, ImageConsent, Issue, IssueKind, NodeVerb, TargetAnchor,
+    TargetHash, TargetModel, TargetVersion, ToolCall, ToolName, ToolResult, UsageMode,
+    UsageOutcome, UsageTrigger, WorkspaceId,
 };
 use driver::{Permission, PermissionState};
 use guard::api::{AuthorizationScope, DEFAULT_AUTHORIZATION_BUDGET, Guard, GuardVerdict, Subject};
@@ -587,6 +587,19 @@ fn action_mode(mode: ActMode) -> String {
     }
 }
 
+/// The engine writes its result audit line at dispatch, before the runtime verifies a scroll-to
+/// against the renewed snapshot; record the final verdict as its own line. A failed append is
+/// only a log gap: the action already ran and its result line exists.
+fn record_verified_scroll_to(pending: &PendingAction, report: &ActionReport) {
+    if pending.offer.request.verb == NodeVerb::ScrollTo.as_str() && report.receipt.verified {
+        let _ = pending.engines.record_verification(
+            &pending.offer.request,
+            &pending.offer.app,
+            pending.offer.mode,
+        );
+    }
+}
+
 /// The card for one action. The ticket is present only while the action waits for the user's yes.
 pub(crate) fn action_view_of(offer: &ActionOffer) -> ActionView {
     ActionView {
@@ -755,6 +768,7 @@ pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
                 pending
                     .renewal
                     .renew_report(&pending.offer.request, &mut report);
+                record_verified_scroll_to(&pending, &report);
                 action_outcome_view(&report)
             }
         };
@@ -888,6 +902,7 @@ fn run_authorized_action(
         pending
             .renewal
             .renew_report(&pending.offer.request, &mut report);
+        record_verified_scroll_to(&pending, &report);
         // Compare and write under the same lock the clear uses, so an outcome finishing as the
         // card is dropped cannot draw itself into the conversation after it.
         let mut action = lock(&state.action);

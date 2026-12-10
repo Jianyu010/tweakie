@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use driver::{
     CaretField, CaretRequest, DriverError, ExpandedState, NodeAction, NodeActionKind,
     NodeActionResult, NodeId, NodeObservation, NodeRef, NodeState, Rect, Result, ScrollDirection,
-    TextCaret, ToggleState, UiNode, UiRole, UiTreeRequest,
+    TextCaret, ToggleState, UiNode, UiRole, UiTreeRequest, snapshot_name_matches,
 };
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Com::{
@@ -37,24 +37,24 @@ use windows::Win32::UI::Accessibility::{
     ExpandCollapseState_Expanded, ExpandCollapseState_LeafNode,
     ExpandCollapseState_PartiallyExpanded, IUIAutomation, IUIAutomation2, IUIAutomationCondition,
     IUIAutomationElement, IUIAutomationElementArray, IUIAutomationExpandCollapsePattern,
-    IUIAutomationInvokePattern, IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationTextPattern, IUIAutomationTextPattern2, IUIAutomationTextRange,
-    IUIAutomationTogglePattern, IUIAutomationValuePattern, ScrollAmount_LargeDecrement,
-    ScrollAmount_LargeIncrement, ScrollAmount_NoAmount, TextPatternRangeEndpoint_End,
-    TextPatternRangeEndpoint_Start, TextUnit_Line, ToggleState as UiaToggleState,
-    ToggleState_Indeterminate, ToggleState_Off, ToggleState_On, TreeScope_Children,
-    TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    IUIAutomationInvokePattern, IUIAutomationScrollItemPattern, IUIAutomationScrollPattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTextPattern, IUIAutomationTextPattern2,
+    IUIAutomationTextRange, IUIAutomationTogglePattern, IUIAutomationValuePattern,
+    ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
+    TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Line,
+    ToggleState as UiaToggleState, ToggleState_Indeterminate, ToggleState_Off, ToggleState_On,
+    TreeScope_Children, TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
     UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
     UIA_DataGridControlTypeId, UIA_DataItemControlTypeId, UIA_DocumentControlTypeId,
     UIA_EditControlTypeId, UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId,
     UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_ListControlTypeId,
     UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
     UIA_MenuItemControlTypeId, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId,
-    UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_SplitButtonControlTypeId,
-    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId,
-    UIA_TextPattern2Id, UIA_TextPatternId, UIA_TogglePatternId, UIA_ToolBarControlTypeId,
-    UIA_ToolTipControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
-    UIA_WindowControlTypeId,
+    UIA_ScrollItemPatternId, UIA_ScrollPatternId, UIA_SelectionItemPatternId,
+    UIA_SplitButtonControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TableControlTypeId, UIA_TextControlTypeId, UIA_TextPattern2Id, UIA_TextPatternId,
+    UIA_TogglePatternId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
+    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, IsWindow};
 use windows::core::{BOOL, BSTR, IUnknown, Interface};
@@ -1375,58 +1375,221 @@ fn node_action(
             Ok(acted_for_observation(element, window))
         }
         NodeAction::Scroll(direction) => {
-            // SAFETY: pattern lookup on a live element; a provider may not offer Scroll.
-            let pattern = unsafe {
-                element.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
-            }
-            .map_err(|_| {
+            let pattern = scroll_pattern(&element).ok_or_else(|| {
                 os(
                     "act_on_node",
                     "the node does not offer the scroll pattern".into(),
                 )
             })?;
-            // One page is the pattern's large increment on the axis the direction moves, and no
-            // amount on the other: the runtime fixes the step, so no pixel value is accepted.
-            let (horizontal, vertical) = match direction {
-                ScrollDirection::Up => (ScrollAmount_NoAmount, ScrollAmount_LargeDecrement),
-                ScrollDirection::Down => (ScrollAmount_NoAmount, ScrollAmount_LargeIncrement),
-                ScrollDirection::Left => (ScrollAmount_LargeDecrement, ScrollAmount_NoAmount),
-                ScrollDirection::Right => (ScrollAmount_LargeIncrement, ScrollAmount_NoAmount),
-            };
-            // A pattern that exists but reports this axis unscrollable would accept the call and
-            // do nothing, so refuse it by name instead of reporting a silent no-op as dispatched.
-            // SAFETY: reads the pattern's scrollable flag; no state is changed.
-            let scrollable = match direction {
-                ScrollDirection::Up | ScrollDirection::Down => unsafe {
-                    pattern.CurrentVerticallyScrollable()
-                },
-                ScrollDirection::Left | ScrollDirection::Right => unsafe {
-                    pattern.CurrentHorizontallyScrollable()
-                },
+            scroll_one_page(&pattern, *direction)?;
+            Ok(acted_for_observation(element, window))
+        }
+        NodeAction::ScrollTo {
+            name,
+            role,
+            direction,
+        } => {
+            let target = named_descendant(automation, &element, name, role.as_deref())?;
+            match target {
+                // The node exists in the container's subtree, including outside the viewport.
+                // Its own scroll-item pattern is the bound: one call brings it into view.
+                Some(target) => {
+                    if let Some(pattern) = scroll_item_pattern(&target) {
+                        // SAFETY: scrolls the item into view through its pattern; it does not
+                        // move the pointer, focus the node or write the clipboard.
+                        unsafe { pattern.ScrollIntoView() }.map_err(|error| {
+                            os(
+                                "act_on_node",
+                                format!("the node refused to scroll into view: {error}"),
+                            )
+                        })?;
+                    } else {
+                        // No item pattern: one page of the container's own scroll is the
+                        // bounded attempt; the handler re-reads and looks for the node again.
+                        let pattern = scroll_pattern(&element).ok_or_else(|| {
+                            os(
+                                "act_on_node",
+                                "the node has no scroll-item pattern and the container does not \
+                                 offer the scroll pattern"
+                                    .into(),
+                            )
+                        })?;
+                        scroll_one_page(&pattern, *direction)?;
+                    }
+                }
+                // The subtree does not hold the node (for example a virtualized list): the same
+                // one-page fallback, after which the handler re-reads and searches again.
+                None => {
+                    let pattern = scroll_pattern(&element).ok_or_else(|| {
+                        os(
+                            "act_on_node",
+                            "the container holds no node with that name and does not offer the \
+                             scroll pattern"
+                                .into(),
+                        )
+                    })?;
+                    scroll_one_page(&pattern, *direction)?;
+                }
             }
-            .map_err(|error| {
-                os(
-                    "act_on_node",
-                    format!("the scroll state could not be read: {error}"),
-                )
-            })?;
-            if !scrollable.as_bool() {
-                return Err(os(
-                    "act_on_node",
-                    format!("the node does not scroll {}", direction.as_str()),
-                ));
-            }
-            // SAFETY: scrolls the container through the pattern; it does not move the pointer,
-            // focus the node or write the clipboard.
-            unsafe { pattern.Scroll(horizontal, vertical) }.map_err(|error| {
-                os(
-                    "act_on_node",
-                    format!("the node refused to scroll: {error}"),
-                )
-            })?;
             Ok(acted_for_observation(element, window))
         }
     }
+}
+
+/// The Scroll pattern, when the provider offers one.
+fn scroll_pattern(element: &IUIAutomationElement) -> Option<IUIAutomationScrollPattern> {
+    // SAFETY: pattern lookup on a live element; no state is changed.
+    unsafe { element.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) }.ok()
+}
+
+/// The ScrollItem pattern, when the provider offers one.
+fn scroll_item_pattern(element: &IUIAutomationElement) -> Option<IUIAutomationScrollItemPattern> {
+    // SAFETY: pattern lookup on a live element; no state is changed.
+    unsafe {
+        element.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)
+    }
+    .ok()
+}
+
+/// One page through the container's scroll pattern: its large increment on the axis the
+/// direction moves, and no amount on the other. A pattern that reports the axis unscrollable
+/// would accept the call and do nothing, so it is refused by name instead of dispatched.
+fn scroll_one_page(pattern: &IUIAutomationScrollPattern, direction: ScrollDirection) -> Result<()> {
+    let (horizontal, vertical) = match direction {
+        ScrollDirection::Up => (ScrollAmount_NoAmount, ScrollAmount_LargeDecrement),
+        ScrollDirection::Down => (ScrollAmount_NoAmount, ScrollAmount_LargeIncrement),
+        ScrollDirection::Left => (ScrollAmount_LargeDecrement, ScrollAmount_NoAmount),
+        ScrollDirection::Right => (ScrollAmount_LargeIncrement, ScrollAmount_NoAmount),
+    };
+    // SAFETY: reads the pattern's scrollable flag; no state is changed.
+    let scrollable = match direction {
+        ScrollDirection::Up | ScrollDirection::Down => unsafe {
+            pattern.CurrentVerticallyScrollable()
+        },
+        ScrollDirection::Left | ScrollDirection::Right => unsafe {
+            pattern.CurrentHorizontallyScrollable()
+        },
+    }
+    .map_err(|error| {
+        os(
+            "act_on_node",
+            format!("the scroll state could not be read: {error}"),
+        )
+    })?;
+    if !scrollable.as_bool() {
+        return Err(os(
+            "act_on_node",
+            format!("the node does not scroll {}", direction.as_str()),
+        ));
+    }
+    // SAFETY: scrolls through the pattern; it does not move the pointer, focus the node or
+    // write the clipboard.
+    unsafe { pattern.Scroll(horizontal, vertical) }.map_err(|error| {
+        os(
+            "act_on_node",
+            format!("the node refused to scroll: {error}"),
+        )
+    })
+}
+
+/// The one descendant of `container` whose name the snapshot renders as `name` and whose role
+/// matches `role` when one is given. The search includes nodes outside the viewport, which the
+/// snapshot walk skips. Both names are compared through [`snapshot_name_matches`], so a request
+/// copied from the snapshot matches even when the live name is padded, escaped or over the
+/// display cap, and duplicates are decided on that one rule. The walk is bounded by the
+/// node-action budget, so a provider cannot make the search overrun the request timeout; a cut
+/// walk returns what it has, leaving the caller's one-page fallback.
+fn named_descendant(
+    automation: &IUIAutomation,
+    container: &IUIAutomationElement,
+    name: &str,
+    role: Option<&str>,
+) -> Result<Option<IUIAutomationElement>> {
+    // SAFETY: builds the control-view condition on a live client, as the snapshot walk does.
+    let condition = unsafe { automation.ControlViewCondition() }.map_err(|error| {
+        os(
+            "act_on_node",
+            format!("could not build the control view: {error}"),
+        )
+    })?;
+    let deadline = Instant::now() + NODE_ACTION_WALK_BUDGET;
+    // The budget is charged per element inspected, not per element queued, so a wide container
+    // still has its first children read.
+    let mut budget = MAX_TREE_NODES as usize;
+    let mut pending = direct_children(container, &condition, budget, deadline);
+    let mut matches = Vec::new();
+    while let Some(element) = pending.pop() {
+        if budget == 0 || Instant::now() >= deadline {
+            break;
+        }
+        budget -= 1;
+        let live = property(unsafe { element.CurrentName() });
+        if role.is_none_or(|role| role_matches(&element, role))
+            && snapshot_name_matches(&live, name)
+        {
+            matches.push(element.clone());
+            if matches.len() > 1 {
+                break;
+            }
+        }
+        // Queue only children the remaining budget could still inspect after the elements already
+        // waiting, so one wide node cannot crowd out its siblings.
+        let allowance = budget.saturating_sub(pending.len());
+        pending.extend(direct_children(&element, &condition, allowance, deadline));
+    }
+    unique(matches, name)
+}
+
+/// The element's direct children in the control view, reversed so a stack pops them in order. One
+/// node can report thousands of children, so no more than the `allowance` the walk still has are
+/// read, inside the deadline: the node budget bounds provider calls, not only the loop after them.
+fn direct_children(
+    element: &IUIAutomationElement,
+    condition: &IUIAutomationCondition,
+    allowance: usize,
+    deadline: Instant,
+) -> Vec<IUIAutomationElement> {
+    // SAFETY: reads the element's direct children; no state is changed.
+    let Ok(found) = (unsafe { element.FindAll(TreeScope_Children, condition) }) else {
+        return Vec::new();
+    };
+    let count = unsafe { found.Length() }.unwrap_or(0);
+    let scan = count.min(allowance.min(i32::MAX as usize) as i32);
+    let mut children = Vec::new();
+    for index in 0..scan {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if let Ok(child) = unsafe { found.GetElement(index) } {
+            children.push(child);
+        }
+    }
+    children.reverse();
+    children
+}
+
+fn unique(
+    mut matches: Vec<IUIAutomationElement>,
+    name: &str,
+) -> Result<Option<IUIAutomationElement>> {
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(matches.pop()),
+        _ => Err(DriverError::Ambiguous {
+            operation: "act_on_node",
+            message: format!("more than one node is named `{name}` in the container"),
+        }),
+    }
+}
+
+/// Whether the element's role, as the snapshot text prints it, is `role`. Both the normalized
+/// role name and the platform's own name are accepted, so a model that copies either matches.
+fn role_matches(element: &IUIAutomationElement, role: &str) -> bool {
+    let Ok(control_type) = (unsafe { element.CurrentControlType() }) else {
+        return false;
+    };
+    let (normalized, platform) = classify(control_type.0);
+    format!("{normalized:?}") == role || platform == role
 }
 
 /// The ExpandCollapse pattern, or the refusal naming it.
@@ -1561,8 +1724,8 @@ fn observe_target(
                 .map(|selected| selected.as_bool());
         }
         // A scroll has no target state to re-read; presence and focus above are its whole
-        // observation.
-        NodeAction::Scroll(_) => {}
+        // observation. A scroll-to re-reads the container, not the brought-in node.
+        NodeAction::Scroll(_) | NodeAction::ScrollTo { .. } => {}
         NodeAction::Expand | NodeAction::Collapse => {
             observation.expanded = read
                 .then(|| {

@@ -268,9 +268,15 @@ pub enum Step {
         verb: String,
         #[serde(default)]
         value: Option<String>,
-        /// A scroll's direction: `up`, `down`, `left` or `right`.
+        /// A scroll or scroll-to direction: `up`, `down`, `left` or `right`.
         #[serde(default)]
         direction: Option<String>,
+        /// A scroll-to target's accessible name, matched in the container's subtree.
+        #[serde(default)]
+        name: Option<String>,
+        /// An optional role that narrows a scroll-to name match.
+        #[serde(default)]
+        role: Option<String>,
         /// The issue kind the tool result must carry, as kebab-case (`"expired"`).
         #[serde(default)]
         expect_issue: Option<String>,
@@ -459,11 +465,14 @@ fn numbers(file: &CaseFile) -> Result<(), String> {
                 verb,
                 value,
                 direction,
+                name,
+                role,
                 expect_issue,
                 expect,
                 expect_contains,
                 ..
             } => {
+                let scrolls = matches!(verb.as_str(), "scroll" | "scroll-to");
                 if let Some(direction) = direction
                     && !["up", "down", "left", "right"].contains(&direction.as_str())
                 {
@@ -472,21 +481,36 @@ fn numbers(file: &CaseFile) -> Result<(), String> {
                         i + 1
                     ));
                 }
-                if verb == "scroll" && direction.is_none() {
+                if scrolls && direction.is_none() {
                     return Err(format!(
-                        "step {}: `act` with verb `scroll` needs a `direction`",
+                        "step {}: `act` with verb `{verb}` needs a `direction`",
                         i + 1
                     ));
                 }
-                if verb != "scroll" && direction.is_some() {
+                if !scrolls && direction.is_some() {
                     return Err(format!(
-                        "step {}: `act.direction` belongs to the `scroll` verb",
+                        "step {}: `act.direction` belongs to the `scroll` and `scroll-to` verbs",
                         i + 1
                     ));
                 }
-                if value.is_some() && direction.is_some() {
+                if verb == "scroll-to" && name.as_deref().is_none_or(|s| s.trim().is_empty()) {
                     return Err(format!(
-                        "step {}: `act` takes `value` or `direction`, never both",
+                        "step {}: `act` with verb `scroll-to` needs a non-blank `name`",
+                        i + 1
+                    ));
+                }
+                if verb != "scroll-to" && (name.is_some() || role.is_some()) {
+                    return Err(format!(
+                        "step {}: `act.name` and `act.role` belong to the `scroll-to` verb",
+                        i + 1
+                    ));
+                }
+                if role.as_deref().is_some_and(|s| s.trim().is_empty()) {
+                    return Err(format!("step {}: `act.role` must not be blank", i + 1));
+                }
+                if value.is_some() && (direction.is_some() || name.is_some()) {
+                    return Err(format!(
+                        "step {}: `act` takes `value` or the scroll arguments, never both",
                         i + 1
                     ));
                 }
@@ -554,12 +578,13 @@ fn numbers(file: &CaseFile) -> Result<(), String> {
 }
 
 /// The outcomes an `act` step's receipt may be held to.
-pub const ACT_OUTCOMES: [&str; 5] = [
+pub const ACT_OUTCOMES: [&str; 6] = [
     "verified",
     "dispatched",
     "unverified",
     "needs-authorization",
     "renewed",
+    "in-view",
 ];
 
 /// The step shape a runnable case must have, independent of the numbers: exactly one decision
@@ -1041,6 +1066,51 @@ mod tests {
             ))
             .is_err()
         );
+        assert!(
+            numbers(&scroll(
+                "verb = \"scroll-to\", name = \"Target\", role = \"ListItem\", direction = \"down\", \
+                 expect = \"in-view\""
+            ))
+            .is_ok()
+        );
+        assert!(
+            numbers(&scroll(
+                "verb = \"scroll-to\", name = \"Target\", direction = \"down\", expect = \"in-view\""
+            ))
+            .is_ok()
+        );
+        // The target name and direction are what the verb runs on, and no other verb reads them.
+        assert!(
+            numbers(&scroll(
+                "verb = \"scroll-to\", direction = \"down\", expect = \"in-view\""
+            ))
+            .is_err()
+        );
+        assert!(
+            numbers(&scroll(
+                "verb = \"scroll-to\", name = \"  \", direction = \"down\", expect = \"in-view\""
+            ))
+            .is_err()
+        );
+        assert!(
+            numbers(&scroll(
+                "verb = \"scroll-to\", name = \"Target\", expect = \"in-view\""
+            ))
+            .is_err()
+        );
+        assert!(
+            numbers(&scroll(
+                "verb = \"invoke\", name = \"Target\", expect = \"dispatched\""
+            ))
+            .is_err()
+        );
+        assert!(
+            numbers(&scroll(
+                "verb = \"scroll-to\", name = \"Target\", role = \"\", direction = \"down\", \
+                 expect = \"in-view\""
+            ))
+            .is_err()
+        );
         assert!(numbers(&with("[judge]\nrequired_facts = []\nmin_score = nan\n")).is_err());
         assert!(numbers(&with("[judge]\nrequired_facts = []\nmin_score = 0.8\n")).is_ok());
         let mut none = with("");
@@ -1098,6 +1168,8 @@ mod tests {
                     verb: "invoke".into(),
                     value: None,
                     direction: None,
+                    name: None,
+                    role: None,
                     expect_issue: Some("expired".into()),
                     expect_contains: None,
                     expect: None,

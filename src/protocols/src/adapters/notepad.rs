@@ -266,6 +266,7 @@ fn issue_from(error: DriverError) -> Issue {
         DriverError::PermissionDenied(_) => IssueKind::PermissionDenied,
         DriverError::Expired { .. } => IssueKind::Expired,
         DriverError::Skipped { .. } => IssueKind::Downgraded,
+        DriverError::Ambiguous { .. } => IssueKind::Ambiguous,
         DriverError::HotKeyTaken(_) | DriverError::Os { .. } => IssueKind::Failed,
     };
     Issue::new(kind, error.to_string())

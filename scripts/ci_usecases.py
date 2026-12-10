@@ -55,7 +55,14 @@ BACKENDS = {"any", "claude-code", "anthropic-api", "openai-compatible"}
 DIFFERS_BY = {"wording", "state", "route"}
 STEPS = {"open", "front", "wait", "act", "look", "ask", "snapshot", "read"}
 # The outcomes a live act step's receipt may be held to (#520).
-ACT_OUTCOMES = {"verified", "dispatched", "unverified", "needs-authorization", "renewed"}
+ACT_OUTCOMES = {
+    "verified",
+    "dispatched",
+    "unverified",
+    "needs-authorization",
+    "renewed",
+    "in-view",
+}
 # The keys and codes `FixtureControl` accepts (src/usecase/src/tree.rs).
 FIXTURE_KEYS = {"alias", "role", "name", "index", "actions", "toggled", "selected", "expanded"}
 FIXTURE_ACTIONS = {"invoke", "value", "toggle", "select", "expand", "collapse", "scroll"}
@@ -473,6 +480,8 @@ def check_steps(where: str, c: Case) -> list[str]:
                 "verb",
                 "value",
                 "direction",
+                "name",
+                "role",
                 "expect_issue",
                 "expect_contains",
                 "expect",
@@ -490,6 +499,8 @@ def check_steps(where: str, c: Case) -> list[str]:
                         "snapshot",
                         "value",
                         "direction",
+                        "name",
+                        "role",
                         "expect_issue",
                         "expect_contains",
                         "expect",
@@ -499,12 +510,15 @@ def check_steps(where: str, c: Case) -> list[str]:
                 or ("expect" not in value and "expect_issue" not in value)
                 or ("expect" in value and "expect_issue" in value)
                 or ("expect_contains" in value and "expect_issue" not in value)
-                or ("value" in value and "direction" in value)
+                or (
+                    "value" in value
+                    and ("direction" in value or "name" in value)
+                )
             ):
                 out.append(
                     f"{where}: step {i} `act` needs `node` and `verb`, an optional `snapshot`, "
-                    f"`value` or `direction`, and `expect_contains`, and exactly one of `expect` "
-                    f"or `expect_issue`"
+                    f"`value` or the scroll arguments, and `expect_contains`, and exactly one of "
+                    f"`expect` or `expect_issue`"
                 )
             else:
                 if "expect_issue" in value and value["expect_issue"] not in ISSUE_KINDS:
@@ -524,14 +538,32 @@ def check_steps(where: str, c: Case) -> list[str]:
                     out.append(
                         f"{where}: step {i} `act.direction` must be up, down, left or right"
                     )
-                # The direction belongs to `scroll`: a scroll without one cannot run, and no
-                # other verb reads it, so both are case-author mistakes the load can catch.
-                if value["verb"] == "scroll" and "direction" not in value:
+                # The direction belongs to the scrolling verbs: one without it cannot run, and
+                # no other verb reads it, so both are case-author mistakes the load can catch.
+                scrolls = value["verb"] in {"scroll", "scroll-to"}
+                if scrolls and "direction" not in value:
                     out.append(
-                        f"{where}: step {i} `act` with verb `scroll` needs a `direction`"
+                        f"{where}: step {i} `act` with verb `{value['verb']}` needs a `direction`"
                     )
-                elif value["verb"] != "scroll" and "direction" in value:
-                    out.append(f"{where}: step {i} `act.direction` belongs to the `scroll` verb")
+                elif not scrolls and "direction" in value:
+                    out.append(
+                        f"{where}: step {i} `act.direction` belongs to the `scroll` and "
+                        f"`scroll-to` verbs"
+                    )
+                # `scroll-to` names its target; `name`/`role` are read by no other verb.
+                if value["verb"] == "scroll-to" and not value.get("name", "").strip():
+                    out.append(
+                        f"{where}: step {i} `act` with verb `scroll-to` needs a non-blank `name`"
+                    )
+                elif value["verb"] != "scroll-to" and (
+                    "name" in value or "role" in value
+                ):
+                    out.append(
+                        f"{where}: step {i} `act.name` and `act.role` belong to the "
+                        f"`scroll-to` verb"
+                    )
+                if "role" in value and not value["role"].strip():
+                    out.append(f"{where}: step {i} `act.role` must not be blank")
         elif kind == "snapshot" and (not isinstance(value, str) or not value.strip()):
             out.append(f"{where}: step {i} `snapshot` takes a label")
         elif kind == "read":

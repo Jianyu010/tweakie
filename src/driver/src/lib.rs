@@ -396,6 +396,12 @@ pub enum DriverError {
         operation: &'static str,
         message: String,
     },
+    /// More than one element matches the requested identity, so the platform refuses to pick
+    /// one by position.
+    Ambiguous {
+        operation: &'static str,
+        message: String,
+    },
 }
 
 impl DriverError {
@@ -414,6 +420,7 @@ impl DriverError {
             Self::PermissionDenied(_) => contracts::IssueKind::PermissionDenied,
             Self::Expired { .. } => contracts::IssueKind::Expired,
             Self::Skipped { .. } => contracts::IssueKind::Downgraded,
+            Self::Ambiguous { .. } => contracts::IssueKind::Ambiguous,
             Self::HotKeyTaken(_) | Self::Os { .. } => contracts::IssueKind::Failed,
         };
         contracts::Issue::new(kind, self.to_string())
@@ -436,6 +443,9 @@ impl fmt::Display for DriverError {
                 write!(f, "{operation} skipped: {message} (the capture expired)")
             }
             Self::Skipped { operation, message } => write!(f, "{operation} skipped: {message}"),
+            Self::Ambiguous { operation, message } => {
+                write!(f, "{operation} refused: {message}")
+            }
         }
     }
 }
@@ -1086,6 +1096,17 @@ pub enum NodeAction {
     /// ScrollPattern). The amount is the platform's large increment; arbitrary pixel scrolling is
     /// not part of this action.
     Scroll(ScrollDirection),
+    /// Bring a named node of this container into view. Windows asks the node's scroll-item
+    /// pattern first; when the node has none, or the container's subtree does not hold it, the
+    /// container's own scroll pattern moves one page in `direction`. The name is matched inside
+    /// the container's accessible subtree, including nodes outside the viewport, through
+    /// [`snapshot_name`] on both sides; `role` narrows the match to a node the snapshot text
+    /// would print with that role.
+    ScrollTo {
+        name: String,
+        role: Option<String>,
+        direction: ScrollDirection,
+    },
 }
 
 /// The direction a scroll moves a container's viewport.
@@ -1115,6 +1136,64 @@ impl ScrollDirection {
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|known| known.as_str() == name)
     }
+}
+
+/// The name cap the snapshot text renders: a provider name past this reaches the model as a
+/// clipped prefix, so the scroll-to verbs compare names through [`snapshot_name`].
+pub const SNAPSHOT_NAME_CHARS: usize = 160;
+
+/// The form of a provider name the snapshot text renders: trimmed and clipped to
+/// [`SNAPSHOT_NAME_CHARS`]. The scroll-to verbs compare both the live name and the request
+/// through this form, so a request copied from the snapshot matches the node that produced it
+/// even when the live name carries surrounding whitespace or exceeds the display cap.
+pub fn snapshot_name(name: &str) -> &str {
+    let trimmed = name.trim();
+    match trimmed.char_indices().nth(SNAPSHOT_NAME_CHARS) {
+        Some((end, _)) => &trimmed[..end],
+        None => trimmed,
+    }
+}
+
+/// The name as the snapshot text renders it: debug-escaped and clipped to
+/// [`SNAPSHOT_NAME_CHARS`] escaped characters, without the clipping marker.
+fn rendered_name(name: &str) -> String {
+    let mut out = String::new();
+    let mut emitted = 0;
+    for character in name.chars() {
+        // The snapshot renderer escapes through `str::escape_debug`, which escapes a double quote
+        // and leaves a single quote; `char::escape_debug` does the opposite.
+        let escaped = match character {
+            '"' => "\\\"".to_string(),
+            '\'' => "'".to_string(),
+            _ => character.escape_debug().to_string(),
+        };
+        let width = escaped.chars().count();
+        // A source character's escape is atomic: never emit half of `\u{1b}`.
+        if emitted + width > SNAPSHOT_NAME_CHARS {
+            break;
+        }
+        out.push_str(&escaped);
+        emitted += width;
+    }
+    out
+}
+
+/// Whether a live accessible name is `requested`, accepting the raw name and the escaped form the
+/// snapshot text prints (with or without the clipping marker). A request copied verbatim from a
+/// snapshot line round-trips through this rule; one the model unescaped matches as-is.
+pub fn snapshot_name_matches(live: &str, requested: &str) -> bool {
+    let live = snapshot_name(live);
+    let requested = requested.trim();
+    let clipped = snapshot_name(requested);
+    if live == requested || live == clipped {
+        return true;
+    }
+    let escaped = rendered_name(live);
+    if requested == escaped || clipped == escaped {
+        return true;
+    }
+    let with_marker = format!("{escaped}…");
+    requested == with_marker || clipped == with_marker
 }
 
 /// One quiet action on a node of the current snapshot. The expected process and window are the
@@ -1398,6 +1477,34 @@ impl OsDriver for UnsupportedDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_snapshot_name_is_trimmed_and_clipped_to_the_rendered_cap() {
+        assert_eq!(snapshot_name("  Fixture target  "), "Fixture target");
+        let long = "中".repeat(SNAPSHOT_NAME_CHARS + 50);
+        let clipped = snapshot_name(&long);
+        assert_eq!(clipped.chars().count(), SNAPSHOT_NAME_CHARS);
+        // A request copied from the clipped snapshot line, marker included, compares through the
+        // same form and still matches the live name's clipped prefix.
+        assert_eq!(snapshot_name(&format!("{long}…")), snapshot_name(&long));
+    }
+
+    #[test]
+    fn a_snapshot_name_matches_the_escaped_form_the_text_prints() {
+        let live = "Say \"hi\" it's\nnext\tstop";
+        assert!(snapshot_name_matches(live, live));
+        assert!(snapshot_name_matches(
+            live,
+            "Say \\\"hi\\\" it's\\nnext\\tstop"
+        ));
+        assert!(!snapshot_name_matches(live, "Say \\'hi\\' it\\'s"));
+        assert!(!snapshot_name_matches(live, "Say hi"));
+        // A clipped escaped name matches with or without the marker.
+        let long = format!("{} trailing", "a".repeat(SNAPSHOT_NAME_CHARS - 5));
+        let escaped = rendered_name(&long);
+        assert!(snapshot_name_matches(&long, &escaped));
+        assert!(snapshot_name_matches(&long, &format!("{escaped}…")));
+    }
 
     #[test]
     fn hotkey_display() {

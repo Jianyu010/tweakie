@@ -673,7 +673,10 @@ pub fn act_on_node(
         | NodeAction::Select
         | NodeAction::Expand
         | NodeAction::Collapse
-        | NodeAction::Scroll(_) => Err(DriverError::unsupported("act_on_node", Platform::MacOs)),
+        | NodeAction::Scroll(_)
+        | NodeAction::ScrollTo { .. } => {
+            Err(DriverError::unsupported("act_on_node", Platform::MacOs))
+        }
     }
 }
 

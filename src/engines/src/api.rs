@@ -88,8 +88,9 @@ impl QuietNodeEngine {
                 .expanded
                 .map(|state| state == ExpandedState::Collapsed),
             // A scroll has no generic postcondition: the viewport moved or the provider refused,
-            // and neither is a state the target reports back.
-            NodeVerb::Scroll => None,
+            // and neither is a state the target reports back. A scroll-to target is verified by
+            // finding it in the renewed snapshot, which the handler does, not here.
+            NodeVerb::Scroll | NodeVerb::ScrollTo => None,
         }
     }
 
@@ -130,6 +131,49 @@ impl QuietNodeEngine {
                         "scroll needs a `direction` of up, down, left or right",
                     )
                 }),
+            NodeVerb::ScrollTo => {
+                let name = request
+                    .args
+                    .get("name")
+                    .and_then(|name| name.as_str())
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty());
+                let Some(name) = name else {
+                    return Err(Issue::new(
+                        IssueKind::Failed,
+                        "scroll-to needs a non-empty `name` of the node to bring into view",
+                    ));
+                };
+                let role = match request.args.get("role") {
+                    None => None,
+                    Some(role) => {
+                        let Some(role) = role.as_str().map(str::trim).filter(|r| !r.is_empty())
+                        else {
+                            return Err(Issue::new(
+                                IssueKind::Failed,
+                                "scroll-to's `role` must be a non-empty string when given",
+                            ));
+                        };
+                        Some(role.to_string())
+                    }
+                };
+                let direction = request
+                    .args
+                    .get("direction")
+                    .and_then(|direction| direction.as_str())
+                    .and_then(ScrollDirection::parse)
+                    .ok_or_else(|| {
+                        Issue::new(
+                            IssueKind::Failed,
+                            "scroll-to needs a `direction` of up, down, left or right",
+                        )
+                    })?;
+                Ok(NodeAction::ScrollTo {
+                    name: name.to_string(),
+                    role,
+                    direction,
+                })
+            }
         }
     }
 }
@@ -305,6 +349,31 @@ impl Engines {
             },
             Err(issue) => not_done(request, mode, issue),
         }
+    }
+
+    /// Records the runtime's post-action verdict when an action is verified after [`Self::invoke`]
+    /// returned, as a scroll-to is by the renewed snapshot. The result line keeps what the engine
+    /// observed at dispatch; this line states the final verification, so the log and the summary
+    /// agree. It carries no target or arguments, like every audit line.
+    pub fn record_verification(
+        &self,
+        request: &ActionRequest,
+        app: &str,
+        mode: ActMode,
+    ) -> Result<(), Issue> {
+        let mode = match mode {
+            ActMode::Inline => "inline",
+            ActMode::Background => "background",
+        };
+        let message = sanitize(format!(
+            "act `{}` in {app} ({mode}): verified by the renewed snapshot",
+            request.verb
+        ));
+        self.guard.record(&TraceEvent {
+            at: SystemTime::now(),
+            source: "engines".into(),
+            message,
+        })
     }
 
     /// Whether the active policy always asks the user to confirm this verb, even when a grant
@@ -490,7 +559,7 @@ fn audit_event(
         ActMode::Inline => "inline",
         ActMode::Background => "background",
     };
-    let mut message = match report {
+    let message = match report {
         None => format!("act `{}` in {app} ({mode}): will run", request.verb),
         Some(report) => {
             let outcome = match &report.outcome {
@@ -512,16 +581,21 @@ fn audit_event(
             format!("act `{}` in {app} ({mode}): {outcome}", request.verb)
         }
     };
-    message = message
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(512)
-        .collect();
     TraceEvent {
         at: SystemTime::now(),
         source: "engines".into(),
-        message,
+        message: sanitize(message),
     }
+}
+
+/// Flattens control characters and caps the length, so a crafted verb or app cannot forge or
+/// inflate an audit line.
+fn sanitize(message: String) -> String {
+    message
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(512)
+        .collect()
 }
 
 fn changed_effects(effects: &ActionEffects) -> String {
@@ -1776,6 +1850,30 @@ mod tests {
             assert!(!event.message.contains(value), "{}", event.message);
             assert!(!event.message.contains("uia-rt:1.2"), "{}", event.message);
         }
+    }
+
+    #[test]
+    fn a_verification_decided_after_dispatch_gets_its_own_audit_line() {
+        let (engines, audit) = guarded(
+            policy(&["scroll-to"], &[]),
+            vec![Box::new(Counting::done())],
+        );
+        let request = request("scroll-to", serde_json::json!({}), None);
+        let report = engines.invoke(&request, "com.apple.TextEdit", ActMode::Inline);
+        assert!(matches!(report.outcome, ActionOutcome::Done { .. }));
+        engines
+            .record_verification(&request, "com.apple.TextEdit", ActMode::Inline)
+            .expect("the audit line is writable");
+        let events = audit.events.lock().unwrap();
+        assert_eq!(events.len(), 3, "will-act, result and verification lines");
+        assert_eq!(events[2].source, "engines");
+        assert!(
+            events[2]
+                .message
+                .contains("verified by the renewed snapshot"),
+            "{}",
+            events[2].message
+        );
     }
 
     #[test]

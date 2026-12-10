@@ -13,9 +13,9 @@ use common::Cancel;
 use contracts::{
     ActMode, ActionEffects, ActionOutcome, ActionReceipt, ActionReport, ActionRequest,
     ActionSummary, ActionTarget, ContextBundle, DESKTOP_ACT, EvidenceHandle, Issue, IssueKind,
-    NodeVerb, SideEffect, SnapshotId, ToolCall, ToolResult, TweakieTool,
+    NodeId, NodeVerb, SideEffect, SnapshotId, ToolCall, ToolResult, TweakieTool,
 };
-use driver::{NodeResolution, SnapshotPublisher, UiSnapshot, UiTreeRequest};
+use driver::{NodeResolution, SnapshotPublisher, UiSnapshot, UiTreeRequest, snapshot_name_matches};
 use engines::api::Engines;
 use model_call::api::AgentToolSpec;
 
@@ -26,14 +26,14 @@ use crate::harness::tool_dispatch::ToolDispatchPort;
 pub fn desktop_act_spec() -> AgentToolSpec {
     AgentToolSpec {
         name: DESKTOP_ACT.into(),
-        description: "Act on the window this ask captured, through the quiet accessibility engine. One action per run. Name a verb and a node from the current desktop.snapshot: `invoke` presses it, `set-value` writes a string value, `toggle` flips its check state, `select` selects it, `expand`/`collapse` change a tab or tree node's expansion, and `scroll` moves a container's view one page up, down, left or right. Every verb uses the node's accessibility pattern: none moves the pointer, types, pastes or writes the clipboard, and a focus change is reported only if it was observed. The node must advertise the verb in its snapshot actions; otherwise the call is refused before anything runs. A scroll changes the tree: every earlier node reference expires and the result names the one new snapshot id. An action outside the user's grants asks the user to authorize it in the panel; an irreversible one asks for the user's confirmation. You never choose the engine and never confirm your own action."
+        description: "Act on the window this ask captured, through the quiet accessibility engine. One action per run. Name a verb and a node from the current desktop.snapshot: `invoke` presses it, `set-value` writes a string value, `toggle` flips its check state, `select` selects it, `expand`/`collapse` change a tab or tree node's expansion, `scroll` moves a container's view one page up, down, left or right, and `scroll-to` brings a named node of a container into view, using the node's scroll-item pattern when it has one and otherwise one page of the container's own scroll; the name is matched as the snapshot prints it. Every verb uses accessibility patterns: none moves the pointer, types, pastes or writes the clipboard, and a focus change is reported only if it was observed. The node must advertise the verb in its snapshot actions, or the scrolling capability for `scroll-to`; otherwise the call is refused before anything runs. A scroll or scroll-to changes the tree: every earlier node reference expires and the result names the one new snapshot id. An action outside the user's grants asks the user to authorize it in the panel; an irreversible one asks for the user's confirmation. You never choose the engine and never confirm your own action."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
                 "verb": {
                     "type": "string",
-                    "enum": ["invoke", "set-value", "toggle", "select", "expand", "collapse", "scroll"],
+                    "enum": ["invoke", "set-value", "toggle", "select", "expand", "collapse", "scroll", "scroll-to"],
                     "description": "A semantic action the target advertises in its snapshot actions. All act through the node's accessibility pattern; none types, pastes or moves the pointer."
                 },
                 "target": {
@@ -53,7 +53,7 @@ pub fn desktop_act_spec() -> AgentToolSpec {
                 },
                 "args": {
                     "type": "object",
-                    "description": "The verb's arguments, e.g. {\"value\": \"...\"} for set-value or {\"direction\": \"down\"} for scroll (up, down, left or right)."
+                    "description": "The verb's arguments, e.g. {\"value\": \"...\"} for set-value, {\"direction\": \"down\"} for scroll (up, down, left or right), or {\"name\": \"...\", \"role\": \"...\", \"direction\": \"down\"} for scroll-to, which needs the node's accessible name, an optional role that narrows the match, and the direction its one-page fallback scroll moves."
                 }
             },
             "required": ["verb", "target"]
@@ -95,6 +95,11 @@ struct Renewed {
     source: Option<String>,
     text: String,
     truncated: bool,
+    /// The walk itself was cut, independent of the rendered-text cap. Only this decides whether a
+    /// missing scroll-to target is unknown rather than absent.
+    walk_truncated: bool,
+    /// The tree as read, kept only for a scroll-to, which looks for its target in it.
+    root: Option<driver::UiNode>,
 }
 
 /// The store and capture gates a scroll renewal needs. The panel's confirmed and authorized
@@ -109,8 +114,9 @@ pub struct ScrollRenewal {
 impl ScrollRenewal {
     /// A scroll changes the tree under every reference. The old read expires at once, then
     /// exactly one new read is installed; a failed read leaves the references expired instead of
-    /// keeping the old tree resolvable. One bounded local read, no retry.
-    fn renew(&self) -> Result<Renewed, Issue> {
+    /// keeping the old tree resolvable. One bounded local read, no retry. The tree is copied out
+    /// only when `keep_tree` is set: a scroll-to matches against it, a plain scroll does not.
+    fn renew(&self, keep_tree: bool) -> Result<Renewed, Issue> {
         self.snapshots.expire();
         // The action passed the gate before it ran, but this read happens after it; re-run the
         // same capture gates `desktop.read`'s refresh does, so an allowance revoked, a pause
@@ -136,8 +142,10 @@ impl ScrollRenewal {
         let now = SystemTime::now();
         let id = next_snapshot_id(now);
         let (tree_text, text_truncated) = protocols::api::render_snapshot_tree(&root);
-        let truncated = text_truncated || any_truncated(&root);
+        let walk_truncated = any_truncated(&root);
+        let truncated = text_truncated || walk_truncated;
         let source = root.name.clone();
+        let found_in = keep_tree.then(|| root.clone());
         self.snapshots.replace(UiSnapshot {
             id: id.clone(),
             window: binding.window,
@@ -162,27 +170,158 @@ impl ScrollRenewal {
             id,
             source,
             truncated,
+            walk_truncated,
+            root: found_in,
         })
     }
 
-    /// Renews after a dispatched scroll and folds a failure into the report as a `Downgraded`
-    /// note on the completed action, never a failure. Any other outcome is left untouched.
+    /// Renews after a dispatched scroll or scroll-to and folds a failure into the report as a
+    /// `Downgraded` note on the completed action, never a failure. Any other outcome is left
+    /// untouched. A scroll-to's target is then looked up in the renewed tree.
     pub fn renew_report(&self, request: &ActionRequest, report: &mut ActionReport) {
-        let scroll = NodeVerb::parse(&request.verb) == Some(NodeVerb::Scroll);
-        if !(report.receipt.dispatched && scroll) {
+        let verb = NodeVerb::parse(&request.verb);
+        let scroll_to = verb == Some(NodeVerb::ScrollTo);
+        if !(report.receipt.dispatched
+            && matches!(verb, Some(NodeVerb::Scroll | NodeVerb::ScrollTo)))
+        {
             return;
         }
-        if let Err(issue) = self.renew() {
-            report.receipt.issues.push(Issue::new(
+        match self.renew(scroll_to) {
+            Ok(renewed) => apply_scroll_to_match(request, report, &renewed),
+            Err(issue) => report.receipt.issues.push(Issue::new(
                 IssueKind::Downgraded,
                 format!(
                     "the scroll ran but the window was not re-read; earlier node references \
                      expired: {}",
                     issue.message
                 ),
-            ));
+            )),
         }
     }
+}
+
+/// A scroll-to is only done when its target is in the renewed tree. One match verifies the
+/// action; none is a missing node (or unknown when the read was truncated); several are
+/// ambiguous. Nothing is mapped by position.
+fn apply_scroll_to_match(request: &ActionRequest, report: &mut ActionReport, renewed: &Renewed) {
+    if NodeVerb::parse(&request.verb) != Some(NodeVerb::ScrollTo) {
+        return;
+    }
+    // The engine trimmed the same arguments before building the driver action; match against the
+    // same values, or a padded request would verify against a name the driver never searched.
+    let name = request
+        .args
+        .get("name")
+        .and_then(|name| name.as_str())
+        .map(str::trim)
+        .unwrap_or_default();
+    let role = request
+        .args
+        .get("role")
+        .and_then(|role| role.as_str())
+        .map(str::trim)
+        .filter(|role| !role.is_empty());
+    let Some(root) = renewed.root.as_ref() else {
+        return;
+    };
+    // The driver searched only inside the container the request named; the same-named node
+    // elsewhere in the window is not evidence that the container's target came into view.
+    let Some(ActionTarget::Node(reference)) = &request.target else {
+        return;
+    };
+    let Some(container) = node_with_id(root, &reference.node) else {
+        report.receipt.issues.push(Issue::new(
+            IssueKind::Downgraded,
+            format!(
+                "the container could not be re-identified in the renewed snapshot, so `{name}` \
+                 was not verified"
+            ),
+        ));
+        return;
+    };
+    let matches = descendants_named(container, name, role);
+    match matches.as_slice() {
+        [node] => {
+            report.receipt.verified = true;
+            report.receipt.observation.postcondition = Some(true);
+            if let ActionOutcome::Done { verified, .. } = &mut report.outcome {
+                *verified = true;
+            }
+            if node.id.is_none() || node.id_is_fallback {
+                report.receipt.issues.push(Issue::new(
+                    IssueKind::Downgraded,
+                    format!("`{name}` is in view but the window exposes no stable identity for it"),
+                ));
+            }
+        }
+        [] if renewed.walk_truncated => report.receipt.issues.push(Issue::new(
+            IssueKind::Downgraded,
+            format!(
+                "the renewed tree was truncated, so `{name}` was not observed; the references \
+                 from before the scroll expired"
+            ),
+        )),
+        [] => report.receipt.issues.push(Issue::new(
+            IssueKind::Expired,
+            format!(
+                "no node named `{name}` is in the renewed snapshot; the references from before \
+                 the scroll expired"
+            ),
+        )),
+        _ => report.receipt.issues.push(Issue::new(
+            IssueKind::Ambiguous,
+            format!("more than one node in the renewed snapshot is named `{name}`"),
+        )),
+    }
+}
+
+/// The node in `root` carrying the stable id `id`. A fallback id never addresses a node, so it
+/// never identifies the container.
+fn node_with_id<'a>(root: &'a driver::UiNode, id: &NodeId) -> Option<&'a driver::UiNode> {
+    if !root.id_is_fallback && root.id.as_ref() == Some(id) {
+        return Some(root);
+    }
+    root.children
+        .iter()
+        .find_map(|child| node_with_id(child, id))
+}
+
+/// Every descendant of `container` named `name` whose role matches `role` when one is given,
+/// stopping at two: the caller only distinguishes none, one and several. Names are compared in
+/// the form the snapshot renders, the same rule the driver searches by. The container itself is
+/// not a candidate, matching the driver's descendant search.
+fn descendants_named<'a>(
+    container: &'a driver::UiNode,
+    name: &str,
+    role: Option<&str>,
+) -> Vec<&'a driver::UiNode> {
+    fn walk<'a>(
+        node: &'a driver::UiNode,
+        requested: &str,
+        role: Option<&str>,
+        found: &mut Vec<&'a driver::UiNode>,
+    ) {
+        if found.len() > 1 {
+            return;
+        }
+        let named = node
+            .name
+            .as_deref()
+            .is_some_and(|name| snapshot_name_matches(name, requested));
+        let role_matches = role
+            .is_none_or(|role| format!("{:?}", node.role) == role || node.platform_role == role);
+        if named && role_matches {
+            found.push(node);
+        }
+        for child in &node.children {
+            walk(child, requested, role, found);
+        }
+    }
+    let mut found = Vec::new();
+    for child in &container.children {
+        walk(child, name, role, &mut found);
+    }
+    found
 }
 
 impl ActTools {
@@ -309,8 +448,8 @@ impl ActTools {
         }
     }
 
-    fn renew_after_scroll(&self) -> Result<Renewed, Issue> {
-        self.scroll_renewal().renew()
+    fn renew_after_scroll(&self, keep_tree: bool) -> Result<Renewed, Issue> {
+        self.scroll_renewal().renew(keep_tree)
     }
 }
 
@@ -382,11 +521,17 @@ impl ToolDispatchPort for ActTools {
             && let Some(node) = resolved.0.node(&resolved.1)
             && !node.actions.is_empty()
         {
+            // A scroll-to is the scroll capability aimed at a named node, so the container must
+            // advertise the same scrolling the page fallback needs.
+            let declared_as = match verb {
+                NodeVerb::ScrollTo => NodeVerb::Scroll,
+                other => other,
+            };
             let declared = node
                 .actions
                 .iter()
                 .filter_map(|kind| kind.verb())
-                .any(|known| known == verb);
+                .any(|known| known == declared_as);
             if !declared {
                 return self.refused(
                     call,
@@ -396,7 +541,7 @@ impl ToolDispatchPort for ActTools {
                         IssueKind::Unsupported,
                         format!(
                             "the node does not advertise `{}`, so nothing was run",
-                            request.verb
+                            declared_as.as_str()
                         ),
                     ),
                 );
@@ -435,13 +580,37 @@ impl ToolDispatchPort for ActTools {
         // One quiet rung, inline mode: the window the ask captured, never a background window
         // the user did not show Tweakie.
         let mut report = self.engines.invoke(request, &app, ActMode::Inline);
-        // Only a dispatched scroll can move the tree. A failed renewal is a note on a completed
-        // action, never a failure: the old references are already expired.
+        // Only a dispatched scroll or scroll-to can move the tree. A failed renewal is a note on
+        // a completed action, never a failure: the old references are already expired.
+        let verb = NodeVerb::parse(&request.verb);
+        let scroll_to = verb == Some(NodeVerb::ScrollTo);
         let renewed = if report.receipt.dispatched
-            && NodeVerb::parse(&request.verb) == Some(NodeVerb::Scroll)
+            && matches!(verb, Some(NodeVerb::Scroll | NodeVerb::ScrollTo))
         {
-            match self.renew_after_scroll() {
-                Ok(renewed) => Some(renewed),
+            match self.renew_after_scroll(scroll_to) {
+                Ok(renewed) => {
+                    apply_scroll_to_match(request, &mut report, &renewed);
+                    // The result audit was written at dispatch, before this read; one follow-up
+                    // line carries the verdict the renewed snapshot decided.
+                    if scroll_to
+                        && report.receipt.verified
+                        && let Err(issue) =
+                            self.engines
+                                .record_verification(request, &app, ActMode::Inline)
+                    {
+                        // Only a log gap: the action ran and was verified. The panel path
+                        // ignores the same failure, and both paths keep the verdict.
+                        report.receipt.issues.push(Issue::new(
+                            IssueKind::Downgraded,
+                            format!(
+                                "the action ran and was verified, but its verification audit \
+                                 line could not be written: {}",
+                                issue.message
+                            ),
+                        ));
+                    }
+                    Some(renewed)
+                }
                 Err(issue) => {
                     report.receipt.issues.push(Issue::new(
                         IssueKind::Downgraded,
@@ -627,6 +796,8 @@ mod tests {
         tree_fails: Arc<AtomicBool>,
         paused: Arc<AtomicBool>,
         foreground: Arc<AtomicBool>,
+        /// The tree the renewal read returns, so a scroll-to can find its target in it.
+        tree: Arc<Mutex<driver::UiNode>>,
         allowlist: CapturePolicy,
     }
 
@@ -636,6 +807,7 @@ mod tests {
         tree_fails: Arc<AtomicBool>,
         paused: Arc<AtomicBool>,
         foreground: Arc<AtomicBool>,
+        tree: Arc<Mutex<driver::UiNode>>,
     }
 
     impl OsDriver for NoDriver {
@@ -711,7 +883,7 @@ mod tests {
                     message: "the window could not be read".into(),
                 });
             }
-            Ok(driver::UiNode::default())
+            Ok(self.tree.lock().unwrap().clone())
         }
 
         fn perform(&self, _: &driver::InputAction) -> driver::Result<()> {
@@ -797,6 +969,7 @@ mod tests {
             tree_fails: Arc::new(AtomicBool::new(false)),
             paused: Arc::new(AtomicBool::new(false)),
             foreground: Arc::new(AtomicBool::new(true)),
+            tree: Arc::new(Mutex::new(driver::UiNode::default())),
             allowlist,
         };
         let driver: Arc<dyn OsDriver> = Arc::new(NoDriver {
@@ -805,6 +978,7 @@ mod tests {
             tree_fails: Arc::clone(&control.tree_fails),
             paused: Arc::clone(&control.paused),
             foreground: Arc::clone(&control.foreground),
+            tree: Arc::clone(&control.tree),
         });
         let snapshots = Arc::new(Fixed::new(resolution));
         let resolver: Arc<dyn SnapshotResolver> = snapshots.clone();
@@ -1119,6 +1293,260 @@ mod tests {
         assert_eq!(control.tree_reads.load(Ordering::SeqCst), 0);
         assert_eq!(store.expired.load(Ordering::SeqCst), 0);
         assert_eq!(result.issues[0].kind, IssueKind::Unsupported);
+    }
+
+    fn scroll_to_request() -> ActionRequest {
+        ActionRequest {
+            verb: "scroll-to".into(),
+            target: Some(ActionTarget::Node(reference())),
+            args: serde_json::json!({
+                "name": "Fixture target",
+                "role": "ListItem",
+                "direction": "down",
+            }),
+        }
+    }
+
+    fn named_list_item(name: &str, id: Option<&str>) -> driver::UiNode {
+        driver::UiNode {
+            role: driver::UiRole::ListItem,
+            name: Some(name.into()),
+            id: id.map(|id| NodeId(id.into())),
+            enabled: true,
+            ..driver::UiNode::default()
+        }
+    }
+
+    fn tree_with(children: Vec<driver::UiNode>) -> driver::UiNode {
+        driver::UiNode {
+            role: driver::UiRole::Window,
+            children,
+            ..driver::UiNode::default()
+        }
+    }
+
+    /// The renewed tree with the container `reference()` targets, so a scroll-to match can be
+    /// scoped to it.
+    fn tree_with_container(children: Vec<driver::UiNode>) -> driver::UiNode {
+        driver::UiNode {
+            role: driver::UiRole::List,
+            id: Some(NodeId("uia-rt:1.2".into())),
+            children,
+            ..driver::UiNode::default()
+        }
+    }
+
+    #[test]
+    fn a_scroll_to_verifies_its_named_target_in_the_one_renewed_tree() {
+        let (tools, control, store) =
+            tools_with_state(policy(&["scroll-to"], &[]), found(), Some(binding()));
+        *control.tree.lock().unwrap() =
+            tree_with_container(vec![named_list_item("Fixture target", Some("uia-rt:2.15"))]);
+        let result = tools.call(&act_call(scroll_to_request()), &Cancel::default());
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
+        let summary = result.action.expect("an act result carries a summary");
+        assert!(summary.dispatched && summary.verified);
+        assert!(summary.snapshot.is_some());
+        assert_eq!(control.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(control.tree_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(store.expired.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store.resolve(&reference()),
+            NodeResolution::Expired(Expiry::AnotherSnapshot)
+        );
+        let offer = tools.take_offer().expect("the panel records the action");
+        assert!(matches!(
+            offer.report.outcome,
+            ActionOutcome::Done { verified: true, .. }
+        ));
+        assert_eq!(offer.report.receipt.observation.postcondition, Some(true));
+    }
+
+    #[test]
+    fn a_scroll_to_verifies_the_padded_name_the_engine_trimmed() {
+        let (tools, control, _) =
+            tools_with_state(policy(&["scroll-to"], &[]), found(), Some(binding()));
+        *control.tree.lock().unwrap() =
+            tree_with_container(vec![named_list_item("Fixture target", Some("uia-rt:2.15"))]);
+        let mut request = scroll_to_request();
+        request.args = serde_json::json!({
+            "name": " Fixture target ",
+            "role": " ListItem ",
+            "direction": "down",
+        });
+        let result = tools.call(&act_call(request), &Cancel::default());
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
+        assert!(result.action.unwrap().verified);
+    }
+
+    #[test]
+    fn a_scroll_to_verifies_a_target_named_by_the_snapshot_prefix() {
+        let (tools, control, _) =
+            tools_with_state(policy(&["scroll-to"], &[]), found(), Some(binding()));
+        let live = format!("{} tail", "中".repeat(driver::SNAPSHOT_NAME_CHARS + 40));
+        let shown: String = live.chars().take(driver::SNAPSHOT_NAME_CHARS).collect();
+        *control.tree.lock().unwrap() =
+            tree_with_container(vec![named_list_item(&live, Some("uia-rt:2.15"))]);
+        let mut request = scroll_to_request();
+        request.args = serde_json::json!({
+            "name": shown,
+            "direction": "down",
+        });
+        let result = tools.call(&act_call(request), &Cancel::default());
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
+        assert!(result.action.unwrap().verified);
+    }
+
+    #[test]
+    fn a_scroll_to_verifies_a_target_named_as_the_snapshot_escaped_it() {
+        let (tools, control, _) =
+            tools_with_state(policy(&["scroll-to"], &[]), found(), Some(binding()));
+        *control.tree.lock().unwrap() =
+            tree_with_container(vec![named_list_item("Say \"hi\"", Some("uia-rt:2.15"))]);
+        let mut request = scroll_to_request();
+        request.args = serde_json::json!({
+            "name": "Say \\\"hi\\\"",
+            "direction": "down",
+        });
+        let result = tools.call(&act_call(request), &Cancel::default());
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
+        assert!(result.action.unwrap().verified);
+    }
+
+    #[test]
+    fn a_scroll_to_whose_target_is_absent_or_repeated_says_so_and_does_not_verify() {
+        let (tools, control, _) =
+            tools_with_state(policy(&["scroll-to"], &[]), found(), Some(binding()));
+        *control.tree.lock().unwrap() =
+            tree_with_container(vec![named_list_item("Something else", None)]);
+        let result = tools.call(&act_call(scroll_to_request()), &Cancel::default());
+        let summary = result.action.expect("an act result carries a summary");
+        assert!(summary.dispatched);
+        assert!(!summary.verified);
+        assert_eq!(result.issues[0].kind, IssueKind::Expired);
+        assert!(result.issues[0].message.contains("no node named"));
+    }
+
+    #[test]
+    fn a_missing_scroll_to_target_is_expired_when_only_the_text_was_capped() {
+        let request = scroll_to_request();
+        let mut report = dispatched_report(&request);
+        let renewed = Renewed {
+            id: SnapshotId("snap-capped".into()),
+            source: None,
+            text: String::new(),
+            truncated: true,
+            walk_truncated: false,
+            root: Some(tree_with_container(vec![named_list_item(
+                "Something else",
+                None,
+            )])),
+        };
+        apply_scroll_to_match(&request, &mut report, &renewed);
+        assert_eq!(report.receipt.issues[0].kind, IssueKind::Expired);
+    }
+
+    #[test]
+    fn a_scroll_to_with_more_than_one_target_is_ambiguous_and_does_not_verify() {
+        let (tools, control, _) =
+            tools_with_state(policy(&["scroll-to"], &[]), found(), Some(binding()));
+        *control.tree.lock().unwrap() = tree_with_container(vec![
+            named_list_item("Fixture target", None),
+            named_list_item("Fixture target", None),
+        ]);
+        let result = tools.call(&act_call(scroll_to_request()), &Cancel::default());
+        let summary = result.action.expect("an act result carries a summary");
+        assert!(summary.dispatched);
+        assert!(!summary.verified);
+        assert_eq!(result.issues[0].kind, IssueKind::Ambiguous);
+    }
+
+    #[test]
+    fn a_scroll_to_match_outside_the_container_does_not_verify() {
+        let (tools, control, _) =
+            tools_with_state(policy(&["scroll-to"], &[]), found(), Some(binding()));
+        *control.tree.lock().unwrap() = tree_with(vec![
+            tree_with_container(vec![named_list_item("Something else", None)]),
+            named_list_item("Fixture target", Some("uia-rt:3.1")),
+        ]);
+        let result = tools.call(&act_call(scroll_to_request()), &Cancel::default());
+        let summary = result.action.expect("an act result carries a summary");
+        assert!(summary.dispatched);
+        assert!(!summary.verified);
+        assert_eq!(result.issues[0].kind, IssueKind::Expired);
+        assert!(result.issues[0].message.contains("no node named"));
+    }
+
+    #[test]
+    fn a_scroll_to_whose_container_is_gone_does_not_verify() {
+        let (tools, control, _) =
+            tools_with_state(policy(&["scroll-to"], &[]), found(), Some(binding()));
+        *control.tree.lock().unwrap() =
+            tree_with(vec![named_list_item("Fixture target", Some("uia-rt:3.1"))]);
+        let result = tools.call(&act_call(scroll_to_request()), &Cancel::default());
+        let summary = result.action.expect("an act result carries a summary");
+        assert!(summary.dispatched);
+        assert!(!summary.verified);
+        assert_eq!(result.issues[0].kind, IssueKind::Downgraded);
+        assert!(result.issues[0].message.contains("container"));
+    }
+
+    #[test]
+    fn a_scroll_to_does_not_verify_the_container_itself() {
+        let (tools, control, _) =
+            tools_with_state(policy(&["scroll-to"], &[]), found(), Some(binding()));
+        let mut container = tree_with_container(vec![named_list_item("Something else", None)]);
+        container.name = Some("Fixture target".into());
+        *control.tree.lock().unwrap() = tree_with(vec![container]);
+        let mut request = scroll_to_request();
+        request.args = serde_json::json!({
+            "name": "Fixture target",
+            "direction": "down",
+        });
+        let result = tools.call(&act_call(request), &Cancel::default());
+        let summary = result.action.expect("an act result carries a summary");
+        assert!(summary.dispatched);
+        assert!(!summary.verified);
+        assert_eq!(result.issues[0].kind, IssueKind::Expired);
+    }
+
+    #[test]
+    fn a_scroll_to_needs_the_container_to_advertise_scroll() {
+        let resolution = NodeResolution::Found {
+            snapshot: snapshot_with(vec![driver::NodeActionKind::Invoke]),
+            node: NodeId("uia-rt:1.2".into()),
+        };
+        let (tools, control, store) =
+            tools_with_state(policy(&["scroll-to"], &[]), resolution, Some(binding()));
+        let result = tools.call(&act_call(scroll_to_request()), &Cancel::default());
+        assert_eq!(control.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(control.tree_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(store.expired.load(Ordering::SeqCst), 0);
+        assert_eq!(result.issues[0].kind, IssueKind::Unsupported);
+        assert!(result.issues[0].message.contains("`scroll`"));
+    }
+
+    #[test]
+    fn a_panel_scroll_to_verifies_the_same_target_as_the_tool_path() {
+        let (tools, control, _) =
+            tools_with_state(policy(&["scroll-to"], &[]), found(), Some(binding()));
+        *control.tree.lock().unwrap() =
+            tree_with_container(vec![named_list_item("Fixture target", Some("uia-rt:2.15"))]);
+        let renewal = tools.scroll_renewal();
+        let request = scroll_to_request();
+        let mut report = dispatched_report(&request);
+        renewal.renew_report(&request, &mut report);
+        assert!(
+            report.receipt.issues.is_empty(),
+            "{:?}",
+            report.receipt.issues
+        );
+        assert!(report.receipt.verified);
+        assert_eq!(report.receipt.observation.postcondition, Some(true));
+        assert!(matches!(
+            report.outcome,
+            ActionOutcome::Done { verified: true, .. }
+        ));
     }
 
     #[test]

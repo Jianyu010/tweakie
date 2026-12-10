@@ -1,0 +1,15 @@
+# The stable identities of windows-scroll-to.ps1. The details list has more rows than fit, so it
+# advertises the scroll pattern; the button advertises invoke only, so a scroll-to on it is
+# refused.
+
+[[control]]
+alias = "list"
+role = "List"
+name = "Fixture list"
+actions = ["scroll"]
+
+[[control]]
+alias = "button"
+role = "Button"
+name = "Fixture apply"
+actions = ["invoke"]
