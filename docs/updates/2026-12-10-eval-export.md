@@ -15,8 +15,11 @@
   exports are always two files; a failed write removes its partial file.
 
   The folder is picked with the native dialog (`IFileDialog` with `FOS_PICKFOLDERS` on Windows,
-  `NSOpenPanel` on macOS) and revealed through the OS (`cmd /C start` and `open`). The page
-  reports a saved folder that disappeared before an export is attempted. Exported content, the
+  `NSOpenPanel` on macOS) and revealed through the OS (`ShellExecuteW` on Windows, `open` on
+  macOS) from the last path this process wrote, so the page cannot point the action at an
+  arbitrary file and no shell command line is built. The page reports a saved folder that
+  disappeared before an export is attempted. A non-string `exportDir` in a hand-edited settings
+  file reads as the default instead of resetting every other setting. Exported content, the
   recording surface, the look trigger and the Word loop are unchanged.
 
   Unit tests cover timestamped unique names, default-folder creation, a missing chosen folder

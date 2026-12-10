@@ -504,6 +504,7 @@
   "error.export-picker-stopped": "目录选择器意外停止。",
   "error.export-picker-unsupported": "此平台不支持选择目录。",
   "error.export-file-missing": "导出的文件已不存在：{path}。",
+  "error.export-none": "尚未写出任何评估导出文件。",
   "error.export-default-dir": "找不到可用的下载目录：{error}。",
   "error.export-dir-missing": "导出目录不存在：{path}。请更换导出位置或恢复默认。",
   "error.export-dir-not-folder": "该路径不是文件夹：{path}。导出位置未更改。",

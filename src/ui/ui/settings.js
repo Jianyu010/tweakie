@@ -957,7 +957,7 @@ $("eval-default").onclick = async () => {
 $("eval-open").onclick = async () => {
   if (!lastExportPath) return;
   try {
-    await invoke("open_export_folder", { path: lastExportPath });
+    await invoke("open_export_folder");
   } catch (e) {
     UI.status(
       $("eval-status"),

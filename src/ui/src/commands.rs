@@ -1173,9 +1173,9 @@ fn save_export(
     let settings = lock(&state.settings).clone();
     let dir = crate::export::resolve(app, &settings)?;
     let path = crate::export::write(&dir, stem, text)?;
-    Ok(ExportSaved {
-        path: path.to_string_lossy().into_owned(),
-    })
+    let saved = path.to_string_lossy().into_owned();
+    *lock(&state.last_export) = Some(path);
+    Ok(ExportSaved { path: saved })
 }
 
 /// Opens the native folder picker and saves the choice. A cancelled dialog changes nothing,
@@ -1198,10 +1198,17 @@ pub fn set_export_dir(
     store_export_dir(&app, &state, dir)
 }
 
-/// Opens the folder holding the last export. Only an existing file may be revealed.
+/// Opens the folder holding the last export. The path is the one this process wrote, so the
+/// page cannot point it at an arbitrary file.
 #[tauri::command]
-pub fn open_export_folder(path: String) -> Result<(), String> {
-    crate::export::reveal(std::path::Path::new(&path))
+pub fn open_export_folder(state: State<'_, App>) -> Result<(), String> {
+    let path = lock(&state.last_export).clone().ok_or_else(|| {
+        tr(
+            "error.export-none",
+            "No evaluation export has been written yet.",
+        )
+    })?;
+    crate::export::reveal(&path)
 }
 
 fn store_export_dir(

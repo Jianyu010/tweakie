@@ -323,16 +323,24 @@ fn pick_directory_impl() -> Result<Option<PathBuf>, String> {
 
 #[cfg(target_os = "windows")]
 fn reveal_dir(dir: &Path) -> Result<(), String> {
-    // `status` reaps the short-lived launcher; a `start` that failed must not report success.
-    let status = std::process::Command::new("cmd")
-        .args(["/C", "start", ""])
-        .arg(dir)
-        .status()
-        .map_err(|error| error.to_string())?;
-    if status.success() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::HSTRING;
+
+    // ShellExecute takes the folder as a parameter, so a name with `&`, `%` or quotes is data
+    // rather than something `cmd /C` would re-parse (#539 F1).
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    let target = HSTRING::from_wide(&wide);
+    let operation = HSTRING::from("open");
+    // SAFETY: both strings outlive the call; no shell command line is built.
+    let result = unsafe { ShellExecuteW(None, &operation, &target, None, None, SW_SHOWNORMAL) };
+    // ShellExecute reports success as a value above 32; anything else is an error code.
+    let code = result.0 as isize;
+    if code > 32 {
         Ok(())
     } else {
-        Err(open_error(&status.to_string()))
+        Err(open_error(&code.to_string()))
     }
 }
 
