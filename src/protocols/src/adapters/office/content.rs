@@ -38,6 +38,7 @@ pub const MAX_EXCEL_CELL_CHARS: usize = 1_500;
 
 /// How many cells one read scans while looking for non-empty ones. Empty cells carry no content
 /// and are skipped, but a sparse used range must not cost a COM call per empty cell.
+#[cfg(any(windows, test))]
 pub(super) const SCAN_CELLS_PER_READ: usize = 200;
 
 /// Appended to a cell cut at the character cap, so the model never mistakes it for the whole
@@ -560,13 +561,16 @@ fn cell_hash(document_id: &str, sheet: &str, address: &str, text: &str, truncate
     format!("sha1:{:x}", hasher.finalize())
 }
 
-/// One page of cells and the next page's first position, if any.
+/// One page of cells and the next page's first position, if any. The scan also runs in tests, so
+/// the alias is not dead code on a platform without the COM binding.
+#[cfg(any(windows, test))]
 pub(super) type ExcelPage = (Vec<ExcelCellSnapshot>, Option<(u32, u32)>);
 
 /// Walk one target row-major from `from` (its top-left when absent), collecting non-empty cells
 /// up to the node and scan caps, and report where the next page starts. An empty cell is skipped
 /// but still counts against the scan cap, so a sparse region never costs a COM call per empty
 /// cell in the whole sheet.
+#[cfg(any(windows, test))]
 pub(super) fn scan_page(
     bounds: (u32, u32, u32, u32),
     from: Option<(u32, u32)>,
