@@ -44,6 +44,10 @@ pub struct Settings {
     /// Apps whose pixels and text may leave the device. Empty denies every app (#177).
     #[serde(default, deserialize_with = "allowed_apps_from_json")]
     pub allowed_apps: Vec<AllowedApp>,
+    /// Where the Proactive page writes its evaluation exports. `None` is the default: a
+    /// `Tweakie` folder inside the user's download folder, created on first export (#534).
+    #[serde(default, deserialize_with = "export_dir_from_json")]
+    pub export_dir: Option<String>,
 }
 
 impl Default for Settings {
@@ -61,6 +65,7 @@ impl Default for Settings {
             record_notice_shown: false,
             proactive_auto_off: false,
             allowed_apps: Vec::new(),
+            export_dir: None,
         }
     }
 }
@@ -118,6 +123,25 @@ where
     Ok(match Saved::deserialize(deserializer)? {
         Saved::Tag(tag) => LanguageSetting::from_tag(&tag),
         Saved::Other(_) => LanguageSetting::System,
+    })
+}
+
+/// Reads a non-string export folder as the default instead of failing the whole file: a number
+/// or object in a hand edit must not reset the agent, model and allowlist (#539 F3).
+fn export_dir_from_json<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[allow(dead_code)]
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        Dir(String),
+        Other(serde_json::Value),
+    }
+    Ok(match Saved::deserialize(deserializer)? {
+        Saved::Dir(dir) => Some(dir),
+        Saved::Other(_) => None,
     })
 }
 
@@ -419,6 +443,7 @@ mod tests {
                 named("com.bank.app", "Bank"),
                 named("com.apple.mail", "Mail"),
             ],
+            export_dir: Some("/tmp/tweakie-exports".into()),
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
@@ -432,6 +457,7 @@ mod tests {
         assert!(!raw.contains("companionEnabled"), "{raw}");
         assert!(raw.contains(r#""allowedApps""#), "{raw}");
         assert!(!raw.contains("deniedApps"), "{raw}");
+        assert!(raw.contains(r#""exportDir""#), "{raw}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -448,6 +474,10 @@ mod tests {
         );
         assert!(!settings.record_notice_shown);
         assert!(settings.allowed_apps.is_empty());
+        assert_eq!(
+            settings.export_dir, None,
+            "the built-in export folder is the default"
+        );
     }
 
     #[test]
@@ -506,6 +536,21 @@ mod tests {
                 .unwrap();
         assert!(strings.allowed_apps.is_empty());
         assert!(entries.allowed_apps.is_empty());
+    }
+
+    #[test]
+    fn a_non_string_export_dir_does_not_reset_the_other_settings() {
+        for value in ["42", "null", r#"{"path":"/tmp"}"#, "true"] {
+            let settings: Settings = serde_json::from_str(&format!(
+                r#"{{"exportDir":{value},"agent":"anthropic-api","rememberText":false}}"#
+            ))
+            .unwrap();
+            assert_eq!(settings.export_dir, None, "a {value} folder is the default");
+            assert_eq!(settings.agent, Some(AgentChoice::AnthropicApi));
+            assert!(!settings.remember_text);
+        }
+        let settings: Settings = serde_json::from_str(r#"{"exportDir":" /tmp/exports "}"#).unwrap();
+        assert_eq!(settings.export_dir.as_deref(), Some(" /tmp/exports "));
     }
 
     #[test]

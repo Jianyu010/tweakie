@@ -8,6 +8,7 @@
 
 mod commands;
 mod companion;
+mod export;
 mod i18n;
 mod proactive;
 mod reader_job;
@@ -278,6 +279,9 @@ pub struct App {
     pub look_host: OnceLock<Arc<Mutex<LookHost>>>,
     /// The Word loop's metadata timeline: content operations and authorization cards.
     pub loop_metrics: Arc<Mutex<LoopMetrics>>,
+    /// The last evaluation export this process wrote. "Open containing folder" reveals this
+    /// path, never one the page supplies (#534).
+    pub last_export: Mutex<Option<PathBuf>>,
 }
 
 /// One walk leg, interpolated in physical pixels between its endpoints; `from`/`to` are the
@@ -3787,6 +3791,9 @@ fn main() {
             commands::revoke_action_grant,
             commands::export_look_timeline,
             commands::export_loop_metrics,
+            commands::choose_export_dir,
+            commands::set_export_dir,
+            commands::open_export_folder,
             commands::close_panel,
             commands::new_conversation,
             commands::set_mode,
@@ -4006,6 +4013,7 @@ fn main() {
                 _text_sampler: text_sampler,
                 look_host: OnceLock::new(),
                 loop_metrics: Arc::new(Mutex::new(LoopMetrics::new())),
+                last_export: Mutex::new(None),
             });
 
             let handle = app.handle();
