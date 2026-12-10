@@ -53,6 +53,7 @@ pub(crate) const DOCUMENT_PROBE_CHARS: usize = 2_000;
 
 mod platform {
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::thread;
     use std::time::Duration;
@@ -85,6 +86,9 @@ mod platform {
     /// creates and owns the client; callers only send a pid and wait for counts.
     pub(crate) struct PatternProbe {
         tx: Sender<Request>,
+        /// Set once a run timed out or the worker vanished. A stuck provider would otherwise
+        /// make every later run wait the full timeout behind the same unanswered request.
+        dead: AtomicBool,
     }
 
     impl PatternProbe {
@@ -95,21 +99,32 @@ mod platform {
                 .name("web-probe-uia".into())
                 .spawn(move || worker(rx, ready_tx))
                 .map_err(|error| format!("could not start the probe worker: {error}"))?;
-            match ready_rx.recv() {
-                Ok(Ok(())) => Ok(Self { tx }),
+            // A worker that hangs before it is ready must not block the gate forever.
+            match ready_rx.recv_timeout(REPLY_TIMEOUT) {
+                Ok(Ok(())) => Ok(Self {
+                    tx,
+                    dead: AtomicBool::new(false),
+                }),
                 Ok(Err(error)) => Err(error),
-                Err(_) => Err("the probe worker stopped before it was ready".into()),
+                Err(_) => Err("the probe worker did not become ready within 5 s".into()),
             }
         }
 
         pub(crate) fn probe(&self, pid: u32) -> PatternReport {
+            if self.dead.load(Ordering::Acquire) {
+                return failed("the probe stopped answering an earlier run");
+            }
             let (reply, answer) = mpsc::channel();
             if self.tx.send(Request::Probe { pid, reply }).is_err() {
+                self.dead.store(true, Ordering::Release);
                 return failed("the probe worker is gone");
             }
             match answer.recv_timeout(REPLY_TIMEOUT) {
                 Ok(report) => report,
-                Err(_) => failed("the probe did not answer within 5 s"),
+                Err(_) => {
+                    self.dead.store(true, Ordering::Release);
+                    failed("the probe did not answer within 5 s")
+                }
             }
         }
     }
@@ -201,8 +216,12 @@ mod platform {
             }
             Err(error) => return failed(&format!("GetFocusedElement failed: {error}")),
         };
-        if !belongs_to(automation, &focused, pid) {
-            return report(PatternMode::CrossProcess, None);
+        match belongs_to(automation, &focused, pid) {
+            Ok(true) => {}
+            // Another process owns the focus; that is a finding, not a probe failure.
+            Ok(false) => return report(PatternMode::CrossProcess, None),
+            // The walk itself failed, so the focus cannot be blamed; say what really failed.
+            Err(error) => return failed(&format!("RawViewWalker failed: {error}")),
         }
         // A password field must not be read even when it exposes a text pattern.
         let password = match unsafe { focused.CurrentIsPassword() } {
@@ -235,25 +254,41 @@ mod platform {
         let Some(pattern) = pattern else {
             return report;
         };
+        // A failed provider call must not read as an empty selection or an empty document; the
+        // first error is carried out so the gate can tell the two apart.
+        let mut failures: Vec<String> = Vec::new();
         // SAFETY: reads from a live pattern; no copy, focus or scroll is triggered.
-        if let Ok(ranges) = unsafe { pattern.GetSelection() } {
-            report.selection_ranges = unsafe { ranges.Length() }.ok().unwrap_or(0).max(0) as usize;
-            for index in 0..report.selection_ranges {
-                let Ok(range) = (unsafe { ranges.GetElement(index as i32) }) else {
-                    continue;
-                };
-                let Ok(text) = (unsafe { range.GetText(DOCUMENT_PROBE_CHARS as i32) }) else {
-                    continue;
-                };
-                report.selected_chars += text.to_string().chars().count();
+        match unsafe { pattern.GetSelection() } {
+            Ok(ranges) => {
+                report.selection_ranges =
+                    unsafe { ranges.Length() }.ok().unwrap_or(0).max(0) as usize;
+                for index in 0..report.selection_ranges {
+                    let range = match unsafe { ranges.GetElement(index as i32) } {
+                        Ok(range) => range,
+                        Err(error) => {
+                            failures.push(format!("selection range {index} failed: {error}"));
+                            continue;
+                        }
+                    };
+                    match unsafe { range.GetText(DOCUMENT_PROBE_CHARS as i32) } {
+                        Ok(text) => report.selected_chars += text.to_string().chars().count(),
+                        Err(error) => {
+                            failures.push(format!("selection range {index} text failed: {error}"));
+                        }
+                    }
+                }
             }
+            Err(error) => failures.push(format!("GetSelection failed: {error}")),
         }
         // SAFETY: reads the document range, capped; no state is changed.
-        if let Ok(range) = unsafe { pattern.DocumentRange() }
-            && let Ok(text) = unsafe { range.GetText(DOCUMENT_PROBE_CHARS as i32) }
-        {
-            report.document_chars = text.to_string().chars().count();
+        match unsafe { pattern.DocumentRange() } {
+            Ok(range) => match unsafe { range.GetText(DOCUMENT_PROBE_CHARS as i32) } {
+                Ok(text) => report.document_chars = text.to_string().chars().count(),
+                Err(error) => failures.push(format!("document range text failed: {error}")),
+            },
+            Err(error) => failures.push(format!("DocumentRange failed: {error}")),
         }
+        report.detail = failures.join("; ");
         report
     }
 
@@ -261,11 +296,14 @@ mod platform {
     /// inside one of its windows, or a renderer element whose parent chain reaches one. Chromium's
     /// page content runs in a helper process and reports no window handle of its own, so the walk
     /// is what ties it to the browser the user is looking at.
-    fn belongs_to(automation: &IUIAutomation, element: &IUIAutomationElement, pid: u32) -> bool {
-        let walker = match unsafe { automation.RawViewWalker() } {
-            Ok(walker) => walker,
-            Err(_) => return false,
-        };
+    fn belongs_to(
+        automation: &IUIAutomation,
+        element: &IUIAutomationElement,
+        pid: u32,
+    ) -> windows::core::Result<bool> {
+        // A walker that cannot be created is a client failure, not evidence that another
+        // process owns the focus.
+        let walker = unsafe { automation.RawViewWalker() }?;
         let mut current = Some(element.clone());
         // Real trees are a handful deep; the cap only bounds a provider that misreports parents.
         for _ in 0..30 {
@@ -277,7 +315,7 @@ mod platform {
                 .ok()
                 .and_then(|element_pid| u32::try_from(element_pid).ok());
             if element_pid == Some(pid) {
-                return true;
+                return Ok(true);
             }
             // SAFETY: reads a property of a live element; no state is changed.
             if let Ok(window) = (unsafe { element.CurrentNativeWindowHandle() })
@@ -287,13 +325,13 @@ mod platform {
                 // SAFETY: plain state query on a window handle the element reported.
                 unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
                 if owner == pid {
-                    return true;
+                    return Ok(true);
                 }
             }
             // SAFETY: reads the parent from a live walker; no state is changed.
             current = unsafe { walker.GetParentElement(&element) }.ok();
         }
-        false
+        Ok(false)
     }
 }
 

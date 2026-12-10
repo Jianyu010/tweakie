@@ -1511,6 +1511,15 @@ fn web_gate_windows(target: BrowserTarget, runs: usize, wait_seconds: u64) -> Ex
     // The driver reads only apps on Tweakie's allowlist. This diagnostic asks for one app for
     // its own process, the same way the user would allow the browser it is measuring.
     driver.set_allowed_apps(vec![id]);
+    // Bind the tree reads to this process instance, as the product's foreground tree read does:
+    // a reused pid and window handle after the browser exits must not read another process.
+    let expected_started_at = match driver.process_identity(pid) {
+        Ok(identity) => identity.and_then(|identity| identity.started_at),
+        Err(error) => {
+            println!("web gate: the driver could not read the browser's process identity: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     println!("web gate: {name} is in the foreground (pid bound); runs={runs}");
 
     let probe = match web_probe::PatternProbe::new() {
@@ -1528,16 +1537,20 @@ fn web_gate_windows(target: BrowserTarget, runs: usize, wait_seconds: u64) -> Ex
     let mut selection_with_text = 0usize;
     let mut selection_empty = 0usize;
     let mut selection_errors = 0usize;
-    let mut max_selected_chars = 0usize;
+    let mut shared_selected_chars = 0usize;
+    let mut pattern_selected_chars = 0usize;
     let mut max_document_chars = 0usize;
-    let mut tree_shape: Option<(usize, usize, bool)> = None;
+    let mut tree_reads = 0usize;
+    let mut tree_nodes = 0usize;
+    let mut tree_chars = 0usize;
+    let mut tree_truncated = false;
     let mut tree_errors = 0usize;
     for run in 1..=runs {
         let started = Instant::now();
         match driver.selected_text(Some(&focused)) {
             Ok(Some(text)) => {
                 selection_with_text += 1;
-                max_selected_chars = max_selected_chars.max(text.chars().count());
+                shared_selected_chars = shared_selected_chars.max(text.chars().count());
             }
             Ok(None) => selection_empty += 1,
             Err(error) => {
@@ -1554,24 +1567,29 @@ fn web_gate_windows(target: BrowserTarget, runs: usize, wait_seconds: u64) -> Ex
         pattern_samples.push(started.elapsed());
         *modes.entry(report.mode.label()).or_default() += 1;
         pattern_present |= report.mode.present();
-        max_selected_chars = max_selected_chars.max(report.selected_chars);
+        pattern_selected_chars = pattern_selected_chars.max(report.selected_chars);
         max_document_chars = max_document_chars.max(report.document_chars);
         if run == 1 && !report.detail.is_empty() {
-            println!("web gate: the text pattern probe failed: {}", report.detail);
+            println!(
+                "web gate: the text pattern probe reported an error: {}",
+                report.detail
+            );
         }
 
         let started = Instant::now();
         match driver.ui_tree(&UiTreeRequest {
             expected_pid: Some(pid),
             expected_window: focused.window,
+            expected_started_at,
             ..UiTreeRequest::default()
         }) {
             Ok(root) => {
                 tree_samples.push(started.elapsed());
+                tree_reads += 1;
                 let (text, truncated) = render_snapshot_tree(&root);
-                if run == 1 {
-                    tree_shape = Some((count_tree_nodes(&root), text.chars().count(), truncated));
-                }
+                tree_nodes = tree_nodes.max(count_tree_nodes(&root));
+                tree_chars = tree_chars.max(text.chars().count());
+                tree_truncated |= truncated;
             }
             Err(error) => {
                 tree_errors += 1;
@@ -1588,15 +1606,16 @@ fn web_gate_windows(target: BrowserTarget, runs: usize, wait_seconds: u64) -> Ex
         .collect::<Vec<_>>()
         .join(", ");
     println!(
-        "web gate: focused element: {modes}; selected ranges up to {} chars, document up to {} \
+        "web gate: focused element: {modes}; pattern selection up to {} chars, document up to {} \
          chars (probe cap {})",
-        max_selected_chars,
+        pattern_selected_chars,
         max_document_chars,
         web_probe::DOCUMENT_PROBE_CHARS
     );
     println!(
-        "web gate: shared selection: text on {selection_with_text}/{runs}, empty or unreadable on \
-         {selection_empty}, errors {selection_errors}"
+        "web gate: shared selection: text on {selection_with_text}/{runs} (up to {} chars), \
+         empty or unreadable on {selection_empty}, errors {selection_errors}",
+        shared_selected_chars
     );
     let (selection50, selection95) = percentiles(selection_samples);
     let (pattern50, pattern95) = percentiles(pattern_samples);
@@ -1607,25 +1626,28 @@ fn web_gate_windows(target: BrowserTarget, runs: usize, wait_seconds: u64) -> Ex
         millis(pattern50),
         millis(pattern95)
     );
-    match tree_shape {
-        Some((nodes, chars, truncated)) => {
-            let (tree50, tree95) = percentiles(tree_samples);
-            println!(
-                "web gate: tree: {nodes} nodes, {chars} rendered chars, truncated={truncated}, \
-                 p50={:.1} ms p95={:.1} ms; errors {tree_errors}",
-                millis(tree50),
-                millis(tree95)
-            );
-        }
-        None => println!("web gate: no bounded tree read succeeded ({tree_errors} errors)"),
+    if tree_reads > 0 {
+        let (tree50, tree95) = percentiles(tree_samples);
+        println!(
+            "web gate: tree: up to {tree_nodes} nodes, {tree_chars} rendered chars, \
+             truncated={tree_truncated}, p50={:.1} ms p95={:.1} ms over {tree_reads}/{runs} \
+             reads; errors {tree_errors}",
+            millis(tree50),
+            millis(tree95)
+        );
+    } else {
+        println!("web gate: no bounded tree read succeeded ({tree_errors} errors)");
     }
 
-    let tree_text = tree_shape.is_some_and(|(_, chars, _)| chars > 0);
+    let tree_text = tree_chars > 0;
     let conclusion = if pattern_present && max_document_chars > 0 {
         "continue: the focused element exposes a text pattern and readable document text"
+    } else if pattern_present && pattern_selected_chars > 0 {
+        "degrade: a text pattern exposes selection text but no document text; only a selection \
+         adapter is possible"
     } else if pattern_present {
-        "degrade: a text pattern exists but neither its selection nor its document range returned \
-         text"
+        "degrade: a text pattern exists but returned no text from either its selection or its \
+         document range"
     } else if tree_text {
         "degrade: no text pattern, but the bounded tree returns text; page-level text is unverified"
     } else {
