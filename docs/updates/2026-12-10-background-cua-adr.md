@@ -4,8 +4,9 @@
   move, no raising the target — not an asynchronous or invisible task.
 
   The model requests the mode explicitly on `desktop.act` and the default stays `inline`; the
-  runtime never infers it. One run declares one mode, later actions inherit it, and a mismatched
-  mode is refused so inline and background never mix silently. Guard matches app + verb + mode
+  runtime never infers it. One run declares one mode, every later action must repeat the same
+  mode explicitly, and a mismatched or omitted mode is refused so inline and background never
+  mix silently. Guard matches app + verb + mode
   exactly, so an inline grant never covers a background action and vice versa. Only the
   focus-independent semantic verbs may run in the background; typing, pasting, key presses and
   focus stay inline-only.

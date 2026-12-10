@@ -20,8 +20,9 @@ an asynchronous task, a minimized Tweakie, or an invisible operation. It is a ne
 capture exception, so the user must be able to see it and stop it. `inline` keeps its current
 meaning and foreground rule.
 
-Four questions gate any implementation: who chooses the mode, which verbs may run in the
-background, what the user sees, and what happens on conflict or failure.
+Five questions gate any implementation: who chooses the mode, which verbs may run in the
+background, how a background request is authorized and confirmed, what the user sees, and what
+happens on conflict or failure.
 
 ## Decision
 
@@ -32,10 +33,12 @@ background, what the user sees, and what happens on conflict or failure.
   unknown value is `Unknown`, not a guess. Parsing lives beside the existing `desktop.act`
   argument parser in `src/model-call/src/tools.rs`.
 - One action is one `desktop.act` call. A task is one `AgentRun`, which today performs at most
-  one write, and a bounded batch will later carry several actions. Within one run the first
-  action declares the mode and later actions inherit it by omitting `mode`; a call that names a
-  different mode is refused, so a run never silently mixes inline and background. A task that
-  needs the other mode is a new run.
+  one write, and a bounded batch will later carry several actions. `mode` is optional on every
+  call, and an omitted mode is always parsed as `inline`; it is never copied from an earlier
+  action or from the run. The first action fixes the run's mode, every later call must name the
+  same mode explicitly, and a different mode is refused, so a run never mixes inline and
+  background. Omitting the mode in a background run therefore means inline and is refused as a
+  mismatch, not resolved from history. A task that needs the other mode is a new run.
 - Guard matches app + verb + mode exactly (`ActionGrant.mode` and `grants::lookup`). A grant with
   no mode covers inline only. A background grant never accepts an inline request and an inline
   grant never accepts a background one. Authorization for one mode is not authorization for the
