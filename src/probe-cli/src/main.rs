@@ -33,17 +33,20 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use ambient_rt::api::{
-    DesktopBinding, DesktopTools, LookReplay, ToolDispatchPort, decode_loop, decode_timeline,
-    render_loop, render_replay, summarize_loop,
+    ContentApply, ContentApplyRequest, ContentRead, ContentReadPort, ContentReadRequest,
+    ContentReadResult, ContentTools, ContentWritePort, DesktopBinding, DesktopTools, LookReplay,
+    ToolDispatchPort, WorkspaceRead, WorkspaceReadPort, decode_loop, decode_timeline, render_loop,
+    render_replay, summarize_loop,
 };
 use common::Cancel;
 use contracts::{
     ActMode, ActionPolicy, ActionRequest, AttentionEvent, AttentionEventKind, Capabilities,
-    CaptureKind, CapturePolicySnapshot, ContextPayload, EvidenceContent, EvidenceHandle, Frame,
-    FrameTier, FreezeRequest, FreezeResponse, GetCapabilitiesRequest, ImageConsent, ImageReason,
-    Issue, IssueKind, LeaseId, MediaId, NodeId, NodeRef, ObservationEvent, ObservationId,
-    ObserveRequest, ObserveResponse, PROTOCOL_VERSION, ScreenMeta, SnapshotId, SnapshotScope,
-    ToolCall, ToolCallId, ToolResult, TraceEvent, TweakieTool,
+    CaptureKind, CapturePolicySnapshot, ContentEditRequest, ContentTarget, ContextPayload,
+    EditMode, EditOp, EvidenceContent, EvidenceHandle, Frame, FrameTier, FreezeRequest,
+    FreezeResponse, GetCapabilitiesRequest, ImageConsent, ImageReason, Issue, IssueKind, LeaseId,
+    MediaId, NodeId, NodeRef, ObservationEvent, ObservationId, ObserveRequest, ObserveResponse,
+    PROTOCOL_VERSION, ScreenMeta, SnapshotId, SnapshotScope, ToolCall, ToolCallId, ToolResult,
+    TraceEvent, TweakieTool,
 };
 use driver::{
     NodeActionKind, OsDriver, PauseReason, RunningApp, SnapshotStore, UiNode, UiTreeRequest,
@@ -1083,9 +1086,71 @@ fn word_content_gate(apps: &[RunningApp], runs: usize) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// The proposal gate needs a workspace answer; this one is not a workspace, so only the content
+/// read and the proposal path run.
+struct ProposalWorkspace;
+
+impl WorkspaceReadPort for ProposalWorkspace {
+    fn current(&self, _: &Cancel) -> WorkspaceRead {
+        WorkspaceRead::NotWorkspace
+    }
+}
+
+/// The live Excel read behind a proposal. The harness passes the cell's ref unchanged, so the
+/// target is resolved by the reader itself.
+struct ProposalContent {
+    reader: Arc<ExcelContentReader>,
+    context: ReaderContext,
+}
+
+impl ContentReadPort for ProposalContent {
+    fn read(&self, request: &ContentReadRequest, cancel: &Cancel) -> ContentRead {
+        let target = match request.target {
+            Some(ContentTarget::Selection) => Some(ExcelTarget::Selection),
+            Some(ContentTarget::Region) => Some(ExcelTarget::Region),
+            Some(ContentTarget::Paragraph | ContentTarget::Page) | None => None,
+        };
+        match self.reader.read(
+            &self.context,
+            target,
+            request
+                .reference
+                .as_ref()
+                .map(|reference| reference.0.as_str()),
+            request.cursor.as_deref(),
+            None,
+            cancel,
+        ) {
+            Ok(ExcelContentRead::Cells(result)) => ContentRead::Nodes(ContentReadResult {
+                nodes: result.nodes,
+                cursor: result.cursor,
+                redacted: result.redacted,
+                dirty: result.dirty,
+            }),
+            Ok(ExcelContentRead::Empty) => ContentRead::Empty,
+            Ok(ExcelContentRead::NoDocument) => ContentRead::NoDocument,
+            Ok(ExcelContentRead::NotExcel) => ContentRead::NotWorkspace,
+            Err(issue) => ContentRead::Failed(issue),
+        }
+    }
+}
+
+/// The write port behind the proposal gate: a proposal never reaches it, and if it did it would
+/// refuse rather than write the probe's workbook.
+struct ProposalWrite;
+
+impl ContentWritePort for ProposalWrite {
+    fn apply(&self, _: &ContentApplyRequest, _: &Cancel) -> ContentApply {
+        ContentApply::NotDone(Issue::new(
+            IssueKind::Unsupported,
+            "the proposal gate never writes",
+        ))
+    }
+}
+
 /// The Excel bounded-read gate: reads the selection and the used region, follows a cursor,
-/// re-reads a cell through its ref and checks the non-Excel case. A region page must stay within
-/// the node cap; a large region must page instead of returning the whole sheet.
+/// re-reads a cell through its ref, proposes an edit, and checks the non-Excel case. A region page
+/// must stay within the node cap; a large region must page instead of returning the whole sheet.
 fn excel_content_gate(apps: &[RunningApp], runs: usize) -> ExitCode {
     let Some(excel) = apps.iter().find(|app| is_excel_app(app)) else {
         println!("content gate: Excel is not running; start it with a workbook");
@@ -1099,7 +1164,7 @@ fn excel_content_gate(apps: &[RunningApp], runs: usize) -> ExitCode {
         }),
         ..ReaderContext::default()
     };
-    let reader = ExcelContentReader::new();
+    let reader = Arc::new(ExcelContentReader::new());
     let cancel = Cancel::default();
     let mut samples = Vec::new();
     let mut first = None;
@@ -1223,6 +1288,97 @@ fn excel_content_gate(apps: &[RunningApp], runs: usize) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+    }
+    // A proposal runs through the real content tools against a write port that refuses every
+    // write, so the gate proves the read-only path: a proposal id and a bounded diff, no action,
+    // and the cell's version unchanged afterwards. The receipt's text carries the cell's own
+    // text and is never printed; only counts and flags leave this block.
+    if let Some(cell) = first.nodes.first() {
+        let tools = ContentTools::new(
+            Arc::new(ProposalWorkspace),
+            Arc::new(ProposalContent {
+                reader: Arc::clone(&reader),
+                context: context.clone(),
+            }),
+            Arc::new(ProposalWrite),
+        );
+        let request = ContentEditRequest {
+            reference: cell.reference.clone(),
+            op: EditOp::Replace,
+            value: "proposed replacement".into(),
+            mode: EditMode::Propose,
+            expected_version: None,
+            proposal_id: None,
+        };
+        let started = Instant::now();
+        let result = tools.call(
+            &ToolCall {
+                id: ToolCallId("proposal-gate".into()),
+                tool: TweakieTool::ContentEdit { request },
+            },
+            &cancel,
+        );
+        samples.push(started.elapsed());
+        if !result.issues.is_empty() {
+            println!(
+                "content gate: the proposal was refused: {:?}: {}",
+                result.issues[0].kind, result.issues[0].message
+            );
+            return ExitCode::FAILURE;
+        }
+        let receipt = result
+            .bundle
+            .evidence
+            .first()
+            .and_then(|evidence| match &evidence.content {
+                EvidenceContent::Text(text) => Some(text),
+                _ => None,
+            });
+        let Some(receipt) = receipt else {
+            println!("content gate: the proposal returned no receipt");
+            return ExitCode::FAILURE;
+        };
+        let has_id = receipt.contains("proposal.id: ");
+        let effects_none = receipt.contains("effects: none");
+        if !has_id || !effects_none || result.action.is_some() {
+            println!(
+                "content gate: the proposal receipt is incomplete (id={has_id}, \
+                 effects_none={effects_none}, action={})",
+                result.action.is_some()
+            );
+            return ExitCode::FAILURE;
+        }
+        let reference = cell.reference.0.clone();
+        match reader.read(&context, None, Some(&reference), None, None, &cancel) {
+            Ok(ExcelContentRead::Cells(after))
+                if after.nodes.first().is_some_and(|node| {
+                    node.reference.0 == reference
+                        && node.version.target_hash == cell.version.target_hash
+                }) =>
+            {
+                println!(
+                    "content gate: the proposal returned a bounded diff of {} chars, no action, \
+                     and the cell did not change",
+                    receipt.chars().count()
+                );
+            }
+            Ok(other) => {
+                println!(
+                    "content gate: the cell changed or vanished after a proposal ({})",
+                    describe_excel_read(&other)
+                );
+                return ExitCode::FAILURE;
+            }
+            Err(issue) => {
+                println!(
+                    "content gate: the post-proposal read failed: {}",
+                    issue.message
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        println!("content gate: the first page is empty; the proposal case was skipped");
     }
     let region_started = Instant::now();
     match reader.read(

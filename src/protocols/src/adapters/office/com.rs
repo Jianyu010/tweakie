@@ -154,6 +154,10 @@ mod binding {
                 ));
             }
             let saved = workbook.boolean("Saved").ok();
+            // Both write-state properties must say the workbook is writable; an unreadable one
+            // leaves the cell nodes with no write capability.
+            let writable = workbook.boolean("ReadOnly").ok() == Some(false)
+                && workbook.boolean("HasPassword").ok() == Some(false);
             let sheet = workbook.object("ActiveSheet").map_err(|error| {
                 Issue::new(
                     IssueKind::Failed,
@@ -238,6 +242,7 @@ mod binding {
                 full_name,
                 name,
                 saved,
+                writable,
                 sheet: sheet_name,
                 target,
                 bounds,

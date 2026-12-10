@@ -221,7 +221,9 @@ impl ProposalStore {
         }
     }
 
-    /// Drop expired proposals and return a fresh id for the new one.
+    /// Drop expired proposals and any held proposal for the same target, then return a fresh id
+    /// for the new one: a target has at most one live proposal, so a superseded one cannot be
+    /// applied against a target the newer proposal was built from.
     fn insert(
         &mut self,
         reference: ContentRef,
@@ -231,6 +233,8 @@ impl ProposalStore {
         now: Instant,
     ) -> String {
         self.prune(now);
+        self.entries
+            .retain(|proposal| proposal.reference != reference);
         while self.entries.len() >= MAX_PROPOSALS {
             self.entries.pop_front();
         }
@@ -1988,6 +1992,26 @@ mod tests {
         assert!(second.contains("+ again"));
     }
 
+    #[test]
+    fn a_second_proposal_for_the_same_target_replaces_the_first() {
+        let (tools, _) = nodes_tools("hello world");
+        let first =
+            evidence_text(&tools.call(&edit(propose_request("hello there")), &Cancel::default()));
+        assert!(first.contains("proposal.id: proposal-1"));
+        let second =
+            evidence_text(&tools.call(&edit(propose_request("hello again")), &Cancel::default()));
+        assert!(second.contains("proposal.id: proposal-2"));
+        {
+            let store = tools.proposals.lock().unwrap();
+            assert_eq!(store.entries.len(), 1, "one live proposal per target");
+            assert_eq!(store.entries.front().unwrap().id, "proposal-2");
+        }
+        let mut apply = apply_without_version();
+        apply.proposal_id = Some("proposal-1".into());
+        let result = tools.call(&edit(apply), &Cancel::default());
+        assert!(result.issues[0].message.contains("not a held proposal"));
+    }
+
     fn node_version() -> TargetVersion {
         node("hello").version
     }
@@ -2187,9 +2211,9 @@ mod tests {
         );
         store.invalidate(&ContentRef("r-2".into()));
         assert!(store.take(&held, now).is_none(), "the target was written");
-        for _ in 0..=MAX_PROPOSALS {
+        for index in 0..=MAX_PROPOSALS {
             store.insert(
-                ContentRef("r-3".into()),
+                ContentRef(format!("r-3-{index}")),
                 EditOp::Replace,
                 "v".into(),
                 version.clone(),
