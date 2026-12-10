@@ -52,8 +52,8 @@ pub struct Draft {
     /// The attention epoch the draft was written for; the workspace it belongs to.
     pub epoch: u64,
     pub topic: String,
-    /// The workspace identity the packet named, when it named one. For anchoring and diagnostics;
-    /// the tray never displays it.
+    /// The stable app id the call authorized, when it named one. Opening the draft re-checks it
+    /// against the allowlist; the tray never displays it.
     pub workspace: Option<String>,
     pub source: DraftSource,
     pub created: SystemTime,

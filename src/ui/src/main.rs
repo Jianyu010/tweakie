@@ -3581,6 +3581,12 @@ pub(crate) fn sync_draft_item(state: &App) {
     }
 }
 
+/// Whether a draft's stored workspace still passes the allowlist. The draft keeps the stable id
+/// the call authorized, never the ring's display name, so this is the same key the worker used.
+fn draft_workspace_allowed(workspace: Option<&str>, allows: impl Fn(&str) -> bool) -> bool {
+    workspace.is_none_or(allows)
+}
+
 /// The tray's draft item: opens the waiting draft in the composer. A draft is taken only while
 /// proactive still allows it; turning the switch off drops it before this can run.
 fn open_draft(app: &AppHandle) {
@@ -3595,9 +3601,7 @@ fn open_draft(app: &AppHandle) {
     let Some(draft) = draft else { return };
     // The policy may have changed since the draft was written: text captured from an app the
     // user has since revoked is not opened.
-    if let Some(workspace) = &draft.workspace
-        && !state.capture_allows(workspace)
-    {
+    if !draft_workspace_allowed(draft.workspace.as_deref(), |id| state.capture_allows(id)) {
         return;
     }
     // The same opening as every other ask (hotkey, avatar, bubble Expand): fresh capture, a new
@@ -4113,6 +4117,23 @@ mod tests {
             None,
             "a backward wall clock is no signal, not a fresh focus"
         );
+    }
+
+    #[test]
+    fn a_draft_rechecks_the_stable_id_it_was_written_for() {
+        let allowlist = |id: &str| {
+            common::app_key(id)
+                == common::app_key(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
+        };
+        assert!(draft_workspace_allowed(
+            Some(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+            allowlist
+        ));
+        assert!(
+            !draft_workspace_allowed(Some("Microsoft Edge"), allowlist),
+            "the display name is not an allowlist key"
+        );
+        assert!(draft_workspace_allowed(None, allowlist));
     }
 
     #[test]
