@@ -57,8 +57,10 @@ pub fn write(text: &str) -> Result<(), String> {
     let _close = Close;
 
     // SAFETY: the block owns one moveable allocation; the clipboard takes it only when
-    // `SetClipboardData` succeeds, and the error path frees it. The allocation and copy happen
-    // before the clipboard is cleared, so a failed copy leaves what the user had intact.
+    // `SetClipboardData` succeeds, and the error path frees it. Allocating before clearing means
+    // an allocation failure leaves the user's contents intact; a failure after `EmptyClipboard`
+    // cannot restore them, because Windows offers no atomic replace and the cleared state is
+    // visible once the clipboard is unlocked.
     unsafe {
         let handle = GlobalAlloc(GMEM_MOVEABLE, bytes)
             .map_err(|error| format!("could not allocate clipboard memory: {error}"))?;
@@ -76,7 +78,9 @@ pub fn write(text: &str) -> Result<(), String> {
         let handle: HANDLE = HANDLE(handle.0);
         if let Err(error) = SetClipboardData(CF_UNICODETEXT.0 as u32, Some(handle)) {
             let _ = GlobalFree(Some(HGLOBAL(handle.0)));
-            return Err(format!("could not write the clipboard: {error}"));
+            return Err(format!(
+                "could not write the clipboard and its previous contents were cleared: {error}"
+            ));
         }
     }
     Ok(())
