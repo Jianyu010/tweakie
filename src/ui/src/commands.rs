@@ -122,9 +122,10 @@ fn write_ready(
 }
 
 /// The ask's live workspace metadata, bounded content reads and the one write path: the Word
-/// document in the app this conversation captured. All three use the same bounded STA workers as
-/// the other live Word reads; a non-Word capture answers `NotWorkspace` without a COM call. The
-/// write port asks Guard, the foreground and the idle time before it reads or writes.
+/// document or Excel workbook in the app this conversation captured. All three use the same
+/// bounded STA workers as the other live Office reads; a capture without a workspace channel
+/// answers `NotWorkspace` without a COM call. The write port asks Guard, the foreground and the
+/// idle time before it reads or writes.
 struct LiveWorkspace {
     reader: protocols::api::OfficeWorkspaceReader,
     content: protocols::api::WordContentReader,

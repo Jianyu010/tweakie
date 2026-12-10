@@ -6,8 +6,10 @@
 //! page/sheet/slide, totals and selection metadata. It never starts an app, opens, saves,
 //! closes, activates or modifies a document, and never reads document text or cell contents.
 //!
-//! The reader consumes this adapter through [`DocumentPositionProvider`]; this module does not
-//! import the document-family reader. Reads run on a short-lived STA thread because Office
+//! The reader consumes this adapter through [`DocumentPositionProvider`]; [`ExcelWorkspaceReader`]
+//! reuses the same snapshot for `workspace.current`, answering with the workbook's identity,
+//! sheet and range metadata only. This module does not import the document-family reader. Reads
+//! run on a short-lived STA thread because Office
 //! automation objects are apartment-bound. The caller's deadline (capped at
 //! [`OFFICE_COM_TIMEOUT`]) and cancellation bound the wait; a worker that outlives a deadline is
 //! detached and a per-app busy flag stops a second worker for the same app until it finishes, so
