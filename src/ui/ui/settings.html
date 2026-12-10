@@ -831,24 +831,40 @@
         </section>
 
         <section class="card">
-          <div class="card-head"><h2 data-i18n="settings.proactive.eval.title">Offline evaluation</h2></div>
+          <div class="card-head"><h2 data-i18n="settings.proactive.eval.title">Evaluation data export</h2></div>
           <div class="card-note" data-i18n="settings.proactive.eval.note">
-            Download the retained metadata for the offline replay and the Word-loop summary. Times,
-            kinds, reasons and counts only — never text, titles or URLs.
+            These exports are metadata for replay and summary tools outside Tweakie. Times,
+            kinds, reasons and counts only — never text, titles or URLs. Exporting is the first
+            step; Tweakie does not show evaluation results.
           </div>
           <div class="row">
             <span class="row-text">
               <span class="row-title" data-i18n="settings.proactive.eval.looks-title">Look timeline</span>
               <span class="row-desc" data-i18n="settings.proactive.eval.looks-desc">The last day of look checks: why each one was quiet or spoke, and why it spoke then.</span>
             </span>
-            <button id="eval-looks" class="btn ghost" type="button" data-i18n="settings.proactive.eval.looks-button">Download</button>
+            <button id="eval-looks" class="btn ghost" type="button" data-i18n="settings.proactive.eval.looks-button">Download look records</button>
           </div>
           <div class="row">
             <span class="row-text">
               <span class="row-title" data-i18n="settings.proactive.eval.loop-title">Word loop</span>
               <span class="row-desc" data-i18n="settings.proactive.eval.loop-desc">Read, propose and apply outcomes with latencies, conflicts, undo coverage and authorization cards.</span>
             </span>
-            <button id="eval-loop" class="btn ghost" type="button" data-i18n="settings.proactive.eval.loop-button">Download</button>
+            <button id="eval-loop" class="btn ghost" type="button" data-i18n="settings.proactive.eval.loop-button">Download Word-loop data</button>
+          </div>
+          <div class="field">
+            <label for="eval-dir" data-i18n="settings.proactive.eval.dir-title">Export location</label>
+            <div class="field-input">
+              <input id="eval-dir" type="text" readonly />
+              <button id="eval-choose" class="btn ghost" type="button" data-i18n="settings.proactive.eval.dir-choose">Change…</button>
+              <button id="eval-default" class="btn ghost" type="button" data-i18n="settings.proactive.eval.dir-default">Restore default</button>
+            </div>
+            <div id="eval-dir-note" class="field-note warn" hidden></div>
+          </div>
+          <div id="eval-last" class="row" hidden>
+            <span class="row-text">
+              <span id="eval-path" class="row-desc"></span>
+            </span>
+            <button id="eval-open" class="btn ghost" type="button" data-i18n="settings.proactive.eval.open-folder">Open containing folder</button>
           </div>
           <div id="eval-status" class="status" role="status" aria-live="polite"></div>
         </section>

@@ -44,6 +44,10 @@ pub struct Settings {
     /// Apps whose pixels and text may leave the device. Empty denies every app (#177).
     #[serde(default, deserialize_with = "allowed_apps_from_json")]
     pub allowed_apps: Vec<AllowedApp>,
+    /// Where the Proactive page writes its evaluation exports. `None` is the default: a
+    /// `Tweakie` folder inside the user's download folder, created on first export (#534).
+    #[serde(default)]
+    pub export_dir: Option<String>,
 }
 
 impl Default for Settings {
@@ -61,6 +65,7 @@ impl Default for Settings {
             record_notice_shown: false,
             proactive_auto_off: false,
             allowed_apps: Vec::new(),
+            export_dir: None,
         }
     }
 }
@@ -419,6 +424,7 @@ mod tests {
                 named("com.bank.app", "Bank"),
                 named("com.apple.mail", "Mail"),
             ],
+            export_dir: Some("/tmp/tweakie-exports".into()),
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
@@ -432,6 +438,7 @@ mod tests {
         assert!(!raw.contains("companionEnabled"), "{raw}");
         assert!(raw.contains(r#""allowedApps""#), "{raw}");
         assert!(!raw.contains("deniedApps"), "{raw}");
+        assert!(raw.contains(r#""exportDir""#), "{raw}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -448,6 +455,10 @@ mod tests {
         );
         assert!(!settings.record_notice_shown);
         assert!(settings.allowed_apps.is_empty());
+        assert_eq!(
+            settings.export_dir, None,
+            "the built-in export folder is the default"
+        );
     }
 
     #[test]

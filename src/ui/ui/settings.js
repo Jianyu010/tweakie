@@ -33,7 +33,8 @@ const UI = SettingsUI;
  *   proactive: ProactiveSettings,
  *   proactiveConsent: string, looksActive: boolean, looksReason: string | null,
  *   usageRules: UsageRules, rulesChangedOnDisk: boolean, grants: GrantView[],
- *   grantsNote: string | null }} SettingsState
+ *   grantsNote: string | null,
+ *   exportDir: { dir: string | null, isDefault: boolean, exists: boolean } }} SettingsState
  * @typedef {{ enabled: boolean, lookEverySecs: number, bodyChars: number,
  *   dialogueBodyChars: number, textSpanChars: number, textSpanKeep: number,
  *   textSpanSettleSecs: number, digestSpanChars: number, digestSpansPerCall: number,
@@ -387,6 +388,7 @@ async function refresh() {
   pageTextForm?.refresh(s.proactive);
   questionSendsForm?.refresh(s.proactive);
   renderActivityRetention(s);
+  renderExportDir(s.exportDir);
   applyConsent(s.proactiveConsent);
   renderProactiveStatus(s.proactive.enabled, s.looksActive, s.looksReason);
   looksActive = s.looksActive;
@@ -859,34 +861,54 @@ async function revokeGrant(grant) {
 
 /* ---- Proactive ------------------------------------------------------------ */
 
-/** @param {string} name @param {string} text */
-function downloadText(name, text) {
-  const url = URL.createObjectURL(new Blob([text], { type: "application/x-ndjson" }));
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = name;
-  // WebKit ignores a click on an anchor that is not in the document, and revoking the blob
-  // URL before the save commits can cancel it; mount the anchor first and free the URL later.
-  link.hidden = true;
-  document.body.append(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+/** The full path of the last export, held for "Open containing folder". */
+/** @type {string} */
+let lastExportPath = "";
+
+/**
+ * The export folder the Rust side wrote, its default, and whether it is reachable now.
+ * @param {{ dir: string | null, isDefault: boolean, exists: boolean }} view
+ */
+function renderExportDir(view) {
+  const input = /** @type {HTMLInputElement} */ ($("eval-dir"));
+  input.value = view.dir ?? "";
+  input.title = input.value;
+  $("eval-default").disabled = view.isDefault;
+  const note = $("eval-dir-note");
+  if (!view.dir) {
+    note.textContent = t(
+      "settings.proactive.eval.dir-unavailable",
+      "The default folder could not be found. Choose an export location.",
+    );
+    note.hidden = false;
+  } else if (!view.isDefault && !view.exists) {
+    note.textContent = t(
+      "settings.proactive.eval.dir-missing",
+      "This folder is missing; an export would fail. Choose another folder or restore the default.",
+    );
+    note.hidden = false;
+  } else {
+    note.textContent = "";
+    note.hidden = true;
+  }
 }
 
-/** @param {string} command @param {string} name */
-async function downloadEval(command, name) {
+/** @param {string} command */
+async function exportEval(command) {
   const note = $("eval-status");
   UI.status(note, "", "muted");
   try {
-    const text = await invoke(command);
-    downloadText(name, text);
+    const saved = await invoke(command);
+    lastExportPath = saved.path;
+    $("eval-path").textContent = saved.path;
+    $("eval-last").hidden = false;
     UI.status(
       note,
-      t("settings.proactive.eval.downloaded", "The metadata file was downloaded."),
+      tf(t("settings.proactive.eval.exported", "Exported to {path}."), { path: saved.path }),
       "muted",
     );
   } catch (e) {
+    $("eval-last").hidden = true;
     UI.status(
       note,
       tf(t("settings.proactive.eval.failed", "Could not export the metadata: {error}"), {
@@ -897,8 +919,55 @@ async function downloadEval(command, name) {
   }
 }
 
-$("eval-looks").onclick = () => downloadEval("export_look_timeline", "tweakie-look-timeline.jsonl");
-$("eval-loop").onclick = () => downloadEval("export_loop_metrics", "tweakie-word-loop.jsonl");
+$("eval-looks").onclick = () => exportEval("export_look_timeline");
+$("eval-loop").onclick = () => exportEval("export_loop_metrics");
+
+$("eval-choose").onclick = async () => {
+  const note = $("eval-status");
+  UI.status(note, "", "muted");
+  try {
+    renderExportDir(await invoke("choose_export_dir"));
+  } catch (e) {
+    UI.status(
+      note,
+      tf(t("settings.proactive.eval.choose-failed", "Could not change the export location: {error}"), {
+        error: String(e),
+      }),
+      "warn",
+    );
+  }
+};
+
+$("eval-default").onclick = async () => {
+  const note = $("eval-status");
+  UI.status(note, "", "muted");
+  try {
+    renderExportDir(await invoke("set_export_dir", { dir: null }));
+  } catch (e) {
+    UI.status(
+      note,
+      tf(t("settings.proactive.eval.choose-failed", "Could not change the export location: {error}"), {
+        error: String(e),
+      }),
+      "warn",
+    );
+  }
+};
+
+$("eval-open").onclick = async () => {
+  if (!lastExportPath) return;
+  try {
+    await invoke("open_export_folder", { path: lastExportPath });
+  } catch (e) {
+    UI.status(
+      $("eval-status"),
+      tf(t("settings.proactive.eval.open-failed", "Could not open the folder: {error}"), {
+        error: String(e),
+      }),
+      "warn",
+    );
+  }
+};
 
 /** @param {string} id */
 function fieldNumber(id) {

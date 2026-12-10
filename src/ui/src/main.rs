@@ -8,6 +8,7 @@
 
 mod commands;
 mod companion;
+mod export;
 mod i18n;
 mod proactive;
 mod reader_job;
@@ -3787,6 +3788,9 @@ fn main() {
             commands::revoke_action_grant,
             commands::export_look_timeline,
             commands::export_loop_metrics,
+            commands::choose_export_dir,
+            commands::set_export_dir,
+            commands::open_export_folder,
             commands::close_panel,
             commands::new_conversation,
             commands::set_mode,

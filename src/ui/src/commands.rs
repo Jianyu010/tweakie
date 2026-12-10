@@ -33,6 +33,7 @@ use tauri::{AppHandle, Emitter, LogicalSize, Manager, State};
 use crate::companion::{
     AvatarView, BubbleAction, BubbleOrigin, BubbleView, CompanionAnalysisInput, HighlightView,
 };
+use crate::export::ExportDirView;
 use crate::i18n::{LanguageSetting, fill, tr};
 use crate::settings::{
     AllowedApp, HotKeyPreset, MAX_ALLOWED_APP_CHARS, MAX_ALLOWED_APPS, Settings, looks_like_path,
@@ -1127,10 +1128,17 @@ pub fn revoke_action_grant(
     })
 }
 
+/// Where an export was written, so Settings can show the full path and reveal its folder.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportSaved {
+    path: String,
+}
+
 /// Exports the retained proactive look timeline as one JSON object per line, for the offline
 /// replay. Metadata only, and reading it changes nothing in the loop.
 #[tauri::command]
-pub fn export_look_timeline(state: State<'_, App>) -> Result<String, String> {
+pub fn export_look_timeline(app: AppHandle, state: State<'_, App>) -> Result<ExportSaved, String> {
     let observations: Vec<LookObservation> = state
         .look_host
         .get()
@@ -1143,15 +1151,102 @@ pub fn export_look_timeline(state: State<'_, App>) -> Result<String, String> {
                 .collect()
         })
         .unwrap_or_default();
-    encode_timeline(&observations)
+    let text = encode_timeline(&observations)?;
+    save_export(&app, &state, "tweakie-look-timeline", &text)
 }
 
 /// Exports the retained Word-loop timeline as one JSON object per line, for the offline
 /// evaluation. Counts, kinds, latencies and outcomes; no document text.
 #[tauri::command]
-pub fn export_loop_metrics(state: State<'_, App>) -> Result<String, String> {
+pub fn export_loop_metrics(app: AppHandle, state: State<'_, App>) -> Result<ExportSaved, String> {
     let events: Vec<_> = lock(&state.loop_metrics).events().iter().cloned().collect();
-    encode_loop(&events)
+    let text = encode_loop(&events)?;
+    save_export(&app, &state, "tweakie-word-loop", &text)
+}
+
+fn save_export(
+    app: &AppHandle,
+    state: &App,
+    stem: &str,
+    text: &str,
+) -> Result<ExportSaved, String> {
+    let settings = lock(&state.settings).clone();
+    let dir = crate::export::resolve(app, &settings)?;
+    let path = crate::export::write(&dir, stem, text)?;
+    Ok(ExportSaved {
+        path: path.to_string_lossy().into_owned(),
+    })
+}
+
+/// Opens the native folder picker and saves the choice. A cancelled dialog changes nothing,
+/// and a save failure keeps the previous folder in memory and on disk.
+#[tauri::command]
+pub fn choose_export_dir(app: AppHandle, state: State<'_, App>) -> Result<ExportDirView, String> {
+    match crate::export::pick_directory()? {
+        Some(dir) => store_export_dir(&app, &state, Some(path_text(&dir))),
+        None => Ok(current_export_dir(&app, &state)),
+    }
+}
+
+/// Restores the built-in folder (`None`) or saves the folder the picker returned.
+#[tauri::command]
+pub fn set_export_dir(
+    app: AppHandle,
+    state: State<'_, App>,
+    dir: Option<String>,
+) -> Result<ExportDirView, String> {
+    store_export_dir(&app, &state, dir)
+}
+
+/// Opens the folder holding the last export. Only an existing file may be revealed.
+#[tauri::command]
+pub fn open_export_folder(path: String) -> Result<(), String> {
+    crate::export::reveal(std::path::Path::new(&path))
+}
+
+fn store_export_dir(
+    app: &AppHandle,
+    state: &App,
+    dir: Option<String>,
+) -> Result<ExportDirView, String> {
+    let dir = dir
+        .map(|dir| dir.trim().to_owned())
+        .filter(|dir| !dir.is_empty());
+    if let Some(dir) = &dir {
+        let path = std::path::absolute(std::path::Path::new(dir)).map_err(|error| {
+            fill(
+                &tr(
+                    "error.export-path",
+                    "Could not resolve the export folder {path}: {error}.",
+                ),
+                &[("path", dir), ("error", &error.to_string())],
+            )
+        })?;
+        if !path.is_dir() {
+            return Err(fill(
+                &tr(
+                    "error.export-dir-not-folder",
+                    "That path is not a folder: {path}. The export location was not changed.",
+                ),
+                &[("path", &path_text(&path))],
+            ));
+        }
+    }
+    let previous = std::mem::replace(&mut lock(&state.settings).export_dir, dir);
+    if let Err(error) = state.save_settings() {
+        lock(&state.settings).export_dir = previous;
+        return Err(error);
+    }
+    Ok(current_export_dir(app, state))
+}
+
+fn current_export_dir(app: &AppHandle, state: &App) -> ExportDirView {
+    let settings = lock(&state.settings).clone();
+    crate::export::view(app, &settings)
+}
+
+fn path_text(path: &std::path::Path) -> String {
+    path.to_string_lossy().into_owned()
 }
 
 /// The panel's Dismiss: the offered action never runs. The card records that the user said no
@@ -2362,6 +2457,8 @@ pub struct SettingsState {
     /// Why the policy now in force is the fail-closed default, so the list can say the file it
     /// reads is unreadable instead of showing an empty grant set as if it were the whole story.
     grants_note: Option<String>,
+    /// The folder evaluations export to, its default, and whether it is there now (#534).
+    export_dir: ExportDirView,
 }
 
 const PERMISSIONS: [(&str, Permission); 3] = [
@@ -2389,7 +2486,7 @@ fn agent_title(agent: AgentChoice) -> String {
 }
 
 #[tauri::command]
-pub fn settings_state(state: State<'_, App>) -> SettingsState {
+pub fn settings_state(app: AppHandle, state: State<'_, App>) -> SettingsState {
     let settings = lock(&state.settings).clone();
     let rule_set = lock(&state.rules).clone();
     // Read the gate once: two `lock` temporaries in one struct literal would both live to the
@@ -2413,6 +2510,8 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
     };
     let statuses = state.driver.permissions();
     let (agent_loop_available, agent_loop_reason) = state.agent_loop_status();
+    // Resolved before `settings.allowed_apps` moves out of the clone below.
+    let export_dir = crate::export::view(&app, &settings);
     SettingsState {
         language: settings.language,
         active_language: crate::i18n::current().tag(),
@@ -2471,6 +2570,7 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
         rules_changed_on_disk: rules_changed_on_disk(&state),
         grants: grant_views(&state.guard.policy()),
         grants_note: state.guard.policy_note(),
+        export_dir,
         proactive_consent,
         looks_active,
         looks_reason,
@@ -3296,7 +3396,7 @@ pub fn reload_rules(app: AppHandle, state: State<'_, App>) -> SettingsState {
     state.sync_tray(&app, state.recording_wanted());
     // Release the save lock before `settings_state` consumes the `State` wrapper.
     drop(_save);
-    settings_state(state)
+    settings_state(app, state)
 }
 
 #[tauri::command]
@@ -4687,11 +4787,18 @@ mod tests {
             rules_changed_on_disk: false,
             grants: Vec::new(),
             grants_note: None,
+            export_dir: ExportDirView {
+                dir: None,
+                is_default: true,
+                exists: false,
+            },
         };
         let json = serde_json::to_value(state).unwrap();
         assert_eq!(json["language"], "system");
         assert_eq!(json["activeLanguage"], "en");
         assert_eq!(json["baseUrl"], "https://api.example.com/v1");
+        assert_eq!(json["exportDir"]["isDefault"], true);
+        assert!(json["exportDir"]["dir"].is_null());
         assert_eq!(json["model"], "mock");
         assert_eq!(json["supportsImages"], false);
         assert_eq!(json["apiKeySaved"], true);
