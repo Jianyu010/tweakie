@@ -9,11 +9,12 @@
   comes from the driver's listen-only foreground watch (`EVENT_SYSTEM_FOREGROUND` on Windows);
   `cursor_moves` from its listen-only pointer watch, which reports at most about once per 50 ms
   while the pointer moves; `modal_dialogs` is the number of visible, non-minimized, enabled
-  top-level windows whose owner is disabled and whose process is the captured app's — Windows'
-  own sign of an open modal dialog — with Tweakie's own windows left out. `blocked_keys` stays
-  `null`: the input hook never sees keyboard events, so the runner reports it unknown rather
-  than inventing a zero. Every count that the platform cannot observe is likewise `null`, never
-  guessed.
+  top-level windows in the app's working set whose owner is disabled and whose process is the
+  app in front as the ask starts — Windows' own sign of an open modal dialog — with Tweakie's own
+  windows and cloaked or tool surfaces left out. `blocked_keys` stays `null`: the input hook never
+  sees keyboard events, so the runner reports it unknown rather than inventing a zero. Every
+  count that the platform cannot observe is likewise `null`, never guessed, including the modal
+  count when the app in front cannot be read.
 
   The watches start before the capture timer and are released after the packet, so a count
   covers exactly the interval the capture ran and nothing from the step's setup. The interval is

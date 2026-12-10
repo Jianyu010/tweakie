@@ -660,19 +660,22 @@ fn steps(
                 // Watches start before the timer, so registering them is not mistaken for
                 // intrusion by the capture itself.
                 let intrusion = Intrusion::start(driver);
+                // Read the app before the capture: afterwards the count could name whichever
+                // window the user switched to meanwhile. Without a pid the count stays unknown;
+                // a session-wide count would blame other apps' dialogs on this ask.
+                let pid = driver.focused_app().ok().and_then(|app| app.pid);
                 let started = Instant::now();
                 let (packet, clip) = capture_scene(driver.as_ref(), || {
                     recorder.map(|recorder| recorder.snapshot(attention_window))
                 });
                 let capture_seconds = started.elapsed().as_secs_f64();
-                let pid = driver.focused_app().ok().and_then(|app| app.pid);
                 let metrics = Metrics {
                     capture_seconds: Some(capture_seconds),
                     earlier_screens: Some(packet.earlier_frames.len()),
                     clip_frames: clip.as_ref().map(|c| c.frames.len()),
                     focus_changes: intrusion.focus_changes(),
                     cursor_moves: intrusion.cursor_moves(),
-                    modal_dialogs: driver.modal_dialogs(pid).ok(),
+                    modal_dialogs: pid.and_then(|pid| driver.modal_dialogs(Some(pid)).ok()),
                     ..Default::default()
                 };
                 drop(intrusion);
