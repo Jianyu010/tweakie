@@ -51,6 +51,10 @@ pub(crate) struct PatternReport {
 /// only proves the range is readable.
 pub(crate) const DOCUMENT_PROBE_CHARS: usize = 2_000;
 
+/// The most selection ranges one probe reads. A provider can report a huge or corrupted range
+/// count, and the consumer times out without stopping the worker, so the loop must be bounded.
+pub(crate) const MAX_SELECTION_RANGES: usize = 16;
+
 mod platform {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -260,8 +264,9 @@ mod platform {
         // SAFETY: reads from a live pattern; no copy, focus or scroll is triggered.
         match unsafe { pattern.GetSelection() } {
             Ok(ranges) => {
-                report.selection_ranges =
-                    unsafe { ranges.Length() }.ok().unwrap_or(0).max(0) as usize;
+                report.selection_ranges = (unsafe { ranges.Length() }.ok().unwrap_or(0).max(0)
+                    as usize)
+                    .min(super::MAX_SELECTION_RANGES);
                 for index in 0..report.selection_ranges {
                     let range = match unsafe { ranges.GetElement(index as i32) } {
                         Ok(range) => range,
