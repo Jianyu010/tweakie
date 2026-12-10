@@ -85,6 +85,7 @@ Family `ask-modes` · floor `nightly` · status `active` · guards #425
 | [`legacy-replay`](ask-modes/cases/legacy-replay/case.toml) |  | A conversation stored before modes existed replays single-turn | weekly | documented | macos, windows | no |
 | [`single-turn-unchanged`](ask-modes/cases/single-turn-unchanged/case.toml) |  | A normal ask with the default mode answers exactly as it did before modes | nightly | probation | macos | yes |
 | [`spreadsheet-content-read`](ask-modes/cases/spreadsheet-content-read/case.toml) |  | An ask reads a bounded page of spreadsheet cells and pages by cursor | weekly | documented | windows | no |
+| [`spreadsheet-edit-propose`](ask-modes/cases/spreadsheet-edit-propose/case.toml) |  | An ask proposes a bounded cell edit and shows a diff without changing the workbook | weekly | documented | windows | no |
 | [`workspace-current-metadata`](ask-modes/cases/workspace-current-metadata/case.toml) |  | An ask identifies the document it is working in without reading its text | weekly | documented | windows | no |
 
 ### `compiled-context` · The compiled context answers what the screen alone cannot
