@@ -1160,7 +1160,13 @@ fn rendered_name(name: &str) -> String {
     let mut out = String::new();
     let mut emitted = 0;
     for character in name.chars() {
-        let escaped = character.escape_debug().to_string();
+        // The snapshot renderer escapes through `str::escape_debug`, which escapes a double quote
+        // and leaves a single quote; `char::escape_debug` does the opposite.
+        let escaped = match character {
+            '"' => "\\\"".to_string(),
+            '\'' => "'".to_string(),
+            _ => character.escape_debug().to_string(),
+        };
         let width = escaped.chars().count();
         // A source character's escape is atomic: never emit half of `\u{1b}`.
         if emitted + width > SNAPSHOT_NAME_CHARS {
@@ -1485,9 +1491,13 @@ mod tests {
 
     #[test]
     fn a_snapshot_name_matches_the_escaped_form_the_text_prints() {
-        let live = "Say \"hi\"\nnext\tstop";
+        let live = "Say \"hi\" it's\nnext\tstop";
         assert!(snapshot_name_matches(live, live));
-        assert!(snapshot_name_matches(live, "Say \\\"hi\\\"\\nnext\\tstop"));
+        assert!(snapshot_name_matches(
+            live,
+            "Say \\\"hi\\\" it's\\nnext\\tstop"
+        ));
+        assert!(!snapshot_name_matches(live, "Say \\'hi\\' it\\'s"));
         assert!(!snapshot_name_matches(live, "Say hi"));
         // A clipped escaped name matches with or without the marker.
         let long = format!("{} trailing", "a".repeat(SNAPSHOT_NAME_CHARS - 5));

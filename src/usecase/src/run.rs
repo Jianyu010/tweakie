@@ -584,8 +584,18 @@ fn steps(
                     let expect_issue = expect_issue.as_deref().ok_or_else(|| {
                         format!("step {}: a refusal act needs `expect_issue`", i + 1)
                     })?;
-                    run_act(&act, snapshot, node, verb, value.as_deref(), expect_issue)
-                        .map_err(|reason| format!("step {}: {reason}", i + 1))?;
+                    run_act(
+                        &act,
+                        snapshot,
+                        node,
+                        verb,
+                        value.as_deref(),
+                        direction.as_deref(),
+                        name.as_deref(),
+                        role.as_deref(),
+                        expect_issue,
+                    )
+                    .map_err(|reason| format!("step {}: {reason}", i + 1))?;
                 }
             }
             Step::Ask(_) => {
@@ -949,27 +959,43 @@ fn act_tools(driver: &Arc<dyn OsDriver>, workdir: &Path) -> ActTools {
 /// target never resolves in a case run, so the call cannot dispatch; the step passes only when
 /// the result carries exactly one issue, of that kind. A refusal is one issue by contract, so a
 /// second issue of any kind means the result is not the refusal the case claims.
+/// Arguments are built exactly as the live path builds them, so a scroll or scroll-to case that
+/// loads also reaches the engine with the verb's own fields.
+#[allow(clippy::too_many_arguments)] // one call site already holds the case's fields
 fn run_act(
     tools: &ActTools,
     snapshot: &str,
     node: &str,
     verb: &str,
     value: Option<&str>,
+    direction: Option<&str>,
+    name: Option<&str>,
+    role: Option<&str>,
     expect_issue: &str,
 ) -> Result<(), String> {
     let expected: IssueKind =
         serde_json::from_value(serde_json::Value::String(expect_issue.to_owned()))
             .map_err(|_| format!("`expect_issue` {expect_issue:?} is not an issue kind"))?;
+    let mut args = serde_json::Map::new();
+    if let Some(value) = value {
+        args.insert("value".into(), value.into());
+    }
+    if let Some(direction) = direction {
+        args.insert("direction".into(), direction.into());
+    }
+    if let Some(name) = name {
+        args.insert("name".into(), name.into());
+    }
+    if let Some(role) = role {
+        args.insert("role".into(), role.into());
+    }
     let request = ActionRequest {
         verb: verb.to_owned(),
         target: Some(ActionTarget::Node(NodeRef {
             snapshot: SnapshotId(snapshot.to_owned()),
             node: NodeId(node.to_owned()),
         })),
-        args: match value {
-            Some(value) => serde_json::json!({ "value": value }),
-            None => serde_json::json!({}),
-        },
+        args: serde_json::Value::Object(args),
     };
     let call = ToolCall {
         id: ToolCallId("usecase".into()),
@@ -1282,6 +1308,9 @@ mod tests {
                 "uia:1.1",
                 "set-value",
                 Some("x"),
+                None,
+                None,
+                None,
                 "expired"
             )
             .is_ok()
@@ -1292,11 +1321,42 @@ mod tests {
             "uia:1.1",
             "set-value",
             None,
+            None,
+            None,
+            None,
             "ambiguous",
         )
         .unwrap_err();
         assert!(wrong.contains("expired"), "{wrong}");
-        assert!(run_act(&tools, "s", "n", "set-value", None, "gone").is_err());
+        assert!(
+            run_act(
+                &tools,
+                "s",
+                "n",
+                "set-value",
+                None,
+                None,
+                None,
+                None,
+                "gone"
+            )
+            .is_err()
+        );
+        // A scroll-to case keeps its name and direction on the refusal path too.
+        assert!(
+            run_act(
+                &tools,
+                "snapshot-absent",
+                "uia:1.1",
+                "scroll-to",
+                None,
+                Some("down"),
+                Some("Target"),
+                Some("ListItem"),
+                "expired"
+            )
+            .is_ok()
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

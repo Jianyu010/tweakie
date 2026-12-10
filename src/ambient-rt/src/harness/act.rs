@@ -95,6 +95,9 @@ struct Renewed {
     source: Option<String>,
     text: String,
     truncated: bool,
+    /// The walk itself was cut, independent of the rendered-text cap. Only this decides whether a
+    /// missing scroll-to target is unknown rather than absent.
+    walk_truncated: bool,
     /// The tree as read, kept only for a scroll-to, which looks for its target in it.
     root: Option<driver::UiNode>,
 }
@@ -139,7 +142,8 @@ impl ScrollRenewal {
         let now = SystemTime::now();
         let id = next_snapshot_id(now);
         let (tree_text, text_truncated) = protocols::api::render_snapshot_tree(&root);
-        let truncated = text_truncated || any_truncated(&root);
+        let walk_truncated = any_truncated(&root);
+        let truncated = text_truncated || walk_truncated;
         let source = root.name.clone();
         let found_in = keep_tree.then(|| root.clone());
         self.snapshots.replace(UiSnapshot {
@@ -166,6 +170,7 @@ impl ScrollRenewal {
             id,
             source,
             truncated,
+            walk_truncated,
             root: found_in,
         })
     }
@@ -249,7 +254,7 @@ fn apply_scroll_to_match(request: &ActionRequest, report: &mut ActionReport, ren
                 ));
             }
         }
-        [] if renewed.truncated => report.receipt.issues.push(Issue::new(
+        [] if renewed.walk_truncated => report.receipt.issues.push(Issue::new(
             IssueKind::Downgraded,
             format!(
                 "the renewed tree was truncated, so `{name}` was not observed; the references \
@@ -1420,6 +1425,25 @@ mod tests {
         assert!(!summary.verified);
         assert_eq!(result.issues[0].kind, IssueKind::Expired);
         assert!(result.issues[0].message.contains("no node named"));
+    }
+
+    #[test]
+    fn a_missing_scroll_to_target_is_expired_when_only_the_text_was_capped() {
+        let request = scroll_to_request();
+        let mut report = dispatched_report(&request);
+        let renewed = Renewed {
+            id: SnapshotId("snap-capped".into()),
+            source: None,
+            text: String::new(),
+            truncated: true,
+            walk_truncated: false,
+            root: Some(tree_with_container(vec![named_list_item(
+                "Something else",
+                None,
+            )])),
+        };
+        apply_scroll_to_match(&request, &mut report, &renewed);
+        assert_eq!(report.receipt.issues[0].kind, IssueKind::Expired);
     }
 
     #[test]

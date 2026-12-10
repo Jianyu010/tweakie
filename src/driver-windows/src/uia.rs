@@ -1513,16 +1513,16 @@ fn named_descendant(
         )
     })?;
     let deadline = Instant::now() + NODE_ACTION_WALK_BUDGET;
-    // One budget counts every element the walk reads, not every element it pops, so a very wide
-    // node cannot spend unbounded cross-process calls.
+    // The budget is charged per element inspected, not per element queued, so a wide container
+    // still has its first children read.
     let mut budget = MAX_TREE_NODES as usize;
-    let mut pending = direct_children(container, &condition, budget);
-    budget = budget.saturating_sub(pending.len());
+    let mut pending = direct_children(container, &condition, budget, deadline);
     let mut matches = Vec::new();
     while let Some(element) = pending.pop() {
         if budget == 0 || Instant::now() >= deadline {
             break;
         }
+        budget -= 1;
         let live = property(unsafe { element.CurrentName() });
         if role.is_none_or(|role| role_matches(&element, role))
             && snapshot_name_matches(&live, name)
@@ -1532,20 +1532,22 @@ fn named_descendant(
                 break;
             }
         }
-        let children = direct_children(&element, &condition, budget);
-        budget = budget.saturating_sub(children.len());
-        pending.extend(children);
+        // Queue only children the remaining budget could still inspect after the elements already
+        // waiting, so one wide node cannot crowd out its siblings.
+        let allowance = budget.saturating_sub(pending.len());
+        pending.extend(direct_children(&element, &condition, allowance, deadline));
     }
     unique(matches, name)
 }
 
 /// The element's direct children in the control view, reversed so a stack pops them in order. One
 /// node can report thousands of children, so no more than the `allowance` the walk still has are
-/// read: the node budget bounds provider calls, not only the loop that follows them.
+/// read, inside the deadline: the node budget bounds provider calls, not only the loop after them.
 fn direct_children(
     element: &IUIAutomationElement,
     condition: &IUIAutomationCondition,
     allowance: usize,
+    deadline: Instant,
 ) -> Vec<IUIAutomationElement> {
     // SAFETY: reads the element's direct children; no state is changed.
     let Ok(found) = (unsafe { element.FindAll(TreeScope_Children, condition) }) else {
@@ -1555,6 +1557,9 @@ fn direct_children(
     let scan = count.min(allowance.min(i32::MAX as usize) as i32);
     let mut children = Vec::new();
     for index in 0..scan {
+        if Instant::now() >= deadline {
+            break;
+        }
         if let Ok(child) = unsafe { found.GetElement(index) } {
             children.push(child);
         }
