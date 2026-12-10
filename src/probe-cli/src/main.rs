@@ -2,7 +2,7 @@
 //! [--attention <seconds>] [--allow <app-id>]... [--stop-recorder]`
 //! `cargo run -p probe-cli -- daemon [--port <port>] [--allow <stable-id>]... [--remember-text]`
 //! `cargo run -p probe-cli -- word-gate [--replacement <text>] [--runs <1-15>] [--accept]`
-//! `cargo run -p probe-cli -- workspace-gate [--runs <1-50>]`
+//! `cargo run -p probe-cli -- workspace-gate [--app word|excel] [--runs <1-50>]`
 //! `cargo run -p probe-cli -- content-gate [--runs <1-50>]`
 //! `cargo run -p probe-cli -- desktop-ref`
 //! `cargo run -p probe-cli -- node-actions`
@@ -60,11 +60,11 @@ use probe::api::{
 };
 use protocols::api::{
     AccessibleTextReader, AudioReader, DocumentReader, LivePositionProviders,
-    NotepadPositionProvider, OfficePositionProvider, PdfReader, ReaderApp, ReaderContext,
-    ReaderRegistry, VideoReader, WebPageReader, WordContentRead, WordContentReader, WordEdit,
-    WordEditOutcome, WordEditor, WordLiveRead, WordRoundTrip, WordSelectionReader, WordTarget,
-    WordUndoOutcome, WordWorkspaceRead, WordWorkspaceReader, WpsPositionProvider, word_cursor,
-    word_ref,
+    NotepadPositionProvider, OfficePositionProvider, OfficeWorkspaceRead, OfficeWorkspaceReader,
+    PdfReader, ReaderApp, ReaderContext, ReaderRegistry, VideoReader, WebPageReader,
+    WordContentRead, WordContentReader, WordEdit, WordEditOutcome, WordEditor, WordLiveRead,
+    WordRoundTrip, WordSelectionReader, WordTarget, WordUndoOutcome, WpsPositionProvider,
+    word_cursor, word_ref,
 };
 use recorder::api::Recorder;
 use rules::DebounceRules;
@@ -648,17 +648,46 @@ fn word_gate(args: Vec<String>) -> ExitCode {
     }
 }
 
-/// The live workspace gate: reads the active Word document's metadata `--runs` times and checks
-/// the non-Word answer once. Prints digests, states and timings only — never the document path,
-/// name, selection text or body.
+/// Which workspace channel the gate reads.
+#[derive(Clone, Copy)]
+enum WorkspaceTarget {
+    Word,
+    Excel,
+}
+
+impl WorkspaceTarget {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Word => "Word",
+            Self::Excel => "Excel",
+        }
+    }
+
+    fn matches(self, app: &RunningApp) -> bool {
+        match self {
+            Self::Word => is_word_app(app),
+            Self::Excel => is_excel_app(app),
+        }
+    }
+}
+
+/// The live workspace gate: reads the active document's metadata `--runs` times for the chosen
+/// app and checks the not-a-workspace answer once. Prints digests, states and timings only —
+/// never the document path, name, sheet, range, selection text or body.
 fn workspace_gate(args: Vec<String>) -> ExitCode {
     let mut runs = 10usize;
+    let mut target = WorkspaceTarget::Word;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--runs" => match args.next().and_then(|value| value.parse().ok()) {
                 Some(value) => runs = value,
                 None => return usage(),
+            },
+            "--app" => match args.next().as_deref() {
+                Some("word") => target = WorkspaceTarget::Word,
+                Some("excel") => target = WorkspaceTarget::Excel,
+                _ => return usage(),
             },
             _ => return usage(),
         }
@@ -674,91 +703,67 @@ fn workspace_gate(args: Vec<String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let reader = WordWorkspaceReader::new();
+    let reader = OfficeWorkspaceReader::new();
     let cancel = Cancel::default();
     let mut samples = Vec::new();
     let mut no_document = false;
-    match apps.iter().find(|app| is_word_app(app)) {
-        Some(word) => {
-            let context = ReaderContext {
-                app: Some(ReaderApp {
-                    id: Some(word.id.clone()),
-                    name: Some(word.label.clone()),
-                    ..ReaderApp::default()
-                }),
-                ..ReaderContext::default()
-            };
-            for run in 1..=runs {
-                let started = Instant::now();
-                let read = match reader.read(&context, None, &cancel) {
-                    Ok(read) => read,
-                    Err(issue) => {
-                        println!(
-                            "workspace gate: the metadata read failed: {}",
-                            issue.message
-                        );
-                        return ExitCode::FAILURE;
-                    }
-                };
-                match read {
-                    WordWorkspaceRead::Document(workspace) => {
-                        // Only a document read is metadata evidence; a "no document" answer
-                        // times a failed lookup, not the read the gate measures.
-                        samples.push(started.elapsed());
-                        if run == 1 {
-                            let info: contracts::WorkspaceInfo = workspace.into();
-                            let actions = info
-                                .actions
-                                .iter()
-                                .map(|action| action.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            let selection = info
-                                .selection
-                                .map(|selection| {
-                                    format!(
-                                        "{}..{} caret {}",
-                                        selection.start, selection.end, selection.caret
-                                    )
-                                })
-                                .unwrap_or_else(|| "none".into());
-                            println!(
-                                "workspace gate: document present (document digest {}, \
-                                 dirty={}, secure={}, actions [{}], selection {}, source {})",
-                                digest(&info.document_id.0),
-                                match info.dirty {
-                                    Some(true) => "yes",
-                                    Some(false) => "no",
-                                    None => "unknown",
-                                },
-                                info.secure,
-                                actions,
-                                selection,
-                                info.source.as_str()
-                            );
-                        }
-                    }
-                    WordWorkspaceRead::NoDocument => {
-                        println!(
-                            "workspace gate: Word is running with no open document (run {run})"
-                        );
-                        no_document = true;
-                        break;
-                    }
-                    WordWorkspaceRead::NotWord => {
-                        println!(
-                            "workspace gate: a Word app was selected but the read answered \
-                             not-Word"
-                        );
-                        return ExitCode::FAILURE;
-                    }
+    let Some(found) = apps.iter().find(|app| target.matches(app)) else {
+        println!("workspace gate: {} is not running", target.label());
+        return ExitCode::FAILURE;
+    };
+    let context = ReaderContext {
+        app: Some(ReaderApp {
+            id: Some(found.id.clone()),
+            name: Some(found.label.clone()),
+            ..ReaderApp::default()
+        }),
+        ..ReaderContext::default()
+    };
+    for run in 1..=runs {
+        let started = Instant::now();
+        let read = match reader.read(&context, None, &cancel) {
+            Ok(read) => read,
+            Err(issue) => {
+                println!(
+                    "workspace gate: the metadata read failed: {}",
+                    issue.message
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        match read {
+            OfficeWorkspaceRead::Document(info) => {
+                // Only a document read is metadata evidence; a "no document" answer times a
+                // failed lookup, not the read the gate measures.
+                samples.push(started.elapsed());
+                if run == 1 {
+                    print_workspace(&info);
                 }
             }
+            OfficeWorkspaceRead::NoDocument => {
+                println!(
+                    "workspace gate: {} is running with no open document (run {run})",
+                    target.label()
+                );
+                no_document = true;
+                break;
+            }
+            OfficeWorkspaceRead::NotWorkspace => {
+                println!(
+                    "workspace gate: a {} app was selected but the read answered \
+                     not-a-workspace",
+                    target.label()
+                );
+                return ExitCode::FAILURE;
+            }
         }
-        None => println!("workspace gate: Word is not running"),
     }
-    // The non-Word case must cost no COM read and answer distinctly from "no document".
-    if let Some(app) = apps.iter().find(|app| !is_word_app(app)) {
+    // A capture neither channel claims must cost no COM read and answer distinctly from "no
+    // document".
+    if let Some(app) = apps
+        .iter()
+        .find(|app| !is_word_app(app) && !is_excel_app(app))
+    {
         let context = ReaderContext {
             app: Some(ReaderApp {
                 id: Some(app.id.clone()),
@@ -768,34 +773,43 @@ fn workspace_gate(args: Vec<String>) -> ExitCode {
             ..ReaderContext::default()
         };
         match reader.read(&context, None, &cancel) {
-            Ok(WordWorkspaceRead::NotWord) => println!(
-                "workspace gate: a non-Word app answers not-a-workspace (run against the first \
-                 non-Word app running)"
+            Ok(OfficeWorkspaceRead::NotWorkspace) => println!(
+                "workspace gate: an app without a document channel answers not-a-workspace \
+                 (run against the first such app running)"
             ),
             Ok(_) => {
                 println!(
-                    "workspace gate: a non-Word app answered a Word workspace; the app \
-                     detection disagrees with itself"
+                    "workspace gate: an app without a document channel answered a workspace; \
+                     the app detection disagrees with itself"
                 );
                 return ExitCode::FAILURE;
             }
             Err(issue) => {
                 println!(
-                    "workspace gate: the non-Word read failed: {}",
+                    "workspace gate: the not-a-workspace read failed: {}",
                     issue.message
                 );
                 return ExitCode::FAILURE;
             }
         }
     } else {
-        println!("workspace gate: no non-Word app is running; the non-Word case was not checked");
+        println!(
+            "workspace gate: no app without a document channel is running; the \
+             not-a-workspace case was not checked"
+        );
     }
     if no_document {
-        println!("workspace gate: no document was read; open one in Word and rerun");
+        println!(
+            "workspace gate: no document was read; open one in {} and rerun",
+            target.label()
+        );
         return ExitCode::FAILURE;
     }
     if samples.is_empty() {
-        println!("workspace gate: no metadata read was made; start Word with a document");
+        println!(
+            "workspace gate: no metadata read was made; start {} with a document",
+            target.label()
+        );
         return ExitCode::FAILURE;
     }
     let (p50, p95) = percentiles(samples);
@@ -805,6 +819,53 @@ fn workspace_gate(args: Vec<String>) -> ExitCode {
         millis(p95)
     );
     ExitCode::SUCCESS
+}
+
+/// The one metadata answer the gate prints. Every document-derived value is reduced to a digest
+/// or a presence flag, so the output proves the fields were read without reproducing them.
+fn print_workspace(info: &contracts::WorkspaceInfo) {
+    let actions = info
+        .actions
+        .iter()
+        .map(|action| action.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let selection = info
+        .selection
+        .map(|selection| {
+            format!(
+                "{}..{} caret {}",
+                selection.start, selection.end, selection.caret
+            )
+        })
+        .unwrap_or_else(|| "none".into());
+    println!(
+        "workspace gate: document present (document digest {}, dirty={}, secure={}, \
+         actions [{}], selection {}, location {}, selection address {}, used region {}, \
+         source {})",
+        digest(&info.document_id.0),
+        match info.dirty {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "unknown",
+        },
+        info.secure,
+        actions,
+        selection,
+        describe_metadata(&info.location),
+        describe_metadata(&info.selection_address),
+        describe_metadata(&info.used_region),
+        info.source.as_str()
+    );
+}
+
+/// Whether an app-reported metadata field was read, as a presence flag and digest rather than
+/// the value.
+fn describe_metadata(value: &Option<String>) -> String {
+    match value {
+        Some(value) => format!("present (digest {})", digest(value)),
+        None => "none".into(),
+    }
 }
 
 /// The live bounded-read gate: reads the active Word selection `--runs` times, follows a returned
@@ -1026,6 +1087,16 @@ fn is_word_app(app: &RunningApp) -> bool {
         || id == "com.microsoft.word"
         || app.label.eq_ignore_ascii_case("microsoft word")
         || app.label.eq_ignore_ascii_case("word")
+}
+
+fn is_excel_app(app: &RunningApp) -> bool {
+    let id = app.id.to_ascii_lowercase();
+    let leaf = id.rsplit(['\\', '/']).next().unwrap_or(&id);
+    leaf == "excel.exe"
+        || id.contains("microsoft.office.excel")
+        || id == "com.microsoft.excel"
+        || app.label.eq_ignore_ascii_case("microsoft excel")
+        || app.label.eq_ignore_ascii_case("excel")
 }
 
 /// The probe's Gate policy: deny everything, so the first check is `NeedsAuthorization` and the
@@ -2025,7 +2096,7 @@ fn usage() -> ExitCode {
          [--attention <seconds>] [--allow <app-id>]... [--stop-recorder]\n\
          \x20      probe-cli daemon [--port <port>] [--allow <stable-id>]... [--remember-text]\n\
          \x20      probe-cli word-gate [--replacement <text>] [--runs <1-15>] [--accept]\n\
-         \x20      probe-cli workspace-gate [--runs <1-50>]\n\
+         \x20      probe-cli workspace-gate [--app word|excel] [--runs <1-50>]\n\
          \x20      probe-cli content-gate [--runs <1-50>]\n\
          \x20      probe-cli desktop-ref\n\
          \x20      probe-cli node-actions\n\

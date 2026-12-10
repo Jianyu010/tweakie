@@ -13,9 +13,11 @@ metadata, with no body text and no screen capture. The runner cannot drive a too
 (the same blocker as `agent-loop-tool`), so the case is recorded but not yet replayable.
 Unblocks with the runner's tool-round support; then assert that `workspace.current` ran, that its
 result names the same document identity the setup opened, that no document text appears in the
-request, and that the document and the selection are unchanged afterwards. The case is Windows
-only until the Word workspace adapter has a macOS channel; a recognized Word app on macOS
-currently answers that the channel is unsupported.
+request, and that the document and the selection are unchanged afterwards. The same answer covers
+an open Excel workbook: its identity, the active sheet, and the selection and used-range
+addresses, with no cell contents. The case is Windows only until the workspace adapters have a
+macOS channel; a recognized Word or Excel app on macOS currently answers that the channel is
+unsupported.
 """
 
 [setup]

@@ -9,4 +9,5 @@ pub(crate) mod live;
 pub(crate) mod notepad;
 pub(crate) mod office;
 pub(crate) mod word_live;
+pub(crate) mod workspace;
 pub(crate) mod wps;

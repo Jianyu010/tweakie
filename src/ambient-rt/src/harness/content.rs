@@ -284,9 +284,10 @@ pub fn workspace_current_spec() -> AgentToolSpec {
     AgentToolSpec {
         name: WORKSPACE_CURRENT.into(),
         description: "Return the document or page this ask is working in: its kind and stable \
-                      identity, whether it has unsaved changes, the current selection and caret \
-                      as metadata (not text), and which actions it supports. Read-only: it \
-                      reads no body text, changes no selection and takes no screen capture."
+                      identity, whether it has unsaved changes, the current location inside it \
+                      (such as a spreadsheet sheet), the selection and caret as metadata (not \
+                      text), and which actions it supports. Read-only: it reads no body text, \
+                      changes no selection and takes no screen capture."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
@@ -1381,10 +1382,19 @@ fn workspace_evidence(info: &WorkspaceInfo) -> Evidence {
         "document.secure",
         if info.secure { "yes" } else { "no" },
     );
+    if let Some(location) = &info.location {
+        field(&mut text, "document.location", location);
+    }
     if let Some(selection) = &info.selection {
         field(&mut text, "selection.start", &selection.start.to_string());
         field(&mut text, "selection.end", &selection.end.to_string());
         field(&mut text, "selection.caret", &selection.caret.to_string());
+    }
+    if let Some(address) = &info.selection_address {
+        field(&mut text, "selection.address", address);
+    }
+    if let Some(region) = &info.used_region {
+        field(&mut text, "document.used_region", region);
     }
     let actions = info
         .actions
@@ -1516,6 +1526,9 @@ mod tests {
                 end: 125,
                 caret: 125,
             }),
+            location: None,
+            selection_address: None,
+            used_region: None,
             actions: vec![ContentAction::Read, ContentAction::Replace],
             source: ContentSource::Com,
         }
@@ -1589,6 +1602,31 @@ mod tests {
         ] {
             assert!(text.contains(expected), "missing {expected:?} in {text:?}");
         }
+    }
+
+    #[test]
+    fn a_grid_workspace_answers_its_location_and_addressed_selection() {
+        let mut workspace = info("Book1");
+        workspace.workspace_id = WorkspaceId("excel".into());
+        workspace.document_id = DocumentId("Book1".into());
+        workspace.kind = ContentKind::Document;
+        workspace.selection = None;
+        workspace.location = Some("Sheet1".into());
+        workspace.selection_address = Some("$B$2:$D$8".into());
+        workspace.used_region = Some("$A$1:$F$120".into());
+        workspace.actions = vec![ContentAction::Read];
+        let text = evidence_text(
+            &tools(WorkspaceRead::Found(workspace)).call(&workspace_current(), &Cancel::default()),
+        );
+        for expected in [
+            "document.location: Sheet1",
+            "selection.address: $B$2:$D$8",
+            "document.used_region: $A$1:$F$120",
+            "actions: read",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in {text:?}");
+        }
+        assert!(!text.contains("selection.start"));
     }
 
     #[test]

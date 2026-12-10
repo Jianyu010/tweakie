@@ -184,6 +184,9 @@ impl From<WordWorkspace> for WorkspaceInfo {
                 end: workspace.selection.end,
                 caret: workspace.selection.caret,
             }),
+            location: None,
+            selection_address: None,
+            used_region: None,
             actions,
             source: ContentSource::Com,
         }
@@ -360,7 +363,7 @@ impl WordWorkspaceReader {
     }
 
     #[cfg(test)]
-    fn with_backend(backend: Arc<dyn WordWorkspaceBackend>) -> Self {
+    pub(crate) fn with_backend(backend: Arc<dyn WordWorkspaceBackend>) -> Self {
         Self {
             backend,
             busy: Arc::new(AtomicBool::new(false)),

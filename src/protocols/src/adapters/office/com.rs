@@ -286,6 +286,10 @@ mod binding {
         snapshot: &mut OfficeSnapshot,
         notes: &mut Vec<Issue>,
     ) {
+        // Write capability comes from these two properties alone; an unreadable one stays `None`
+        // and the workspace reports itself secure.
+        snapshot.read_only = workbook.boolean("ReadOnly").ok();
+        snapshot.has_password = workbook.boolean("HasPassword").ok();
         let mut failed = false;
         match workbook
             .object("Sheets")
