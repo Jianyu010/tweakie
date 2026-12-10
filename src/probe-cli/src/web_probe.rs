@@ -340,9 +340,13 @@ mod platform {
                 if owner == pid {
                     return Ok(true);
                 }
+                // A top-level window of another process answers the walk. Stopping here also
+                // keeps the tree root, which has no parent, out of the walk, so an error from
+                // the walker is a provider failure rather than the normal end of the chain.
+                return Ok(false);
             }
             // SAFETY: reads the parent from a live walker; no state is changed.
-            current = unsafe { walker.GetParentElement(&element) }.ok();
+            current = Some(unsafe { walker.GetParentElement(&element) }?);
         }
         Ok(false)
     }

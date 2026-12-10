@@ -1639,26 +1639,51 @@ fn web_gate_windows(target: BrowserTarget, runs: usize, wait_seconds: u64) -> Ex
         println!("web gate: no bounded tree read succeeded ({tree_errors} errors)");
     }
 
-    let tree_text = tree_chars > 0;
-    let conclusion = if pattern_present && max_document_chars > 0 {
-        "continue: the focused element exposes a text pattern and readable document text"
-    } else if pattern_present && pattern_selected_chars > 0 {
-        "degrade: a text pattern exposes selection text but no document text; only a selection \
-         adapter is possible"
-    } else if pattern_present {
-        "degrade: a text pattern exists but returned no text from either its selection or its \
-         document range"
-    } else if tree_text {
-        "degrade: no text pattern, but the bounded tree returns text; page-level text is unverified"
-    } else {
-        "pause: the browser exposes neither a text pattern nor readable tree text"
-    };
+    let (conclusion, readable) = web_conclusion(
+        pattern_present,
+        pattern_selected_chars,
+        max_document_chars,
+        tree_chars,
+        shared_selected_chars,
+    );
     println!("web gate: conclusion: {conclusion}");
-    if pattern_present || tree_text {
+    if readable {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
+}
+
+/// The web gate's recommendation and whether any channel returned readable text. Success follows
+/// text, not the mere presence of a channel: a text pattern that returns nothing does not hide a
+/// working tree or shared selection, and it is not success by itself when every channel is empty.
+fn web_conclusion(
+    pattern_present: bool,
+    pattern_selection_chars: usize,
+    document_chars: usize,
+    tree_chars: usize,
+    shared_selection_chars: usize,
+) -> (&'static str, bool) {
+    let readable = pattern_selection_chars > 0
+        || document_chars > 0
+        || tree_chars > 0
+        || shared_selection_chars > 0;
+    let conclusion = if pattern_present && document_chars > 0 {
+        "continue: the focused element exposes a text pattern and readable document text"
+    } else if pattern_present && pattern_selection_chars > 0 {
+        "degrade: a text pattern exposes selection text but no document text; only a selection \
+         adapter is possible"
+    } else if tree_chars > 0 {
+        "degrade: the bounded tree returns text; page-level text is unverified"
+    } else if shared_selection_chars > 0 {
+        "degrade: only the shared selection read returns text"
+    } else if pattern_present {
+        "pause: a text pattern exists but returned no text from either its selection or its \
+         document range, and no other channel returned text"
+    } else {
+        "pause: the browser exposes neither a text pattern nor readable tree text"
+    };
+    (conclusion, readable)
 }
 
 /// The probe's Gate policy: deny everything, so the first check is `NeedsAuthorization` and the
@@ -2779,6 +2804,21 @@ fn wait(for_: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_web_gate_concludes_from_readable_text() {
+        assert!(web_conclusion(true, 0, 409, 0, 0).0.starts_with("continue"));
+        // A pattern that returns nothing does not hide a working tree or shared selection.
+        let (tree, ok) = web_conclusion(true, 0, 0, 100, 0);
+        assert!(tree.contains("tree") && ok, "{tree}");
+        let (shared, ok) = web_conclusion(true, 0, 0, 0, 120);
+        assert!(shared.contains("shared selection") && ok, "{shared}");
+        // When every channel is empty, the gate pauses and reports failure.
+        let (pause, ok) = web_conclusion(true, 0, 0, 0, 0);
+        assert!(pause.starts_with("pause") && !ok, "{pause}");
+        let (none, ok) = web_conclusion(false, 0, 0, 0, 0);
+        assert!(none.starts_with("pause") && !ok, "{none}");
+    }
 
     #[cfg(windows)]
     #[test]
