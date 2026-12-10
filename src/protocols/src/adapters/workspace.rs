@@ -1,16 +1,22 @@
-//! One workspace reader for `workspace.current` over the Office document adapters (#532).
+//! One workspace reader for `workspace.current` and `content.read` over the Office document
+//! adapters (#532, #535).
 //!
-//! Word and Excel each own their live metadata channel; this module picks the one that matches
-//! the captured app and answers in the shared [`WorkspaceInfo`] shape, so the tool and the live
-//! gate read through the same seam. A capture that neither channel claims (another Office app
-//! or no Office app) is `NotWorkspace`; neither reader is touched, so it costs no COM call.
+//! Word and Excel each own their live channels; this module picks the one that matches the
+//! captured app and answers in the shared [`WorkspaceInfo`] or content shape, so the tool and
+//! the live gate read through the same seam. A capture that neither channel claims (another
+//! Office app or no Office app) is `NotWorkspace`; neither reader is touched, so it costs no COM
+//! call.
 
 use std::time::Instant;
 
 use common::Cancel;
-use contracts::{Issue, WorkspaceInfo};
+use contracts::{ContentTarget, Issue, IssueKind, WorkspaceInfo};
 
-use super::office::{ExcelWorkspaceRead, ExcelWorkspaceReader, OfficeApp, office_app};
+use super::office::{
+    ExcelContentRead, ExcelContentReader, ExcelTarget, ExcelWorkspaceRead, ExcelWorkspaceReader,
+    OfficeApp, office_app,
+};
+use super::word_live::content::{WordContentRead, WordContentReader, WordTarget};
 use super::word_live::{WordWorkspaceRead, WordWorkspaceReader};
 use crate::readers::ReaderContext;
 
@@ -82,13 +88,115 @@ impl Default for OfficeWorkspaceReader {
     }
 }
 
+/// What one content read found, kept in the channel that served it. Applying an edit stays
+/// Word-only, so the two slices keep their own shapes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OfficeContentRead {
+    Word(WordContentRead),
+    Excel(ExcelContentRead),
+    NotWorkspace,
+}
+
+/// Reads a bounded page through the Word or Excel content channel.
+pub struct OfficeContentReader {
+    word: WordContentReader,
+    excel: ExcelContentReader,
+}
+
+impl OfficeContentReader {
+    pub fn new() -> Self {
+        Self {
+            word: WordContentReader::new(),
+            excel: ExcelContentReader::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_readers(word: WordContentReader, excel: ExcelContentReader) -> Self {
+        Self { word, excel }
+    }
+
+    /// Reads one bounded page from the captured app's channel. A target the channel does not
+    /// serve is refused with its reason; a capture with no content channel costs no COM call.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read(
+        &self,
+        context: &ReaderContext,
+        target: Option<ContentTarget>,
+        reference: Option<&str>,
+        cursor: Option<&str>,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<OfficeContentRead, Issue> {
+        match office_app(context) {
+            Some(OfficeApp::Word) => {
+                let target = match target {
+                    Some(ContentTarget::Selection) => Some(WordTarget::Selection),
+                    Some(ContentTarget::Paragraph) => Some(WordTarget::Paragraph),
+                    Some(ContentTarget::Page) => Some(WordTarget::Page),
+                    Some(ContentTarget::Region) => {
+                        return Err(Issue::new(
+                            IssueKind::Unsupported,
+                            "Word has no used-region target; read the selection, its paragraph or \
+                             the page",
+                        ));
+                    }
+                    None => None,
+                };
+                self.word
+                    .read(context, target, reference, cursor, deadline, cancel)
+                    .map(OfficeContentRead::Word)
+            }
+            Some(OfficeApp::Excel) => {
+                let target = match target {
+                    Some(ContentTarget::Selection) => Some(ExcelTarget::Selection),
+                    Some(ContentTarget::Region) => Some(ExcelTarget::Region),
+                    Some(ContentTarget::Paragraph | ContentTarget::Page) => {
+                        return Err(Issue::new(
+                            IssueKind::Unsupported,
+                            "Excel reads the selection or the used region; read the selection or \
+                             ask for the region",
+                        ));
+                    }
+                    None => None,
+                };
+                self.excel
+                    .read(context, target, reference, cursor, deadline, cancel)
+                    .map(OfficeContentRead::Excel)
+            }
+            Some(OfficeApp::PowerPoint) | None => Ok(OfficeContentRead::NotWorkspace),
+        }
+    }
+}
+
+impl OfficeContentReader {
+    /// Applies one edit through the Word channel. Excel has no write channel yet, so its slice
+    /// can never be applied.
+    pub fn apply(
+        &self,
+        context: &ReaderContext,
+        editor: &crate::adapters::word_live::edit::WordEditor,
+        edit: &crate::adapters::word_live::content::WordContentEdit,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<crate::adapters::word_live::content::WordContentApply, Issue> {
+        self.word.apply(context, editor, edit, deadline, cancel)
+    }
+}
+
+impl Default for OfficeContentReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use contracts::{IssueKind, WorkspaceId};
+    use contracts::{ContentTarget, IssueKind, WorkspaceId};
 
     use super::*;
     use crate::adapters::office::{OfficeBackend, OfficeSnapshot};
@@ -297,6 +405,49 @@ mod tests {
         }
         assert_eq!(word.calls(), 0);
         assert_eq!(excel.calls(), 0);
+    }
+
+    fn content_reader() -> OfficeContentReader {
+        OfficeContentReader::with_readers(WordContentReader::new(), ExcelContentReader::new())
+    }
+
+    fn content_read(
+        reader: &OfficeContentReader,
+        id: &str,
+        target: Option<ContentTarget>,
+    ) -> Result<OfficeContentRead, Issue> {
+        reader.read(&context(id), target, None, None, None, &Cancel::default())
+    }
+
+    #[test]
+    fn a_word_capture_refuses_the_used_region() {
+        let issue = content_read(
+            &content_reader(),
+            "winword.exe",
+            Some(ContentTarget::Region),
+        )
+        .unwrap_err();
+        assert_eq!(issue.kind, IssueKind::Unsupported);
+        assert!(issue.message.contains("used-region"));
+    }
+
+    #[test]
+    fn an_excel_capture_refuses_word_only_targets() {
+        for target in [ContentTarget::Paragraph, ContentTarget::Page] {
+            let issue = content_read(&content_reader(), "excel.exe", Some(target)).unwrap_err();
+            assert_eq!(issue.kind, IssueKind::Unsupported);
+            assert!(issue.message.contains("used region"));
+        }
+    }
+
+    #[test]
+    fn an_app_without_a_content_channel_costs_no_read() {
+        for app in ["powerpnt.exe", "notepad.exe"] {
+            assert_eq!(
+                content_read(&content_reader(), app, None).unwrap(),
+                OfficeContentRead::NotWorkspace
+            );
+        }
     }
 
     #[test]

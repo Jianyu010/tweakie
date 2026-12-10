@@ -306,10 +306,11 @@ pub fn content_read_spec() -> AgentToolSpec {
     AgentToolSpec {
         name: CONTENT_READ.into(),
         description: "Read a bounded slice of the current workspace: the selection by default, \
-                      otherwise the paragraph or page `target` names, or the node a previous \
-                      read returned. Returns nodes with an opaque ref, the actions each supports, \
-                      a version and the channel used. Large targets are paged by cursor and \
-                      truncated with a marker, never returned whole. Read-only."
+                      otherwise the paragraph, page or spreadsheet region `target` names, or the \
+                      node a previous read returned. Returns nodes with an opaque ref, the \
+                      actions each supports, a version and the channel used. Large targets are \
+                      paged by cursor and truncated with a marker, never returned whole. \
+                      Read-only."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
@@ -320,8 +321,8 @@ pub fn content_read_spec() -> AgentToolSpec {
                 },
                 "target": {
                     "type": "string",
-                    "enum": ["selection", "paragraph", "page"],
-                    "description": "What to read when no ref or cursor is given: the selection (default), its paragraph, or the current page."
+                    "enum": ["selection", "paragraph", "page", "region"],
+                    "description": "What to read when no ref or cursor is given: the selection (default), its paragraph, the current page, or a spreadsheet's used region."
                 },
                 "ref": {
                     "type": "string",

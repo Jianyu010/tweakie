@@ -1,0 +1,1020 @@
+//! The bounded `content.read` channel for Excel workbooks (part of #535).
+//!
+//! One read returns at most [`MAX_EXCEL_CELL_NODES`] non-empty cells from one target — the
+//! active sheet's selection, or its used region — and a cursor when the target continues. Cells
+//! are rendered exactly as the sheet displays them, never as formula source, and the read never
+//! starts Excel, activates a workbook or sheet, moves the selection or writes. A page scans at
+//! most [`SCAN_CELLS_PER_READ`] cells, so a sparse used region is paged without one COM call per
+//! empty cell in the whole sheet.
+//!
+//! A cell's text is masked with the shared [`common::redact`] rule before it leaves this crate;
+//! the version hash covers the raw text so a later read of a changed cell never matches. The ref
+//! names the workbook, target, sheet and cell; the cursor names the next cell. Both must be ones
+//! this reader handed out, and a follow-up must land in the same target bounds.
+
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+use common::Cancel;
+use common::redact;
+use contracts::{
+    ContentAction, ContentKind, ContentNode, ContentRef, ContentSource, DocumentId, Issue,
+    IssueKind, TargetAnchor, TargetHash, TargetVersion, WorkspaceId,
+};
+use sha1::{Digest, Sha1};
+
+use super::super::live::{fresh_guards, run_bounded};
+use super::com::ComBackend;
+use super::{EXCEL_WORKSPACE_ID, OFFICE_COM_TIMEOUT, OfficeApp, office_app, workbook_identity};
+use crate::readers::ReaderContext;
+
+/// The most cell nodes one `content.read` result carries.
+pub const MAX_EXCEL_CELL_NODES: usize = 20;
+
+/// The most characters one cell node carries. A longer cell is cut and marked as truncated.
+pub const MAX_EXCEL_CELL_CHARS: usize = 1_500;
+
+/// How many cells one read scans while looking for non-empty ones. Empty cells carry no content
+/// and are skipped, but a sparse used range must not cost a COM call per empty cell.
+pub(super) const SCAN_CELLS_PER_READ: usize = 200;
+
+/// Appended to a cell cut at the character cap, so the model never mistakes it for the whole
+/// value. Kept inside the cap.
+const TRUNCATION_MARKER: &str = "\n[truncated at 1500 characters]";
+
+/// What a read targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExcelTarget {
+    /// The active sheet's single-area cell selection.
+    Selection,
+    /// The active sheet's used region.
+    Region,
+}
+
+impl ExcelTarget {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Selection => "selection",
+            Self::Region => "region",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "selection" => Some(Self::Selection),
+            "region" => Some(Self::Region),
+            _ => None,
+        }
+    }
+}
+
+/// One non-empty cell as the platform reported it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExcelCellSnapshot {
+    /// Absolute 1-based row and column.
+    pub row: u32,
+    pub col: u32,
+    /// The sheet's displayed text for the cell; never formula source.
+    pub text: String,
+}
+
+/// The raw read from the platform: the workbook identity, the target bounds and one page of
+/// cells. No other object leaves the worker thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExcelContentSnapshot {
+    pub full_name: String,
+    pub name: String,
+    pub saved: Option<bool>,
+    pub sheet: String,
+    pub target: ExcelTarget,
+    /// The target's absolute 1-based bounds: top row, left column, bottom row, right column.
+    pub bounds: (u32, u32, u32, u32),
+    pub cells: Vec<ExcelCellSnapshot>,
+    /// The next cell to read, when the target continues past the scanned page.
+    pub next: Option<(u32, u32)>,
+}
+
+/// The platform read behind [`ExcelContentReader`]. `Ok(None)` is Excel with no open workbook.
+pub(crate) trait ExcelContentBackend: Send + Sync {
+    fn read(
+        &self,
+        target: ExcelTarget,
+        from: Option<(u32, u32)>,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<ExcelContentSnapshot>, Issue>;
+}
+
+/// What one bounded read returned.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExcelContentResult {
+    pub nodes: Vec<ContentNode>,
+    pub cursor: Option<String>,
+    /// Whether the shared rule masked anything in a node.
+    pub redacted: bool,
+    /// `None` when the workbook could not report it.
+    pub dirty: Option<bool>,
+}
+
+/// What one workbook content read found.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExcelContentRead {
+    Cells(ExcelContentResult),
+    /// The target holds no non-empty cell.
+    Empty,
+    NoDocument,
+    NotExcel,
+}
+
+/// One cell position this reader handed out.
+struct IssuedCell {
+    digest: String,
+    target: ExcelTarget,
+    sheet: String,
+    row: u32,
+    col: u32,
+    bounds: (u32, u32, u32, u32),
+}
+
+/// How many issued positions a reader remembers; enough for a long session, bounded so a model
+/// cannot grow it without limit.
+const MAX_ISSUED_CELLS: usize = 256;
+
+pub struct ExcelContentReader {
+    backend: Arc<dyn ExcelContentBackend>,
+    busy: Arc<AtomicBool>,
+    issued: Mutex<Vec<IssuedCell>>,
+}
+
+impl ExcelContentReader {
+    pub fn new() -> Self {
+        Self {
+            backend: Arc::new(ComBackend),
+            busy: fresh_guards::<1>().into_iter().next().expect("one guard"),
+            issued: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_backend(backend: Arc<dyn ExcelContentBackend>) -> Self {
+        Self {
+            backend,
+            busy: Arc::new(AtomicBool::new(false)),
+            issued: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn remember(
+        &self,
+        digest: &str,
+        target: ExcelTarget,
+        sheet: &str,
+        row: u32,
+        col: u32,
+        bounds: (u32, u32, u32, u32),
+    ) {
+        let mut issued = self
+            .issued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if issued.iter().any(|issued| {
+            issued.digest == digest
+                && issued.target == target
+                && issued.sheet == sheet
+                && issued.row == row
+                && issued.col == col
+                && issued.bounds == bounds
+        }) {
+            return;
+        }
+        if issued.len() == MAX_ISSUED_CELLS {
+            issued.remove(0);
+        }
+        issued.push(IssuedCell {
+            digest: digest.to_owned(),
+            target,
+            sheet: sheet.to_owned(),
+            row,
+            col,
+            bounds,
+        });
+    }
+
+    fn was_issued(
+        &self,
+        digest: &str,
+        target: ExcelTarget,
+        sheet: &str,
+        row: u32,
+        col: u32,
+    ) -> bool {
+        let issued = self
+            .issued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        issued.iter().any(|issued| {
+            issued.digest == digest
+                && issued.target == target
+                && issued.sheet == sheet
+                && issued.row == row
+                && issued.col == col
+        })
+    }
+
+    /// Whether the position was issued for this workbook's current target bounds. A moved
+    /// selection or a changed used region refuses a stale follow-up rather than clamping it into
+    /// a different range.
+    fn was_issued_in(
+        &self,
+        digest: &str,
+        target: ExcelTarget,
+        sheet: &str,
+        row: u32,
+        col: u32,
+        bounds: (u32, u32, u32, u32),
+    ) -> bool {
+        let issued = self
+            .issued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        issued.iter().any(|issued| {
+            issued.digest == digest
+                && issued.target == target
+                && issued.sheet == sheet
+                && issued.row == row
+                && issued.col == col
+                && issued.bounds == bounds
+        })
+    }
+
+    fn was_issued_for_any_workbook(
+        &self,
+        target: ExcelTarget,
+        sheet: &str,
+        row: u32,
+        col: u32,
+    ) -> bool {
+        let issued = self
+            .issued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        issued.iter().any(|issued| {
+            issued.target == target
+                && issued.sheet == sheet
+                && issued.row == row
+                && issued.col == col
+        })
+    }
+
+    /// Reads one bounded page. `target` chooses the part when neither a ref nor a cursor names
+    /// one (the selection by default); `reference` and `cursor` are the opaque values an earlier
+    /// read returned. A malformed value, or a target that contradicts the ref or cursor, is
+    /// refused instead of guessed at.
+    pub fn read(
+        &self,
+        context: &ReaderContext,
+        target: Option<ExcelTarget>,
+        reference: Option<&str>,
+        cursor: Option<&str>,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<ExcelContentRead, Issue> {
+        if office_app(context) != Some(OfficeApp::Excel) {
+            return Ok(ExcelContentRead::NotExcel);
+        }
+        let mut selected = target;
+        let mut from = None;
+        let mut reference_digest = None;
+        let mut reference_position = None;
+        let mut cursor_position = None;
+        if let Some(reference) = reference {
+            let (digest, parsed, sheet, row, col) = parse_ref(reference).ok_or_else(|| {
+                Issue::new(
+                    IssueKind::Failed,
+                    "the ref was not one content.read returned; read again without a ref",
+                )
+            })?;
+            if target.is_some_and(|target| target != parsed) {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the ref names a different target than the one asked for",
+                ));
+            }
+            if !self.was_issued_for_any_workbook(parsed, &sheet, row, col) {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the ref was not one content.read returned; read again without a ref",
+                ));
+            }
+            reference_digest = Some(digest);
+            reference_position = Some((parsed, sheet, row, col));
+            selected = Some(parsed);
+            from = Some((row, col));
+        }
+        if let Some(cursor) = cursor {
+            let (parsed, sheet, row, col) = parse_cursor(cursor).ok_or_else(|| {
+                Issue::new(
+                    IssueKind::Failed,
+                    "the cursor was not one content.read returned; read again without it",
+                )
+            })?;
+            if target.is_some_and(|target| target != parsed) {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the cursor continues a different target than the one asked for",
+                ));
+            }
+            if let Some((reference_target, ..)) = &reference_position
+                && *reference_target != parsed
+            {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the cursor continues a different target than the ref names",
+                ));
+            }
+            if !self.was_issued_for_any_workbook(parsed, &sheet, row, col) {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the cursor was not one content.read returned; read again without it",
+                ));
+            }
+            cursor_position = Some((parsed, sheet, row, col));
+            selected = Some(parsed);
+            from = Some((row, col));
+        }
+        let target = selected.unwrap_or(ExcelTarget::Selection);
+        let backend = Arc::clone(&self.backend);
+        let snapshot = run_bounded(
+            Arc::clone(&self.busy),
+            "Excel",
+            OFFICE_COM_TIMEOUT,
+            deadline,
+            cancel,
+            "tweakie-excel-content",
+            move |limit, worker_cancel| backend.read(target, from, limit, &worker_cancel),
+        )?;
+        let Some(snapshot) = snapshot else {
+            return Ok(ExcelContentRead::NoDocument);
+        };
+        let (document_id, _) = workbook_identity(&snapshot.full_name, &snapshot.name);
+        let current_digest = digest_of(&document_id);
+        if let Some(digest) = reference_digest.as_deref()
+            && digest != current_digest
+        {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                "the ref was read from another workbook; read this workbook again",
+            ));
+        }
+        let bounds = snapshot.bounds;
+        if let Some((parsed, sheet, row, col)) = &reference_position {
+            if sheet != &snapshot.sheet
+                || !self.was_issued(&current_digest, *parsed, sheet, *row, *col)
+            {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the ref was not one content.read returned for this workbook; read again \
+                     without a ref",
+                ));
+            }
+            if !self.was_issued_in(&current_digest, *parsed, sheet, *row, *col, bounds) {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the ref's target moved since that read; read again without a ref",
+                ));
+            }
+        }
+        if let Some((parsed, sheet, row, col)) = &cursor_position {
+            if sheet != &snapshot.sheet
+                || !self.was_issued(&current_digest, *parsed, sheet, *row, *col)
+            {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the cursor was not one content.read returned for this workbook; read again \
+                     without it",
+                ));
+            }
+            if !self.was_issued_in(&current_digest, *parsed, sheet, *row, *col, bounds) {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the cursor's target moved since that read; read again without it",
+                ));
+            }
+        }
+        let mut nodes = Vec::with_capacity(snapshot.cells.len());
+        let mut redacted = false;
+        for cell in &snapshot.cells {
+            let address = cell_address(cell.row, cell.col);
+            let (text, truncated) = cut_cell(&cell.text);
+            let (masked, cell_redacted) = redact::redact_secrets(&text);
+            redacted |= cell_redacted;
+            let hash = cell_hash(
+                &document_id,
+                &snapshot.sheet,
+                &address,
+                &cell.text,
+                truncated,
+            );
+            nodes.push(ContentNode {
+                reference: ContentRef(excel_ref(
+                    &document_id,
+                    target,
+                    &snapshot.sheet,
+                    cell.row,
+                    cell.col,
+                )),
+                kind: ContentKind::Cell,
+                text: Some(masked),
+                value: None,
+                actions: vec![ContentAction::Read],
+                version: TargetVersion {
+                    workspace_id: WorkspaceId(EXCEL_WORKSPACE_ID.into()),
+                    document_id: DocumentId(document_id.clone()),
+                    target_anchor: TargetAnchor(format!("{}!{address}", snapshot.sheet)),
+                    target_hash: TargetHash(hash),
+                },
+                source: ContentSource::Com,
+                revision: None,
+                children: Vec::new(),
+            });
+        }
+        let cursor = snapshot
+            .next
+            .map(|(row, col)| excel_cursor(target, &snapshot.sheet, row, col));
+        for cell in &snapshot.cells {
+            self.remember(
+                &current_digest,
+                target,
+                &snapshot.sheet,
+                cell.row,
+                cell.col,
+                bounds,
+            );
+        }
+        if let Some((row, col)) = snapshot.next {
+            self.remember(&current_digest, target, &snapshot.sheet, row, col, bounds);
+        }
+        if nodes.is_empty() && cursor.is_none() {
+            return Ok(ExcelContentRead::Empty);
+        }
+        Ok(ExcelContentRead::Cells(ExcelContentResult {
+            nodes,
+            cursor,
+            redacted,
+            dirty: snapshot.saved.map(|saved| !saved),
+        }))
+    }
+}
+
+impl Default for ExcelContentReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The ref that names one cell: workbook digest, target, sheet and absolute cell position. Sheet
+/// names cannot contain a colon, so the parts are unambiguous.
+pub fn excel_ref(
+    document_id: &str,
+    target: ExcelTarget,
+    sheet: &str,
+    row: u32,
+    col: u32,
+) -> String {
+    format!(
+        "excel:{}:{}:{sheet}:{row}:{col}",
+        digest_of(document_id),
+        target.as_str()
+    )
+}
+
+/// The cursor that continues a target after a truncated page.
+pub fn excel_cursor(target: ExcelTarget, sheet: &str, row: u32, col: u32) -> String {
+    format!("excel:{}:{sheet}:{row}:{col}", target.as_str())
+}
+
+fn parse_ref(reference: &str) -> Option<(String, ExcelTarget, String, u32, u32)> {
+    let mut parts = reference.splitn(6, ':');
+    if parts.next()? != "excel" {
+        return None;
+    }
+    let digest = parts.next()?.to_owned();
+    if digest.len() != 40 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let target = ExcelTarget::parse(parts.next()?)?;
+    let sheet = parts.next()?.to_owned();
+    if sheet.is_empty() {
+        return None;
+    }
+    let row = parts.next()?.parse().ok()?;
+    let col = parts.next()?.parse().ok()?;
+    Some((digest, target, sheet, row, col))
+}
+
+fn parse_cursor(cursor: &str) -> Option<(ExcelTarget, String, u32, u32)> {
+    let mut parts = cursor.splitn(5, ':');
+    if parts.next()? != "excel" {
+        return None;
+    }
+    let target = ExcelTarget::parse(parts.next()?)?;
+    let sheet = parts.next()?.to_owned();
+    if sheet.is_empty() {
+        return None;
+    }
+    let row = parts.next()?.parse().ok()?;
+    let col = parts.next()?.parse().ok()?;
+    Some((target, sheet, row, col))
+}
+
+/// A digest of the workbook's document id for a ref, so the id itself never travels in it.
+fn digest_of(document_id: &str) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(document_id.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+/// Cut one cell at [`MAX_EXCEL_CELL_CHARS`], reporting whether anything was cut. The marker is
+/// part of the cap, so a node never exceeds it.
+fn cut_cell(text: &str) -> (String, bool) {
+    if text.chars().count() <= MAX_EXCEL_CELL_CHARS {
+        return (text.to_owned(), false);
+    }
+    let keep = MAX_EXCEL_CELL_CHARS - TRUNCATION_MARKER.chars().count();
+    let mut cut: String = text.chars().take(keep).collect();
+    cut.push_str(TRUNCATION_MARKER);
+    (cut, true)
+}
+
+/// `sha1:` of the workbook, sheet, address and raw text. A cell that changes never keeps its
+/// version, and the truncation flag is part of what was read.
+fn cell_hash(document_id: &str, sheet: &str, address: &str, text: &str, truncated: bool) -> String {
+    let mut hasher = Sha1::new();
+    for part in [document_id, sheet, address, text] {
+        hasher.update(part.as_bytes());
+        hasher.update([0]);
+    }
+    hasher.update([u8::from(truncated)]);
+    format!("sha1:{:x}", hasher.finalize())
+}
+
+/// One page of cells and the next page's first position, if any.
+pub(super) type ExcelPage = (Vec<ExcelCellSnapshot>, Option<(u32, u32)>);
+
+/// Walk one target row-major from `from` (its top-left when absent), collecting non-empty cells
+/// up to the node and scan caps, and report where the next page starts. An empty cell is skipped
+/// but still counts against the scan cap, so a sparse region never costs a COM call per empty
+/// cell in the whole sheet.
+pub(super) fn scan_page(
+    bounds: (u32, u32, u32, u32),
+    from: Option<(u32, u32)>,
+    mut read_cell: impl FnMut(u32, u32) -> Result<Option<String>, Issue>,
+) -> Result<ExcelPage, Issue> {
+    let (top, left, bottom, right) = bounds;
+    let (mut row, mut col) = from.unwrap_or((top, left));
+    if row < top || row > bottom || col < left || col > right {
+        return Err(Issue::new(
+            IssueKind::Failed,
+            "the ref or cursor points outside the target; read again without it",
+        ));
+    }
+    let mut cells = Vec::new();
+    let mut scanned = 0usize;
+    while row <= bottom
+        && col <= right
+        && cells.len() < MAX_EXCEL_CELL_NODES
+        && scanned < SCAN_CELLS_PER_READ
+    {
+        if let Some(text) = read_cell(row, col)?
+            && !text.is_empty()
+        {
+            cells.push(ExcelCellSnapshot { row, col, text });
+        }
+        scanned += 1;
+        if col == right {
+            col = left;
+            row += 1;
+        } else {
+            col += 1;
+        }
+    }
+    let next = (row <= bottom).then_some((row, col));
+    Ok((cells, next))
+}
+
+/// A cell's absolute A1 address.
+fn cell_address(row: u32, col: u32) -> String {
+    let mut letters = String::new();
+    let mut column = col;
+    while column > 0 {
+        let remainder = (column - 1) % 26;
+        letters.insert(0, char::from(b'A' + remainder as u8));
+        column = (column - 1) / 26;
+    }
+    format!("{letters}{row}")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::readers::ReaderApp;
+
+    /// The target and start each backend read was asked for.
+    type ReadLog = Vec<(ExcelTarget, Option<(u32, u32)>)>;
+
+    struct FakeExcel {
+        snapshots: Mutex<VecDeque<Option<ExcelContentSnapshot>>>,
+        reads: Mutex<ReadLog>,
+    }
+
+    impl FakeExcel {
+        fn new(snapshots: Vec<Option<ExcelContentSnapshot>>) -> Arc<Self> {
+            Arc::new(Self {
+                snapshots: Mutex::new(snapshots.into()),
+                reads: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn reads(&self) -> ReadLog {
+            self.reads.lock().unwrap().clone()
+        }
+    }
+
+    impl ExcelContentBackend for FakeExcel {
+        fn read(
+            &self,
+            target: ExcelTarget,
+            from: Option<(u32, u32)>,
+            _: Option<Instant>,
+            _: &Cancel,
+        ) -> Result<Option<ExcelContentSnapshot>, Issue> {
+            self.reads.lock().unwrap().push((target, from));
+            Ok(self.snapshots.lock().unwrap().pop_front().flatten())
+        }
+    }
+
+    fn context() -> ReaderContext {
+        ReaderContext {
+            app: Some(ReaderApp {
+                id: Some("excel.exe".into()),
+                ..ReaderApp::default()
+            }),
+            ..ReaderContext::default()
+        }
+    }
+
+    fn snapshot(
+        cells: &[(u32, u32, &str)],
+        next: Option<(u32, u32)>,
+        bounds: (u32, u32, u32, u32),
+    ) -> ExcelContentSnapshot {
+        snapshot_of(r"C:\docs\book.xlsx", cells, next, bounds)
+    }
+
+    fn snapshot_of(
+        full_name: &str,
+        cells: &[(u32, u32, &str)],
+        next: Option<(u32, u32)>,
+        bounds: (u32, u32, u32, u32),
+    ) -> ExcelContentSnapshot {
+        ExcelContentSnapshot {
+            full_name: full_name.into(),
+            name: "book.xlsx".into(),
+            saved: Some(false),
+            sheet: "Data".into(),
+            target: ExcelTarget::Selection,
+            bounds,
+            cells: cells
+                .iter()
+                .map(|(row, col, text)| ExcelCellSnapshot {
+                    row: *row,
+                    col: *col,
+                    text: (*text).into(),
+                })
+                .collect(),
+            next,
+        }
+    }
+
+    fn read(
+        reader: &ExcelContentReader,
+        target: Option<ExcelTarget>,
+        reference: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<ExcelContentRead, Issue> {
+        reader.read(
+            &context(),
+            target,
+            reference,
+            cursor,
+            None,
+            &Cancel::default(),
+        )
+    }
+
+    fn cells(result: ExcelContentRead) -> ExcelContentResult {
+        let ExcelContentRead::Cells(result) = result else {
+            panic!("a page of cells was expected, got {result:?}");
+        };
+        result
+    }
+
+    #[test]
+    fn a_page_yields_bounded_cell_nodes_with_versions() {
+        let backend = FakeExcel::new(vec![Some(snapshot(
+            &[(1, 1, "alpha"), (2, 1, "beta")],
+            Some((3, 1)),
+            (1, 1, 4, 1),
+        ))]);
+        let reader = ExcelContentReader::with_backend(backend.clone());
+        let result = cells(read(&reader, None, None, None).unwrap());
+        assert_eq!(result.nodes.len(), 2);
+        assert_eq!(result.dirty, Some(true));
+        assert!(!result.redacted);
+        assert_eq!(result.cursor.as_deref(), Some("excel:selection:Data:3:1"));
+        let node = &result.nodes[0];
+        assert_eq!(node.kind, ContentKind::Cell);
+        assert_eq!(node.text.as_deref(), Some("alpha"));
+        assert_eq!(node.actions, vec![ContentAction::Read]);
+        assert_eq!(node.source, ContentSource::Com);
+        assert_eq!(node.version.workspace_id, WorkspaceId("excel".into()));
+        assert_eq!(node.version.document_id.0, r"C:\docs\book.xlsx");
+        assert_eq!(node.version.target_anchor.0, "Data!A1");
+        assert!(node.version.target_hash.0.starts_with("sha1:"));
+        assert_eq!(
+            node.reference.0,
+            excel_ref(r"C:\docs\book.xlsx", ExcelTarget::Selection, "Data", 1, 1)
+        );
+        assert_eq!(
+            backend.reads(),
+            vec![(ExcelTarget::Selection, None)],
+            "the default target is the selection"
+        );
+    }
+
+    #[test]
+    fn a_cursor_continues_from_the_cell_it_named() {
+        let backend = FakeExcel::new(vec![
+            Some(snapshot(
+                &[(1, 1, "a"), (2, 1, "b")],
+                Some((3, 1)),
+                (1, 1, 4, 1),
+            )),
+            Some(snapshot(&[(3, 1, "c")], None, (1, 1, 4, 1))),
+        ]);
+        let reader = ExcelContentReader::with_backend(backend.clone());
+        let first = cells(read(&reader, None, None, None).unwrap());
+        let cursor = first.cursor.unwrap();
+        let second = cells(read(&reader, None, None, Some(&cursor)).unwrap());
+        assert_eq!(second.nodes.len(), 1);
+        assert_eq!(second.nodes[0].version.target_anchor.0, "Data!A3");
+        assert_eq!(second.cursor, None);
+        assert_eq!(
+            backend.reads(),
+            vec![
+                (ExcelTarget::Selection, None),
+                (ExcelTarget::Selection, Some((3, 1)))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_ref_rereads_the_cell_it_names() {
+        let backend = FakeExcel::new(vec![
+            Some(snapshot(&[(1, 1, "a")], None, (1, 1, 1, 1))),
+            Some(snapshot(&[(1, 1, "a")], None, (1, 1, 1, 1))),
+        ]);
+        let reader = ExcelContentReader::with_backend(backend.clone());
+        let first = cells(read(&reader, None, None, None).unwrap());
+        let reference = first.nodes[0].reference.0.clone();
+        let second = cells(read(&reader, None, Some(&reference), None).unwrap());
+        assert_eq!(second.nodes[0].reference.0, reference);
+        assert_eq!(
+            backend.reads(),
+            vec![
+                (ExcelTarget::Selection, None),
+                (ExcelTarget::Selection, Some((1, 1)))
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unissued_cursor_or_ref_never_reads() {
+        let backend = FakeExcel::new(Vec::new());
+        let reader = ExcelContentReader::with_backend(backend.clone());
+        let issue = read(&reader, None, None, Some("excel:selection:Data:9:9")).unwrap_err();
+        assert!(issue.message.contains("not one content.read returned"));
+        let issue = read(
+            &reader,
+            None,
+            Some(&excel_ref("x", ExcelTarget::Selection, "Data", 1, 1)),
+            None,
+        )
+        .unwrap_err();
+        assert!(issue.message.contains("not one content.read returned"));
+        let issue = read(&reader, Some(ExcelTarget::Region), None, Some("garbage")).unwrap_err();
+        assert!(issue.message.contains("cursor"));
+        assert!(backend.reads().is_empty());
+    }
+
+    #[test]
+    fn a_ref_from_another_workbook_is_refused() {
+        let backend = FakeExcel::new(vec![
+            Some(snapshot(&[(1, 1, "a")], None, (1, 1, 1, 1))),
+            Some(snapshot_of(
+                r"C:\docs\other.xlsx",
+                &[(1, 1, "a")],
+                None,
+                (1, 1, 1, 1),
+            )),
+        ]);
+        let reader = ExcelContentReader::with_backend(backend);
+        let first = cells(read(&reader, None, None, None).unwrap());
+        let reference = first.nodes[0].reference.0.clone();
+        let issue = read(&reader, None, Some(&reference), None).unwrap_err();
+        assert!(issue.message.contains("another workbook"));
+    }
+
+    #[test]
+    fn a_target_that_moved_before_the_follow_up_is_refused() {
+        let backend = FakeExcel::new(vec![
+            Some(snapshot(&[(1, 1, "a")], Some((2, 1)), (1, 1, 3, 1))),
+            Some(snapshot(&[(2, 1, "b")], None, (1, 1, 4, 1))),
+        ]);
+        let reader = ExcelContentReader::with_backend(backend);
+        let first = cells(read(&reader, None, None, None).unwrap());
+        let cursor = first.cursor.unwrap();
+        let issue = read(&reader, None, None, Some(&cursor)).unwrap_err();
+        assert!(issue.message.contains("moved"));
+    }
+
+    #[test]
+    fn a_ref_and_a_cursor_must_name_one_target() {
+        let backend = FakeExcel::new(vec![Some(snapshot_of(
+            r"C:\docs\book.xlsx",
+            &[(1, 1, "a")],
+            Some((2, 1)),
+            (1, 1, 2, 1),
+        ))]);
+        let reader = ExcelContentReader::with_backend(backend.clone());
+        let reference = excel_ref(r"C:\docs\book.xlsx", ExcelTarget::Region, "Data", 1, 1);
+        let issue = read(
+            &reader,
+            Some(ExcelTarget::Selection),
+            Some(&reference),
+            None,
+        )
+        .unwrap_err();
+        assert!(issue.message.contains("different target"));
+        assert!(backend.reads().is_empty());
+    }
+
+    #[test]
+    fn an_empty_target_and_a_missing_workbook_are_ordinary_answers() {
+        let reader = ExcelContentReader::with_backend(FakeExcel::new(vec![Some(snapshot(
+            &[],
+            None,
+            (1, 1, 1, 1),
+        ))]));
+        assert_eq!(
+            read(&reader, None, None, None).unwrap(),
+            ExcelContentRead::Empty
+        );
+
+        let reader = ExcelContentReader::with_backend(FakeExcel::new(vec![None]));
+        assert_eq!(
+            read(&reader, None, None, None).unwrap(),
+            ExcelContentRead::NoDocument
+        );
+    }
+
+    #[test]
+    fn an_app_that_is_not_excel_costs_no_read() {
+        let backend = FakeExcel::new(Vec::new());
+        let reader = ExcelContentReader::with_backend(backend.clone());
+        let context = ReaderContext {
+            app: Some(ReaderApp {
+                id: Some("winword.exe".into()),
+                ..ReaderApp::default()
+            }),
+            ..ReaderContext::default()
+        };
+        let result = reader
+            .read(&context, None, None, None, None, &Cancel::default())
+            .unwrap();
+        assert_eq!(result, ExcelContentRead::NotExcel);
+        assert!(backend.reads().is_empty());
+    }
+
+    #[test]
+    fn a_long_cell_is_cut_with_a_marker_inside_the_cap() {
+        let long = "a".repeat(MAX_EXCEL_CELL_CHARS + 100);
+        let reader = ExcelContentReader::with_backend(FakeExcel::new(vec![Some(snapshot(
+            &[(1, 1, &long)],
+            None,
+            (1, 1, 1, 1),
+        ))]));
+        let result = cells(read(&reader, None, None, None).unwrap());
+        let text = result.nodes[0].text.as_deref().unwrap();
+        assert_eq!(text.chars().count(), MAX_EXCEL_CELL_CHARS);
+        assert!(text.ends_with(TRUNCATION_MARKER));
+    }
+
+    #[test]
+    fn a_secret_in_a_cell_is_masked_with_the_shared_rule() {
+        let reader = ExcelContentReader::with_backend(FakeExcel::new(vec![Some(snapshot(
+            &[(1, 1, "API key: password=hunter2")],
+            None,
+            (1, 1, 1, 1),
+        ))]));
+        let result = cells(read(&reader, None, None, None).unwrap());
+        assert!(result.redacted);
+        assert_eq!(
+            result.nodes[0].text.as_deref(),
+            Some("API key: password=[redacted]")
+        );
+    }
+
+    #[test]
+    fn a_page_stops_at_the_node_cap_and_names_the_next_cell() {
+        let (cells, next) = scan_page((1, 1, 1, 30), None, |row, col| {
+            Ok(Some(format!("{row}:{col}")))
+        })
+        .unwrap();
+        assert_eq!(cells.len(), MAX_EXCEL_CELL_NODES);
+        assert_eq!(next, Some((1, 21)));
+    }
+
+    #[test]
+    fn a_sparse_region_stops_at_the_scan_cap_before_a_far_cell() {
+        let bounds = (1, 1, 1, 300);
+        let at = |row: u32, col: u32| Ok((row == 1 && col == 250).then(|| "far".into()));
+        let (cells, next) = scan_page(bounds, None, at).unwrap();
+        assert!(cells.is_empty());
+        assert_eq!(next, Some((1, 201)));
+        let (cells, next) = scan_page(bounds, next, at).unwrap();
+        assert_eq!(cells.len(), 1);
+        assert_eq!((cells[0].row, cells[0].col), (1, 250));
+        assert_eq!(next, None);
+    }
+
+    #[test]
+    fn empty_cells_are_skipped_within_a_page() {
+        let at = |row: u32, col: u32| {
+            Ok(match (row, col) {
+                (1, 2) => Some("b".into()),
+                (2, 1) => Some("c".into()),
+                _ => None,
+            })
+        };
+        let (cells, next) = scan_page((1, 1, 2, 2), None, at).unwrap();
+        assert_eq!(
+            cells
+                .iter()
+                .map(|cell| (cell.row, cell.col, cell.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, 2, "b"), (2, 1, "c")]
+        );
+        assert_eq!(next, None);
+    }
+
+    #[test]
+    fn a_position_outside_the_target_is_refused() {
+        let issue = scan_page((2, 2, 3, 3), Some((1, 1)), |_, _| Ok(None)).unwrap_err();
+        assert!(issue.message.contains("outside the target"));
+        let issue = scan_page((2, 2, 3, 3), Some((2, 4)), |_, _| Ok(None)).unwrap_err();
+        assert!(issue.message.contains("outside the target"));
+    }
+
+    #[test]
+    fn a1_addresses_cover_multi_letter_columns() {
+        assert_eq!(cell_address(1, 1), "A1");
+        assert_eq!(cell_address(2, 26), "Z2");
+        assert_eq!(cell_address(3, 27), "AA3");
+        assert_eq!(cell_address(4, 52), "AZ4");
+        assert_eq!(cell_address(5, 53), "BA5");
+    }
+
+    #[test]
+    fn a_ref_and_a_cursor_round_trip_their_parts() {
+        let reference = excel_ref("book", ExcelTarget::Region, "Sales 2026", 12, 30);
+        let (digest, target, sheet, row, col) = parse_ref(&reference).unwrap();
+        assert_eq!(digest, digest_of("book"));
+        assert_eq!(target, ExcelTarget::Region);
+        assert_eq!(sheet, "Sales 2026");
+        assert_eq!((row, col), (12, 30));
+
+        let cursor = excel_cursor(ExcelTarget::Selection, "Data", 3, 4);
+        assert_eq!(
+            parse_cursor(&cursor),
+            Some((ExcelTarget::Selection, "Data".into(), 3, 4))
+        );
+        assert_eq!(parse_cursor("excel:selection::1:1"), None);
+        assert_eq!(parse_ref("excel:nothex:selection:Data:1:1"), None);
+    }
+}

@@ -24,6 +24,9 @@ mod binding {
 
     use crate::adapters::dispatch::{self, Object, Session};
 
+    use super::super::content::{
+        ExcelContentBackend, ExcelContentSnapshot, ExcelTarget, scan_page,
+    };
     use super::super::{
         OfficeApp, OfficeBackend, OfficeSnapshot, bounded_count, counted, same_path,
         select_document,
@@ -98,6 +101,144 @@ mod binding {
                 }
             }
         }
+    }
+
+    impl ExcelContentBackend for ComBackend {
+        fn read(
+            &self,
+            target: ExcelTarget,
+            from: Option<(u32, u32)>,
+            deadline: Option<Instant>,
+            cancel: &Cancel,
+        ) -> Result<Option<ExcelContentSnapshot>, Issue> {
+            let _session = Session::enter("Office")?;
+            let Some(application) = attach(OfficeApp::Excel)? else {
+                return Ok(None);
+            };
+            check(deadline, cancel)?;
+            let workbook = match application.object("ActiveWorkbook") {
+                Ok(workbook) => workbook,
+                // Excel is running without an open workbook.
+                Err(_) => return Ok(None),
+            };
+            let full_name = workbook.text("FullName").unwrap_or_default();
+            let name = workbook.text("Name").unwrap_or_default();
+            if full_name.trim().is_empty() && name.trim().is_empty() {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the active Excel workbook could not be identified; no cells were read",
+                ));
+            }
+            let saved = workbook.boolean("Saved").ok();
+            let sheet = workbook.object("ActiveSheet").map_err(|error| {
+                Issue::new(
+                    IssueKind::Failed,
+                    format!(
+                        "the active Excel sheet could not be read: {}",
+                        error.message
+                    ),
+                )
+            })?;
+            let sheet_name = sheet.text("Name").map_err(|error| {
+                Issue::new(
+                    IssueKind::Failed,
+                    format!(
+                        "the active Excel sheet name could not be read: {}",
+                        error.message
+                    ),
+                )
+            })?;
+            check(deadline, cancel)?;
+            let range = match target {
+                ExcelTarget::Selection => application.object("Selection").map_err(|_| {
+                    Issue::new(
+                        IssueKind::Unsupported,
+                        "the active Excel selection is not a cell range; select one range or \
+                         read the used region",
+                    )
+                })?,
+                ExcelTarget::Region => sheet.object("UsedRange").map_err(|error| {
+                    Issue::new(
+                        IssueKind::Failed,
+                        format!("the used region could not be read: {}", error.message),
+                    )
+                })?,
+            };
+            if range.object("Areas").is_err() {
+                return Err(Issue::new(
+                    IssueKind::Unsupported,
+                    "the active Excel selection is not a cell range; select one range or read \
+                     the used region",
+                ));
+            }
+            let areas = range
+                .object("Areas")
+                .and_then(|areas| areas.integer("Count"))
+                .ok();
+            if let Some(areas) = areas
+                && areas > 1
+            {
+                return Err(Issue::new(
+                    IssueKind::Unsupported,
+                    format!(
+                        "the active Excel selection has {areas} areas; select one range or read \
+                         the used region"
+                    ),
+                ));
+            }
+            let bounds = excel_bounds(&range)?;
+            // Empty cells carry no content, but scanning them must stay bounded: a sparse used
+            // region must not cost one COM call per empty cell in the sheet.
+            let (cells, next) = scan_page(bounds, from, |row, col| {
+                check(deadline, cancel)?;
+                Ok(sheet
+                    .call2_object("Cells", row as i32, col as i32)
+                    .and_then(|cell| cell.text_or_empty("Text"))
+                    .ok())
+            })?;
+            Ok(Some(ExcelContentSnapshot {
+                full_name,
+                name,
+                saved,
+                sheet: sheet_name,
+                target,
+                bounds,
+                cells,
+                next,
+            }))
+        }
+    }
+
+    /// The target range's absolute 1-based bounds.
+    fn excel_bounds(range: &Object) -> Result<(u32, u32, u32, u32), Issue> {
+        let invalid = || {
+            Issue::new(
+                IssueKind::Failed,
+                "the Excel target's bounds could not be read",
+            )
+        };
+        let top =
+            u32::try_from(range.integer("Row").map_err(|_| invalid())?).map_err(|_| invalid())?;
+        let left = u32::try_from(range.integer("Column").map_err(|_| invalid())?)
+            .map_err(|_| invalid())?;
+        let rows = u32::try_from(
+            range
+                .object("Rows")
+                .and_then(|rows| rows.integer("Count"))
+                .map_err(|_| invalid())?,
+        )
+        .map_err(|_| invalid())?;
+        let cols = u32::try_from(
+            range
+                .object("Columns")
+                .and_then(|columns| columns.integer("Count"))
+                .map_err(|_| invalid())?,
+        )
+        .map_err(|_| invalid())?;
+        if rows == 0 || cols == 0 {
+            return Err(invalid());
+        }
+        Ok((top, left, top + rows - 1, left + cols - 1))
     }
 
     /// Attach to an already-running server. `None` means the app is not running: the provider
