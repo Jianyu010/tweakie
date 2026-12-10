@@ -1225,6 +1225,7 @@ mod tests {
     use super::*;
     use driver::*;
     use std::ffi::{OsStr, OsString};
+    use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
 
     #[test]
@@ -1234,6 +1235,24 @@ mod tests {
         assert_eq!(intrusion.focus_changes(), None);
         assert_eq!(intrusion.cursor_moves(), None);
         assert_eq!(driver.modal_dialogs(None).ok(), None);
+    }
+
+    #[test]
+    fn intrusiveness_counts_watched_events_and_releases_the_watches() {
+        let mac = Arc::new(FakeMac::default());
+        mac.watches.store(true, Ordering::Relaxed);
+        let driver: Arc<dyn OsDriver> =
+            Arc::new(FakeDriver(mac.clone(), false, CapturePolicy::default()));
+        let intrusion = Intrusion::start(&driver);
+        let focus = mac.focus_watch.lock().unwrap().clone().unwrap();
+        let motion = mac.motion_watch.lock().unwrap().clone().unwrap();
+        focus(Some(7));
+        motion();
+        motion();
+        assert_eq!(intrusion.focus_changes(), Some(1));
+        assert_eq!(intrusion.cursor_moves(), Some(2));
+        drop(intrusion);
+        assert_eq!(mac.released.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -1265,6 +1284,13 @@ mod tests {
         front: Mutex<String>,
         opened: Mutex<Vec<String>>,
         closed: Mutex<Vec<String>>,
+        /// Whether focus and motion watches are supported; the recorder tests rely on the
+        /// default, unsupported, fallback.
+        watches: AtomicBool,
+        /// The watch callbacks, kept so a test can fire them.
+        focus_watch: Mutex<Option<FocusCallback>>,
+        motion_watch: Mutex<Option<MotionCallback>>,
+        released: AtomicUsize,
     }
 
     impl Host for FakeMac {
@@ -1364,6 +1390,28 @@ mod tests {
         }
         fn watch_input(&self, _: InputEventCallback) -> Result<WatchId> {
             Ok(WatchId(1))
+        }
+        fn watch_focus(&self, on_change: FocusCallback) -> Result<WatchId> {
+            if !self.0.watches.load(Ordering::Relaxed) {
+                return Err(DriverError::unsupported("watch_focus", self.platform()));
+            }
+            *self.0.focus_watch.lock().unwrap() = Some(on_change);
+            Ok(WatchId(2))
+        }
+        fn watch_motion(&self, on_move: MotionCallback) -> Result<WatchId> {
+            if !self.0.watches.load(Ordering::Relaxed) {
+                return Err(DriverError::unsupported("watch_motion", self.platform()));
+            }
+            *self.0.motion_watch.lock().unwrap() = Some(on_move);
+            Ok(WatchId(3))
+        }
+        fn unwatch_focus(&self, _: WatchId) -> Result<()> {
+            self.0.released.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn unwatch_motion(&self, _: WatchId) -> Result<()> {
+            self.0.released.fetch_add(1, Ordering::Relaxed);
+            Ok(())
         }
     }
 

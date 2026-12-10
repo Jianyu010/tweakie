@@ -8,6 +8,7 @@
 //! `cargo run -p probe-cli -- node-actions`
 //! `cargo run -p probe-cli -- look-replay <timeline.jsonl>`
 //! `cargo run -p probe-cli -- loop-summary <events.jsonl>`
+//! `cargo run -p probe-cli -- intrusion [--seconds <1-600>] [--pid <pid>]`
 //!
 //! Captures context through this platform's driver and prints what the model would see,
 //! plus the capture notes. `--ui-tree` also prints the focused window's UI tree;
@@ -29,6 +30,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -115,6 +117,10 @@ fn main() -> ExitCode {
     if args.peek().is_some_and(|arg| arg == "loop-summary") {
         args.next();
         return loop_summary(args.collect());
+    }
+    if args.peek().is_some_and(|arg| arg == "intrusion") {
+        args.next();
+        return intrusion(args.collect());
     }
     let mut screenshot_path = None;
     let mut show_tree = false;
@@ -2341,6 +2347,76 @@ fn loop_summary(args: Vec<String>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Samples intrusiveness outside the runner (#553): for `--seconds`, count foreground changes,
+/// pointer moves and visible modal dialogs while the user works normally. Listen-only: the
+/// watches never change focus or the pointer, no key is blocked, and only counts are printed.
+/// `--pid` narrows the modal count to one app; otherwise the app in front at the start is used.
+fn intrusion(args: Vec<String>) -> ExitCode {
+    let mut seconds = 10u64;
+    let mut pid: Option<u32> = None;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--seconds" => match args.next().and_then(|value| value.parse().ok()) {
+                Some(value) => seconds = value,
+                None => return usage(),
+            },
+            "--pid" => match args.next().and_then(|value| value.parse().ok()) {
+                Some(value) => pid = Some(value),
+                None => return usage(),
+            },
+            _ => return usage(),
+        }
+    }
+    if seconds == 0 || seconds > 600 {
+        eprintln!("intrusion: --seconds must be between 1 and 600");
+        return usage();
+    }
+    let driver = current_driver();
+    let focus = Arc::new(AtomicUsize::new(0));
+    let moves = Arc::new(AtomicUsize::new(0));
+    let counter = focus.clone();
+    let focus_watch = driver.watch_focus(Arc::new(move |_pid| {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }));
+    let counter = moves.clone();
+    let motion_watch = driver.watch_motion(Arc::new(move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }));
+    if focus_watch.is_err() && motion_watch.is_err() {
+        println!("intrusion: the driver cannot watch focus or the pointer");
+        return ExitCode::FAILURE;
+    }
+    let target = pid.or_else(|| driver.focused_app().ok().and_then(|app| app.pid));
+    println!("intrusion: sampling {seconds} s; work as usual");
+    std::thread::sleep(Duration::from_secs(seconds));
+    let modal = driver.modal_dialogs(target).ok();
+    let show = |count: Option<usize>| count.map_or_else(|| "unknown".into(), |n| n.to_string());
+    println!(
+        "intrusion: focus_changes={} cursor_moves={} modal_dialogs={}",
+        show(
+            focus_watch
+                .as_ref()
+                .ok()
+                .map(|_| focus.load(Ordering::Relaxed))
+        ),
+        show(
+            motion_watch
+                .as_ref()
+                .ok()
+                .map(|_| moves.load(Ordering::Relaxed))
+        ),
+        show(modal),
+    );
+    if let Ok(watch) = focus_watch {
+        let _ = driver.unwatch_focus(watch);
+    }
+    if let Ok(watch) = motion_watch {
+        let _ = driver.unwatch_motion(watch);
+    }
+    ExitCode::SUCCESS
+}
+
 fn usage() -> ExitCode {
     eprintln!(
         "usage: probe-cli [--screenshot <out.jpg>] [--ui-tree] [--ui-tree-evidence] \
@@ -2353,7 +2429,8 @@ fn usage() -> ExitCode {
          \x20      probe-cli node-actions\n\
          \x20      probe-cli node-state\n\
          \x20      probe-cli look-replay <timeline.jsonl>\n\
-         \x20      probe-cli loop-summary <events.jsonl>"
+         \x20      probe-cli loop-summary <events.jsonl>\n\
+         \x20      probe-cli intrusion [--seconds <1-600>] [--pid <pid>]"
     );
     ExitCode::from(2)
 }
