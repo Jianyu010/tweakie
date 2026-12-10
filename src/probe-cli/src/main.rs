@@ -46,9 +46,10 @@ use contracts::{
     ObserveRequest, ObserveResponse, PROTOCOL_VERSION, ScreenMeta, SnapshotId, SnapshotScope,
     ToolCall, ToolCallId, ToolResult, TraceEvent, TweakieTool,
 };
+#[cfg(windows)]
+use driver::FocusedApp;
 use driver::{
-    FocusedApp, NodeActionKind, OsDriver, PauseReason, RunningApp, SnapshotStore, UiNode,
-    UiTreeRequest,
+    NodeActionKind, OsDriver, PauseReason, RunningApp, SnapshotStore, UiNode, UiTreeRequest,
 };
 use guard::api::{
     ActionPolicyPort, AuditPort, AuthorizationScope, DEFAULT_AUTHORIZATION_BUDGET, Guard,
@@ -60,13 +61,15 @@ use probe::api::{
     MediaRead, ProbeDaemon, ProbeService, SCREENSHOT_TTL, SensePort, TextSampler,
     TextSamplerHandle, assemble_payload, capture_readers_from, extract_context, image_part,
 };
+#[cfg(windows)]
+use protocols::api::render_snapshot_tree;
 use protocols::api::{
     AccessibleTextReader, AudioReader, DocumentReader, ExcelContentRead, ExcelContentReader,
     ExcelTarget, LivePositionProviders, MAX_EXCEL_CELL_NODES, NotepadPositionProvider,
     OfficePositionProvider, OfficeWorkspaceRead, OfficeWorkspaceReader, PdfReader, ReaderApp,
     ReaderContext, ReaderRegistry, VideoReader, WebPageReader, WordContentRead, WordContentReader,
     WordEdit, WordEditOutcome, WordEditor, WordLiveRead, WordRoundTrip, WordSelectionReader,
-    WordTarget, WordUndoOutcome, WpsPositionProvider, render_snapshot_tree, word_cursor, word_ref,
+    WordTarget, WordUndoOutcome, WpsPositionProvider, word_cursor, word_ref,
 };
 use recorder::api::Recorder;
 use rules::DebounceRules;
