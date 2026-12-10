@@ -4,6 +4,7 @@
 //! `cargo run -p probe-cli -- word-gate [--replacement <text>] [--runs <1-15>] [--accept]`
 //! `cargo run -p probe-cli -- workspace-gate [--app word|excel] [--runs <1-50>]`
 //! `cargo run -p probe-cli -- content-gate [--app word|excel] [--runs <1-50>]`
+//! `cargo run -p probe-cli -- web-gate [--app chrome|edge|auto] [--runs <1-50>] [--wait <0-120>]`
 //! `cargo run -p probe-cli -- desktop-ref`
 //! `cargo run -p probe-cli -- node-actions`
 //! `cargo run -p probe-cli -- look-replay <timeline.jsonl>`
@@ -50,6 +51,8 @@ use contracts::{
     ObserveResponse, PROTOCOL_VERSION, ScreenMeta, SnapshotId, SnapshotScope, ToolCall, ToolCallId,
     ToolResult, TraceEvent, TweakieTool,
 };
+#[cfg(windows)]
+use driver::FocusedApp;
 use driver::{
     NodeActionKind, OsDriver, PauseReason, RunningApp, SnapshotStore, UiNode, UiTreeRequest,
 };
@@ -63,6 +66,8 @@ use probe::api::{
     MediaRead, ProbeDaemon, ProbeService, SCREENSHOT_TTL, SensePort, TextSampler,
     TextSamplerHandle, assemble_payload, capture_readers_from, extract_context, image_part,
 };
+#[cfg(windows)]
+use protocols::api::render_snapshot_tree;
 use protocols::api::{
     AccessibleTextReader, AudioReader, DocumentReader, ExcelContentRead, ExcelContentReader,
     ExcelTarget, LivePositionProviders, MAX_EXCEL_CELL_NODES, NotepadPositionProvider,
@@ -73,6 +78,9 @@ use protocols::api::{
 };
 use recorder::api::Recorder;
 use rules::DebounceRules;
+
+#[cfg(windows)]
+mod web_probe;
 
 fn current_driver() -> Arc<dyn OsDriver> {
     #[cfg(target_os = "macos")]
@@ -100,6 +108,10 @@ fn main() -> ExitCode {
     if args.peek().is_some_and(|arg| arg == "content-gate") {
         args.next();
         return content_gate(args.collect());
+    }
+    if args.peek().is_some_and(|arg| arg == "web-gate") {
+        args.next();
+        return web_gate(args.collect());
     }
     if args.peek().is_some_and(|arg| arg == "desktop-ref") {
         args.next();
@@ -1542,6 +1554,332 @@ fn is_excel_app(app: &RunningApp) -> bool {
         || app.label.eq_ignore_ascii_case("excel")
 }
 
+/// Which browser the web gate targets.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+enum BrowserTarget {
+    Auto,
+    Chrome,
+    Edge,
+}
+
+#[cfg(windows)]
+impl BrowserTarget {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Chrome or Edge",
+            Self::Chrome => "Chrome",
+            Self::Edge => "Edge",
+        }
+    }
+
+    fn matches(self, name: &str) -> bool {
+        match self {
+            Self::Auto => true,
+            Self::Chrome => name == "Chrome",
+            Self::Edge => name == "Edge",
+        }
+    }
+}
+
+/// The browser a foreground app names, if it is one of the two the gate knows.
+#[cfg(windows)]
+fn browser_name(app: &FocusedApp) -> Option<&'static str> {
+    let id = app.id.as_deref().unwrap_or_default().to_ascii_lowercase();
+    let leaf = id.rsplit(['\\', '/']).next().unwrap_or(&id);
+    let name = app.name.as_deref().unwrap_or_default();
+    if leaf == "chrome.exe"
+        || id.contains("google.chrome")
+        || name.eq_ignore_ascii_case("google chrome")
+    {
+        return Some("Chrome");
+    }
+    if leaf == "msedge.exe"
+        || id.contains("microsoftedge")
+        || id.contains("microsoft.edgemac")
+        || name.eq_ignore_ascii_case("microsoft edge")
+    {
+        return Some("Edge");
+    }
+    None
+}
+
+/// Wait up to `seconds` for a browser to be the foreground app. The accessibility read refuses a
+/// different app, and the command usually starts from a terminal, so the user has to bring the
+/// browser forward anyway; polling here turns that into one clear message instead of a run of
+/// refusals.
+#[cfg(windows)]
+fn wait_for_browser(
+    driver: &dyn OsDriver,
+    target: BrowserTarget,
+    seconds: u64,
+) -> Option<(FocusedApp, &'static str)> {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        if let Ok(app) = driver.focused_app()
+            && let Some(name) = browser_name(&app)
+            && target.matches(name)
+        {
+            return Some((app, name));
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        wait(Duration::from_millis(100));
+    }
+}
+
+#[cfg(windows)]
+fn count_tree_nodes(node: &UiNode) -> usize {
+    1 + node.children.iter().map(count_tree_nodes).sum::<usize>()
+}
+
+/// The live browser-read probe (#550): waits for Chrome or Edge in the foreground, then reads the
+/// shared selection channel, its own text-pattern view and the bounded UI tree `--runs` times.
+/// Prints counts, modes and timings only — never page text, the URL or the window title.
+fn web_gate(args: Vec<String>) -> ExitCode {
+    #[cfg(not(windows))]
+    {
+        let _ = args;
+        println!("web gate: unsupported on this platform");
+        ExitCode::FAILURE
+    }
+    #[cfg(windows)]
+    {
+        let mut runs = 10usize;
+        let mut target = BrowserTarget::Auto;
+        let mut wait_seconds = 10u64;
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--runs" => match args.next().and_then(|value| value.parse().ok()) {
+                    Some(value) => runs = value,
+                    None => return usage(),
+                },
+                "--wait" => match args.next().and_then(|value| value.parse().ok()) {
+                    Some(value) => wait_seconds = value,
+                    None => return usage(),
+                },
+                "--app" => match args.next().as_deref() {
+                    Some("chrome") => target = BrowserTarget::Chrome,
+                    Some("edge") => target = BrowserTarget::Edge,
+                    Some("auto") => target = BrowserTarget::Auto,
+                    _ => return usage(),
+                },
+                _ => return usage(),
+            }
+        }
+        if runs == 0 || runs > 50 {
+            eprintln!("web gate: --runs must be between 1 and 50");
+            return usage();
+        }
+        if wait_seconds > 120 {
+            eprintln!("web gate: --wait must be between 0 and 120 seconds");
+            return usage();
+        }
+        web_gate_windows(target, runs, wait_seconds)
+    }
+}
+
+#[cfg(windows)]
+fn web_gate_windows(target: BrowserTarget, runs: usize, wait_seconds: u64) -> ExitCode {
+    let driver = current_driver();
+    let Some((focused, name)) = wait_for_browser(driver.as_ref(), target, wait_seconds) else {
+        println!(
+            "web gate: {} was not in the foreground within {wait_seconds} s; bring its window \
+             forward and rerun",
+            target.label()
+        );
+        return ExitCode::FAILURE;
+    };
+    let Some(pid) = focused.pid else {
+        println!("web gate: the foreground browser has no bound process");
+        return ExitCode::FAILURE;
+    };
+    let Some(id) = focused.id.clone() else {
+        println!("web gate: the foreground browser has no stable id to allow");
+        return ExitCode::FAILURE;
+    };
+    // The driver reads only apps on Tweakie's allowlist. This diagnostic asks for one app for
+    // its own process, the same way the user would allow the browser it is measuring.
+    driver.set_allowed_apps(vec![id]);
+    // Bind the tree reads to this process instance, as the product's foreground tree read does:
+    // a reused pid and window handle after the browser exits must not read another process.
+    let expected_started_at = match driver.process_identity(pid) {
+        Ok(identity) => identity.and_then(|identity| identity.started_at),
+        Err(error) => {
+            println!("web gate: the driver could not read the browser's process identity: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("web gate: {name} is in the foreground (pid bound); runs={runs}");
+
+    let probe = match web_probe::PatternProbe::new() {
+        Ok(probe) => probe,
+        Err(error) => {
+            println!("web gate: the accessibility probe could not start: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut modes: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut pattern_present = false;
+    let mut selection_samples = Vec::new();
+    let mut pattern_samples = Vec::new();
+    let mut tree_samples = Vec::new();
+    let mut selection_with_text = 0usize;
+    let mut selection_empty = 0usize;
+    let mut selection_errors = 0usize;
+    let mut shared_selected_chars = 0usize;
+    let mut pattern_selected_chars = 0usize;
+    let mut max_document_chars = 0usize;
+    let mut tree_reads = 0usize;
+    let mut tree_nodes = 0usize;
+    let mut tree_chars = 0usize;
+    let mut tree_truncated = false;
+    let mut tree_errors = 0usize;
+    for run in 1..=runs {
+        let started = Instant::now();
+        match driver.selected_text(Some(&focused)) {
+            Ok(Some(text)) => {
+                selection_with_text += 1;
+                shared_selected_chars = shared_selected_chars.max(text.chars().count());
+            }
+            Ok(None) => selection_empty += 1,
+            Err(error) => {
+                selection_errors += 1;
+                if run == 1 {
+                    println!("web gate: the shared selection read failed: {error}");
+                }
+            }
+        }
+        selection_samples.push(started.elapsed());
+
+        let started = Instant::now();
+        let report = probe.probe(pid);
+        pattern_samples.push(started.elapsed());
+        *modes.entry(report.mode.label()).or_default() += 1;
+        pattern_present |= report.mode.present();
+        pattern_selected_chars = pattern_selected_chars.max(report.selected_chars);
+        max_document_chars = max_document_chars.max(report.document_chars);
+        if run == 1 && !report.detail.is_empty() {
+            println!(
+                "web gate: the text pattern probe reported an error: {}",
+                report.detail
+            );
+        }
+
+        let started = Instant::now();
+        match driver.ui_tree(&UiTreeRequest {
+            expected_pid: Some(pid),
+            expected_window: focused.window,
+            expected_started_at,
+            ..UiTreeRequest::default()
+        }) {
+            Ok(root) => {
+                tree_samples.push(started.elapsed());
+                tree_reads += 1;
+                let (text, truncated) = render_snapshot_tree(&root);
+                tree_nodes = tree_nodes.max(count_tree_nodes(&root));
+                tree_chars = tree_chars.max(text.chars().count());
+                tree_truncated |= truncated;
+            }
+            Err(error) => {
+                tree_errors += 1;
+                if run == 1 {
+                    println!("web gate: the bounded tree read failed: {error}");
+                }
+            }
+        }
+    }
+
+    let modes = modes
+        .iter()
+        .map(|(mode, count)| format!("{mode} x{count}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    println!(
+        "web gate: focused element: {modes}; pattern selection up to {} chars, document up to {} \
+         chars (probe cap {})",
+        pattern_selected_chars,
+        max_document_chars,
+        web_probe::DOCUMENT_PROBE_CHARS
+    );
+    println!(
+        "web gate: shared selection: text on {selection_with_text}/{runs} (up to {} chars), \
+         empty or unreadable on {selection_empty}, errors {selection_errors}",
+        shared_selected_chars
+    );
+    let (selection50, selection95) = percentiles(selection_samples);
+    let (pattern50, pattern95) = percentiles(pattern_samples);
+    println!(
+        "web gate: selection p50={:.1} ms p95={:.1} ms; text pattern p50={:.1} ms p95={:.1} ms",
+        millis(selection50),
+        millis(selection95),
+        millis(pattern50),
+        millis(pattern95)
+    );
+    if tree_reads > 0 {
+        let (tree50, tree95) = percentiles(tree_samples);
+        println!(
+            "web gate: tree: up to {tree_nodes} nodes, {tree_chars} rendered chars, \
+             truncated={tree_truncated}, p50={:.1} ms p95={:.1} ms over {tree_reads}/{runs} \
+             reads; errors {tree_errors}",
+            millis(tree50),
+            millis(tree95)
+        );
+    } else {
+        println!("web gate: no bounded tree read succeeded ({tree_errors} errors)");
+    }
+
+    let (conclusion, readable) = web_conclusion(
+        pattern_present,
+        pattern_selected_chars,
+        max_document_chars,
+        tree_chars,
+        shared_selected_chars,
+    );
+    println!("web gate: conclusion: {conclusion}");
+    if readable {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// The web gate's recommendation and whether any channel returned readable text. Success follows
+/// text, not the mere presence of a channel: a text pattern that returns nothing does not hide a
+/// working tree or shared selection, and it is not success by itself when every channel is empty.
+/// Only the Windows gate calls it, but the tests pin the rule on every platform.
+#[cfg(any(windows, test))]
+fn web_conclusion(
+    pattern_present: bool,
+    pattern_selection_chars: usize,
+    document_chars: usize,
+    tree_chars: usize,
+    shared_selection_chars: usize,
+) -> (&'static str, bool) {
+    let readable = pattern_selection_chars > 0
+        || document_chars > 0
+        || tree_chars > 0
+        || shared_selection_chars > 0;
+    let conclusion = if pattern_present && document_chars > 0 {
+        "continue: the focused element exposes a text pattern and readable document text"
+    } else if pattern_present && pattern_selection_chars > 0 {
+        "degrade: a text pattern exposes selection text but no document text; only a selection \
+         adapter is possible"
+    } else if tree_chars > 0 {
+        "degrade: the bounded tree returns text; page-level text is unverified"
+    } else if shared_selection_chars > 0 {
+        "degrade: only the shared selection read returns text"
+    } else if pattern_present {
+        "pause: a text pattern exists but returned no text from either its selection or its \
+         document range, and no other channel returned text"
+    } else {
+        "pause: the browser exposes neither a text pattern nor readable tree text"
+    };
+    (conclusion, readable)
+}
+
 /// The probe's Gate policy: deny everything, so the first check is `NeedsAuthorization` and the
 /// only way through is the explicit card the gate simulates.
 struct GatePolicy;
@@ -2612,6 +2950,8 @@ fn usage() -> ExitCode {
          \x20      probe-cli word-gate [--replacement <text>] [--runs <1-15>] [--accept]\n\
          \x20      probe-cli workspace-gate [--app word|excel] [--runs <1-50>]\n\
          \x20      probe-cli content-gate [--app word|excel] [--runs <1-50>]\n\
+         \x20      probe-cli web-gate [--app chrome|edge|auto] [--runs <1-50>] \
+         [--wait <0-120>]\n\
          \x20      probe-cli desktop-ref\n\
          \x20      probe-cli node-actions\n\
          \x20      probe-cli node-state\n\
@@ -2730,6 +3070,69 @@ fn wait(for_: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_web_gate_concludes_from_readable_text() {
+        assert!(web_conclusion(true, 0, 409, 0, 0).0.starts_with("continue"));
+        // A pattern that returns nothing does not hide a working tree or shared selection.
+        let (tree, ok) = web_conclusion(true, 0, 0, 100, 0);
+        assert!(tree.contains("tree") && ok, "{tree}");
+        let (shared, ok) = web_conclusion(true, 0, 0, 0, 120);
+        assert!(shared.contains("shared selection") && ok, "{shared}");
+        // When every channel is empty, the gate pauses and reports failure.
+        let (pause, ok) = web_conclusion(true, 0, 0, 0, 0);
+        assert!(pause.starts_with("pause") && !ok, "{pause}");
+        let (none, ok) = web_conclusion(false, 0, 0, 0, 0);
+        assert!(none.starts_with("pause") && !ok, "{none}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_web_gate_names_both_browsers_by_path_or_display_name() {
+        let by_path = |path: &str| FocusedApp {
+            id: Some(path.into()),
+            ..FocusedApp::default()
+        };
+        let by_name = |name: &str| FocusedApp {
+            name: Some(name.into()),
+            ..FocusedApp::default()
+        };
+        assert_eq!(
+            browser_name(&by_path(
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+            )),
+            Some("Chrome")
+        );
+        assert_eq!(
+            browser_name(&by_path(
+                "C:\\Program Files (x86)\\Microsoft\\Edge\\msedge.exe"
+            )),
+            Some("Edge")
+        );
+        assert_eq!(browser_name(&by_name("Google Chrome")), Some("Chrome"));
+        assert_eq!(browser_name(&by_name("Microsoft Edge")), Some("Edge"));
+        assert_eq!(
+            browser_name(&by_path(r"C:\Program Files\Mozilla Firefox\firefox.exe")),
+            None
+        );
+        assert_eq!(browser_name(&by_name("Windows Terminal")), None);
+        assert_eq!(browser_name(&FocusedApp::default()), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_web_gate_counts_every_tree_node() {
+        let leaf = UiNode {
+            children: vec![UiNode::default(), UiNode::default()],
+            ..UiNode::default()
+        };
+        let root = UiNode {
+            children: vec![UiNode::default(), leaf],
+            ..UiNode::default()
+        };
+        assert_eq!(count_tree_nodes(&root), 5);
+        assert_eq!(count_tree_nodes(&UiNode::default()), 1);
+    }
 
     #[test]
     fn a_truncated_proposal_diff_is_not_a_refusal() {
