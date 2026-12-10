@@ -224,7 +224,7 @@ mod platform {
             Ok(true) => {}
             // Another process owns the focus; that is a finding, not a probe failure.
             Ok(false) => return report(PatternMode::CrossProcess, None),
-            // The walk itself failed, so the focus cannot be blamed; say what really failed.
+            // The walker could not be created, so the focus cannot be blamed; say what failed.
             Err(error) => return failed(&format!("RawViewWalker failed: {error}")),
         }
         // A password field must not be read even when it exposes a text pattern.
@@ -340,13 +340,18 @@ mod platform {
                 if owner == pid {
                     return Ok(true);
                 }
-                // A top-level window of another process answers the walk. Stopping here also
-                // keeps the tree root, which has no parent, out of the walk, so an error from
-                // the walker is a provider failure rather than the normal end of the chain.
+                // A top-level window of another process answers the walk.
                 return Ok(false);
             }
             // SAFETY: reads the parent from a live walker; no state is changed.
-            current = Some(unsafe { walker.GetParentElement(&element) }?);
+            let parent = match unsafe { walker.GetParentElement(&element) } {
+                Ok(parent) => parent,
+                // Some providers expose no window handle on any ancestor, so the walk ends at
+                // the desktop root, which has no parent: the focus is not the checked browser's,
+                // and that is an answer, not a probe failure.
+                Err(_) => return Ok(false),
+            };
+            current = Some(parent);
         }
         Ok(false)
     }
