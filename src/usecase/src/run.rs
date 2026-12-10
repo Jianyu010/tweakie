@@ -1225,8 +1225,8 @@ mod tests {
     use super::*;
     use driver::*;
     use std::ffi::{OsStr, OsString};
-    use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn a_driver_without_watches_leaves_intrusiveness_unknown() {
