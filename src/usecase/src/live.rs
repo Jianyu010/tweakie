@@ -172,8 +172,9 @@ impl Live {
                     resolved.insert(control.alias.clone(), node_id);
                 }
                 // A menu control exists only after its menu opens; this snapshot is of the
-                // bound window, so its absence is expected.
-                Err(_) if control.optional => {}
+                // bound window, so its absence is expected. Only no match at all is absence: a
+                // matching node that fails its actions, state or identity is a broken fixture.
+                Err(_) if control.optional && optional_absent(&current.root, &control) => {}
                 Err(error) => return Err(error),
             }
         }
@@ -526,6 +527,14 @@ fn select_node<'a>(
 
 /// The one error node a control's identity resolves to, held to the actions and state the
 /// fixture declares. A missing, ambiguous or unaddressable control fails the snapshot step.
+/// Whether no node in `root` matches the control's role and name, so an optional control is
+/// simply absent. A node that matches but fails the rest of `resolve_control` is not absence.
+fn optional_absent(root: &driver::UiNode, control: &FixtureControl) -> bool {
+    let mut found = Vec::new();
+    collect_matches(root, control, &mut found);
+    found.is_empty()
+}
+
 fn resolve_control(root: &driver::UiNode, control: &FixtureControl) -> Result<NodeId, String> {
     let (id, node) = select_node(root, control)?;
     for action in &control.actions {
@@ -757,6 +766,18 @@ mod tests {
         let unadvertised = checkbox("Fixture toggle", vec![NodeActionKind::Invoke]);
         let error = resolve_control(&unadvertised, &control("toggle")).unwrap_err();
         assert!(error.contains("does not advertise `toggle`"), "{error}");
+    }
+
+    #[test]
+    fn an_optional_control_is_absent_only_when_nothing_matches_it() {
+        let mut optional = control("item");
+        optional.optional = true;
+        let missing = checkbox("Another control", vec![NodeActionKind::Toggle]);
+        assert!(optional_absent(&missing, &optional));
+        // A node that matches but fails its advertised actions is a broken fixture, not
+        // absence: the step must not skip it and report success.
+        let unadvertised = checkbox("Fixture toggle", vec![NodeActionKind::Invoke]);
+        assert!(!optional_absent(&unadvertised, &optional));
     }
 
     #[test]

@@ -182,7 +182,7 @@ pub(crate) fn foreground_checked_window(
 
 /// Re-check the capture binding before reading its window: the window must still exist and belong
 /// to the expected pid, and the process creation stamp must still match when both are known.
-fn verify_bound_window(
+pub(crate) fn verify_bound_window(
     window: WindowId,
     expected_pid: Option<u32>,
     expected_started_at: Option<u64>,
