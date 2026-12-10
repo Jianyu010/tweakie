@@ -15,7 +15,10 @@ use contracts::{
     ActionSummary, ActionTarget, ContextBundle, DESKTOP_ACT, EvidenceHandle, Issue, IssueKind,
     NodeId, NodeVerb, SideEffect, SnapshotId, ToolCall, ToolResult, TweakieTool,
 };
-use driver::{NodeResolution, SnapshotPublisher, UiSnapshot, UiTreeRequest, snapshot_name_matches};
+use driver::{
+    NodeResolution, PopupTreeRequest, SnapshotPublisher, UiSnapshot, UiTreeRequest,
+    snapshot_name_matches,
+};
 use engines::api::Engines;
 use model_call::api::AgentToolSpec;
 
@@ -26,14 +29,14 @@ use crate::harness::tool_dispatch::ToolDispatchPort;
 pub fn desktop_act_spec() -> AgentToolSpec {
     AgentToolSpec {
         name: DESKTOP_ACT.into(),
-        description: "Act on the window this ask captured, through the quiet accessibility engine. One action per run. Name a verb and a node from the current desktop.snapshot: `invoke` presses it, `set-value` writes a string value, `toggle` flips its check state, `select` selects it, `expand`/`collapse` change a tab or tree node's expansion, `scroll` moves a container's view one page up, down, left or right, and `scroll-to` brings a named node of a container into view, using the node's scroll-item pattern when it has one and otherwise one page of the container's own scroll; the name is matched as the snapshot prints it. Every verb uses accessibility patterns: none moves the pointer, types, pastes or writes the clipboard, and a focus change is reported only if it was observed. The node must advertise the verb in its snapshot actions, or the scrolling capability for `scroll-to`; otherwise the call is refused before anything runs. A scroll or scroll-to changes the tree: every earlier node reference expires and the result names the one new snapshot id. An action outside the user's grants asks the user to authorize it in the panel; an irreversible one asks for the user's confirmation. You never choose the engine and never confirm your own action."
+        description: "Act on the window this ask captured, through the quiet accessibility engine. One action per run. Name a verb and a node from the current desktop.snapshot: `invoke` presses it, `set-value` writes a string value, `toggle` flips its check state, `select` selects it, `expand`/`collapse` change a tab or tree node's expansion, `open-menu` presses a node and reads the menu it opens as its own tree, `scroll` moves a container's view one page up, down, left or right, and `scroll-to` brings a named node of a container into view, using the node's scroll-item pattern when it has one and otherwise one page of the container's own scroll; the name is matched as the snapshot prints it. Every verb uses accessibility patterns: none moves the pointer, types, pastes or writes the clipboard, and a focus change is reported only if it was observed. The node must advertise the verb in its snapshot actions, or the scrolling capability for `scroll-to`, or `invoke` for `open-menu`; otherwise the call is refused before anything runs. A scroll, scroll-to or open-menu changes what is addressable: every earlier node reference expires and the result names the one new snapshot id; for open-menu it is the menu's own window, outside the bound window's tree. An action outside the user's grants asks the user to authorize it in the panel; an irreversible one asks for the user's confirmation. You never choose the engine and never confirm your own action."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
                 "verb": {
                     "type": "string",
-                    "enum": ["invoke", "set-value", "toggle", "select", "expand", "collapse", "scroll", "scroll-to"],
+                    "enum": ["invoke", "set-value", "toggle", "select", "expand", "collapse", "open-menu", "scroll", "scroll-to"],
                     "description": "A semantic action the target advertises in its snapshot actions. All act through the node's accessibility pattern; none types, pastes or moves the pointer."
                 },
                 "target": {
@@ -83,13 +86,14 @@ pub struct ActTools {
     /// as it refuses a read, and the panel re-runs the same gate before a confirmation.
     gate: ActionGate,
     /// The same store the read tools wrote, so the model's node reference resolves here. A scroll
-    /// also renews it, so the references it expires are the ones the read tools installed.
+    /// or open-menu also renews it, so the references it expires are the ones the read tools
+    /// installed.
     snapshots: Arc<dyn SnapshotPublisher>,
     /// The UI-only side channel. One run may act once, so at most one offer is recorded.
     offer: Arc<Mutex<Option<ActionOffer>>>,
 }
 
-/// The one snapshot a successful scroll installed, and the bounded tree text that names it.
+/// The one snapshot a successful renewal installed, and the bounded tree text that names it.
 struct Renewed {
     id: SnapshotId,
     source: Option<String>,
@@ -102,16 +106,16 @@ struct Renewed {
     root: Option<driver::UiNode>,
 }
 
-/// The store and capture gates a scroll renewal needs. The panel's confirmed and authorized
-/// clicks run the action through the registry directly rather than through [`ActTools`]; they
-/// hold this so they renew the same store the model's references came from.
+/// The store and capture gates a renewal needs. The panel's confirmed and authorized clicks run
+/// the action through the registry directly rather than through [`ActTools`]; they hold this so
+/// they renew the same store the model's references came from.
 #[derive(Clone)]
-pub struct ScrollRenewal {
+pub struct ActionRenewal {
     snapshots: Arc<dyn SnapshotPublisher>,
     gate: ActionGate,
 }
 
-impl ScrollRenewal {
+impl ActionRenewal {
     /// A scroll changes the tree under every reference. The old read expires at once, then
     /// exactly one new read is installed; a failed read leaves the references expired instead of
     /// keeping the old tree resolvable. One bounded local read, no retry. The tree is copied out
@@ -175,28 +179,121 @@ impl ScrollRenewal {
         })
     }
 
-    /// Renews after a dispatched scroll or scroll-to and folds a failure into the report as a
-    /// `Downgraded` note on the completed action, never a failure. Any other outcome is left
-    /// untouched. A scroll-to's target is then looked up in the renewed tree.
+    /// The menu window an `open-menu` opened, read as the one addressable tree. Unlike a scroll,
+    /// a failed read leaves the bound window's snapshot in place: the menu opened outside it and
+    /// is not evidence that its tree changed. Only a tree with a menu role installs, so a popup
+    /// without one is refused instead of replacing the bound window.
+    fn renew_menu(&self) -> Result<Renewed, Issue> {
+        self.gate.check()?;
+        let Some(binding) = self.gate.binding() else {
+            return Err(Issue::new(
+                IssueKind::PermissionDenied,
+                "this conversation captured no app to read a menu from",
+            ));
+        };
+        let Some(owner) = binding.window else {
+            return Err(Issue::new(
+                IssueKind::Expired,
+                "the snapshot was not bound to a window, so no menu could be found",
+            ));
+        };
+        let defaults = UiTreeRequest::default();
+        let mut request =
+            PopupTreeRequest::new(binding.pid, owner, defaults.max_depth, defaults.max_nodes);
+        request.expected_started_at = binding.started_at;
+        let popup = self
+            .gate
+            .driver()
+            .popup_tree(&request)
+            .map_err(|error| error.issue())?;
+        if !has_menu_role(&popup.root) {
+            return Err(Issue::new(
+                IssueKind::Unsupported,
+                "the window that opened carries no menu role, so it was not installed as a menu",
+            ));
+        }
+        let now = SystemTime::now();
+        let id = next_snapshot_id(now);
+        let (tree_text, text_truncated) = protocols::api::render_snapshot_tree(&popup.root);
+        let walk_truncated = any_truncated(&popup.root);
+        let truncated = text_truncated || walk_truncated;
+        let source = popup.root.name.clone();
+        self.snapshots.replace(UiSnapshot {
+            id: id.clone(),
+            window: Some(popup.window),
+            pid: binding.pid,
+            started_at: binding.started_at,
+            captured_at: now,
+            root: popup.root,
+            truncated,
+            issues: if truncated {
+                vec![Issue::new(
+                    IssueKind::Downgraded,
+                    "the menu tree was truncated; unlisted nodes cannot be read",
+                )]
+            } else {
+                Vec::new()
+            },
+            max_depth: request.max_depth,
+            max_nodes: request.max_nodes,
+        });
+        Ok(Renewed {
+            text: format!("snapshot {}\n{tree_text}", id.0),
+            id,
+            source,
+            truncated,
+            walk_truncated,
+            root: None,
+        })
+    }
+
+    /// Renews after a dispatched scroll, scroll-to or open-menu. A scroll folds a failure into
+    /// the report as a note on the completed action, never a failure; its references are already
+    /// expired. A scroll-to's target is then looked up in the renewed tree. An open-menu that
+    /// found no menu keeps the bound snapshot and reports the read's own issue kind.
     pub fn renew_report(&self, request: &ActionRequest, report: &mut ActionReport) {
         let verb = NodeVerb::parse(&request.verb);
-        let scroll_to = verb == Some(NodeVerb::ScrollTo);
-        if !(report.receipt.dispatched
-            && matches!(verb, Some(NodeVerb::Scroll | NodeVerb::ScrollTo)))
-        {
+        if !report.receipt.dispatched {
             return;
         }
-        match self.renew(scroll_to) {
-            Ok(renewed) => apply_scroll_to_match(request, report, &renewed),
-            Err(issue) => report.receipt.issues.push(Issue::new(
-                IssueKind::Downgraded,
-                format!(
-                    "the scroll ran but the window was not re-read; earlier node references \
-                     expired: {}",
-                    issue.message
-                ),
-            )),
+        match verb {
+            Some(NodeVerb::Scroll | NodeVerb::ScrollTo) => {
+                let scroll_to = verb == Some(NodeVerb::ScrollTo);
+                match self.renew(scroll_to) {
+                    Ok(renewed) => apply_scroll_to_match(request, report, &renewed),
+                    Err(issue) => report.receipt.issues.push(Issue::new(
+                        IssueKind::Downgraded,
+                        format!(
+                            "the scroll ran but the window was not re-read; earlier node \
+                             references expired: {}",
+                            issue.message
+                        ),
+                    )),
+                }
+            }
+            Some(NodeVerb::OpenMenu) => match self.renew_menu() {
+                Ok(_) => mark_menu_verified(report),
+                Err(issue) => report.receipt.issues.push(Issue::new(
+                    issue.kind,
+                    format!(
+                        "the menu was pressed but its window was not read; earlier node \
+                         references stay valid: {}",
+                        issue.message
+                    ),
+                )),
+            },
+            _ => {}
         }
+    }
+}
+
+/// The menu window is the effect: it opened and its tree was read.
+fn mark_menu_verified(report: &mut ActionReport) {
+    report.receipt.verified = true;
+    report.receipt.observation.postcondition = Some(true);
+    report.receipt.effects.windows_changed = true;
+    if let ActionOutcome::Done { verified, .. } = &mut report.outcome {
+        *verified = true;
     }
 }
 
@@ -439,18 +536,47 @@ impl ActTools {
         )
     }
 
-    /// The store and gates a scroll renewal needs, for the panel's confirmed and authorized
-    /// clicks, which dispatch through the registry directly.
-    pub fn scroll_renewal(&self) -> ScrollRenewal {
-        ScrollRenewal {
+    /// The store and gates a renewal needs, for the panel's confirmed and authorized clicks,
+    /// which dispatch through the registry directly.
+    pub fn action_renewal(&self) -> ActionRenewal {
+        ActionRenewal {
             snapshots: Arc::clone(&self.snapshots),
             gate: self.gate.clone(),
         }
     }
 
     fn renew_after_scroll(&self, keep_tree: bool) -> Result<Renewed, Issue> {
-        self.scroll_renewal().renew(keep_tree)
+        self.action_renewal().renew(keep_tree)
     }
+
+    fn renew_after_menu(&self) -> Result<Renewed, Issue> {
+        ActionRenewal::renew_menu(&self.action_renewal())
+    }
+
+    /// The follow-up audit line for an action a renewal verified. A log gap is a note on a
+    /// completed action, never a failure: the action ran and stays verified.
+    fn record_verification(&self, report: &mut ActionReport, request: &ActionRequest, app: &str) {
+        if let Err(issue) = self
+            .engines
+            .record_verification(request, app, ActMode::Inline)
+        {
+            report.receipt.issues.push(Issue::new(
+                IssueKind::Downgraded,
+                format!(
+                    "the action ran and was verified, but its verification audit line could not \
+                     be written: {}",
+                    issue.message
+                ),
+            ));
+        }
+    }
+}
+
+/// Whether `root` or a descendant is a menu or menu item. A popup that carries none is not the
+/// menu the action opened.
+fn has_menu_role(root: &driver::UiNode) -> bool {
+    matches!(root.role, driver::UiRole::Menu | driver::UiRole::MenuItem)
+        || root.children.iter().any(has_menu_role)
 }
 
 impl ToolDispatchPort for ActTools {
@@ -522,9 +648,11 @@ impl ToolDispatchPort for ActTools {
             && !node.actions.is_empty()
         {
             // A scroll-to is the scroll capability aimed at a named node, so the container must
-            // advertise the same scrolling the page fallback needs.
+            // advertise the same scrolling the page fallback needs. An open-menu presses the
+            // node through its invoke pattern, so the node must advertise invoke.
             let declared_as = match verb {
                 NodeVerb::ScrollTo => NodeVerb::Scroll,
+                NodeVerb::OpenMenu => NodeVerb::Invoke,
                 other => other,
             };
             let declared = node
@@ -584,47 +712,53 @@ impl ToolDispatchPort for ActTools {
         // a completed action, never a failure: the old references are already expired.
         let verb = NodeVerb::parse(&request.verb);
         let scroll_to = verb == Some(NodeVerb::ScrollTo);
-        let renewed = if report.receipt.dispatched
-            && matches!(verb, Some(NodeVerb::Scroll | NodeVerb::ScrollTo))
-        {
-            match self.renew_after_scroll(scroll_to) {
-                Ok(renewed) => {
-                    apply_scroll_to_match(request, &mut report, &renewed);
-                    // The result audit was written at dispatch, before this read; one follow-up
-                    // line carries the verdict the renewed snapshot decided.
-                    if scroll_to
-                        && report.receipt.verified
-                        && let Err(issue) =
-                            self.engines
-                                .record_verification(request, &app, ActMode::Inline)
-                    {
-                        // Only a log gap: the action ran and was verified. The panel path
-                        // ignores the same failure, and both paths keep the verdict.
+        let renewed = match verb {
+            Some(NodeVerb::Scroll | NodeVerb::ScrollTo) if report.receipt.dispatched => {
+                match self.renew_after_scroll(scroll_to) {
+                    Ok(renewed) => {
+                        apply_scroll_to_match(request, &mut report, &renewed);
+                        // The result audit was written at dispatch, before this read; one
+                        // follow-up line carries the verdict the renewed snapshot decided.
+                        if scroll_to && report.receipt.verified {
+                            self.record_verification(&mut report, request, &app);
+                        }
+                        Some(renewed)
+                    }
+                    Err(issue) => {
                         report.receipt.issues.push(Issue::new(
                             IssueKind::Downgraded,
                             format!(
-                                "the action ran and was verified, but its verification audit \
-                                 line could not be written: {}",
+                                "the scroll ran but the window was not re-read; earlier node \
+                                 references expired: {}",
                                 issue.message
                             ),
                         ));
+                        None
                     }
-                    Some(renewed)
-                }
-                Err(issue) => {
-                    report.receipt.issues.push(Issue::new(
-                        IssueKind::Downgraded,
-                        format!(
-                            "the scroll ran but the window was not re-read; earlier node \
-                             references expired: {}",
-                            issue.message
-                        ),
-                    ));
-                    None
                 }
             }
-        } else {
-            None
+            Some(NodeVerb::OpenMenu) if report.receipt.dispatched => {
+                match self.renew_after_menu() {
+                    Ok(renewed) => {
+                        mark_menu_verified(&mut report);
+                        self.record_verification(&mut report, request, &app);
+                        Some(renewed)
+                    }
+                    Err(issue) => {
+                        // The bound window's snapshot is still installed and still valid.
+                        report.receipt.issues.push(Issue::new(
+                            issue.kind,
+                            format!(
+                                "the menu was pressed but its window was not read; earlier node \
+                                 references stay valid: {}",
+                                issue.message
+                            ),
+                        ));
+                        None
+                    }
+                }
+            }
+            _ => None,
         };
         self.report_result(call, request, ActMode::Inline, report, renewed)
     }
@@ -788,12 +922,17 @@ mod tests {
         }
     }
 
-    /// What a test flips: dispatch count, tree reads, capture pause, the app in front and the
-    /// capture allowlist the run was taken under.
+    /// What a test flips: dispatch count, tree and popup reads, capture pause, the app in front
+    /// and the capture allowlist the run was taken under.
     struct Control {
         calls: Arc<AtomicUsize>,
         tree_reads: Arc<AtomicUsize>,
         tree_fails: Arc<AtomicBool>,
+        popup_reads: Arc<AtomicUsize>,
+        /// `None` is a menu window that never appeared.
+        popup: Arc<Mutex<Option<driver::PopupTree>>>,
+        /// The window each node action was addressed to.
+        act_windows: Arc<Mutex<Vec<Option<driver::WindowId>>>>,
         paused: Arc<AtomicBool>,
         foreground: Arc<AtomicBool>,
         /// The tree the renewal read returns, so a scroll-to can find its target in it.
@@ -805,6 +944,9 @@ mod tests {
         calls: Arc<AtomicUsize>,
         tree_reads: Arc<AtomicUsize>,
         tree_fails: Arc<AtomicBool>,
+        popup_reads: Arc<AtomicUsize>,
+        popup: Arc<Mutex<Option<driver::PopupTree>>>,
+        act_windows: Arc<Mutex<Vec<Option<driver::WindowId>>>>,
         paused: Arc<AtomicBool>,
         foreground: Arc<AtomicBool>,
         tree: Arc<Mutex<driver::UiNode>>,
@@ -886,15 +1028,31 @@ mod tests {
             Ok(self.tree.lock().unwrap().clone())
         }
 
+        fn popup_tree(&self, _: &driver::PopupTreeRequest) -> driver::Result<driver::PopupTree> {
+            self.popup_reads.fetch_add(1, Ordering::SeqCst);
+            self.popup
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or(driver::DriverError::Expired {
+                    operation: "popup_tree",
+                    message: "the app opened no menu window".into(),
+                })
+        }
+
         fn perform(&self, _: &driver::InputAction) -> driver::Result<()> {
             Ok(())
         }
 
         fn act_on_node(
             &self,
-            _: &driver::NodeActionRequest,
+            request: &driver::NodeActionRequest,
         ) -> driver::Result<driver::NodeActionResult> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            self.act_windows
+                .lock()
+                .unwrap()
+                .push(request.expected_window);
             Ok(driver::NodeActionResult {
                 dispatched: true,
                 observed_value: None,
@@ -967,6 +1125,9 @@ mod tests {
             calls: Arc::new(AtomicUsize::new(0)),
             tree_reads: Arc::new(AtomicUsize::new(0)),
             tree_fails: Arc::new(AtomicBool::new(false)),
+            popup_reads: Arc::new(AtomicUsize::new(0)),
+            popup: Arc::new(Mutex::new(None)),
+            act_windows: Arc::new(Mutex::new(Vec::new())),
             paused: Arc::new(AtomicBool::new(false)),
             foreground: Arc::new(AtomicBool::new(true)),
             tree: Arc::new(Mutex::new(driver::UiNode::default())),
@@ -976,6 +1137,9 @@ mod tests {
             calls: Arc::clone(&control.calls),
             tree_reads: Arc::clone(&control.tree_reads),
             tree_fails: Arc::clone(&control.tree_fails),
+            popup_reads: Arc::clone(&control.popup_reads),
+            popup: Arc::clone(&control.popup),
+            act_windows: Arc::clone(&control.act_windows),
             paused: Arc::clone(&control.paused),
             foreground: Arc::clone(&control.foreground),
             tree: Arc::clone(&control.tree),
@@ -1059,6 +1223,129 @@ mod tests {
             .map(|verb| verb.as_str().expect("a verb is a string").to_owned())
             .collect();
         assert_eq!(listed, expected);
+    }
+
+    /// The snapshot `snapshot()` as bound to `window`, so an action can be checked to go to the
+    /// window the snapshot names rather than the run's binding.
+    fn snapshot_at(window: driver::WindowId) -> Arc<UiSnapshot> {
+        Arc::new(UiSnapshot {
+            window: Some(window),
+            ..(*snapshot()).clone()
+        })
+    }
+
+    fn menu_tree(window: driver::WindowId) -> driver::PopupTree {
+        driver::PopupTree {
+            window,
+            root: driver::UiNode {
+                role: driver::UiRole::Menu,
+                name: Some("Menu".into()),
+                children: vec![driver::UiNode {
+                    role: driver::UiRole::MenuItem,
+                    id: Some(NodeId("uia-rt:9.1".into())),
+                    name: Some("Fixture item one".into()),
+                    enabled: true,
+                    actions: vec![driver::NodeActionKind::Invoke],
+                    ..driver::UiNode::default()
+                }],
+                ..driver::UiNode::default()
+            },
+        }
+    }
+
+    #[test]
+    fn open_menu_installs_the_menu_window_as_the_one_snapshot() {
+        let (tools, control, snapshots) =
+            tools_with_state(policy(&["open-menu"], &[]), found(), Some(binding()));
+        *control.popup.lock().unwrap() = Some(menu_tree(driver::WindowId(8)));
+        let result = tools.call(&act_call(node_request("open-menu")), &Cancel::default());
+        assert_eq!(control.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(control.popup_reads.load(Ordering::SeqCst), 1);
+        let summary = result.action.expect("an act result carries a summary");
+        assert!(summary.dispatched);
+        assert!(summary.verified);
+        assert!(summary.effects.windows_changed);
+        let id = summary.snapshot.expect("the menu is the new snapshot");
+        // The menu's own tree is the evidence the model receives.
+        let EvidenceContent::Text(text) = &result.bundle.evidence[0].content else {
+            panic!("the menu tree is text evidence");
+        };
+        assert!(text.contains("Fixture item one"), "{text}");
+        // The old reference is replaced, not expired first: the bound window's tree was not
+        // what changed, the menu opened outside it.
+        assert_eq!(snapshots.expired.load(Ordering::SeqCst), 0);
+        assert_eq!(*snapshots.replacements.lock().unwrap(), vec![id]);
+        assert_eq!(
+            snapshots.resolve(&reference()),
+            NodeResolution::Expired(Expiry::AnotherSnapshot)
+        );
+        let offer = tools.take_offer().expect("the panel records the action");
+        assert!(offer.report.receipt.verified);
+    }
+
+    #[test]
+    fn open_menu_whose_window_is_not_read_keeps_the_bound_snapshot() {
+        let (tools, control, snapshots) =
+            tools_with_state(policy(&["open-menu"], &[]), found(), Some(binding()));
+        let result = tools.call(&act_call(node_request("open-menu")), &Cancel::default());
+        assert_eq!(control.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(control.popup_reads.load(Ordering::SeqCst), 1);
+        let summary = result.action.expect("an act result carries a summary");
+        assert!(summary.dispatched);
+        assert!(!summary.verified);
+        assert!(summary.snapshot.is_none());
+        // No menu window is an expired read, reported with the read's own kind, not a
+        // `Downgraded` note.
+        assert!(
+            result
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Expired)
+        );
+        assert!(snapshots.replacements.lock().unwrap().is_empty());
+        assert!(matches!(
+            snapshots.resolve(&reference()),
+            NodeResolution::Found { .. }
+        ));
+    }
+
+    #[test]
+    fn a_popup_without_a_menu_role_is_not_installed_as_the_menu() {
+        let (tools, control, snapshots) =
+            tools_with_state(policy(&["open-menu"], &[]), found(), Some(binding()));
+        let mut popup = menu_tree(driver::WindowId(8));
+        popup.root.role = driver::UiRole::Group;
+        popup.root.children.clear();
+        *control.popup.lock().unwrap() = Some(popup);
+        let result = tools.call(&act_call(node_request("open-menu")), &Cancel::default());
+        let summary = result.action.expect("an act result carries a summary");
+        assert!(summary.dispatched);
+        assert!(!summary.verified);
+        assert!(summary.snapshot.is_none());
+        assert!(
+            result
+                .issues
+                .iter()
+                .any(|issue| issue.message.contains("menu role")),
+            "{:?}",
+            result.issues
+        );
+        assert!(snapshots.replacements.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_action_on_the_menu_snapshot_is_addressed_to_the_menu_window() {
+        let resolution = NodeResolution::Found {
+            snapshot: snapshot_at(driver::WindowId(8)),
+            node: NodeId("uia-rt:1.2".into()),
+        };
+        let (tools, control) = tools(policy(&["invoke"], &[]), resolution);
+        let result = tools.call(&act_call(node_request("invoke")), &Cancel::default());
+        assert!(result.action.expect("a summary").dispatched);
+        assert_eq!(
+            *control.act_windows.lock().unwrap(),
+            vec![Some(driver::WindowId(8))]
+        );
     }
 
     #[test]
@@ -1203,7 +1490,7 @@ mod tests {
     fn a_panel_scroll_renews_the_same_store_as_the_tool_path() {
         let (tools, control, store) =
             tools_with_state(policy(&["scroll"], &[]), found(), Some(binding()));
-        let renewal = tools.scroll_renewal();
+        let renewal = tools.action_renewal();
         let request = scroll_request();
         let mut report = dispatched_report(&request);
         // The panel's confirmed or authorized click runs the registry directly; it holds this
@@ -1224,11 +1511,35 @@ mod tests {
     }
 
     #[test]
+    fn a_panel_open_menu_renews_the_same_store_as_the_tool_path() {
+        let (tools, control, store) =
+            tools_with_state(policy(&["open-menu"], &[]), found(), Some(binding()));
+        *control.popup.lock().unwrap() = Some(menu_tree(driver::WindowId(8)));
+        let renewal = tools.action_renewal();
+        let request = node_request("open-menu");
+        let mut report = dispatched_report(&request);
+        renewal.renew_report(&request, &mut report);
+        assert_eq!(control.popup_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(store.expired.load(Ordering::SeqCst), 0);
+        assert_eq!(store.replacements.lock().unwrap().len(), 1);
+        assert!(report.receipt.verified);
+        assert!(report.receipt.effects.windows_changed);
+        assert!(matches!(
+            report.outcome,
+            ActionOutcome::Done { verified: true, .. }
+        ));
+        assert_eq!(
+            store.resolve(&reference()),
+            NodeResolution::Expired(Expiry::AnotherSnapshot)
+        );
+    }
+
+    #[test]
     fn a_panel_scroll_whose_renewal_fails_keeps_the_old_references_expired() {
         let (tools, control, store) =
             tools_with_state(policy(&["scroll"], &[]), found(), Some(binding()));
         control.tree_fails.store(true, Ordering::SeqCst);
-        let renewal = tools.scroll_renewal();
+        let renewal = tools.action_renewal();
         let request = scroll_request();
         let mut report = dispatched_report(&request);
         renewal.renew_report(&request, &mut report);
@@ -1248,7 +1559,7 @@ mod tests {
         // The scroll itself passed the gate; the pause lands during the action, so only the
         // renewal read sees it.
         control.paused.store(true, Ordering::SeqCst);
-        let renewal = tools.scroll_renewal();
+        let renewal = tools.action_renewal();
         let request = scroll_request();
         let mut report = dispatched_report(&request);
         renewal.renew_report(&request, &mut report);
@@ -1267,7 +1578,7 @@ mod tests {
     fn a_panel_report_that_ran_no_scroll_is_left_alone() {
         let (tools, control, store) =
             tools_with_state(policy(&["invoke", "scroll"], &[]), found(), Some(binding()));
-        let renewal = tools.scroll_renewal();
+        let renewal = tools.action_renewal();
         let invoke = node_request("invoke");
         let mut invoked = dispatched_report(&invoke);
         renewal.renew_report(&invoke, &mut invoked);
@@ -1532,7 +1843,7 @@ mod tests {
             tools_with_state(policy(&["scroll-to"], &[]), found(), Some(binding()));
         *control.tree.lock().unwrap() =
             tree_with_container(vec![named_list_item("Fixture target", Some("uia-rt:2.15"))]);
-        let renewal = tools.scroll_renewal();
+        let renewal = tools.action_renewal();
         let request = scroll_to_request();
         let mut report = dispatched_report(&request);
         renewal.renew_report(&request, &mut report);

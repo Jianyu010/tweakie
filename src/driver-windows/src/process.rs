@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use driver::{
     CapturePolicy, DriverError, Exclusion, FocusedApp, ProcessIdentity, ReadSource, Result,
@@ -29,9 +30,10 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
-    WS_EX_TOOLWINDOW,
+    EnumChildWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
+    GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, WS_EX_TOOLWINDOW,
+    WS_POPUP,
 };
 use windows::core::{BOOL, HRESULT, PCWSTR, PWSTR};
 
@@ -227,6 +229,96 @@ pub(crate) fn ui_tree_window(
         request.expected_started_at,
         "ui_tree",
     )
+}
+
+const MENU_POLL: Duration = Duration::from_millis(25);
+
+/// The menu window the app opened from `owner`: exactly one visible top-level window of `pid`
+/// that is a classic `#32768` menu, a framework popup class (WinForms, WPF, WinUI), or a
+/// `WS_POPUP` window owned by `owner`. Polls until `wait` elapses, because a provider creates the
+/// menu after the invoke returns; none by the deadline is `Expired`, several are `Ambiguous`.
+///
+/// The tree is only read once a window is found; the caller rejects one with no menu role.
+pub(crate) fn menu_window(pid: u32, owner: HWND, wait: Duration) -> Result<WindowId> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let mut search = MenuSearch {
+            pid,
+            owner,
+            found: Vec::new(),
+        };
+        // SAFETY: the callback only touches `search` during this synchronous call.
+        unsafe {
+            let _ = EnumWindows(
+                Some(find_menu),
+                LPARAM(&mut search as *mut MenuSearch as isize),
+            );
+        }
+        match search.found.as_slice() {
+            [window] => return Ok(*window),
+            [] if Instant::now() >= deadline => {
+                return Err(DriverError::Expired {
+                    operation: "popup_tree",
+                    message: "the app opened no menu window after the action".into(),
+                });
+            }
+            [] => std::thread::sleep(MENU_POLL),
+            _ => {
+                return Err(DriverError::Ambiguous {
+                    operation: "popup_tree",
+                    message: "the app has more than one open menu window".into(),
+                });
+            }
+        }
+    }
+}
+
+struct MenuSearch {
+    pid: u32,
+    owner: HWND,
+    found: Vec<WindowId>,
+}
+
+unsafe extern "system" fn find_menu(window: HWND, param: LPARAM) -> BOOL {
+    // SAFETY: `param` is the pointer to `MenuSearch` passed to EnumWindows above.
+    let search = unsafe { &mut *(param.0 as *mut MenuSearch) };
+    if window == search.owner {
+        return TRUE;
+    }
+    let mut pid = 0u32;
+    // SAFETY: `pid` is a valid out-pointer.
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    if pid != search.pid {
+        return TRUE;
+    }
+    // SAFETY: plain state query; no borrowed state. A hidden or minimized menu is not open.
+    if !unsafe { IsWindowVisible(window) }.as_bool() {
+        return TRUE;
+    }
+    let Some(class) = window_class(window) else {
+        return TRUE;
+    };
+    if class.eq_ignore_ascii_case("tooltips_class32") {
+        return TRUE;
+    }
+    // SAFETY: plain state queries; a stale handle is a value, not a dereference.
+    let style = unsafe { GetWindowLongW(window, GWL_STYLE) } as u32;
+    let popup = style & WS_POPUP.0 != 0;
+    let owned = unsafe { GetWindow(window, GW_OWNER) }.is_ok_and(|owner| owner == search.owner);
+    let framework_popup = class.starts_with("WindowsForms10.Window")
+        || class.starts_with("HwndWrapper[")
+        || class.starts_with("Microsoft.UI.Content.PopupWindow");
+    if popup && (class == "#32768" || owned || framework_popup) {
+        search.found.push(WindowId(window.0 as usize as u64));
+    }
+    TRUE
+}
+
+fn window_class(window: HWND) -> Option<String> {
+    let mut buffer = [0u16; 256];
+    // SAFETY: `buffer` has room for 256 UTF-16 code units; the API writes at most that many.
+    let length = unsafe { GetClassNameW(window, &mut buffer) };
+    (length > 0).then(|| String::from_utf16_lossy(&buffer[..length as usize]))
 }
 
 /// The apps running now: every visible top-level window's owner, including minimized windows,

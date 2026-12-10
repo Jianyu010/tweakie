@@ -1,0 +1,39 @@
+id = "live-open-menu"
+title = "A menu opened from a bound window is read as its own tree and its item is addressable"
+tier = "weekly"
+status = "probation"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["any"]
+repeats = 1
+budget_minutes = 2
+notes = """
+Live on the committed WPF fixture app; there is no nightly Windows desktop, so this runs
+when a person selects it on Windows. The button opens a context menu whose item lives in a
+separate top-level window. An `open-menu` on the button presses it through invoke, finds exactly
+one menu window of the app, reads it as the new snapshot and reports verified with a window
+change; the old reference expires. The item is then resolved in that menu tree by its role and
+name and invoked on the menu window itself, not the bound window.
+"""
+
+[setup]
+recent_activity = false
+allow = ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"]
+policy = "../../fixtures/policy-granted.json"
+binding = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+snapshot = "../../fixtures/windows-menu.toml"
+
+[[steps]]
+open = { app = "powershell.exe", file = "../../fixtures/windows-menu.ps1" }
+
+[[steps]]
+wait = 2.0
+
+[[steps]]
+snapshot = "controls"
+
+[[steps]]
+act = { node = "open", verb = "open-menu", expect = "opened" }
+
+[[steps]]
+act = { node = "item", verb = "invoke", expect = "dispatched" }

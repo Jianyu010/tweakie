@@ -1,0 +1,17 @@
+# The stable identities of windows-menu.ps1 (a WPF window; its menu opens in a popup of its own).
+# The button advertises invoke, which is what
+# open-menu presses; the item exists only while the menu is open, so a snapshot of the bound
+# window skips it.
+
+[[control]]
+alias = "open"
+role = "Button"
+name = "Fixture open"
+actions = ["invoke"]
+
+[[control]]
+alias = "item"
+role = "MenuItem"
+name = "Fixture item one"
+actions = ["invoke"]
+optional = true

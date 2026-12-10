@@ -167,8 +167,15 @@ impl Live {
         }
         let mut resolved = BTreeMap::new();
         for control in self.fixture.control.clone() {
-            let node_id = resolve_control(&current.root, &control)?;
-            resolved.insert(control.alias.clone(), node_id);
+            match resolve_control(&current.root, &control) {
+                Ok(node_id) => {
+                    resolved.insert(control.alias.clone(), node_id);
+                }
+                // A menu control exists only after its menu opens; this snapshot is of the
+                // bound window, so its absence is expected.
+                Err(_) if control.optional => {}
+                Err(error) => return Err(error),
+            }
         }
         self.nodes.insert(id.clone(), resolved);
         self.labels.insert(label.to_owned(), id);
@@ -377,6 +384,18 @@ impl Live {
                 }
                 dispatched
             }
+            // open-menu installs the menu's own window as the new snapshot, so the next step
+            // addresses a menu item through that tree rather than the bound window's.
+            "opened" => {
+                self.renewed_snapshot(summary, &stale)?;
+                if !summary.verified {
+                    return Err("the open-menu did not read the menu window".into());
+                }
+                if !summary.effects.windows_changed {
+                    return Err("the open-menu did not report a window change".into());
+                }
+                dispatched
+            }
             other => return Err(format!("unknown act outcome `{other}`")),
         };
         if !met {
@@ -407,7 +426,7 @@ impl Live {
             return Err("the act's snapshot id is not the stored one".into());
         }
         if !matches!(self.store.resolve(stale), NodeResolution::Expired(_)) {
-            return Err("the old reference still resolves after the scroll".into());
+            return Err("the old reference still resolves after the renewal".into());
         }
         Ok(id.clone())
     }
@@ -713,6 +732,7 @@ mod tests {
             toggled: Some("off".into()),
             selected: None,
             expanded: None,
+            optional: false,
         }
     }
 
