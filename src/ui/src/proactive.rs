@@ -344,6 +344,24 @@ fn front_is(front: &driver::FocusedApp, app: &str) -> bool {
             || front.id.as_deref().is_some_and(|id| key(id) == wanted))
 }
 
+/// The live front's stable id, when it is still the app the ring copied and the policy allows it.
+/// The ring records a display name, while the driver and the allowlist key an app by its stable
+/// id; authorizing the ring's name would refuse any app whose display name and executable differ.
+/// The returned id is also what a tray draft keeps, so opening it later re-checks the same
+/// identity.
+fn authorized_front(
+    front: Option<&driver::FocusedApp>,
+    ring_app: Option<&str>,
+    allows: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let front = front?;
+    if ring_app.is_some_and(|app| !front_is(front, app)) {
+        return None;
+    }
+    let id = front.id.clone().or_else(|| front.name.clone())?;
+    allows(&id).then_some(id)
+}
+
 /// Makes the blocking judge call for `look` on a worker, places the line it returned, and settles
 /// with whether the bubble actually appeared. `policy_revision` is the capture policy the ring
 /// was copied under; the worker re-checks it (and the pause state) before sending and again
@@ -403,27 +421,21 @@ pub fn spawn_look(
             // an excluded app in that gap means the prompt's interval is gone: skip without a
             // call, so nothing is spent. The loop's `allowed` came from a geometry snapshot that
             // can be seconds old; this is the call-time front. It must also still be the app the
-            // ring copied, or the live slice would describe a workspace the user has left.
+            // ring copied, or the live slice would describe a workspace the user has left. The
+            // allowlist is checked against the live stable id: the ring's display name is not an
+            // allowlist key and only says which app the interval was about.
             let focused = focused_app(&state);
-            let front = focused
-                .as_ref()
-                .and_then(|front| front.id.clone().or_else(|| front.name.clone()));
-            let front_ok = match packet.app.as_deref() {
-                // The ring stores a display name or an executable path; the live focus may hold
-                // the other form. Compare through the shared normal form, as the allowlist does.
-                Some(app) => focused
-                    .as_ref()
-                    .is_some_and(|front| front_is(front, app))
-                    && state.capture_allows(app),
-                None => front.as_deref().is_some_and(|id| state.capture_allows(id)),
-            };
-            if !capture_unchanged(&state, policy_revision) || !front_ok {
+            let front_id = authorized_front(focused.as_ref(), packet.app.as_deref(), |id| {
+                state.capture_allows(id)
+            });
+            let Some(front_id) = front_id.filter(|_| capture_unchanged(&state, policy_revision))
+            else {
                 eprintln!(
                     "tweakie: proactive look skipped: capture or front changed before the call"
                 );
                 lock(&host).stop_look(look_at, LookStop::FrontChanged);
                 return;
-            }
+            };
             // Reserve the declared input budget plus the output ceiling before the packet is
             // built: an hour that cannot afford the look must not read the user's document.
             let proactive_rules = lock(&state.rules).proactive.clone();
@@ -636,7 +648,7 @@ pub fn spawn_look(
                                     at,
                                     look.epoch,
                                     &look.topic,
-                                    built.workspace.app.clone(),
+                                    Some(front_id.clone()),
                                     &line,
                                     DraftSource::Degraded,
                                 )
@@ -668,7 +680,7 @@ pub fn spawn_look(
                                 at,
                                 look.epoch,
                                 &look.topic,
-                                built.workspace.app.clone(),
+                                Some(front_id.clone()),
                                 &draft,
                                 DraftSource::Routed,
                             )
@@ -766,6 +778,58 @@ mod tests {
         assert!(front_is(&front, "Word"));
         assert!(!front_is(&front, "notepad.exe"));
         assert!(!front_is(&front, ""));
+    }
+
+    fn front(name: Option<&str>, id: Option<&str>) -> driver::FocusedApp {
+        driver::FocusedApp {
+            name: name.map(str::to_owned),
+            id: id.map(str::to_owned),
+            ..driver::FocusedApp::default()
+        }
+    }
+
+    #[test]
+    fn a_display_name_ring_app_is_authorized_by_the_live_stable_id() {
+        let edge = front(
+            Some("Microsoft Edge"),
+            Some(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+        );
+        let allowlist = |id: &str| {
+            common::app_key(id)
+                == common::app_key(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
+        };
+        assert_eq!(
+            authorized_front(Some(&edge), Some("Microsoft Edge"), allowlist),
+            edge.id.clone(),
+            "the ring's display name is not an allowlist key; the live stable id is"
+        );
+    }
+
+    #[test]
+    fn a_live_front_that_is_not_the_ring_app_is_refused() {
+        let notepad = front(Some("Notepad"), Some(r"C:\Windows\System32\notepad.exe"));
+        assert_eq!(
+            authorized_front(Some(&notepad), Some("WINWORD.EXE"), |_| true),
+            None
+        );
+    }
+
+    #[test]
+    fn a_revoked_live_front_is_refused() {
+        let word = front(
+            Some("Word"),
+            Some(r"C:\Program Files\Microsoft Office\WINWORD.EXE"),
+        );
+        assert_eq!(authorized_front(Some(&word), Some("Word"), |_| false), None);
+    }
+
+    #[test]
+    fn a_name_only_front_still_authorizes_through_its_name() {
+        let notepad = front(Some("Notepad"), None);
+        assert_eq!(
+            authorized_front(Some(&notepad), Some("Notepad"), |id| id == "Notepad"),
+            Some("Notepad".into())
+        );
     }
 
     #[test]
