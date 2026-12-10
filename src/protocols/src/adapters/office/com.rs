@@ -118,8 +118,32 @@ mod binding {
             check(deadline, cancel)?;
             let workbook = match application.object("ActiveWorkbook") {
                 Ok(workbook) => workbook,
-                // Excel is running without an open workbook.
-                Err(_) => return Ok(None),
+                // No open workbook is an ordinary answer. A workbook that exists but cannot be
+                // read is a failure with its reason, so the two are not conflated.
+                Err(error) => {
+                    let open = application
+                        .object("Workbooks")
+                        .and_then(|workbooks| workbooks.integer("Count"));
+                    return match open {
+                        Ok(count) if count <= 0 => Ok(None),
+                        Ok(count) => Err(Issue::new(
+                            IssueKind::Failed,
+                            format!(
+                                "Excel has {count} workbook(s) open but the active one could not \
+                                 be read: {}",
+                                error.message
+                            ),
+                        )),
+                        Err(count_error) => Err(Issue::new(
+                            IssueKind::Failed,
+                            format!(
+                                "the active Excel workbook could not be read: {}; the \
+                                 open-workbook count also failed: {}",
+                                error.message, count_error.message
+                            ),
+                        )),
+                    };
+                }
             };
             let full_name = workbook.text("FullName").unwrap_or_default();
             let name = workbook.text("Name").unwrap_or_default();
@@ -150,11 +174,13 @@ mod binding {
             })?;
             check(deadline, cancel)?;
             let range = match target {
-                ExcelTarget::Selection => application.object("Selection").map_err(|_| {
+                ExcelTarget::Selection => application.object("Selection").map_err(|error| {
                     Issue::new(
-                        IssueKind::Unsupported,
-                        "the active Excel selection is not a cell range; select one range or \
-                         read the used region",
+                        IssueKind::Failed,
+                        format!(
+                            "the active Excel selection could not be read: {}",
+                            error.message
+                        ),
                     )
                 })?,
                 ExcelTarget::Region => sheet.object("UsedRange").map_err(|error| {
@@ -191,10 +217,22 @@ mod binding {
             // region must not cost one COM call per empty cell in the sheet.
             let (cells, next) = scan_page(bounds, from, |row, col| {
                 check(deadline, cancel)?;
-                Ok(sheet
+                // An empty cell is `Some("")`; an unreadable one is a failure, so it is never
+                // skipped as if the sheet held nothing there.
+                let cell = sheet
                     .call2_object("Cells", row as i32, col as i32)
-                    .and_then(|cell| cell.text_or_empty("Text"))
-                    .ok())
+                    .map_err(|error| {
+                        Issue::new(
+                            IssueKind::Failed,
+                            format!("an Excel cell could not be read: {}", error.message),
+                        )
+                    })?;
+                cell.text_or_empty("Text").map(Some).map_err(|error| {
+                    Issue::new(
+                        IssueKind::Failed,
+                        format!("an Excel cell's text could not be read: {}", error.message),
+                    )
+                })
             })?;
             Ok(Some(ExcelContentSnapshot {
                 full_name,

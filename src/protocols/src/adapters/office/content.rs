@@ -7,10 +7,14 @@
 //! most [`SCAN_CELLS_PER_READ`] cells, so a sparse used region is paged without one COM call per
 //! empty cell in the whole sheet.
 //!
-//! A cell's text is masked with the shared [`common::redact`] rule before it leaves this crate;
-//! the version hash covers the raw text so a later read of a changed cell never matches. The ref
-//! names the workbook, target, sheet and cell; the cursor names the next cell. Both must be ones
-//! this reader handed out, and a follow-up must land in the same target bounds.
+//! A cell's text is masked with the shared [`common::redact`] rule and the masked text is then
+//! cut at the cap, so masking cannot grow a node past it. The version hash covers the raw text,
+//! the truncation flag and the target bounds, so a later read of a changed cell or a changed
+//! target never matches. The ref names the workbook, target, sheet and cell; the cursor names
+//! the next cell. Both must be ones this reader handed out, and a follow-up must land in the
+//! same target bounds: a value from another workbook is refused before any COM call, while a
+//! moved target is learned from the bounds the read returns, so that follow-up can cost one
+//! bounded page before it is refused.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -408,15 +412,18 @@ impl ExcelContentReader {
         let mut redacted = false;
         for cell in &snapshot.cells {
             let address = cell_address(cell.row, cell.col);
-            let (text, truncated) = cut_cell(&cell.text);
-            let (masked, cell_redacted) = redact::redact_secrets(&text);
+            // Mask first: the rule can grow the text, so cutting the raw value would let the
+            // masked node exceed the cap.
+            let (masked, cell_redacted) = redact::redact_secrets(&cell.text);
             redacted |= cell_redacted;
+            let (text, truncated) = cut_cell(&masked);
             let hash = cell_hash(
                 &document_id,
                 &snapshot.sheet,
                 &address,
                 &cell.text,
                 truncated,
+                bounds,
             );
             nodes.push(ContentNode {
                 reference: ContentRef(excel_ref(
@@ -427,7 +434,7 @@ impl ExcelContentReader {
                     cell.col,
                 )),
                 kind: ContentKind::Cell,
-                text: Some(masked),
+                text: Some(text),
                 value: None,
                 actions: vec![ContentAction::Read],
                 version: TargetVersion {
@@ -549,13 +556,23 @@ fn cut_cell(text: &str) -> (String, bool) {
     (cut, true)
 }
 
-/// `sha1:` of the workbook, sheet, address and raw text. A cell that changes never keeps its
-/// version, and the truncation flag is part of what was read.
-fn cell_hash(document_id: &str, sheet: &str, address: &str, text: &str, truncated: bool) -> String {
+/// `sha1:` of the workbook, sheet, address, raw text, target bounds and truncation flag. A cell
+/// that changes never keeps its version, and neither does a target whose bounds changed.
+fn cell_hash(
+    document_id: &str,
+    sheet: &str,
+    address: &str,
+    text: &str,
+    truncated: bool,
+    bounds: (u32, u32, u32, u32),
+) -> String {
     let mut hasher = Sha1::new();
     for part in [document_id, sheet, address, text] {
         hasher.update(part.as_bytes());
         hasher.update([0]);
+    }
+    for bound in [bounds.0, bounds.1, bounds.2, bounds.3] {
+        hasher.update(bound.to_le_bytes());
     }
     hasher.update([u8::from(truncated)]);
     format!("sha1:{:x}", hasher.finalize())
@@ -942,6 +959,31 @@ mod tests {
             result.nodes[0].text.as_deref(),
             Some("API key: password=[redacted]")
         );
+    }
+
+    #[test]
+    fn masking_cannot_grow_a_cell_past_the_cap() {
+        // Just under the cap before masking; every secret expands past it afterwards.
+        let secret = "password=hunter2 ";
+        let raw = secret.repeat(MAX_EXCEL_CELL_CHARS / secret.len());
+        assert!(raw.chars().count() < MAX_EXCEL_CELL_CHARS);
+        let reader = ExcelContentReader::with_backend(FakeExcel::new(vec![Some(snapshot(
+            &[(1, 1, &raw)],
+            None,
+            (1, 1, 1, 1),
+        ))]));
+        let result = cells(read(&reader, None, None, None).unwrap());
+        let text = result.nodes[0].text.as_deref().unwrap();
+        assert!(result.redacted);
+        assert_eq!(text.chars().count(), MAX_EXCEL_CELL_CHARS);
+        assert!(text.ends_with(TRUNCATION_MARKER));
+    }
+
+    #[test]
+    fn the_cell_version_changes_with_the_target_bounds() {
+        let one = cell_hash("book", "Data", "A1", "x", false, (1, 1, 2, 2));
+        let two = cell_hash("book", "Data", "A1", "x", false, (1, 1, 3, 2));
+        assert_ne!(one, two);
     }
 
     #[test]

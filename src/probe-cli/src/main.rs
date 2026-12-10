@@ -1184,7 +1184,10 @@ fn excel_content_gate(apps: &[RunningApp], runs: usize) -> ExitCode {
                 );
             }
             Ok(other) => {
-                println!("content gate: the cursor did not continue the selection ({other:?})");
+                println!(
+                    "content gate: the cursor did not continue the selection ({})",
+                    describe_excel_read(&other)
+                );
                 return ExitCode::FAILURE;
             }
             Err(issue) => {
@@ -1209,7 +1212,10 @@ fn excel_content_gate(apps: &[RunningApp], runs: usize) -> ExitCode {
                 println!("content gate: the cell ref re-read the cell it named");
             }
             Ok(other) => {
-                println!("content gate: the cell ref did not re-read the cell ({other:?})");
+                println!(
+                    "content gate: the cell ref did not re-read the cell ({})",
+                    describe_excel_read(&other)
+                );
                 return ExitCode::FAILURE;
             }
             Err(issue) => {
@@ -1241,7 +1247,10 @@ fn excel_content_gate(apps: &[RunningApp], runs: usize) -> ExitCode {
         }
         Ok(ExcelContentRead::Empty) => println!("content gate: the used region is empty"),
         Ok(other) => {
-            println!("content gate: the used region answered {other:?}");
+            println!(
+                "content gate: the used region answered {}",
+                describe_excel_read(&other)
+            );
             return ExitCode::FAILURE;
         }
         Err(issue) => {
@@ -1318,6 +1327,17 @@ fn is_word_app(app: &RunningApp) -> bool {
         || id == "com.microsoft.word"
         || app.label.eq_ignore_ascii_case("microsoft word")
         || app.label.eq_ignore_ascii_case("word")
+}
+
+/// A short description of an Excel read that never formats a node, so cell text can never reach
+/// the gate's output through a diagnostic.
+fn describe_excel_read(read: &ExcelContentRead) -> String {
+    match read {
+        ExcelContentRead::Cells(result) => format!("a cell page of {} cells", result.nodes.len()),
+        ExcelContentRead::Empty => "an empty target".into(),
+        ExcelContentRead::NoDocument => "no open workbook".into(),
+        ExcelContentRead::NotExcel => "not Excel".into(),
+    }
 }
 
 fn is_excel_app(app: &RunningApp) -> bool {
