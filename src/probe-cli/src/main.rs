@@ -1360,6 +1360,7 @@ fn is_excel_app(app: &RunningApp) -> bool {
 }
 
 /// Which browser the web gate targets.
+#[cfg(windows)]
 #[derive(Clone, Copy)]
 enum BrowserTarget {
     Auto,
@@ -1367,6 +1368,7 @@ enum BrowserTarget {
     Edge,
 }
 
+#[cfg(windows)]
 impl BrowserTarget {
     const fn label(self) -> &'static str {
         match self {
@@ -1386,6 +1388,7 @@ impl BrowserTarget {
 }
 
 /// The browser a foreground app names, if it is one of the two the gate knows.
+#[cfg(windows)]
 fn browser_name(app: &FocusedApp) -> Option<&'static str> {
     let id = app.id.as_deref().unwrap_or_default().to_ascii_lowercase();
     let leaf = id.rsplit(['\\', '/']).next().unwrap_or(&id);
@@ -1410,6 +1413,7 @@ fn browser_name(app: &FocusedApp) -> Option<&'static str> {
 /// different app, and the command usually starts from a terminal, so the user has to bring the
 /// browser forward anyway; polling here turns that into one clear message instead of a run of
 /// refusals.
+#[cfg(windows)]
 fn wait_for_browser(
     driver: &dyn OsDriver,
     target: BrowserTarget,
@@ -1430,6 +1434,7 @@ fn wait_for_browser(
     }
 }
 
+#[cfg(windows)]
 fn count_tree_nodes(node: &UiNode) -> usize {
     1 + node.children.iter().map(count_tree_nodes).sum::<usize>()
 }
@@ -1438,44 +1443,45 @@ fn count_tree_nodes(node: &UiNode) -> usize {
 /// shared selection channel, its own text-pattern view and the bounded UI tree `--runs` times.
 /// Prints counts, modes and timings only — never page text, the URL or the window title.
 fn web_gate(args: Vec<String>) -> ExitCode {
-    let mut runs = 10usize;
-    let mut target = BrowserTarget::Auto;
-    let mut wait_seconds = 10u64;
-    let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--runs" => match args.next().and_then(|value| value.parse().ok()) {
-                Some(value) => runs = value,
-                None => return usage(),
-            },
-            "--wait" => match args.next().and_then(|value| value.parse().ok()) {
-                Some(value) => wait_seconds = value,
-                None => return usage(),
-            },
-            "--app" => match args.next().as_deref() {
-                Some("chrome") => target = BrowserTarget::Chrome,
-                Some("edge") => target = BrowserTarget::Edge,
-                Some("auto") => target = BrowserTarget::Auto,
-                _ => return usage(),
-            },
-            _ => return usage(),
-        }
-    }
-    if runs == 0 || runs > 50 {
-        eprintln!("web gate: --runs must be between 1 and 50");
-        return usage();
-    }
-    if wait_seconds > 120 {
-        eprintln!("web gate: --wait must be between 0 and 120 seconds");
-        return usage();
-    }
     #[cfg(not(windows))]
     {
+        let _ = args;
         println!("web gate: unsupported on this platform");
-        return ExitCode::FAILURE;
+        ExitCode::FAILURE
     }
     #[cfg(windows)]
     {
+        let mut runs = 10usize;
+        let mut target = BrowserTarget::Auto;
+        let mut wait_seconds = 10u64;
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--runs" => match args.next().and_then(|value| value.parse().ok()) {
+                    Some(value) => runs = value,
+                    None => return usage(),
+                },
+                "--wait" => match args.next().and_then(|value| value.parse().ok()) {
+                    Some(value) => wait_seconds = value,
+                    None => return usage(),
+                },
+                "--app" => match args.next().as_deref() {
+                    Some("chrome") => target = BrowserTarget::Chrome,
+                    Some("edge") => target = BrowserTarget::Edge,
+                    Some("auto") => target = BrowserTarget::Auto,
+                    _ => return usage(),
+                },
+                _ => return usage(),
+            }
+        }
+        if runs == 0 || runs > 50 {
+            eprintln!("web gate: --runs must be between 1 and 50");
+            return usage();
+        }
+        if wait_seconds > 120 {
+            eprintln!("web gate: --wait must be between 0 and 120 seconds");
+            return usage();
+        }
         web_gate_windows(target, runs, wait_seconds)
     }
 }
@@ -2749,6 +2755,7 @@ fn wait(for_: Duration) {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn the_web_gate_names_both_browsers_by_path_or_display_name() {
         let by_path = |path: &str| FocusedApp {
@@ -2781,6 +2788,7 @@ mod tests {
         assert_eq!(browser_name(&FocusedApp::default()), None);
     }
 
+    #[cfg(windows)]
     #[test]
     fn the_web_gate_counts_every_tree_node() {
         let leaf = UiNode {
