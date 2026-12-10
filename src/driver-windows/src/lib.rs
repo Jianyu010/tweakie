@@ -185,6 +185,10 @@ impl OsDriver for WindowsDriver {
         screen::visible_windows(&self.policy)
     }
 
+    fn modal_dialogs(&self, pid: Option<u32>) -> Result<usize> {
+        screen::modal_dialogs(pid)
+    }
+
     // UIA from the foreground window's element (ElementFromHandle), then the ControlView's direct
     // children per node; UIA control types map to UiRole. Runs on the shared MTA worker, so every
     // caller thread may use it.

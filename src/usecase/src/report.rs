@@ -71,6 +71,16 @@ pub struct Metrics {
     pub answer_seconds: Option<f64>,
     pub earlier_screens: Option<usize>,
     pub clip_frames: Option<usize>,
+    /// Intrusiveness while the ask's capture runs: foreground changes and pointer moves the
+    /// task caused or observed. `None` when the platform cannot watch them.
+    pub focus_changes: Option<usize>,
+    pub cursor_moves: Option<usize>,
+    /// Keys the task blocked. The input hook never sees keyboard events, so the runner leaves
+    /// this unknown rather than reporting a fabricated zero.
+    pub blocked_keys: Option<usize>,
+    /// Visible modal dialogs once the capture finished. `None` when the platform cannot count
+    /// them.
+    pub modal_dialogs: Option<usize>,
     /// What the answer cost; `null` when the backend does not report usage.
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
@@ -157,6 +167,10 @@ pub fn medians(attempts: &[Attempt]) -> Metrics {
         answer_seconds: f(|m| m.answer_seconds),
         earlier_screens: u(|m| m.earlier_screens),
         clip_frames: u(|m| m.clip_frames),
+        focus_changes: u(|m| m.focus_changes),
+        cursor_moves: u(|m| m.cursor_moves),
+        blocked_keys: u(|m| m.blocked_keys),
+        modal_dialogs: u(|m| m.modal_dialogs),
         input_tokens: tokens(|m| m.input_tokens),
         output_tokens: tokens(|m| m.output_tokens),
         // A decision, not a measurement: the attempts carry it, the case medians do not.
@@ -243,6 +257,22 @@ mod tests {
         let m = medians(&[a, b]);
         assert_eq!(m.input_tokens, Some(201));
         assert_eq!(m.output_tokens, Some(9), "the middle rounds to the nearest");
+    }
+
+    #[test]
+    fn intrusiveness_counts_are_medians_and_unknowns_stay_out() {
+        let mut a = attempt("PASS", 1.0);
+        a.metrics.focus_changes = Some(0);
+        a.metrics.cursor_moves = Some(2);
+        a.metrics.modal_dialogs = Some(1);
+        let mut b = attempt("PASS", 2.0);
+        b.metrics.focus_changes = Some(2);
+        b.metrics.cursor_moves = Some(4);
+        let m = medians(&[a, b]);
+        assert_eq!(m.focus_changes, Some(1));
+        assert_eq!(m.cursor_moves, Some(3));
+        assert_eq!(m.modal_dialogs, Some(1));
+        assert_eq!(m.blocked_keys, None);
     }
 
     #[test]
