@@ -104,9 +104,10 @@ impl QuietNodeEngine {
             // A type is verified only by the driver's own read of the value immediately before
             // and after the keys: a snapshot omits an empty value, so its before side cannot
             // tell an empty field from an unreadable one. An unreadable side leaves it
-            // undecided, never guessed. A differing read proves the change; an equal one
-            // disproves it only when both reads are complete, because a read at the cap may
-            // stop before the typed text.
+            // undecided, never guessed. A differing read proves a change; only a new occurrence
+            // of the typed string proves the text landed, and an equal pair disproves a change
+            // only when both reads are complete, because a read at the cap may stop before the
+            // typed text.
             NodeVerb::Type => {
                 let typed = request.args.get("text").and_then(|text| text.as_str())?;
                 let before = before_value?;
@@ -118,9 +119,10 @@ impl QuietNodeEngine {
                     } else {
                         Some(false)
                     }
-                } else if after.contains(typed) {
-                    // The whole typed string is present: the common insert and the
-                    // selection-replacing type both verify this way.
+                } else if after.matches(typed).count() > before.matches(typed).count() {
+                    // A new occurrence of the typed string is present: the common insert and
+                    // the selection-replacing type both verify this way. Text the field already
+                    // held does not verify a type that only partially landed.
                     Some(true)
                 } else {
                     // Changed, but not by the requested text: an input filter, a length cap or
@@ -1108,6 +1110,34 @@ mod tests {
             ActionOutcome::Done { verified: true, .. }
         ));
         assert_eq!(report.receipt.observation.postcondition, Some(true));
+    }
+
+    #[test]
+    fn a_type_whose_text_was_already_present_needs_a_new_occurrence() {
+        // The field already held the text and accepted only one more character: a substring hit
+        // from the old value must not verify the type.
+        let engine = QuietNodeEngine::new(
+            Arc::new(FakeDriver::with(type_result("hello", "helloh", true))),
+            Arc::new(FakeSnapshots(text_found(Some("hello"), true))),
+            "uia",
+        );
+        let report = engine.invoke(
+            &request(
+                "type",
+                serde_json::json!({ "text": "hello" }),
+                Some(ActionTarget::Node(reference())),
+            ),
+            ActMode::Inline,
+        );
+        assert!(matches!(
+            report.outcome,
+            ActionOutcome::Done {
+                verified: false,
+                ..
+            }
+        ));
+        assert_eq!(report.receipt.observation.postcondition, None);
+        assert!(!report.receipt.effects.text_changed);
     }
 
     #[test]

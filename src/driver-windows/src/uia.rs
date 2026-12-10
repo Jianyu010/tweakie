@@ -1570,7 +1570,7 @@ fn type_into(
         try_read_value(element).map(|value| bounded_verbatim(&value, MAX_INPUT_VALUE_CHARS));
     // Read the focus owner last, immediately before the keys go out: keys follow whatever holds
     // keyboard focus, and a document can hand it to a field the node check never saw. Fail
-    // closed: the read must succeed, stay in the bound app, and not be a password field.
+    // closed: the read must succeed, stay in the bound window, and not be a password field.
     let focused = match unsafe { automation.GetFocusedElement() } {
         Ok(focused) => focused,
         Err(_) => {
@@ -1580,10 +1580,13 @@ fn type_into(
             ));
         }
     };
-    if !belongs_to(&focused, pid) {
+    // Web content in WebView2, CEF or Electron hosts reports the helper process, so the process
+    // check alone would refuse the very field the bound window hosts; the window containment
+    // check accepts it the same way a click does. Identity is proven separately below.
+    if !belongs_to(&focused, pid) && !inside_window(automation, &focused, window.0 as isize) {
         return Err(os(
             "act_on_node",
-            "keyboard focus left the target app; nothing was typed".into(),
+            "keyboard focus left the bound window; nothing was typed".into(),
         ));
     }
     // Keys follow focus, so the focused element must still be the node this call focused. A

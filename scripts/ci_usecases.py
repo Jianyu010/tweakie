@@ -737,6 +737,7 @@ def check_live_inputs(where: str, c: Case, setup: dict) -> list[str]:
         and (
             "snapshot" in step
             or "read" in step
+            or "confirm" in step
             or ("act" in step and isinstance(step["act"], dict) and "snapshot" not in step["act"])
         )
         for step in steps
@@ -750,12 +751,21 @@ def check_live_inputs(where: str, c: Case, setup: dict) -> list[str]:
         # In a live case `act.snapshot` and `read.snapshot` name a label an earlier `snapshot`
         # step recorded.
         labels: set[str] = set()
+        acted = False
         for i, step in enumerate(steps, 1):
             if not isinstance(step, dict):
                 continue
             if set(step) == {"snapshot"} and isinstance(step["snapshot"], str):
                 labels.add(step["snapshot"])
+            # A confirmation answers the action the earlier act left waiting, like the loader.
+            if "confirm" in step and not acted:
+                out.append(
+                    f"{where}: step {i} `confirm` needs an earlier `act` that asked for "
+                    f"confirmation"
+                )
             act = step.get("act")
+            if isinstance(act, dict):
+                acted = True
             if isinstance(act, dict) and isinstance(act.get("snapshot"), str):
                 if act["snapshot"] not in labels:
                     out.append(
