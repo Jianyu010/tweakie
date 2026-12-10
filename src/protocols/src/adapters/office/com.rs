@@ -324,8 +324,10 @@ mod binding {
                         .and_then(|areas| areas.integer("Count"));
                     let address = selection.text("Address");
                     match (areas, address) {
-                        // A multi-area selection has no single range address; a count dressed as
-                        // an address would read as a location the model could use.
+                        // Only an address whose area count was read as one is a single range; a
+                        // multi-area address is comma-joined, and an unread count cannot rule
+                        // one out.
+                        (Ok(1), Ok(address)) => snapshot.selection = Some(address),
                         (Ok(areas), _) if areas > 1 => notes.push(Issue::new(
                             IssueKind::Downgraded,
                             format!(
@@ -333,13 +335,12 @@ mod binding {
                                  address was read"
                             ),
                         )),
-                        (_, Ok(address)) => snapshot.selection = Some(address),
                         // A selected chart or shape has no cell address; that is not a failure
                         // of the sheet metadata that was already read.
                         _ => notes.push(Issue::new(
                             IssueKind::Downgraded,
-                            "the active Excel selection is not a cell range; its address was not \
-                             read",
+                            "the active Excel selection is not a confirmed single range; its \
+                             address was not read",
                         )),
                     }
                 }
