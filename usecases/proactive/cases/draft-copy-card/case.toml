@@ -1,0 +1,21 @@
+id = "draft-copy-card"
+title = "A tool-generated draft opens as a card and only its body is copied"
+tier = "weekly"
+status = "documented"
+differs_by = "state"
+platforms = ["macos", "windows"]
+backends = ["any"]
+repeats = 1
+budget_minutes = 2
+notes = """
+The runner cannot open a proactive draft card or press its copy button yet, and it cannot read
+the system clipboard. Unit tests cover the structured payload, the commentary staying separate
+from the body, the bounds, and the copy command accepting only a non-empty bounded body. A
+weekly live check opens the panel from the tray's draft item, presses Copy once, and confirms the
+clipboard holds the body and not the commentary; until the runner can drive that surface, this
+case stays documented (#545).
+"""
+
+[setup]
+recent_activity = true
+allow = ["com.apple.TextEdit"]

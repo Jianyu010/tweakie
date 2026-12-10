@@ -1999,6 +1999,16 @@ pub fn close_panel(app: AppHandle) {
     crate::hide_panel(&app);
 }
 
+/// Copies one draft body after the user presses the card's copy button. The page sends only the
+/// body it shows; nothing here reads the clipboard, and no model or automatic path reaches it.
+#[tauri::command]
+pub async fn copy_draft(text: String) -> Result<(), String> {
+    // The Windows path may wait on a busy clipboard; keep that wait off the UI thread.
+    tauri::async_runtime::spawn_blocking(move || crate::clipboard::write(&text))
+        .await
+        .map_err(|error| format!("the copy task failed: {error}"))?
+}
+
 #[tauri::command]
 pub fn new_conversation(app: AppHandle, state: State<'_, App>) {
     state.cancel_tails();

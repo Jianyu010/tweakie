@@ -9,7 +9,9 @@
 
 use std::time::{Duration, SystemTime};
 
-use contracts::{MAX_DRAFT_CHARS, Verdict};
+use contracts::{
+    DraftPayload, MAX_DRAFT_CHARS, MAX_DRAFT_COMMENTARY_CHARS, MAX_DRAFT_FIELD_CHARS, Verdict,
+};
 
 /// How long an undelivered draft stays available in the tray.
 pub const DRAFT_TTL: Duration = Duration::from_secs(60);
@@ -30,7 +32,7 @@ pub enum Route {
 pub fn route(verdict: &Verdict) -> Route {
     if verdict.speak && !verdict.line.trim().is_empty() {
         Route::Bubble
-    } else if !verdict.draft.trim().is_empty() {
+    } else if !verdict.draft.is_empty() {
         Route::Draft
     } else {
         Route::Silent
@@ -48,7 +50,7 @@ pub enum DraftSource {
 /// A draft waiting in the tray.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Draft {
-    pub text: String,
+    pub draft: DraftPayload,
     /// The attention epoch the draft was written for; the workspace it belongs to.
     pub epoch: u64,
     pub topic: String,
@@ -87,15 +89,15 @@ impl DraftLane {
         epoch: u64,
         topic: &str,
         workspace: Option<String>,
-        text: &str,
+        draft: DraftPayload,
         source: DraftSource,
     ) -> bool {
-        let text = bounded(text);
-        if text.is_empty() {
+        let draft = sanitize(draft);
+        if draft.is_empty() {
             return false;
         }
         self.pending = Some(Draft {
-            text,
+            draft,
             epoch,
             topic: topic.to_owned(),
             workspace,
@@ -136,12 +138,27 @@ impl DraftLane {
     }
 }
 
-/// Enforce the tray's text bounds independently of the judge: one look's draft cannot grow past
-/// [`MAX_DRAFT_CHARS`], and an empty or invisible one is not a draft at all.
-fn bounded(text: &str) -> String {
+/// Enforce the tray's bounds independently of the judge: one look's draft cannot grow past the
+/// body, field or commentary limits, and an empty or invisible body is not a draft at all.
+fn sanitize(draft: DraftPayload) -> DraftPayload {
+    let body = bounded(&draft.body, MAX_DRAFT_CHARS);
+    if body.is_empty() {
+        return DraftPayload::default();
+    }
+    DraftPayload {
+        body,
+        subject: bounded(&draft.subject, MAX_DRAFT_FIELD_CHARS),
+        recipient: bounded(&draft.recipient, MAX_DRAFT_FIELD_CHARS),
+        context: bounded(&draft.context, MAX_DRAFT_FIELD_CHARS),
+        source: bounded(&draft.source, MAX_DRAFT_FIELD_CHARS),
+        commentary: bounded(&draft.commentary, MAX_DRAFT_COMMENTARY_CHARS),
+    }
+}
+
+fn bounded(text: &str, limit: usize) -> String {
     let trimmed = text.trim();
-    let mut bounded: String = trimmed.chars().take(MAX_DRAFT_CHARS).collect();
-    if trimmed.chars().count() > MAX_DRAFT_CHARS {
+    let mut bounded: String = trimmed.chars().take(limit).collect();
+    if trimmed.chars().count() > limit {
         bounded.push('…');
     }
     bounded
@@ -155,12 +172,19 @@ mod tests {
         SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
     }
 
+    fn payload(body: &str) -> DraftPayload {
+        DraftPayload {
+            body: body.into(),
+            ..DraftPayload::default()
+        }
+    }
+
     fn verdict(speak: bool, line: &str, draft: &str) -> Verdict {
         Verdict {
             speak,
             line: line.into(),
             why: "test".into(),
-            draft: draft.into(),
+            draft: payload(draft),
         }
     }
 
@@ -184,7 +208,14 @@ mod tests {
     #[test]
     fn a_draft_is_bounded_and_an_empty_one_is_not_kept() {
         let mut lane = DraftLane::new();
-        assert!(!lane.offer(at(0), 1, "topic", None, "  \n ", DraftSource::Routed));
+        assert!(!lane.offer(
+            at(0),
+            1,
+            "topic",
+            None,
+            payload("  \n "),
+            DraftSource::Routed
+        ));
         assert!(lane.live(at(0)).is_none());
 
         let long = "字".repeat(MAX_DRAFT_CHARS + 20);
@@ -193,30 +224,88 @@ mod tests {
             1,
             "topic",
             Some("word".into()),
-            &long,
+            payload(&long),
             DraftSource::Routed
         ));
         let draft = lane.live(at(0)).expect("a live draft");
-        assert_eq!(draft.text.chars().count(), MAX_DRAFT_CHARS + 1);
-        assert!(draft.text.ends_with('…'));
+        assert_eq!(draft.draft.body.chars().count(), MAX_DRAFT_CHARS + 1);
+        assert!(draft.draft.body.ends_with('…'));
         assert_eq!(draft.workspace.as_deref(), Some("word"));
     }
 
     #[test]
     fn a_new_draft_replaces_the_waiting_one() {
         let mut lane = DraftLane::new();
-        assert!(lane.offer(at(0), 1, "first", None, "older", DraftSource::Routed));
-        assert!(lane.offer(at(1), 2, "second", None, "newer", DraftSource::Degraded));
+        assert!(lane.offer(
+            at(0),
+            1,
+            "first",
+            None,
+            payload("older"),
+            DraftSource::Routed
+        ));
+        assert!(lane.offer(
+            at(1),
+            2,
+            "second",
+            None,
+            payload("newer"),
+            DraftSource::Degraded
+        ));
         let draft = lane.live(at(1)).expect("the newest draft");
-        assert_eq!(draft.text, "newer");
+        assert_eq!(draft.draft.body, "newer");
         assert_eq!(draft.topic, "second");
         assert_eq!(draft.source, DraftSource::Degraded);
     }
 
     #[test]
+    fn a_draft_keeps_its_fields_separate_and_needs_a_body() {
+        let mut lane = DraftLane::new();
+        assert!(lane.offer(
+            at(0),
+            1,
+            "topic",
+            None,
+            DraftPayload {
+                body: "See you at noon.".into(),
+                recipient: "Sam".into(),
+                commentary: "A short reply.".into(),
+                ..DraftPayload::default()
+            },
+            DraftSource::Routed
+        ));
+        let draft = lane.live(at(0)).expect("a live draft");
+        assert_eq!(draft.draft.body, "See you at noon.");
+        assert_eq!(draft.draft.recipient, "Sam");
+        assert_eq!(draft.draft.commentary, "A short reply.");
+
+        assert!(
+            !lane.offer(
+                at(1),
+                2,
+                "topic",
+                None,
+                DraftPayload {
+                    commentary: "Only a note.".into(),
+                    ..DraftPayload::default()
+                },
+                DraftSource::Routed
+            ),
+            "metadata without a body is not a card"
+        );
+    }
+
+    #[test]
     fn a_draft_expires_and_is_never_shown_afterwards() {
         let mut lane = DraftLane::new();
-        lane.offer(at(0), 1, "topic", None, "text", DraftSource::Routed);
+        lane.offer(
+            at(0),
+            1,
+            "topic",
+            None,
+            payload("text"),
+            DraftSource::Routed,
+        );
         assert!(lane.live(at(59)).is_some());
         assert!(lane.live(at(60)).is_none(), "the TTL has passed");
         assert!(lane.take(at(60)).is_none());
@@ -229,9 +318,16 @@ mod tests {
     #[test]
     fn a_consumed_draft_is_not_offered_twice() {
         let mut lane = DraftLane::new();
-        lane.offer(at(0), 1, "topic", None, "text", DraftSource::Routed);
+        lane.offer(
+            at(0),
+            1,
+            "topic",
+            None,
+            payload("text"),
+            DraftSource::Routed,
+        );
         let taken = lane.take(at(1)).expect("the draft");
-        assert_eq!(taken.text, "text");
+        assert_eq!(taken.draft.body, "text");
         assert!(lane.take(at(2)).is_none());
         assert!(!lane.discard());
     }
@@ -240,7 +336,14 @@ mod tests {
     fn prune_reports_only_a_real_removal() {
         let mut lane = DraftLane::new();
         assert!(!lane.prune(at(0)));
-        lane.offer(at(0), 1, "topic", None, "text", DraftSource::Routed);
+        lane.offer(
+            at(0),
+            1,
+            "topic",
+            None,
+            payload("text"),
+            DraftSource::Routed,
+        );
         assert!(!lane.prune(at(10)));
         assert!(lane.discard());
         assert!(!lane.discard());

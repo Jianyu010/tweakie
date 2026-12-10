@@ -339,6 +339,57 @@
     }
     .action-btn.primary:hover { filter: brightness(1.06); }
 
+    /* The draft card: the cat's note, optional context, then the reusable body. Only the body
+       is selectable as a whole for copying; the copy button writes exactly that text. */
+    .draft-card {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      padding: 9px 11px;
+      border: 1px solid var(--pet-line);
+      border-radius: 10px;
+      background: var(--pet-sunken);
+      font-size: 12px;
+      line-height: 1.4;
+    }
+    .draft-card[hidden], .draft-commentary[hidden], .draft-meta[hidden],
+    #draft-recipient-row[hidden], #draft-subject-row[hidden], #draft-context-row[hidden],
+    #draft-source-row[hidden] { display: none; }
+    .draft-title {
+      margin: 0;
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--pet-muted);
+    }
+    .draft-commentary { margin: 0; color: var(--pet-ink); overflow-wrap: anywhere; }
+    .draft-meta { display: grid; grid-template-columns: auto 1fr; gap: 1px 8px; margin: 0; }
+    .draft-meta div { display: contents; }
+    .draft-meta dt { color: var(--pet-muted); }
+    .draft-meta dd { margin: 0; color: var(--pet-ink); overflow-wrap: anywhere; }
+    .draft-body {
+      max-height: 180px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      padding: 6px 7px;
+      border: 1px solid var(--pet-line);
+      border-radius: 7px;
+      background: var(--pet-card);
+      color: var(--pet-ink);
+      -webkit-user-select: text;
+      user-select: text;
+      cursor: text;
+    }
+    .draft-body:focus-visible { outline: 2px solid var(--pet-accent); outline-offset: 1px; }
+    .draft-actions { display: flex; align-items: center; gap: 6px; margin-top: 1px; }
+    .draft-actions .action-btn:first-child { margin-right: auto; }
+    .draft-status { min-width: 0; font-size: 11px; color: var(--pet-muted); overflow-wrap: anywhere; }
+    .draft-status.done { color: #5f8b4c; }
+    .draft-status.warn { color: var(--warn); }
+    .draft-actions .action-btn:focus-visible { outline: 2px solid var(--pet-accent); outline-offset: 2px; }
+
     #notes-btn {
       align-self: flex-start;
       margin-top: -4px;
@@ -473,6 +524,37 @@
     </section>
 
     <div id="history" hidden></div>
+
+    <!-- A structured draft waits here instead of interrupting. The body is the copy target; the
+         commentary and optional fields sit around it and never reach the clipboard. -->
+    <section id="draft-card" class="draft-card" hidden aria-labelledby="draft-title">
+      <p id="draft-title" class="draft-title" data-i18n="panel.draft.title">A draft you can reuse</p>
+      <p id="draft-commentary" class="draft-commentary" hidden></p>
+      <dl id="draft-meta" class="draft-meta" hidden>
+        <div id="draft-recipient-row" hidden>
+          <dt data-i18n="panel.draft.recipient">To</dt>
+          <dd id="draft-recipient"></dd>
+        </div>
+        <div id="draft-subject-row" hidden>
+          <dt data-i18n="panel.draft.subject">Subject</dt>
+          <dd id="draft-subject"></dd>
+        </div>
+        <div id="draft-context-row" hidden>
+          <dt data-i18n="panel.draft.context">About</dt>
+          <dd id="draft-context"></dd>
+        </div>
+        <div id="draft-source-row" hidden>
+          <dt data-i18n="panel.draft.source">From</dt>
+          <dd id="draft-source"></dd>
+        </div>
+      </dl>
+      <div id="draft-body" class="draft-body" tabindex="0"></div>
+      <div class="draft-actions">
+        <button id="draft-dismiss" class="action-btn" type="button" data-i18n="panel.draft.dismiss">Dismiss</button>
+        <button id="draft-copy" class="action-btn primary" type="button" data-i18n="panel.draft.copy">Copy text</button>
+        <span id="draft-status" class="draft-status" role="status" aria-live="polite"></span>
+      </div>
+    </section>
 
     <section id="conversation" hidden>
       <div id="opening" hidden>

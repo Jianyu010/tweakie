@@ -559,8 +559,14 @@ impl LookHost {
                     verdict.as_ref().map_or(0, |verdict| {
                         // The draft is output too, even when the tray kept it rather than the
                         // bubble: the provider charged for those tokens.
+                        let draft = &verdict.draft;
                         let chars = verdict.line.trim().chars().count()
-                            + verdict.draft.trim().chars().count();
+                            + draft.body.trim().chars().count()
+                            + draft.subject.trim().chars().count()
+                            + draft.recipient.trim().chars().count()
+                            + draft.context.trim().chars().count()
+                            + draft.source.trim().chars().count()
+                            + draft.commentary.trim().chars().count();
                         chars as u64 / 4
                     }),
                 )
@@ -732,8 +738,8 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use contracts::{
-        AttentionEventKind, BodyAnchor, DocumentId, IssueKind, TargetAnchor, TargetHash, TargetKey,
-        WorkspaceId,
+        AttentionEventKind, BodyAnchor, DocumentId, DraftPayload, IssueKind, TargetAnchor,
+        TargetHash, TargetKey, WorkspaceId,
     };
     use rules::ProactiveRules;
 
@@ -815,7 +821,7 @@ mod tests {
                     speak: true,
                     line: line.into(),
                     why: "test".into(),
-                    draft: String::new(),
+                    draft: DraftPayload::default(),
                 })]),
             }
         }
@@ -827,7 +833,10 @@ mod tests {
                     speak: false,
                     line: String::new(),
                     why: "a draft is more useful later".into(),
-                    draft: draft.into(),
+                    draft: DraftPayload {
+                        body: draft.into(),
+                        ..DraftPayload::default()
+                    },
                 })]),
             }
         }
@@ -839,7 +848,7 @@ mod tests {
                     speak: false,
                     line: String::new(),
                     why: "quiet".into(),
-                    draft: String::new(),
+                    draft: DraftPayload::default(),
                 })]),
             }
         }
@@ -865,7 +874,7 @@ mod tests {
                     speak: false,
                     line: String::new(),
                     why: "empty".into(),
-                    draft: String::new(),
+                    draft: DraftPayload::default(),
                 })
             } else {
                 answers.remove(0)
@@ -1002,7 +1011,7 @@ mod tests {
                     speak: false,
                     line: String::new(),
                     why: "quiet".into(),
-                    draft: String::new(),
+                    draft: DraftPayload::default(),
                 }),
                 model: None,
                 latency_ms: 1,
@@ -1041,7 +1050,7 @@ mod tests {
                     speak: true,
                     line: "first remark".into(),
                     why: "test".into(),
-                    draft: String::new(),
+                    draft: DraftPayload::default(),
                 }),
                 model: Some("mock-model".into()),
                 latency_ms: 1,
@@ -1305,7 +1314,7 @@ mod tests {
                     speak: true,
                     line: "first remark".into(),
                     why: "test".into(),
-                    draft: String::new(),
+                    draft: DraftPayload::default(),
                 }),
                 model: Some("mock-model".into()),
                 latency_ms: 1,
@@ -1598,7 +1607,7 @@ mod tests {
             outcome
                 .verdict
                 .as_ref()
-                .map(|verdict| verdict.draft.as_str()),
+                .map(|verdict| verdict.draft.body.as_str()),
             Some("A reply you can reuse")
         );
         let counts = host.diagnostics().counts();
@@ -1708,7 +1717,7 @@ mod tests {
                     speak: false,
                     line: String::new(),
                     why: "quiet".into(),
-                    draft: String::new(),
+                    draft: DraftPayload::default(),
                 }),
                 model: Some("mock-model".into()),
                 latency_ms: 3,
@@ -1865,7 +1874,7 @@ mod tests {
                     speak: false,
                     line: String::new(),
                     why: "quiet".into(),
-                    draft: String::new(),
+                    draft: DraftPayload::default(),
                 }),
                 model: None,
                 latency_ms: 1,
@@ -1959,7 +1968,7 @@ mod tests {
                 result: Ok(Verdict {
                     speak: false,
                     line: String::new(),
-                    draft: String::new(),
+                    draft: DraftPayload::default(),
                     why: "quiet".into(),
                 }),
                 model: None,
@@ -2068,7 +2077,7 @@ mod tests {
                     speak: true,
                     line: "a late remark".into(),
                     why: "test".into(),
-                    draft: String::new(),
+                    draft: DraftPayload::default(),
                 }),
                 model: Some("mock-model".into()),
                 latency_ms: 31_000,
@@ -2117,7 +2126,7 @@ mod tests {
                     speak: true,
                     line: "about the last window".into(),
                     why: "test".into(),
-                    draft: String::new(),
+                    draft: DraftPayload::default(),
                 }),
                 model: Some("mock-model".into()),
                 latency_ms: 2_000,
@@ -2189,7 +2198,7 @@ mod tests {
                 result: Ok(Verdict {
                     speak: false,
                     line: String::new(),
-                    draft: String::new(),
+                    draft: DraftPayload::default(),
                     why: "test".into(),
                 }),
                 model: None,
@@ -2232,7 +2241,7 @@ mod tests {
                 result: Ok(Verdict {
                     speak: false,
                     line: String::new(),
-                    draft: String::new(),
+                    draft: DraftPayload::default(),
                     why: "test".into(),
                 }),
                 model: None,
