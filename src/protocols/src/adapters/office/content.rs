@@ -5,7 +5,8 @@
 //! are rendered exactly as the sheet displays them, never as formula source, and the read never
 //! starts Excel, activates a workbook or sheet, moves the selection or writes. A page scans at
 //! most [`SCAN_CELLS_PER_READ`] cells, so a sparse used region is paged without one COM call per
-//! empty cell in the whole sheet.
+//! empty cell in the whole sheet, and stays under [`MAX_EXCEL_PAGE_TOKENS`] so the model-facing
+//! token cap never drops a node and strands the cursor.
 //!
 //! A cell's text is masked with the shared [`common::redact`] rule and the masked text is then
 //! cut at the cap, so masking cannot grow a node past it. The version hash covers the raw text,
@@ -23,6 +24,7 @@ use std::time::Instant;
 
 use common::Cancel;
 use common::redact;
+use common::tokens::text_tokens;
 use contracts::{
     ContentAction, ContentKind, ContentNode, ContentRef, ContentSource, DocumentId, Issue,
     IssueKind, TargetAnchor, TargetHash, TargetVersion, WorkspaceId,
@@ -39,6 +41,11 @@ pub const MAX_EXCEL_CELL_NODES: usize = 20;
 
 /// The most characters one cell node carries. A longer cell is cut and marked as truncated.
 pub const MAX_EXCEL_CELL_CHARS: usize = 1_500;
+
+/// The token budget one page stays under. The model-facing `content.read` result is capped at
+/// 2,000 tokens; a page that overflowed would lose its cursor in the harness and strand the rest
+/// of the target, so the adapter stops before that with room for the schema line and cursor tail.
+pub const MAX_EXCEL_PAGE_TOKENS: u64 = 1_900;
 
 /// How many cells one read scans while looking for non-empty ones. Empty cells carry no content
 /// and are skipped, but a sparse used range must not cost a COM call per empty cell.
@@ -410,6 +417,7 @@ impl ExcelContentReader {
         }
         let mut nodes = Vec::with_capacity(snapshot.cells.len());
         let mut redacted = false;
+        let mut spent = 0u64;
         for cell in &snapshot.cells {
             let address = cell_address(cell.row, cell.col);
             // Mask first: the rule can grow the text, so cutting the raw value would let the
@@ -417,6 +425,8 @@ impl ExcelContentReader {
             let (masked, cell_redacted) = redact::redact_secrets(&cell.text);
             redacted |= cell_redacted;
             let (text, truncated) = cut_cell(&masked);
+            let reference = excel_ref(&document_id, target, &snapshot.sheet, cell.row, cell.col);
+            let anchor = format!("{}!{address}", snapshot.sheet);
             let hash = cell_hash(
                 &document_id,
                 &snapshot.sheet,
@@ -425,14 +435,16 @@ impl ExcelContentReader {
                 truncated,
                 bounds,
             );
+            let cost =
+                node_header_tokens(&document_id, &reference, &anchor, &hash) + text_tokens(&text);
+            // The harness drops a node that does not fit and then withholds the cursor, so the
+            // page stops before the cap and continues at the first cell it did not show.
+            if !nodes.is_empty() && spent + cost > MAX_EXCEL_PAGE_TOKENS {
+                break;
+            }
+            spent += cost;
             nodes.push(ContentNode {
-                reference: ContentRef(excel_ref(
-                    &document_id,
-                    target,
-                    &snapshot.sheet,
-                    cell.row,
-                    cell.col,
-                )),
+                reference: ContentRef(reference),
                 kind: ContentKind::Cell,
                 text: Some(text),
                 value: None,
@@ -440,7 +452,7 @@ impl ExcelContentReader {
                 version: TargetVersion {
                     workspace_id: WorkspaceId(EXCEL_WORKSPACE_ID.into()),
                     document_id: DocumentId(document_id.clone()),
-                    target_anchor: TargetAnchor(format!("{}!{address}", snapshot.sheet)),
+                    target_anchor: TargetAnchor(anchor),
                     target_hash: TargetHash(hash),
                 },
                 source: ContentSource::Com,
@@ -448,10 +460,15 @@ impl ExcelContentReader {
                 children: Vec::new(),
             });
         }
-        let cursor = snapshot
-            .next
-            .map(|(row, col)| excel_cursor(target, &snapshot.sheet, row, col));
-        for cell in &snapshot.cells {
+        let cursor_position = if nodes.len() < snapshot.cells.len() {
+            let cell = &snapshot.cells[nodes.len()];
+            Some((cell.row, cell.col))
+        } else {
+            snapshot.next
+        };
+        let cursor =
+            cursor_position.map(|(row, col)| excel_cursor(target, &snapshot.sheet, row, col));
+        for cell in &snapshot.cells[..nodes.len()] {
             self.remember(
                 &current_digest,
                 target,
@@ -461,7 +478,7 @@ impl ExcelContentReader {
                 bounds,
             );
         }
-        if let Some((row, col)) = snapshot.next {
+        if let Some((row, col)) = cursor_position {
             self.remember(&current_digest, target, &snapshot.sheet, row, col, bounds);
         }
         if nodes.is_empty() && cursor.is_none() {
@@ -554,6 +571,27 @@ fn cut_cell(text: &str) -> (String, bool) {
     let mut cut: String = text.chars().take(keep).collect();
     cut.push_str(TRUNCATION_MARKER);
     (cut, true)
+}
+
+/// A safe over-estimate of the harness's per-node header cost, so a page's framing never pushes a
+/// node past the model-facing cap. The constant covers the labels, line breaks and the widest
+/// dirty wording; every value is measured with the shared estimator.
+fn node_header_tokens(document_id: &str, reference: &str, anchor: &str, hash: &str) -> u64 {
+    const FRAME_TOKENS: u64 = 60;
+    let fields = [
+        EXCEL_WORKSPACE_ID,
+        "cell",
+        document_id,
+        reference,
+        anchor,
+        hash,
+        "read",
+        "com",
+        "unknown",
+        "live",
+        "text:",
+    ];
+    FRAME_TOKENS + fields.iter().map(|field| text_tokens(field)).sum::<u64>()
 }
 
 /// `sha1:` of the workbook, sheet, address, raw text, target bounds and truncation flag. A cell
@@ -984,6 +1022,30 @@ mod tests {
         let one = cell_hash("book", "Data", "A1", "x", false, (1, 1, 2, 2));
         let two = cell_hash("book", "Data", "A1", "x", false, (1, 1, 3, 2));
         assert_ne!(one, two);
+    }
+
+    #[test]
+    fn a_text_heavy_page_continues_at_the_first_cell_it_did_not_show() {
+        let long = "x".repeat(MAX_EXCEL_CELL_CHARS);
+        let rows: Vec<(u32, u32, &str)> = (1..=5).map(|row| (row, 1, long.as_str())).collect();
+        let reader = ExcelContentReader::with_backend(FakeExcel::new(vec![Some(snapshot(
+            &rows,
+            None,
+            (1, 1, 5, 1),
+        ))]));
+        let result = cells(read(&reader, None, None, None).unwrap());
+        assert!(!result.nodes.is_empty() && result.nodes.len() < rows.len());
+        let next = result.nodes.len() + 1;
+        assert_eq!(
+            result.cursor.as_deref(),
+            Some(format!("excel:selection:Data:{next}:1").as_str())
+        );
+        let spent: u64 = result
+            .nodes
+            .iter()
+            .map(|node| text_tokens(node.text.as_deref().unwrap()))
+            .sum();
+        assert!(spent <= MAX_EXCEL_PAGE_TOKENS);
     }
 
     #[test]

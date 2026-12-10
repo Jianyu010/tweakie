@@ -1,12 +1,15 @@
 - 2026-12-10 — **`content.read` reads a bounded page of cells from the open Excel workbook
   (#535)**. The Office content channel gains an Excel reader beside the Word one. It reads the
   active sheet's selection or its used region, one bounded page at a time: at most 20 non-empty
-  cell nodes per read, at most 1,500 characters per cell, and at most 200 cells scanned per read
-  while skipping empty ones. A cell longer than the cap is cut and carries a visible
-  `[truncated at 1500 characters]` marker inside the cap, so a page never exceeds either limit.
-  When the target continues, the read returns an opaque cursor naming the next cell; the whole
-  sheet is never returned, and a sparse used region costs no more than the scan cap instead of
-  one COM call per empty cell.
+  cell nodes per read, at most 1,500 characters per cell, at most 1,900 estimated tokens per
+  page, and at most 200 cells scanned per read while skipping empty ones. A cell longer than the
+  cap is cut and carries a visible `[truncated at 1500 characters]` marker inside the cap, so a
+  page never exceeds either limit. The page also stops before the model-facing 2,000-token read
+  cap: each node's header is estimated with the shared token rule, so the harness never has to
+  drop a node and withhold the cursor. When the target continues, the read returns an opaque
+  cursor naming the first cell the page did not show, so a text-heavy page still continues
+  instead of stranding the rest of the target; the whole sheet is never returned, and a sparse
+  used region costs no more than the scan cap instead of one COM call per empty cell.
 
   Each node is a cell with its sheet address: the ref names the workbook digest, target, sheet
   and absolute cell position, and the four-part version names `excel` as the workspace, the
@@ -39,30 +42,29 @@
   workbook path, name, sheet name or any cell text.
 
   **Live evidence (Windows 11, 2026-12-10).** With an unsaved workbook open in Excel, a 40 × 10
-  filled used region and a 100 × 10 selection, `probe-cli content-gate --app excel --runs 5`
-  printed `selection page of 20 cells, 102 chars, redacted=false, continues=true, dirty=yes`,
-  `the cursor continued with 20 cells; no whole target was returned`, `the cell ref re-read the
-  cell it named`, `used region page of 20 cells, continues=true`, the not-a-workspace check
-  against another running app, and `read p50=37.7 ms p95=55.1 ms`. A second run in the same
-  workbook gave the same counts and flags (`read p50=34.0 ms p95=43.4 ms`), so the first run's
-  reads did not change what the second saw. After both runs the selection still reported 100 rows
-  by 10 columns at the same top-left cell, the used region still 40 × 10, and the workbook still
-  unsaved: the reads moved nothing and wrote nothing. A rerun after the review fixes, with a
-  recognized secret in one cell and a cell longer than the cap, printed `selection page of 20
-  cells, 1611 chars, redacted=true, continues=true, dirty=yes`, the same continuation, ref and
-  region lines, and `read p50=37.4 ms p95=55.0 ms`; the selection, used region and unsaved state
-  were again unchanged.
+  filled used region, a 100 × 10 selection, a recognized secret in one cell and a cell longer
+  than the cap, `probe-cli content-gate --app excel --runs 5` printed `selection page of 17
+  cells, 84 chars, redacted=true, continues=true, dirty=yes`, `the cursor continued with 14
+  cells; no whole target was returned`, `the cell ref re-read the cell it named`, `used region
+  page of 17 cells, continues=true`, the not-a-workspace check against another running app, and
+  `read p50=36.5 ms p95=55.1 ms`. The page is shorter than the 20-node cap because the token
+  budget stopped it after 17 short cells; the next page carried the 1,500-character cell and
+  still continued. A second run in a fresh workbook gave the same counts and flags (`read
+  p50=31.0 ms p95=43.4 ms`). After each run the selection still reported 100 rows by 10 columns
+  at the same top-left cell, the used region still 40 × 10, and the workbook still unsaved: the
+  reads moved nothing and wrote nothing.
 
   Unit tests cover the bounded page and its version tuple, a version that changes with the target
   bounds, cursor continuation and the start the backend was given, ref re-read, refusals for an
   unissued value, another workbook and a moved target, the empty target, the missing workbook, a
   non-Excel app, the per-cell cut and marker, shared redaction, masking before the cut so it
   cannot grow a node past the cap, the node cap, the scan cap over a sparse region, skipped empty
-  cells, out-of-bounds positions, A1 addresses past column Z, and ref/cursor round trips;
-  dispatcher tests cover the channel choice and each channel's target refusals.
+  cells, out-of-bounds positions, A1 addresses past column Z, and ref/cursor round trips; a
+  text-heavy page stops before the token budget and its cursor names the first cell it did not
+  show; dispatcher tests cover the channel choice and each channel's target refusals.
 
   The local gates pass: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets
-  --locked -- -D warnings`; `cargo test --workspace --locked` (2,392 passed); and, with
+  --locked -- -D warnings`; `cargo test --workspace --locked` (2,393 passed); and, with
   `PYTHONUTF8=1 py -3.12`, `scripts/ci_layers.py` (19 crates), `scripts/ci_usecases.py`
   (7 scenarios, 47 cases) and the script tests (366 passed).
   - Closes [#535](https://github.com/Jianyu010/tweakie/issues/535), part of #205.
