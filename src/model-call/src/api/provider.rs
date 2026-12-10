@@ -147,8 +147,14 @@ pub enum AgentMessage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentError {
     NotConfigured,
-    Http { status: u16, message: String },
+    Http {
+        status: u16,
+        message: String,
+    },
     Api(String),
+    /// The stream carried a tool call as visible text instead of the provider's tool protocol.
+    /// Continuing would show the markup as an answer and save it into history (#546).
+    Protocol(String),
     Refusal,
 }
 
@@ -162,6 +168,7 @@ impl fmt::Display for AgentError {
                 write!(f, "Agent request failed ({status}): {message}")
             }
             Self::Api(message) => write!(f, "Agent error: {message}"),
+            Self::Protocol(message) => write!(f, "{message}"),
             Self::Refusal => f.write_str("The agent declined to answer this request."),
         }
     }

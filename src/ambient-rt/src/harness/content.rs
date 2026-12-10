@@ -19,9 +19,9 @@ use common::{Cancel, one_line};
 use contracts::{
     ActionEffects, ActionSummary, Budget, CaptureMethod, Confidence, ContentEditRequest,
     ContentNode, ContentRef, ContentSource, ContentTarget, ContextBundle, EditMode, EditOp,
-    Evidence, EvidenceContent, EvidenceHandle, Issue, IssueKind, Provenance, Redaction,
-    RedactionStatus, SideEffect, TargetVersion, Tier, ToolCall, ToolResult, Trust, TweakieTool,
-    WorkspaceId, WorkspaceInfo,
+    Evidence, EvidenceContent, EvidenceHandle, InsertPosition, Issue, IssueKind, Provenance,
+    Redaction, RedactionStatus, SideEffect, TargetVersion, Tier, ToolCall, ToolResult, Trust,
+    TweakieTool, WorkspaceId, WorkspaceInfo,
 };
 use model_call::api::AgentToolSpec;
 
@@ -103,6 +103,8 @@ pub struct ContentApplyRequest {
     pub reference: ContentRef,
     pub op: EditOp,
     pub value: String,
+    /// For `insert`: before (default) or after the referenced slice.
+    pub position: InsertPosition,
     pub expected_version: TargetVersion,
 }
 
@@ -200,6 +202,7 @@ struct Proposal {
     reference: ContentRef,
     op: EditOp,
     value: String,
+    position: InsertPosition,
     version: TargetVersion,
     /// Monotonic, so a wall-clock step cannot expire a fresh proposal or keep an old one.
     created_at: Instant,
@@ -229,6 +232,7 @@ impl ProposalStore {
         reference: ContentRef,
         op: EditOp,
         value: String,
+        position: InsertPosition,
         version: TargetVersion,
         now: Instant,
     ) -> String {
@@ -248,6 +252,7 @@ impl ProposalStore {
             reference,
             op,
             value,
+            position,
             version,
             created_at: now,
         });
@@ -361,8 +366,9 @@ pub fn content_edit_spec() -> AgentToolSpec {
                       mode=propose returns a proposal id and a diff and changes nothing; \
                       mode=apply writes and must name the read it is based on, either as \
                       expected_version or as a proposal_id. An edit whose target changed since \
-                      that read is refused instead of overwriting. A write may ask the user to \
-                      authorize it."
+                      that read is refused instead of overwriting. An insert lands before the \
+                      referenced slice unless position=after names the slice's end; there is no \
+                      caret or arbitrary offset. A write may ask the user to authorize it."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
@@ -374,6 +380,11 @@ pub fn content_edit_spec() -> AgentToolSpec {
                 "op": { "type": "string", "enum": ["replace", "insert"] },
                 "value": { "type": "string" },
                 "mode": { "type": "string", "enum": ["propose", "apply"] },
+                "position": {
+                    "type": "string",
+                    "enum": ["before", "after"],
+                    "description": "For op=insert: where the value lands relative to the referenced slice; before (default) or after. Ignored for replace."
+                },
                 "expected_version": {
                     "type": "object",
                     "description": "The version returned beside the ref by content.read.",
@@ -670,13 +681,15 @@ impl ContentTools {
             if proposal.reference != request.reference
                 || proposal.op != request.op
                 || proposal.value != request.value
+                || (proposal.op == EditOp::Insert && proposal.position != request.position)
             {
                 return ToolResult::failed(
                     call.id.clone(),
                     Issue::new(
                         IssueKind::Failed,
-                        "the proposal id names a different ref, op or value than this request; \
-                         send the proposal's own ref, op and value, or apply with expected_version",
+                        "the proposal id names a different ref, op, value or insert position than \
+                         this request; send the proposal's own fields, or apply with \
+                         expected_version",
                     ),
                 );
             }
@@ -696,6 +709,7 @@ impl ContentTools {
                 proposal.reference,
                 proposal.op,
                 proposal.value,
+                proposal.position,
                 proposal.version,
                 Some(id.to_string()),
             )
@@ -715,16 +729,18 @@ impl ContentTools {
                 request.reference.clone(),
                 request.op,
                 request.value.clone(),
+                request.position,
                 version,
                 None,
             )
         };
-        let (reference, op, value, expected_version, proposal_id) = resolved;
+        let (reference, op, value, position, expected_version, proposal_id) = resolved;
         let written = expected_version.clone();
         let apply_request = ContentApplyRequest {
             reference: reference.clone(),
             op,
             value,
+            position,
             expected_version,
         };
         let outcome = self.write.apply(&apply_request, cancel);
@@ -743,7 +759,7 @@ impl ContentTools {
                     }
                     proposals.invalidate(&written);
                 }
-                let text = apply_receipt(applied, op, proposal_id.as_deref());
+                let text = apply_receipt(applied, op, position, proposal_id.as_deref());
                 let mut issues = Vec::new();
                 if applied.version.is_none() {
                     issues.push(Issue::new(
@@ -1015,10 +1031,11 @@ impl ContentTools {
                 node.reference.clone(),
                 request.op,
                 request.value.clone(),
+                request.position,
                 node.version.clone(),
                 Instant::now(),
             );
-        let text = proposal_receipt(&id, node, request.op, &diff);
+        let text = proposal_receipt(&id, node, request.op, request.position, &diff);
         ToolResult {
             id: call.id.clone(),
             bundle: ContextBundle {
@@ -1127,10 +1144,18 @@ fn diff_block(original: &str, value: &str) -> (String, bool) {
 
 /// The receipt the model reads after a write: the new ref and version, what was verified, how
 /// the app around it moved, and whether one undo step covers the edit.
-fn apply_receipt(applied: &ContentApplied, op: EditOp, proposal_id: Option<&str>) -> String {
+fn apply_receipt(
+    applied: &ContentApplied,
+    op: EditOp,
+    position: InsertPosition,
+    proposal_id: Option<&str>,
+) -> String {
     let mut text = String::from("schema: tweakie.content-edit/0.1\n");
     field(&mut text, "mode", EditMode::Apply.as_str());
     field(&mut text, "op", op.as_str());
+    if op == EditOp::Insert {
+        field(&mut text, "position", position.as_str());
+    }
     if let Some(id) = proposal_id {
         field(&mut text, "proposal.id", id);
     }
@@ -1193,11 +1218,20 @@ fn apply_receipt(applied: &ContentApplied, op: EditOp, proposal_id: Option<&str>
 }
 
 /// The receipt the model reads for a proposal: what it is bound to and what would change.
-fn proposal_receipt(id: &str, node: &ContentNode, op: EditOp, diff: &str) -> String {
+fn proposal_receipt(
+    id: &str,
+    node: &ContentNode,
+    op: EditOp,
+    position: InsertPosition,
+    diff: &str,
+) -> String {
     let mut text = String::from("schema: tweakie.content-edit/0.1\n");
     field(&mut text, "proposal.id", id);
     field(&mut text, "mode", EditMode::Propose.as_str());
     field(&mut text, "op", op.as_str());
+    if op == EditOp::Insert {
+        field(&mut text, "position", position.as_str());
+    }
     field(&mut text, "workspace.id", &node.version.workspace_id.0);
     field(&mut text, "document.id", &node.version.document_id.0);
     field(&mut text, "ref", &node.reference.0);
@@ -1568,6 +1602,7 @@ mod tests {
             op: EditOp::Replace,
             value: "shorter".into(),
             mode: EditMode::Apply,
+            position: InsertPosition::Before,
             expected_version: None,
             proposal_id: None,
         }
@@ -1919,6 +1954,7 @@ mod tests {
             op: EditOp::Replace,
             value: value.into(),
             mode: EditMode::Propose,
+            position: InsertPosition::Before,
             expected_version: None,
             proposal_id: None,
         }
@@ -2196,6 +2232,7 @@ mod tests {
             ContentRef("r-1".into()),
             EditOp::Replace,
             "v".into(),
+            InsertPosition::Before,
             version.clone(),
             expired_at,
         );
@@ -2206,6 +2243,7 @@ mod tests {
             ContentRef("r-2".into()),
             EditOp::Replace,
             "v".into(),
+            InsertPosition::Before,
             version.clone(),
             now,
         );
@@ -2218,6 +2256,7 @@ mod tests {
             ContentRef("r-2".into()),
             EditOp::Replace,
             "v".into(),
+            InsertPosition::Before,
             version.clone(),
             now,
         );
@@ -2231,6 +2270,7 @@ mod tests {
                 ContentRef(format!("r-3-{index}")),
                 EditOp::Replace,
                 "v".into(),
+                InsertPosition::Before,
                 cell,
                 now,
             );
@@ -2247,6 +2287,7 @@ mod tests {
             ContentRef("excel:book:selection:Sheet1!A1".into()),
             EditOp::Replace,
             "first".into(),
+            InsertPosition::Before,
             version.clone(),
             now,
         );
@@ -2254,6 +2295,7 @@ mod tests {
             ContentRef("excel:book:region:Sheet1!A1".into()),
             EditOp::Replace,
             "second".into(),
+            InsertPosition::Before,
             version.clone(),
             now,
         );
@@ -2267,6 +2309,7 @@ mod tests {
             ContentRef("excel:book:region:Sheet1!A1".into()),
             EditOp::Replace,
             "third".into(),
+            InsertPosition::Before,
             version.clone(),
             now,
         );
@@ -2327,6 +2370,7 @@ mod tests {
                 reference: ContentRef("r-1".into()),
                 op: EditOp::Replace,
                 value: "shorter".into(),
+                position: InsertPosition::Before,
                 expected_version: node_version(),
             })
         );
@@ -2569,6 +2613,7 @@ mod tests {
                 reference: ContentRef("r-1".into()),
                 op: EditOp::Replace,
                 value: "shorter".into(),
+                position: InsertPosition::Before,
                 expected_version: node_version(),
             },
             "the click reruns exactly the resolved request"

@@ -110,6 +110,16 @@ impl Sink {
     pub fn tool_call(&self, call: ToolCall) {
         let _ = self.0.send(Ok(AgentOutput::ToolCall(call)));
     }
+
+    /// A sink and its receiver, so a test can assert the order of what a producer sent.
+    #[cfg(test)]
+    pub(crate) fn test_pair() -> (
+        Self,
+        mpsc::UnboundedReceiver<Result<AgentOutput, AgentError>>,
+    ) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Self(tx), rx)
+    }
 }
 
 #[cfg(test)]

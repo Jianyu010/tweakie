@@ -223,6 +223,29 @@ pub trait OsDriver: Send + Sync {
     /// stable identity cannot be read (fail closed).
     fn ui_tree(&self, request: &UiTreeRequest) -> Result<UiNode>;
 
+    /// The menu or popup window `owner` just opened, read as its own accessibility tree. A menu
+    /// can live in a top-level window outside the bound window's tree; this bounded read finds
+    /// that window and walks it instead. Exactly one candidate is accepted: none by the deadline
+    /// is `Expired`, several are [`DriverError::Ambiguous`], and the caller never picks one by
+    /// position. The default reports `Unsupported`.
+    fn popup_tree(&self, _request: &PopupTreeRequest) -> Result<PopupTree> {
+        Err(DriverError::unsupported("popup_tree", self.platform()))
+    }
+
+    /// Whether this driver can read the popup window an action opened. `open-menu` is refused
+    /// before the press when it cannot, so a platform without the follow-up read never presses
+    /// blindly. The default is `false`.
+    fn supports_popup_tree(&self) -> bool {
+        false
+    }
+
+    /// The popup windows visible now, for the baseline an `open-menu` read compares against. The
+    /// caller samples this before the action and passes it as [`PopupTreeRequest::before`]. The
+    /// default reports [`DriverError::Unsupported`].
+    fn popup_windows(&self, _request: &PopupWindowRequest) -> Result<Vec<WindowId>> {
+        Err(DriverError::unsupported("popup_windows", self.platform()))
+    }
+
     /// The focused text control's caret line, column and a bounded line window (Windows UI
     /// Automation TextPattern; #236). Read-only: the driver must not focus, click, type, scroll,
     /// write the clipboard or change the selection. `Ok(None)` means the focused control exposes
@@ -782,6 +805,63 @@ impl Default for UiTreeRequest {
             expected_started_at: None,
         }
     }
+}
+
+/// A bounded read of the menu/popup window a control just opened (#543). `owner` is the window
+/// the action ran in; the popup must belong to the same process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PopupTreeRequest {
+    pub expected_pid: u32,
+    pub owner: WindowId,
+    pub expected_started_at: Option<u64>,
+    pub max_depth: u32,
+    pub max_nodes: u32,
+    /// The popup windows visible before the action. The read accepts only a candidate absent
+    /// from this list, so a window that was already open is never installed as the one the
+    /// action opened.
+    pub before: Vec<WindowId>,
+    /// How long to wait for the popup to appear. One bounded wait, never a retry loop.
+    pub wait: Duration,
+}
+
+impl PopupTreeRequest {
+    pub fn new(expected_pid: u32, owner: WindowId, max_depth: u32, max_nodes: u32) -> Self {
+        Self {
+            expected_pid,
+            owner,
+            expected_started_at: None,
+            max_depth,
+            max_nodes,
+            before: Vec::new(),
+            wait: Duration::from_millis(500),
+        }
+    }
+}
+
+/// The popup windows of `expected_pid` visible now, sampled before an action so the read after
+/// it can tell a newly opened menu from one that was already there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PopupWindowRequest {
+    pub expected_pid: u32,
+    pub owner: WindowId,
+    pub expected_started_at: Option<u64>,
+}
+
+impl PopupWindowRequest {
+    pub fn new(expected_pid: u32, owner: WindowId) -> Self {
+        Self {
+            expected_pid,
+            owner,
+            expected_started_at: None,
+        }
+    }
+}
+
+/// The one popup window found, and the tree read from it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PopupTree {
+    pub window: WindowId,
+    pub root: UiNode,
 }
 
 /// Which window a platform read may use after the foreground check (#418).

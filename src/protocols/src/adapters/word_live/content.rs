@@ -165,13 +165,15 @@ pub enum WordContentRead {
     NotWord,
 }
 
-/// One bounded edit: the slice a read named, the op, the value, and the version that read
-/// returned. `Insert` places the value immediately before the slice's own text.
+/// One bounded edit: the slice a read named, the op, the value, the insert position and the
+/// version that read returned. `Insert` lands before the slice's own text unless `position`
+/// asks for its end, so the model chooses the side instead of the adapter guessing (#546).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WordContentEdit {
     pub reference: String,
     pub op: contracts::EditOp,
     pub value: String,
+    pub position: contracts::InsertPosition,
     pub expected: contracts::TargetVersion,
 }
 
@@ -628,12 +630,15 @@ impl WordContentReader {
                 edit::WordEditReason::TargetChanged,
             ));
         }
-        // A replace writes the slice's span; an insert writes an empty span at its start. Either
-        // way the gate hashes the read slice: an empty-span hash would match wherever that
-        // offset lands.
+        // A replace writes the slice's span; an insert writes an empty span at the side the
+        // request named. Either way the gate hashes the read slice: an empty-span hash would
+        // match wherever that offset lands.
         let (start, end) = match edit.op {
             contracts::EditOp::Replace => (slice.chunk_start, slice.chunk_end),
-            contracts::EditOp::Insert => (slice.chunk_start, slice.chunk_start),
+            contracts::EditOp::Insert => match edit.position {
+                contracts::InsertPosition::Before => (slice.chunk_start, slice.chunk_start),
+                contracts::InsertPosition::After => (slice.chunk_end, slice.chunk_end),
+            },
         };
         let mut word_edit = edit::WordEdit::for_slice(
             slice.document.id.clone(),
@@ -643,6 +648,7 @@ impl WordContentReader {
             slice.next.is_some(),
             edit.value.clone(),
         );
+        word_edit.check_start = slice.chunk_start;
         word_edit.check_end = slice.chunk_end;
         let outcome = editor.apply(context, &word_edit, deadline, cancel)?;
         let receipt = match outcome {
@@ -673,7 +679,10 @@ impl WordContentReader {
                 slice.chunk_start,
                 slice.chunk_end,
             ),
-            _ => (None, None, start, receipt.end),
+            // The ref names the position the reader recorded. An insert-after write starts at
+            // `chunk_end`, which a non-truncated read never issues, so the fallback would hand
+            // back a ref the next read refuses (#546 review F2).
+            _ => (None, None, slice.chunk_start, receipt.end),
         };
         Ok(WordContentApply::Applied(WordContentApplied {
             document_id: receipt.document_id,

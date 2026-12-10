@@ -45,10 +45,10 @@ use contracts::{
     ActMode, ActionPolicy, ActionRequest, AttentionEvent, AttentionEventKind, Capabilities,
     CaptureKind, CapturePolicySnapshot, ContentEditRequest, ContentTarget, ContextPayload,
     EditMode, EditOp, EvidenceContent, EvidenceHandle, Frame, FrameTier, FreezeRequest,
-    FreezeResponse, GetCapabilitiesRequest, ImageConsent, ImageReason, Issue, IssueKind, LeaseId,
-    MediaId, NodeId, NodeRef, ObservationEvent, ObservationId, ObserveRequest, ObserveResponse,
-    PROTOCOL_VERSION, ScreenMeta, SnapshotId, SnapshotScope, ToolCall, ToolCallId, ToolResult,
-    TraceEvent, TweakieTool,
+    FreezeResponse, GetCapabilitiesRequest, ImageConsent, ImageReason, InsertPosition, Issue,
+    IssueKind, LeaseId, MediaId, NodeId, NodeRef, ObservationEvent, ObservationId, ObserveRequest,
+    ObserveResponse, PROTOCOL_VERSION, ScreenMeta, SnapshotId, SnapshotScope, ToolCall, ToolCallId,
+    ToolResult, TraceEvent, TweakieTool,
 };
 use driver::{
     NodeActionKind, OsDriver, PauseReason, RunningApp, SnapshotStore, UiNode, UiTreeRequest,
@@ -1329,6 +1329,7 @@ fn excel_content_gate(apps: &[RunningApp], runs: usize) -> ExitCode {
             reference: cell.reference.clone(),
             op: EditOp::Replace,
             value: "proposed replacement".into(),
+            position: InsertPosition::Before,
             mode: EditMode::Propose,
             expected_version: None,
             proposal_id: None,

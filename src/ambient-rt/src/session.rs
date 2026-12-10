@@ -73,6 +73,13 @@ pub struct Session {
     /// replayed round never bills twice (#432). A provider error that reported no usage occupies
     /// its own round, so a later round's error is still counted.
     usage_charged_rounds: HashSet<u32>,
+    /// Whether the round in flight streamed visible text, and whether it ended in a tool call.
+    /// The ledger's outcome is per call, so a tool-only round is recorded as `Tool`, not as the
+    /// model choosing to stay quiet (#546).
+    round_spoke: bool,
+    round_tool: bool,
+    /// The round `round_spoke`/`round_tool` describe; `note_round` resets them for a new round.
+    round_noted: Option<u32>,
     /// This run's rounds, tool calls and tokens for the panel's cost line. Counts only, never
     /// content. Reset when a new run starts; a finished or failed run's counts stay visible
     /// until then, so the user can see what the answer cost (P3 §6).
@@ -248,6 +255,9 @@ impl Session {
             usage_model: None,
             usage_facts: (0, 0),
             usage_charged_rounds: HashSet::new(),
+            round_spoke: false,
+            round_tool: false,
+            round_noted: None,
             run_usage: None,
         }
     }
@@ -588,6 +598,9 @@ impl Session {
         self.last_charge = Some(Instant::now());
         self.usage_facts = (0, 0);
         self.usage_charged_rounds.clear();
+        self.round_spoke = false;
+        self.round_tool = false;
+        self.round_noted = None;
         // A fresh run starts with fresh counts; the previous answer's cost is not inherited.
         self.run_usage = Some(RunUsage::default());
         Some(self.run)
@@ -616,6 +629,8 @@ impl Session {
         match output {
             AgentOutput::Text(chunk) => {
                 self.status = None;
+                // A newline before a tool block is not speaking; only visible text is.
+                self.round_spoke |= !chunk.trim().is_empty();
                 self.answer += &chunk;
             }
             AgentOutput::Status(status) => self.status = Some(status),
@@ -656,10 +671,14 @@ impl Session {
             usage.input_tokens += input_tokens;
             usage.output_tokens += output_tokens;
         }
-        let outcome = if self.answer.trim().is_empty() {
-            UsageOutcome::Silent
-        } else {
+        // The outcome describes this round's call, not the turn's answer so far: a tool-only
+        // round did visible work even though it streamed no text (#546).
+        let outcome = if self.round_spoke {
             UsageOutcome::Spoke
+        } else if self.round_tool {
+            UsageOutcome::Tool
+        } else {
+            UsageOutcome::Silent
         };
         let now = Instant::now();
         let latency_ms = self.last_charge.replace(now).map_or(0, |started| {
@@ -695,6 +714,11 @@ impl Session {
         if run != self.run || !self.busy {
             return false;
         }
+        if self.round_noted != Some(round) {
+            self.round_noted = Some(round);
+            self.round_spoke = false;
+            self.round_tool = false;
+        }
         if let Some(usage) = self.run_usage.as_mut() {
             usage.rounds = usage.rounds.max(round + 1);
         }
@@ -707,6 +731,7 @@ impl Session {
         if run != self.run || !self.busy {
             return false;
         }
+        self.round_tool = true;
         if let Some(usage) = self.run_usage.as_mut() {
             usage.tool_calls += 1;
         }
@@ -815,7 +840,10 @@ impl Session {
             usage: {
                 let totals = self.ledger.hour_totals(SystemTime::now());
                 let last = self.ledger.recent().iter().rev().find(|record| {
-                    matches!(record.outcome, UsageOutcome::Spoke | UsageOutcome::Silent)
+                    matches!(
+                        record.outcome,
+                        UsageOutcome::Spoke | UsageOutcome::Tool | UsageOutcome::Silent
+                    )
                 });
                 // The hour totals are persisted, so they are worth showing on their own after
                 // a restart; the last-call row needs a record from this process.
@@ -1698,6 +1726,52 @@ mod tests {
         let record = s.ledger().last().unwrap();
         assert_eq!(record.outcome, UsageOutcome::Silent);
         assert_eq!(s.snapshot(Vec::new()).usage.unwrap().hour_calls, 1);
+    }
+
+    #[test]
+    fn a_tool_only_round_is_counted_as_tool_not_silence() {
+        let mut s = session();
+        let run = s.begin("q").unwrap();
+        s.note_round(run, 0);
+        assert!(s.note_tool_call(run));
+        assert!(s.charge_round(run, 0, 100, 20));
+        s.note_round(run, 1);
+        s.apply(run, AgentOutput::Text("Done.".into()));
+        assert!(s.charge_round(run, 1, 100, 5));
+
+        let outcomes: Vec<_> = s
+            .ledger()
+            .recent()
+            .iter()
+            .map(|record| record.outcome)
+            .collect();
+        assert_eq!(outcomes, vec![UsageOutcome::Tool, UsageOutcome::Spoke]);
+        let bucket = s.ledger().bucket(
+            crate::ledger::hour_start(SystemTime::now()),
+            UsageMode::Dialogue,
+        );
+        assert_eq!(
+            (bucket.tool, bucket.silent, bucket.spoke),
+            (1, 0, 1),
+            "a tool round is work, and only a round with no text and no tool is silent"
+        );
+    }
+
+    #[test]
+    fn whitespace_text_does_not_make_a_round_speak() {
+        let mut s = session();
+        let run = s.begin("q").unwrap();
+        s.note_round(run, 0);
+        // Models often emit a newline before a tool block; that is not visible text.
+        s.apply(run, AgentOutput::Text("\n".into()));
+        assert!(s.note_tool_call(run));
+        assert!(s.charge_round(run, 0, 100, 20));
+        assert_eq!(s.ledger().last().unwrap().outcome, UsageOutcome::Tool);
+
+        s.note_round(run, 1);
+        s.apply(run, AgentOutput::Text(" \n\t".into()));
+        assert!(s.charge_round(run, 1, 100, 1));
+        assert_eq!(s.ledger().last().unwrap().outcome, UsageOutcome::Silent);
     }
 
     #[test]
