@@ -178,6 +178,10 @@ mod binding {
     ) -> Result<Option<OfficeSnapshot>, Issue> {
         let list = list_documents(collection, deadline, cancel)?;
         if list.entries.is_empty() {
+            // Entries are empty when every open document's identity was unreadable, not only
+            // when the app has no document open. The skip note says which; carry it as the
+            // failure so an unreadable document is never answered as an empty app.
+            empty_collection(list.notes)?;
             return Ok(None);
         }
         let full_names: Vec<String> = list
@@ -444,6 +448,36 @@ mod binding {
 
     fn check(deadline: Option<Instant>, cancel: &Cancel) -> Result<(), Issue> {
         dispatch::check(deadline, cancel, "Office")
+    }
+
+    /// Whether an empty document collection means no document is open. A skip note means
+    /// documents exist but none could be identified; that is a failure, not an empty app.
+    fn empty_collection(notes: Vec<Issue>) -> Result<(), Issue> {
+        match notes.into_iter().next() {
+            Some(note) => Err(Issue::new(IssueKind::Failed, note.message)),
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn an_empty_collection_with_a_skip_note_is_a_failure() {
+            let note = Issue::new(
+                IssueKind::Downgraded,
+                "1 open Office document(s) could not be read and were ignored",
+            );
+            let issue = empty_collection(vec![note]).unwrap_err();
+            assert_eq!(issue.kind, IssueKind::Failed);
+            assert!(issue.message.contains("could not be read"));
+        }
+
+        #[test]
+        fn an_empty_collection_without_notes_is_no_document() {
+            assert_eq!(empty_collection(Vec::new()), Ok(()));
+        }
     }
 }
 

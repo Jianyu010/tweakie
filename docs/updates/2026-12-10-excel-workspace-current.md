@@ -29,9 +29,12 @@
   `Saved`; `secure` unless both `ReadOnly` and `HasPassword` confirm the workbook is writable;
   the sheet and range addresses; `read` as the only declared action), Excel with no open workbook
   (`Unsupported`), a captured app without a workspace channel (`Unsupported`), and a workbook
-  that cannot be read (`Failed`). A new office workspace reader picks the Word or Excel channel
-  from the captured app and returns the shared metadata; the UI port and the live gate both read
-  through it, and PowerPoint or any other app answers not-a-workspace without a COM call.
+  that cannot be read (`Failed`). A workbook whose identity read fails is `Failed` rather than
+  `NoDocument`, and the note that explains the partial read travels with it, so a workbook that
+  exists but cannot be identified is never answered as an empty Excel. A new office workspace
+  reader picks the Word or Excel channel from the captured app and returns the shared metadata;
+  the UI port and the live gate both read through it, and PowerPoint or any other app answers
+  not-a-workspace without a COM call.
 
   `probe-cli workspace-gate` takes `--app word|excel` (Word stays the default) and prints the
   document digest, dirty/secure state, actions, numeric selection, the location, selection
@@ -54,11 +57,12 @@
   range. A run with the target app closed printed `Word is not running`, still ran the
   not-a-workspace check, and exited 1. Unit tests cover the saved, web-hosted and unsaved
   identity, the conservative secure flag, the sheet/selection/used-region metadata, the
-  no-workbook and non-Excel answers, the unreadable error, channel selection, note propagation
-  to the tool result, and the evidence block's new fields.
+  no-workbook and non-Excel answers, the empty-collection distinction between no document and
+  an unidentifiable one, the unreadable error, channel selection, note propagation to the tool
+  result, and the evidence block's new fields.
 
   The local gates pass: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets
-  --locked -- -D warnings`; `cargo test --workspace --locked` (2,368 passed); and, with
+  --locked -- -D warnings`; `cargo test --workspace --locked` (2,370 passed); and, with
   `PYTHONUTF8=1 py -3.12`, `scripts/ci_layers.py` (19 crates), `scripts/ci_usecases.py`
   (7 scenarios, 46 cases), `scripts/ci_i18n.py` (594 keys) and the script tests (366 passed).
   - Closes [#532](https://github.com/Jianyu010/tweakie/issues/532), part of #205.
