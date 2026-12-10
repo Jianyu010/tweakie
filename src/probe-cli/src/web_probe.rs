@@ -56,6 +56,7 @@ pub(crate) const DOCUMENT_PROBE_CHARS: usize = 2_000;
 pub(crate) const MAX_SELECTION_RANGES: usize = 16;
 
 mod platform {
+    use std::ffi::c_void;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
@@ -66,6 +67,9 @@ mod platform {
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
         CoUninitialize,
+    };
+    use windows::Win32::System::Ole::{
+        SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
     };
     use windows::Win32::UI::Accessibility::{
         CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
@@ -305,6 +309,36 @@ mod platform {
         report
     }
 
+    /// The element's runtime id as dotted integers, when the provider reports one. Only used to
+    /// tell the desktop root, where the walk normally ends, apart from a broken provider.
+    fn runtime_id(element: &IUIAutomationElement) -> Option<String> {
+        // SAFETY: reads the element's runtime id; the returned array is freed below.
+        let array = unsafe { element.GetRuntimeId() }.ok()?;
+        if array.is_null() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        // SAFETY: `array` is a live one-dimensional SAFEARRAY owned by this call.
+        let bounds = unsafe { (SafeArrayGetLBound(array, 1), SafeArrayGetUBound(array, 1)) };
+        if let (Ok(lower), Ok(upper)) = bounds {
+            // A runtime id is short; cap an unexpected giant array instead of looping over it.
+            for index in lower..=upper.min(lower.saturating_add(15)) {
+                let mut value = 0i32;
+                // SAFETY: the index is within the bounds read above and the output is an i32.
+                if unsafe {
+                    SafeArrayGetElement(array, &index, (&mut value as *mut i32).cast::<c_void>())
+                }
+                .is_ok()
+                {
+                    parts.push(value.to_string());
+                }
+            }
+        }
+        // SAFETY: `GetRuntimeId` returns a new array; this call releases it exactly once.
+        let _ = unsafe { SafeArrayDestroy(array) };
+        (!parts.is_empty()).then(|| parts.join("."))
+    }
+
     /// The focused element must be the checked browser's: the browser process itself, an element
     /// inside one of its windows, or a renderer element whose parent chain reaches one. Chromium's
     /// page content runs in a helper process and reports no window handle of its own, so the walk
@@ -317,6 +351,12 @@ mod platform {
         // A walker that cannot be created is a client failure, not evidence that another
         // process owns the focus.
         let walker = unsafe { automation.RawViewWalker() }?;
+        // The desktop root's id is what tells the walk's ordinary end apart from a provider
+        // failure once `GetParentElement` reports no parent.
+        // SAFETY: reads the desktop root from a live client; no state is changed.
+        let root_id = unsafe { automation.GetRootElement() }
+            .ok()
+            .and_then(|root| runtime_id(&root));
         let mut current = Some(element.clone());
         // Real trees are a handful deep; the cap only bounds a provider that misreports parents.
         for _ in 0..30 {
@@ -346,10 +386,15 @@ mod platform {
             // SAFETY: reads the parent from a live walker; no state is changed.
             let parent = match unsafe { walker.GetParentElement(&element) } {
                 Ok(parent) => parent,
-                // Some providers expose no window handle on any ancestor, so the walk ends at
-                // the desktop root, which has no parent: the focus is not the checked browser's,
-                // and that is an answer, not a probe failure.
-                Err(_) => return Ok(false),
+                Err(error) => {
+                    // Some providers expose no window handle on any ancestor, so the walk ends
+                    // at the desktop root: the focus is not the checked browser's, and that is
+                    // an answer. Any other break stays an error, so a provider fault is not
+                    // misread as another app's focus.
+                    let at_root = runtime_id(&element)
+                        .is_some_and(|id| root_id.as_deref() == Some(id.as_str()));
+                    return if at_root { Ok(false) } else { Err(error) };
+                }
             };
             current = Some(parent);
         }
