@@ -327,14 +327,25 @@ mod binding {
                         // Only an address whose area count was read as one is a single range; a
                         // multi-area address is comma-joined, and an unread count cannot rule
                         // one out.
-                        (Ok(1), Ok(address)) => snapshot.selection = Some(address),
-                        (Ok(areas), _) if areas > 1 => notes.push(Issue::new(
-                            IssueKind::Downgraded,
-                            format!(
-                                "the active Excel selection has {areas} areas; no single range \
-                                 address was read"
-                            ),
-                        )),
+                        (Ok(1), Ok(address)) => {
+                            snapshot.selection_address = Some(address.clone());
+                            snapshot.selection = Some(address);
+                        }
+                        (Ok(areas), _) if areas > 1 => {
+                            // The position channel still reports the area count; only the
+                            // workspace address needs a single range.
+                            snapshot.selection = Some(counted(areas, "area"));
+                            notes.push(Issue::new(
+                                IssueKind::Downgraded,
+                                format!(
+                                    "the active Excel selection has {areas} areas; no single \
+                                     range address was read"
+                                ),
+                            ));
+                        }
+                        // The position channel can still show an unconfirmed address; the
+                        // workspace does not use it as one.
+                        (_, Ok(address)) => snapshot.selection = Some(address),
                         // A selected chart or shape has no cell address; that is not a failure
                         // of the sheet metadata that was already read.
                         _ => notes.push(Issue::new(

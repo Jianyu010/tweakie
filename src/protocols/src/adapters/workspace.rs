@@ -186,7 +186,7 @@ mod tests {
             saved: Some(true),
             sheet: Some("Sheet1".into()),
             sheets: Some(2),
-            selection: Some("$B$2:$D$8".into()),
+            selection_address: Some("$B$2:$D$8".into()),
             used_range: Some("$A$1:$F$120".into()),
             read_only: Some(false),
             ..OfficeSnapshot::default()

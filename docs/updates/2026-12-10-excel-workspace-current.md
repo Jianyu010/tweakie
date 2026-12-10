@@ -15,8 +15,9 @@
   when the selection's area count was read as one, so a multi-area selection or an unreadable
   count cannot put a comma-joined address in the answer; both carry a `Downgraded` note instead
   (the multi-area one has no single range address, so none is reported rather than a count
-  dressed as one). A focused workbook that is not the active one keeps its sheet metadata but
-  reads no selection. The adapter's non-fatal notes travel with the
+  dressed as one). The address is a separate snapshot field, so the position channel keeps its
+  prior answer (a multi-area selection's area count) while `workspace.current` reports none. A
+  focused workbook that is not the active one keeps its sheet metadata but reads no selection. The adapter's non-fatal notes travel with the
   answer — `ExcelWorkspaceRead::Workbook` and `OfficeWorkspaceRead::Document` carry them,
   `WorkspaceRead::Found` puts them on the tool result, and the live gate prints them — so a
   partial read is never mistaken for an empty one. The read runs on the same bounded STA worker
@@ -47,15 +48,17 @@
   A second run with a two-area selection printed `selection address none` and `note
   [Downgraded]: the active Excel selection has 2 areas; no single range address was read`
   (`metadata p50=17.1 ms p95=20.9 ms`), showing a channel note reaching the answer the gate
-  reads. A rerun with a single-area selection still reported its address (`metadata p50=17.4 ms
-  p95=21.7 ms`), so the area-count gate does not hide a single range. A run with the target app
-  closed printed `Word is not running`, still ran the not-a-workspace check, and exited 1. Unit tests cover the saved, web-hosted and unsaved
+  reads; a rerun after the address became its own snapshot field gave the same answer
+  (`metadata p50=16.0 ms p95=19.4 ms`). A rerun with a single-area selection still reported its
+  address (`metadata p50=17.4 ms p95=21.7 ms`), so the area-count gate does not hide a single
+  range. A run with the target app closed printed `Word is not running`, still ran the
+  not-a-workspace check, and exited 1. Unit tests cover the saved, web-hosted and unsaved
   identity, the conservative secure flag, the sheet/selection/used-region metadata, the
   no-workbook and non-Excel answers, the unreadable error, channel selection, note propagation
   to the tool result, and the evidence block's new fields.
 
   The local gates pass: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets
-  --locked -- -D warnings`; `cargo test --workspace --locked` (2,367 passed); and, with
+  --locked -- -D warnings`; `cargo test --workspace --locked` (2,368 passed); and, with
   `PYTHONUTF8=1 py -3.12`, `scripts/ci_layers.py` (19 crates), `scripts/ci_usecases.py`
   (7 scenarios, 46 cases), `scripts/ci_i18n.py` (594 keys) and the script tests (366 passed).
   - Closes [#532](https://github.com/Jianyu010/tweakie/issues/532), part of #205.

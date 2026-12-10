@@ -98,6 +98,10 @@ pub(crate) struct OfficeSnapshot {
     pub slide: Option<u32>,
     pub slides: Option<u32>,
     pub selection: Option<String>,
+    /// Workbook only: the selection's address when its area count confirmed a single range. The
+    /// position channel keeps a multi-area selection as an area count in `selection`; the
+    /// workspace reports no address for it.
+    pub selection_address: Option<String>,
     pub used_range: Option<String>,
     /// Workbook only: Excel reports the workbook as read-only. An unreadable state is `None`
     /// and the workspace then reports itself secure.
@@ -335,7 +339,7 @@ fn into_workspace(snapshot: &OfficeSnapshot) -> WorkspaceInfo {
         secure: snapshot.read_only.unwrap_or(true) || snapshot.has_password.unwrap_or(true),
         selection: None,
         location: snapshot.sheet.clone(),
-        selection_address: snapshot.selection.clone(),
+        selection_address: snapshot.selection_address.clone(),
         used_region: snapshot.used_range.clone(),
         actions: vec![ContentAction::Read],
         source: ContentSource::Com,
@@ -772,7 +776,7 @@ mod tests {
             saved: Some(true),
             sheet: Some("Sheet1".into()),
             sheets: Some(2),
-            selection: Some("$B$2:$D$8".into()),
+            selection_address: Some("$B$2:$D$8".into()),
             used_range: Some("$A$1:$F$120".into()),
             read_only: Some(false),
             has_password: Some(false),
@@ -795,6 +799,25 @@ mod tests {
         assert_eq!(workspace.actions, vec![ContentAction::Read]);
         assert_eq!(workspace.source, ContentSource::Com);
         assert_eq!(backend.calls(), 1);
+    }
+
+    #[test]
+    fn a_position_selection_is_not_the_workbook_address() {
+        // A multi-area selection keeps its area count on the position channel, while the
+        // workspace reports no address unless the area count confirmed a single range.
+        let (reader, backend) = excel_reader(OfficeSnapshot {
+            full_name: r"C:\Users\example\Book1.xlsx".into(),
+            name: "Book1.xlsx".into(),
+            saved: Some(true),
+            sheet: Some("Sheet1".into()),
+            selection: Some("2 areas".into()),
+            ..OfficeSnapshot::default()
+        });
+        let (workspace, _) = workbook(&reader);
+        assert_eq!(workspace.selection_address, None);
+        let provider = OfficePositionProvider::with_backend(backend);
+        let state = state(&provider, &context("excel.exe", None));
+        assert_eq!(state.position.selection.as_deref(), Some("2 areas"));
     }
 
     #[test]
