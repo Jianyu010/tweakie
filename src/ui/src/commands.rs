@@ -122,11 +122,12 @@ fn write_ready(
 }
 
 /// The ask's live workspace metadata, bounded content reads and the one write path: the Word
-/// document in the app this conversation captured. All three use the same bounded STA workers as
-/// the other live Word reads; a non-Word capture answers `NotWorkspace` without a COM call. The
-/// write port asks Guard, the foreground and the idle time before it reads or writes.
+/// document or Excel workbook in the app this conversation captured. All three use the same
+/// bounded STA workers as the other live Office reads; a capture without a workspace channel
+/// answers `NotWorkspace` without a COM call. The write port asks Guard, the foreground and the
+/// idle time before it reads or writes.
 struct LiveWorkspace {
-    reader: protocols::api::WordWorkspaceReader,
+    reader: protocols::api::OfficeWorkspaceReader,
     content: protocols::api::WordContentReader,
     editor: protocols::api::WordEditor,
     context: protocols::api::ReaderContext,
@@ -141,7 +142,7 @@ impl LiveWorkspace {
         guard: Arc<Guard>,
     ) -> Self {
         Self {
-            reader: protocols::api::WordWorkspaceReader::new(),
+            reader: protocols::api::OfficeWorkspaceReader::new(),
             content: protocols::api::WordContentReader::new(),
             editor: protocols::api::WordEditor::new(),
             context: protocols::api::context_from_capture(packet, None),
@@ -154,11 +155,14 @@ impl LiveWorkspace {
 impl WorkspaceReadPort for LiveWorkspace {
     fn current(&self, cancel: &Cancel) -> WorkspaceRead {
         match self.reader.read(&self.context, None, cancel) {
-            Ok(protocols::api::WordWorkspaceRead::Document(workspace)) => {
-                WorkspaceRead::Found(workspace.into())
+            Ok(protocols::api::OfficeWorkspaceRead::Document { workspace, issues }) => {
+                WorkspaceRead::Found {
+                    info: *workspace,
+                    issues,
+                }
             }
-            Ok(protocols::api::WordWorkspaceRead::NoDocument) => WorkspaceRead::NoDocument,
-            Ok(protocols::api::WordWorkspaceRead::NotWord) => WorkspaceRead::NotWorkspace,
+            Ok(protocols::api::OfficeWorkspaceRead::NoDocument) => WorkspaceRead::NoDocument,
+            Ok(protocols::api::OfficeWorkspaceRead::NotWorkspace) => WorkspaceRead::NotWorkspace,
             Err(issue) => WorkspaceRead::Failed(issue),
         }
     }

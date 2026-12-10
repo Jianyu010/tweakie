@@ -246,6 +246,18 @@ pub struct WorkspaceInfo {
     pub secure: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<WorkspaceSelection>,
+    /// The current location inside the workspace as the app names it, such as an Excel sheet.
+    /// Display metadata only; the location's contents are a separate bounded read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    /// The current selection as the app addresses it, such as an Excel range address, when the
+    /// channel reports an address instead of numeric offsets. Metadata only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_address: Option<String>,
+    /// The region the app reports holding content, such as an Excel used range. Metadata only;
+    /// no cell contents are read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_region: Option<String>,
     pub actions: Vec<ContentAction>,
     pub source: ContentSource,
 }
@@ -506,6 +518,9 @@ mod tests {
                 end: 4,
                 caret: 4,
             }),
+            location: None,
+            selection_address: None,
+            used_region: None,
             actions: vec![ContentAction::Read],
             source: ContentSource::Com,
         };
@@ -516,9 +531,36 @@ mod tests {
             json.get("dirty").is_none(),
             "an unknown dirty state is omitted"
         );
+        assert!(
+            json.get("location").is_none(),
+            "an unreported location is omitted"
+        );
         assert_eq!(serde_json::from_value::<WorkspaceInfo>(json).unwrap(), info);
         assert!(info.declares(ContentAction::Read));
         assert!(!info.declares(ContentAction::Replace));
+    }
+
+    #[test]
+    fn workspace_metadata_carries_an_addressed_location_and_region() {
+        let info = WorkspaceInfo {
+            workspace_id: WorkspaceId("excel".into()),
+            document_id: DocumentId("workbook-1".into()),
+            kind: ContentKind::Document,
+            label: None,
+            dirty: Some(true),
+            secure: false,
+            selection: None,
+            location: Some("Sheet1".into()),
+            selection_address: Some("$B$2:$D$8".into()),
+            used_region: Some("$A$1:$F$120".into()),
+            actions: vec![ContentAction::Read],
+            source: ContentSource::Com,
+        };
+        let json = serde_json::to_value(&info).unwrap();
+        assert_eq!(json["location"], "Sheet1");
+        assert_eq!(json["selection_address"], "$B$2:$D$8");
+        assert_eq!(json["used_region"], "$A$1:$F$120");
+        assert_eq!(serde_json::from_value::<WorkspaceInfo>(json).unwrap(), info);
     }
 
     #[test]

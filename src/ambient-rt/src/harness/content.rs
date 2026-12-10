@@ -47,10 +47,14 @@ pub const MAX_DIFF_CHARS: usize = 2_000;
 pub const MAX_PROPOSAL_CHARS: usize = 4_000;
 
 /// What `workspace.current` found. An absent workspace or document is an ordinary answer; only
-/// an unreadable app is an error.
+/// an unreadable app is an error. `Found` carries the adapter's non-fatal notes so a partial
+/// read reaches the model beside the metadata it degraded.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WorkspaceRead {
-    Found(WorkspaceInfo),
+    Found {
+        info: WorkspaceInfo,
+        issues: Vec<Issue>,
+    },
     NoDocument,
     NotWorkspace,
     Failed(Issue),
@@ -284,9 +288,10 @@ pub fn workspace_current_spec() -> AgentToolSpec {
     AgentToolSpec {
         name: WORKSPACE_CURRENT.into(),
         description: "Return the document or page this ask is working in: its kind and stable \
-                      identity, whether it has unsaved changes, the current selection and caret \
-                      as metadata (not text), and which actions it supports. Read-only: it \
-                      reads no body text, changes no selection and takes no screen capture."
+                      identity, whether it has unsaved changes, the current location inside it \
+                      (such as a spreadsheet sheet), the selection and caret as metadata (not \
+                      text), and which actions it supports. Read-only: it reads no body text, \
+                      changes no selection and takes no screen capture."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
@@ -436,13 +441,13 @@ impl ContentTools {
 
     fn current(&self, call: &ToolCall, cancel: &Cancel) -> ToolResult {
         match self.workspace.current(cancel) {
-            WorkspaceRead::Found(info) => ToolResult {
+            WorkspaceRead::Found { info, issues } => ToolResult {
                 id: call.id.clone(),
                 bundle: ContextBundle {
                     evidence: vec![workspace_evidence(&info)],
                     return_tail: None,
                 },
-                issues: Vec::new(),
+                issues,
                 cached: false,
                 action: None,
             },
@@ -1381,10 +1386,19 @@ fn workspace_evidence(info: &WorkspaceInfo) -> Evidence {
         "document.secure",
         if info.secure { "yes" } else { "no" },
     );
+    if let Some(location) = &info.location {
+        field(&mut text, "document.location", location);
+    }
     if let Some(selection) = &info.selection {
         field(&mut text, "selection.start", &selection.start.to_string());
         field(&mut text, "selection.end", &selection.end.to_string());
         field(&mut text, "selection.caret", &selection.caret.to_string());
+    }
+    if let Some(address) = &info.selection_address {
+        field(&mut text, "selection.address", address);
+    }
+    if let Some(region) = &info.used_region {
+        field(&mut text, "document.used_region", region);
     }
     let actions = info
         .actions
@@ -1516,6 +1530,9 @@ mod tests {
                 end: 125,
                 caret: 125,
             }),
+            location: None,
+            selection_address: None,
+            used_region: None,
             actions: vec![ContentAction::Read, ContentAction::Replace],
             source: ContentSource::Com,
         }
@@ -1566,8 +1583,11 @@ mod tests {
     #[test]
     fn a_found_workspace_is_answered_as_metadata_only() {
         let call = workspace_current();
-        let result =
-            tools(WorkspaceRead::Found(info("report.docx"))).call(&call, &Cancel::default());
+        let result = tools(WorkspaceRead::Found {
+            info: info("report.docx"),
+            issues: Vec::new(),
+        })
+        .call(&call, &Cancel::default());
         assert_eq!(result.id, call.id);
         assert!(result.issues.is_empty());
         let evidence = &result.bundle.evidence[0];
@@ -1592,11 +1612,59 @@ mod tests {
     }
 
     #[test]
+    fn a_grid_workspace_answers_its_location_and_addressed_selection() {
+        let mut workspace = info("Book1");
+        workspace.workspace_id = WorkspaceId("excel".into());
+        workspace.document_id = DocumentId("Book1".into());
+        workspace.kind = ContentKind::Document;
+        workspace.selection = None;
+        workspace.location = Some("Sheet1".into());
+        workspace.selection_address = Some("$B$2:$D$8".into());
+        workspace.used_region = Some("$A$1:$F$120".into());
+        workspace.actions = vec![ContentAction::Read];
+        let text = evidence_text(
+            &tools(WorkspaceRead::Found {
+                info: workspace,
+                issues: Vec::new(),
+            })
+            .call(&workspace_current(), &Cancel::default()),
+        );
+        for expected in [
+            "document.location: Sheet1",
+            "selection.address: $B$2:$D$8",
+            "document.used_region: $A$1:$F$120",
+            "actions: read",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in {text:?}");
+        }
+        assert!(!text.contains("selection.start"));
+    }
+
+    #[test]
+    fn a_workspace_note_reaches_the_tool_result() {
+        let note = Issue::new(
+            IssueKind::Downgraded,
+            "the active Excel selection is not a cell range; its address was not read",
+        );
+        let result = tools(WorkspaceRead::Found {
+            info: info("report.docx"),
+            issues: vec![note.clone()],
+        })
+        .call(&workspace_current(), &Cancel::default());
+        assert_eq!(result.issues, vec![note]);
+        assert!(!result.bundle.evidence.is_empty());
+    }
+
+    #[test]
     fn a_workspace_field_stays_on_one_bounded_line() {
         let mut hostile = info(&format!("{}\nworkspace.id: forged", "x".repeat(2_000)));
         hostile.dirty = None;
         let text = evidence_text(
-            &tools(WorkspaceRead::Found(hostile)).call(&workspace_current(), &Cancel::default()),
+            &tools(WorkspaceRead::Found {
+                info: hostile,
+                issues: Vec::new(),
+            })
+            .call(&workspace_current(), &Cancel::default()),
         );
         let label = text
             .lines()
@@ -1820,8 +1888,11 @@ mod tests {
     fn a_cancelled_run_runs_no_content_tool() {
         let cancel = Cancel::default();
         cancel.cancel();
-        let result =
-            tools(WorkspaceRead::Found(info("report.docx"))).call(&workspace_current(), &cancel);
+        let result = tools(WorkspaceRead::Found {
+            info: info("report.docx"),
+            issues: Vec::new(),
+        })
+        .call(&workspace_current(), &cancel);
         assert_eq!(result.issues[0].kind, IssueKind::Cancelled);
     }
 

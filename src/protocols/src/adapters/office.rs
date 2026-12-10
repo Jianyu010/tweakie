@@ -6,8 +6,10 @@
 //! page/sheet/slide, totals and selection metadata. It never starts an app, opens, saves,
 //! closes, activates or modifies a document, and never reads document text or cell contents.
 //!
-//! The reader consumes this adapter through [`DocumentPositionProvider`]; this module does not
-//! import the document-family reader. Reads run on a short-lived STA thread because Office
+//! The reader consumes this adapter through [`DocumentPositionProvider`]; [`ExcelWorkspaceReader`]
+//! reuses the same snapshot for `workspace.current`, answering with the workbook's identity,
+//! sheet and range metadata only. This module does not import the document-family reader. Reads
+//! run on a short-lived STA thread because Office
 //! automation objects are apartment-bound. The caller's deadline (capped at
 //! [`OFFICE_COM_TIMEOUT`]) and cancellation bound the wait; a worker that outlives a deadline is
 //! detached and a per-app busy flag stops a second worker for the same app until it finishes, so
@@ -24,7 +26,9 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use common::Cancel;
-use contracts::Issue;
+use contracts::{
+    ContentAction, ContentKind, ContentSource, DocumentId, Issue, WorkspaceId, WorkspaceInfo,
+};
 
 use crate::readers::ReaderContext;
 use crate::readers::position::{
@@ -94,7 +98,16 @@ pub(crate) struct OfficeSnapshot {
     pub slide: Option<u32>,
     pub slides: Option<u32>,
     pub selection: Option<String>,
+    /// Workbook only: the selection's address when its area count confirmed a single range. The
+    /// position channel keeps a multi-area selection as an area count in `selection`; the
+    /// workspace reports no address for it.
+    pub selection_address: Option<String>,
     pub used_range: Option<String>,
+    /// Workbook only: Excel reports the workbook as read-only. An unreadable state is `None`
+    /// and the workspace then reports itself secure.
+    pub read_only: Option<bool>,
+    /// Workbook only: modifying the workbook needs a password. Unreadable is `None`.
+    pub has_password: Option<bool>,
     pub notes: Vec<Issue>,
 }
 
@@ -192,6 +205,18 @@ impl OfficePositionProvider {
     fn app_for(&self, context: &ReaderContext, format: DocumentFormat) -> Option<OfficeApp> {
         office_app(context).filter(|app| app.format() == format)
     }
+
+    /// The raw metadata for the app's open document, for the workspace adapter. `Ok(None)` is
+    /// the app running with no open document.
+    fn read_snapshot(
+        &self,
+        app: OfficeApp,
+        context: &ReaderContext,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<OfficeSnapshot>, Issue> {
+        self.run(app, target_path(context), deadline, cancel)
+    }
 }
 
 impl Default for OfficePositionProvider {
@@ -220,6 +245,104 @@ impl DocumentPositionProvider for OfficePositionProvider {
             Some(snapshot) => Ok(Some(snapshot.into_live_state())),
             None => Ok(None),
         }
+    }
+}
+
+/// The workspace id Excel workbooks are read under; the document id names the workbook.
+pub const EXCEL_WORKSPACE_ID: &str = "excel";
+
+/// What one workbook metadata read found. `Workbook` carries nothing but metadata: no cell
+/// contents are read. Its `issues` are the adapter's non-fatal notes, so a partial read reaches
+/// the model beside the metadata it degraded. The metadata block is boxed so the common
+/// no-document answers stay small.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExcelWorkspaceRead {
+    Workbook {
+        workspace: Box<WorkspaceInfo>,
+        issues: Vec<Issue>,
+    },
+    NoDocument,
+    NotExcel,
+}
+
+/// A read-only Excel workspace reader for `workspace.current`: workbook identity, the
+/// saved/secure state, the active sheet, and the selection's and used region's addresses. It
+/// reads no cell contents and never activates Excel or moves the selection.
+pub struct ExcelWorkspaceReader {
+    provider: OfficePositionProvider,
+}
+
+impl ExcelWorkspaceReader {
+    pub fn new() -> Self {
+        Self {
+            provider: OfficePositionProvider::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_backend(backend: Arc<dyn OfficeBackend>) -> Self {
+        Self {
+            provider: OfficePositionProvider::with_backend(backend),
+        }
+    }
+
+    /// Reads the open workbook's metadata. A non-Excel capture costs no COM call.
+    pub fn read(
+        &self,
+        context: &ReaderContext,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<ExcelWorkspaceRead, Issue> {
+        if office_app(context) != Some(OfficeApp::Excel) {
+            return Ok(ExcelWorkspaceRead::NotExcel);
+        }
+        match self
+            .provider
+            .read_snapshot(OfficeApp::Excel, context, deadline, cancel)?
+        {
+            Some(snapshot) => Ok(ExcelWorkspaceRead::Workbook {
+                workspace: Box::new(into_workspace(&snapshot)),
+                issues: snapshot.notes.clone(),
+            }),
+            None => Ok(ExcelWorkspaceRead::NoDocument),
+        }
+    }
+}
+
+impl Default for ExcelWorkspaceReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The workbook metadata as `workspace.current` answers it. The identity names the workbook; the
+/// sheet and range addresses are display metadata, never cell contents. Only `read` is declared
+/// until an edit channel exists.
+fn into_workspace(snapshot: &OfficeSnapshot) -> WorkspaceInfo {
+    let identity = document_identity(&snapshot.full_name, "", &snapshot.name);
+    let document_id = identity
+        .path
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned())
+        .or_else(|| identity.url.clone())
+        .or_else(|| identity.display_name.clone())
+        .unwrap_or_else(|| snapshot.name.clone());
+    WorkspaceInfo {
+        workspace_id: WorkspaceId(EXCEL_WORKSPACE_ID.into()),
+        document_id: DocumentId(document_id.clone()),
+        kind: ContentKind::Document,
+        label: identity.display_name.filter(|name| name != &document_id),
+        dirty: snapshot.saved.map(|saved| !saved),
+        // Both write-state properties must say the workbook is writable; an unreadable one is
+        // reported as secure, so the model never sees a write capability the workbook did not
+        // confirm.
+        secure: snapshot.read_only.unwrap_or(true) || snapshot.has_password.unwrap_or(true),
+        selection: None,
+        location: snapshot.sheet.clone(),
+        selection_address: snapshot.selection_address.clone(),
+        used_region: snapshot.used_range.clone(),
+        actions: vec![ContentAction::Read],
+        source: ContentSource::Com,
     }
 }
 
@@ -625,6 +748,200 @@ mod tests {
             .unwrap();
         assert!(state.is_some());
         assert_eq!(backend.calls(), 2);
+    }
+
+    fn excel_reader(snapshot: OfficeSnapshot) -> (ExcelWorkspaceReader, Arc<FakeBackend>) {
+        let backend = FakeBackend::with(snapshot);
+        (
+            ExcelWorkspaceReader::with_backend(backend.clone() as Arc<dyn OfficeBackend>),
+            backend,
+        )
+    }
+
+    fn workbook(reader: &ExcelWorkspaceReader) -> (WorkspaceInfo, Vec<Issue>) {
+        let read = reader
+            .read(&context("excel.exe", None), None, &Cancel::default())
+            .expect("the fake backend reads");
+        match read {
+            ExcelWorkspaceRead::Workbook { workspace, issues } => (*workspace, issues),
+            other => panic!("expected a workbook, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_open_workbook_answers_identity_location_and_ranges() {
+        let (reader, backend) = excel_reader(OfficeSnapshot {
+            full_name: r"C:\Users\example\Book1.xlsx".into(),
+            name: "Book1.xlsx".into(),
+            saved: Some(true),
+            sheet: Some("Sheet1".into()),
+            sheets: Some(2),
+            selection_address: Some("$B$2:$D$8".into()),
+            used_range: Some("$A$1:$F$120".into()),
+            read_only: Some(false),
+            has_password: Some(false),
+            ..OfficeSnapshot::default()
+        });
+        let (workspace, issues) = workbook(&reader);
+        assert!(issues.is_empty());
+        assert_eq!(workspace.workspace_id.0, EXCEL_WORKSPACE_ID);
+        assert_eq!(
+            workspace.document_id.0,
+            r"C:\Users\example\Book1.xlsx".to_owned()
+        );
+        assert_eq!(workspace.label.as_deref(), Some("Book1.xlsx"));
+        assert_eq!(workspace.kind, ContentKind::Document);
+        assert_eq!(workspace.dirty, Some(false));
+        assert!(!workspace.secure);
+        assert_eq!(workspace.location.as_deref(), Some("Sheet1"));
+        assert_eq!(workspace.selection_address.as_deref(), Some("$B$2:$D$8"));
+        assert_eq!(workspace.used_region.as_deref(), Some("$A$1:$F$120"));
+        assert_eq!(workspace.actions, vec![ContentAction::Read]);
+        assert_eq!(workspace.source, ContentSource::Com);
+        assert_eq!(backend.calls(), 1);
+    }
+
+    #[test]
+    fn a_position_selection_is_not_the_workbook_address() {
+        // A multi-area selection keeps its area count on the position channel, while the
+        // workspace reports no address unless the area count confirmed a single range.
+        let (reader, backend) = excel_reader(OfficeSnapshot {
+            full_name: r"C:\Users\example\Book1.xlsx".into(),
+            name: "Book1.xlsx".into(),
+            saved: Some(true),
+            sheet: Some("Sheet1".into()),
+            selection: Some("2 areas".into()),
+            ..OfficeSnapshot::default()
+        });
+        let (workspace, _) = workbook(&reader);
+        assert_eq!(workspace.selection_address, None);
+        let provider = OfficePositionProvider::with_backend(backend);
+        let state = state(&provider, &context("excel.exe", None));
+        assert_eq!(state.position.selection.as_deref(), Some("2 areas"));
+    }
+
+    #[test]
+    fn a_partial_workbook_read_carries_its_notes() {
+        let note = Issue::new(
+            IssueKind::Downgraded,
+            "the active Excel selection is not a cell range; its address was not read",
+        );
+        let (reader, _) = excel_reader(OfficeSnapshot {
+            full_name: "Book1".into(),
+            name: "Book1".into(),
+            notes: vec![note.clone()],
+            ..OfficeSnapshot::default()
+        });
+        let (workspace, issues) = workbook(&reader);
+        assert_eq!(issues, vec![note]);
+        assert_eq!(workspace.document_id.0, "Book1");
+    }
+
+    #[test]
+    fn a_web_hosted_workbook_identifies_by_url_and_is_not_unsaved() {
+        let (reader, _) = excel_reader(OfficeSnapshot {
+            full_name: "https://example.sharepoint.com/sites/team/Book1.xlsx".into(),
+            name: "Book1.xlsx".into(),
+            saved: Some(true),
+            ..OfficeSnapshot::default()
+        });
+        let (workspace, issues) = workbook(&reader);
+        assert!(issues.is_empty());
+        assert_eq!(
+            workspace.document_id.0,
+            "https://example.sharepoint.com/sites/team/Book1.xlsx"
+        );
+        assert_eq!(workspace.label.as_deref(), Some("Book1.xlsx"));
+        assert_eq!(workspace.dirty, Some(false));
+    }
+
+    #[test]
+    fn an_unsaved_workbook_keeps_its_display_name_and_is_dirty() {
+        let (reader, _) = excel_reader(OfficeSnapshot {
+            full_name: "Book1".into(),
+            name: "Book1".into(),
+            saved: Some(false),
+            sheet: Some("Sheet1".into()),
+            ..OfficeSnapshot::default()
+        });
+        let (workspace, issues) = workbook(&reader);
+        assert!(issues.is_empty());
+        assert_eq!(workspace.document_id.0, "Book1");
+        assert_eq!(workspace.label, None);
+        assert_eq!(workspace.dirty, Some(true));
+    }
+
+    #[test]
+    fn an_unconfirmed_write_state_reports_the_workbook_secure() {
+        for (read_only, has_password, secure) in [
+            (Some(true), Some(false), true),
+            (Some(false), Some(true), true),
+            (None, None, true),
+            (None, Some(false), true),
+            (Some(false), None, true),
+            (Some(false), Some(false), false),
+        ] {
+            let (reader, _) = excel_reader(OfficeSnapshot {
+                full_name: "Book1".into(),
+                name: "Book1".into(),
+                read_only,
+                has_password,
+                ..OfficeSnapshot::default()
+            });
+            assert_eq!(
+                workbook(&reader).0.secure,
+                secure,
+                "read_only={read_only:?} has_password={has_password:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn excel_without_a_workbook_and_a_non_excel_app_are_distinct() {
+        let backend = Arc::new(FakeBackend::default());
+        let reader = ExcelWorkspaceReader::with_backend(backend.clone() as Arc<dyn OfficeBackend>);
+        assert_eq!(
+            reader
+                .read(&context("excel.exe", None), None, &Cancel::default())
+                .unwrap(),
+            ExcelWorkspaceRead::NoDocument
+        );
+        assert_eq!(backend.calls(), 1);
+
+        let (reader, backend) = excel_reader(OfficeSnapshot {
+            full_name: "Book1".into(),
+            name: "Book1".into(),
+            ..OfficeSnapshot::default()
+        });
+        assert_eq!(
+            reader
+                .read(&context("winword.exe", None), None, &Cancel::default())
+                .unwrap(),
+            ExcelWorkspaceRead::NotExcel
+        );
+        assert_eq!(backend.calls(), 0);
+    }
+
+    #[test]
+    fn a_workbook_read_failure_is_an_issue() {
+        struct Failing;
+        impl OfficeBackend for Failing {
+            fn snapshot(
+                &self,
+                _: OfficeApp,
+                _: Option<&Path>,
+                _: Option<Instant>,
+                _: &Cancel,
+            ) -> Result<Option<OfficeSnapshot>, Issue> {
+                Err(Issue::new(IssueKind::Failed, "the workbook is busy"))
+            }
+        }
+        let reader = ExcelWorkspaceReader::with_backend(Arc::new(Failing));
+        let issue = reader
+            .read(&context("excel.exe", None), None, &Cancel::default())
+            .unwrap_err();
+        assert_eq!(issue.kind, IssueKind::Failed);
+        assert!(issue.message.contains("busy"));
     }
 
     #[test]

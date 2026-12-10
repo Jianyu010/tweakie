@@ -4,7 +4,8 @@ pub use crate::adapters::notepad::{
     NOTEPAD_LINE_TEXT_CHARS, NOTEPAD_TIMEOUT, NotepadPositionProvider,
 };
 pub use crate::adapters::office::{
-    OFFICE_COM_TIMEOUT, OFFICE_DIRTY_SOURCE, OfficePositionProvider,
+    EXCEL_WORKSPACE_ID, ExcelWorkspaceRead, ExcelWorkspaceReader, OFFICE_COM_TIMEOUT,
+    OFFICE_DIRTY_SOURCE, OfficePositionProvider,
 };
 pub use crate::adapters::word_live::content::{
     MAX_CONTENT_NODE_CHARS, WordContentApplied, WordContentApply, WordContentEdit, WordContentRead,
@@ -20,6 +21,7 @@ pub use crate::adapters::word_live::{
     WordLiveRead, WordSelection, WordSelectionReader, WordWorkspace, WordWorkspaceRead,
     WordWorkspaceReader, selection_hash,
 };
+pub use crate::adapters::workspace::{OfficeWorkspaceRead, OfficeWorkspaceReader};
 pub use crate::adapters::wps::{WPS_DIRTY_SOURCE, WPS_TIMEOUT, WpsPositionProvider};
 pub use crate::cdp::{
     BrowserOptions, CDP_TOOL, CdpEndpoint, CdpError, CdpPage, CdpTarget, ChromiumFamily,

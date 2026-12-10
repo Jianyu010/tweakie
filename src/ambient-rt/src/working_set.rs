@@ -707,6 +707,9 @@ mod tests {
                 end: 125,
                 caret: 125,
             }),
+            location: None,
+            selection_address: None,
+            used_region: None,
             actions: vec![ContentAction::Read],
             source: ContentSource::Com,
         };
