@@ -14,6 +14,10 @@ use driver::{
 };
 use guard::api::{AuthorizationScope, Guard, GuardVerdict, Subject};
 
+/// The most characters one `type` sends. Input is injected one keystroke per unit, so a bound
+/// keeps a mangled request from holding the desktop for an unbounded interval.
+const MAX_TYPE_TEXT_CHARS: usize = 4_096;
+
 /// An engine the Tweaker can act through: one rung of its ladder.
 pub trait ActionEngine: Send + Sync {
     fn name(&self) -> &str;
@@ -24,10 +28,12 @@ pub trait ActionEngine: Send + Sync {
 /// The quiet accessibility rung (P6): acts on a node of the current snapshot through the OS
 /// accessibility patterns (UI Automation on Windows, AX on macOS). A verb it does not handle stays
 /// `Unsupported` so the ladder can fall through; otherwise it resolves the reference, so an expired
-/// or ambiguous one is refused instead of mapped by position, and it never focuses, clicks, types
-/// or writes the clipboard. Verification is the verb's postcondition over the target-only
-/// observation the driver returned: a `set-value` needs the re-read value below the cap,
-/// `invoke` has no generic postcondition and is never verified.
+/// or ambiguous one is refused instead of mapped by position. The rung never moves the pointer or
+/// writes the clipboard; `type` is the one verb that changes focus and sends text, and it runs
+/// only inline. Verification is the verb's postcondition over the target-only observation the
+/// driver returned: a `set-value` needs the re-read value below the cap, a `type` an unchanged
+/// pair of reads disproves and a changed pair verifies, and `invoke` has no generic
+/// postcondition and is never verified.
 pub struct QuietNodeEngine {
     driver: Arc<dyn OsDriver>,
     snapshots: Arc<dyn SnapshotResolver>,
@@ -93,6 +99,10 @@ impl QuietNodeEngine {
             NodeVerb::Scroll | NodeVerb::ScrollTo => None,
             // The menu window is the postcondition, and the handler reads it.
             NodeVerb::OpenMenu => None,
+            // A type is verified only by a value that was read both before and after and
+            // changed. An unreadable side leaves it undecided, never guessed, and an unchanged
+            // value disproves it.
+            NodeVerb::Type => Some(before?.value.as_deref()? != observed_value?),
         }
     }
 
@@ -135,6 +145,30 @@ impl QuietNodeEngine {
                         "scroll needs a `direction` of up, down, left or right",
                     )
                 }),
+            NodeVerb::Type => {
+                let text = request
+                    .args
+                    .get("text")
+                    .and_then(|text| text.as_str())
+                    .filter(|text| !text.is_empty());
+                let Some(text) = text else {
+                    return Err(Issue::new(
+                        IssueKind::Failed,
+                        "type needs a non-empty string `text` argument",
+                    ));
+                };
+                if text.chars().count() > MAX_TYPE_TEXT_CHARS {
+                    // No part of the text enters the message.
+                    return Err(Issue::new(
+                        IssueKind::Failed,
+                        format!(
+                            "type accepts at most {MAX_TYPE_TEXT_CHARS} characters; nothing was \
+                             typed"
+                        ),
+                    ));
+                }
+                Ok(NodeAction::Type(text.to_string()))
+            }
             NodeVerb::ScrollTo => {
                 let name = request
                     .args
@@ -208,6 +242,14 @@ impl ActionEngine for QuietNodeEngine {
                 "the quiet engine needs a node target",
             ));
         };
+        // Typing reaches the real keyboard focus, which only exists in the user's foreground
+        // window; a background write would have no focused element to land in.
+        if NodeVerb::parse(&request.verb) == Some(NodeVerb::Type) && mode != ActMode::Inline {
+            return not_done(Issue::new(
+                IssueKind::Unsupported,
+                "type runs only inline, in the foreground window",
+            ));
+        }
         // Decide whether this rung handles the verb before touching the snapshot: an unhandled
         // verb must stay `Unsupported` so the ladder can fall through, even when the reference
         // would also be expired or ambiguous.
@@ -276,9 +318,9 @@ impl ActionEngine for QuietNodeEngine {
                 if let (Some(before), Some(after)) = (before_focused, result.observation.focused) {
                     effects.focus_changed = before != after;
                 }
-                // Only a value write proves the text changed; a state verb must not claim it
-                // just because its postcondition held.
-                if verified && matches!(&action, NodeAction::SetValue(_)) {
+                // Only a text write proves the text changed; a state verb must not claim it just
+                // because its postcondition held.
+                if verified && matches!(&action, NodeAction::SetValue(_) | NodeAction::Type(_)) {
                     effects.text_changed = true;
                 }
                 let mut issues = Vec::new();
@@ -383,11 +425,13 @@ impl Engines {
     /// Whether the active policy always asks the user to confirm this verb, even when a grant
     /// covers it. The panel uses it to present an authorization and a confirmation as one card.
     pub fn is_irreversible(&self, verb: &str) -> bool {
-        self.guard
-            .policy()
-            .irreversible
-            .iter()
-            .any(|known| known == verb)
+        contracts::always_confirmed(verb)
+            || self
+                .guard
+                .policy()
+                .irreversible
+                .iter()
+                .any(|known| known == verb)
     }
 
     /// The UI-only path behind the authorization card: grant the app and verb for the chosen
@@ -881,6 +925,175 @@ mod tests {
         assert_eq!(report.receipt.observation.target_present, Some(true));
         assert_eq!(report.receipt.observation.window_exists, Some(true));
         assert_eq!(report.receipt.observation.focused, Some(false));
+    }
+
+    fn text_found(before: Option<&str>, focused: bool) -> NodeResolution {
+        let mut root = node(driver::UiRole::TextField);
+        root.id = Some(NodeId("uia-rt:1.2".into()));
+        root.state.value = before.map(str::to_owned);
+        root.focused = focused;
+        NodeResolution::Found {
+            snapshot: Arc::new(UiSnapshot {
+                root,
+                ..(*snapshot()).clone()
+            }),
+            node: NodeId("uia-rt:1.2".into()),
+        }
+    }
+
+    fn type_result(observed: &str, focused: bool) -> NodeActionResult {
+        NodeActionResult {
+            dispatched: true,
+            observed_value: Some(observed.into()),
+            state: NodeState {
+                value: Some(observed.into()),
+                ..NodeState::default()
+            },
+            observation: driver::NodeObservation {
+                target_present: Some(true),
+                window_exists: Some(true),
+                focused: Some(focused),
+                ..driver::NodeObservation::default()
+            },
+        }
+    }
+
+    #[test]
+    fn a_type_focuses_the_field_and_a_changed_value_verifies_it() {
+        let driver = Arc::new(FakeDriver::with(type_result("hello", true)));
+        let engine = QuietNodeEngine::new(
+            driver.clone(),
+            Arc::new(FakeSnapshots(text_found(Some(""), false))),
+            "uia",
+        );
+        let request = request(
+            "type",
+            serde_json::json!({ "text": "hello" }),
+            Some(ActionTarget::Node(reference())),
+        );
+        let report = engine.invoke(&request, ActMode::Inline);
+        assert_eq!(
+            report.outcome,
+            ActionOutcome::Done {
+                rung: "uia".into(),
+                verified: true
+            }
+        );
+        assert!(report.receipt.effects.focus_changed);
+        assert!(report.receipt.effects.text_changed);
+        assert!(!report.receipt.effects.clipboard_changed);
+        assert_eq!(
+            driver.calls.lock().unwrap()[0].action,
+            NodeAction::Type("hello".into())
+        );
+    }
+
+    #[test]
+    fn a_type_is_never_verified_without_a_changed_value_or_outside_inline_mode() {
+        let engine = QuietNodeEngine::new(
+            Arc::new(FakeDriver::with(type_result("same", true))),
+            Arc::new(FakeSnapshots(text_found(Some("same"), true))),
+            "uia",
+        );
+        let request = request(
+            "type",
+            serde_json::json!({ "text": "same" }),
+            Some(ActionTarget::Node(reference())),
+        );
+        let report = engine.invoke(&request, ActMode::Inline);
+        assert!(matches!(
+            report.outcome,
+            ActionOutcome::Done {
+                verified: false,
+                ..
+            }
+        ));
+        assert!(!report.receipt.effects.text_changed);
+        assert!(!report.receipt.effects.focus_changed);
+
+        let driver = Arc::new(FakeDriver::ok(None));
+        let engine = QuietNodeEngine::new(
+            driver.clone(),
+            Arc::new(FakeSnapshots(text_found(Some(""), false))),
+            "uia",
+        );
+        let report = engine.invoke(&request, ActMode::Background);
+        assert!(matches!(
+            &report.outcome,
+            ActionOutcome::NotDone(issue) if issue.kind == IssueKind::Unsupported
+        ));
+        assert!(driver.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_type_needs_a_bounded_non_empty_text_argument() {
+        let engine = QuietNodeEngine::new(
+            Arc::new(FakeDriver::ok(None)),
+            Arc::new(FakeSnapshots(text_found(Some(""), false))),
+            "uia",
+        );
+        for args in [serde_json::json!({}), serde_json::json!({ "text": "" })] {
+            let report = engine.invoke(
+                &request("type", args, Some(ActionTarget::Node(reference()))),
+                ActMode::Inline,
+            );
+            assert!(matches!(
+                &report.outcome,
+                ActionOutcome::NotDone(issue) if issue.kind == IssueKind::Failed
+            ));
+        }
+        // The refusal names the cap but never echoes the text.
+        let long = "x".repeat(MAX_TYPE_TEXT_CHARS + 1);
+        let report = engine.invoke(
+            &request(
+                "type",
+                serde_json::json!({ "text": long }),
+                Some(ActionTarget::Node(reference())),
+            ),
+            ActMode::Inline,
+        );
+        let ActionOutcome::NotDone(issue) = &report.outcome else {
+            panic!("an oversized type must be refused");
+        };
+        assert!(issue.message.contains("4096"));
+        assert!(!issue.message.contains("xxxx"));
+    }
+
+    #[test]
+    fn the_audit_line_of_a_type_carries_no_text() {
+        let request = request(
+            "type",
+            serde_json::json!({ "text": "private words" }),
+            Some(ActionTarget::Node(reference())),
+        );
+        for report in [
+            None,
+            Some(not_done(
+                &request,
+                ActMode::Inline,
+                Issue::new(IssueKind::Failed, "x"),
+            )),
+        ] {
+            let event = audit_event(
+                &request,
+                "com.apple.TextEdit",
+                ActMode::Inline,
+                report.as_ref(),
+            );
+            assert!(!event.message.contains("private"), "{}", event.message);
+            assert!(event.message.contains("`type`"));
+        }
+    }
+
+    #[test]
+    fn the_input_verb_is_irreversible_by_contract() {
+        let guard = Arc::new(Guard::new(
+            Arc::new(TestPolicy(Mutex::new(contracts::ActionPolicy::default()))),
+            Arc::new(TestAudit::default()) as Arc<dyn guard::api::AuditPort>,
+        ));
+        let engines = Engines::new(guard, Vec::new());
+        assert!(engines.is_irreversible("type"));
+        assert!(!engines.is_irreversible("invoke"));
     }
 
     #[test]

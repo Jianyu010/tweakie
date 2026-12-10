@@ -453,6 +453,11 @@ impl OsDriver for MacDriver {
     // follows AXFocusedWindow, like a bound ui_tree read), and the node is then found by the
     // identity the snapshot emitted. AXPress / AXValue do not focus or click.
     fn act_on_node(&self, request: &NodeActionRequest) -> Result<NodeActionResult> {
+        // Input synthesis is Windows-only for now; the interface stays and answers Unsupported
+        // before any accessibility check or focus change.
+        if matches!(request.action, driver::NodeAction::Type(_)) {
+            return Err(DriverError::unsupported("type", Platform::MacOs));
+        }
         autoreleasepool(|_| {
             if !ax::trusted() {
                 return Err(DriverError::PermissionDenied(Permission::Accessibility));

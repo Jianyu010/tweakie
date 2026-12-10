@@ -12,10 +12,11 @@ pub struct ActionRequest {
     pub args: serde_json::Value,
 }
 
-/// The semantic verbs `desktop.act` accepts for a snapshot node. Every one acts through the
-/// node's accessibility pattern (UI Automation on Windows, AX on macOS): none moves the pointer,
-/// types, pastes or writes the clipboard. Typing, pasting and key presses are a separate class
-/// and never these verbs.
+/// The verbs `desktop.act` accepts for a snapshot node. All but `type` act through the node's
+/// accessibility pattern (UI Automation on Windows, AX on macOS) and never move the pointer or
+/// write the clipboard. `type` is the one input verb: it locates and focuses the node through
+/// accessibility, then sends the requested text as keystrokes; it writes no clipboard and runs
+/// only inline. Pasting and key chords are a separate class and never these verbs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NodeVerb {
     Invoke,
@@ -28,11 +29,14 @@ pub enum NodeVerb {
     ScrollTo,
     /// Press the node and address the menu it opens in its own window.
     OpenMenu,
+    /// Focus the node and send it text as input. Never writes the clipboard, runs only inline,
+    /// and is confirmed every time rather than covered by a standing grant alone.
+    Type,
 }
 
 impl NodeVerb {
     /// Every semantic verb, in the order the tool schema lists them.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Invoke,
         Self::SetValue,
         Self::Toggle,
@@ -42,6 +46,7 @@ impl NodeVerb {
         Self::OpenMenu,
         Self::Scroll,
         Self::ScrollTo,
+        Self::Type,
     ];
 
     /// The verb's model-facing name.
@@ -56,6 +61,7 @@ impl NodeVerb {
             Self::Scroll => "scroll",
             Self::ScrollTo => "scroll-to",
             Self::OpenMenu => "open-menu",
+            Self::Type => "type",
         }
     }
 
@@ -63,6 +69,19 @@ impl NodeVerb {
     pub fn parse(verb: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|known| known.as_str() == verb)
     }
+
+    /// Whether this verb needs the user's confirmation every time, whatever the policy says: an
+    /// input verb changes content the user must see the moment it happens, so a standing grant
+    /// authorizes the attempt, never the write. Guard and the panel both read this one rule.
+    pub const fn needs_confirmation(self) -> bool {
+        matches!(self, Self::Type)
+    }
+}
+
+/// Whether `verb` always needs a fresh confirmation by contract rather than by policy. An
+/// unknown verb is left to the policy; only a known input verb is unconditional.
+pub fn always_confirmed(verb: &str) -> bool {
+    NodeVerb::parse(verb).is_some_and(NodeVerb::needs_confirmation)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -274,8 +293,19 @@ mod tests {
             assert_eq!(NodeVerb::parse(verb.as_str()), Some(verb));
         }
         assert_eq!(NodeVerb::parse("click"), None);
-        assert_eq!(NodeVerb::parse("type"), None);
         assert_eq!(NodeVerb::parse(""), None);
+    }
+
+    #[test]
+    fn only_an_input_verb_is_confirmed_by_contract() {
+        assert!(always_confirmed("type"));
+        for verb in NodeVerb::ALL
+            .into_iter()
+            .filter(|verb| *verb != NodeVerb::Type)
+        {
+            assert!(!always_confirmed(verb.as_str()), "{}", verb.as_str());
+        }
+        assert!(!always_confirmed("click"));
     }
 
     #[test]

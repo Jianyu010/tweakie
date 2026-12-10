@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 
 use driver::{
     CaretField, CaretRequest, DriverError, ExpandedState, NodeAction, NodeActionKind,
-    NodeActionResult, NodeId, NodeObservation, NodeRef, NodeState, PopupTree, PopupTreeRequest,
-    Rect, Result, ScrollDirection, TextCaret, ToggleState, UiNode, UiRole, UiTreeRequest,
-    snapshot_name_matches,
+    NodeActionResult, NodeId, NodeObservation, NodeRef, NodeState, Platform, PopupTree,
+    PopupTreeRequest, Rect, Result, ScrollDirection, TextCaret, ToggleState, UiNode, UiRole,
+    UiTreeRequest, snapshot_name_matches,
 };
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Com::{
@@ -57,7 +57,10 @@ use windows::Win32::UI::Accessibility::{
     UIA_TogglePatternId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
     UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, IsWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, IsWindow,
+    SetForegroundWindow,
+};
 use windows::core::{BOOL, BSTR, IUnknown, Interface};
 
 use crate::browser::{self, Candidate};
@@ -1465,7 +1468,162 @@ fn node_action(
             }
             Ok(acted_for_observation(element, window))
         }
+        NodeAction::Type(text) => {
+            type_into(&element, window, text)?;
+            Ok(acted_for_observation(element, window))
+        }
     }
+}
+
+/// Focus `element` and type `text` as input. The target is proven editable by its keyboard
+/// focusable state and TextPattern before anything is focused; a read-only or password node is
+/// refused by the caller. The foreground is checked before and after the focus: the bound window
+/// must be in front, or Tweakie's own panel must be (the user just confirmed there), in which
+/// case the bound window is restored to the foreground. Any other app in front aborts without
+/// typing, and recent user input in the bound window aborts too, because the user is working
+/// there. The text never appears in an error message.
+fn type_into(element: &IUIAutomationElement, window: HWND, text: &str) -> Result<()> {
+    // SAFETY: property and pattern reads on a live element; no state is changed.
+    if !unsafe { element.CurrentIsKeyboardFocusable() }.is_ok_and(|focusable| focusable.as_bool()) {
+        return Err(os(
+            "act_on_node",
+            "the node cannot take keyboard focus".into(),
+        ));
+    }
+    if unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
+        .is_err()
+    {
+        return Err(os(
+            "act_on_node",
+            "the node does not offer the text pattern".into(),
+        ));
+    }
+    if let Ok(value) =
+        unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+        && unsafe { value.CurrentIsReadOnly() }.is_ok_and(|read_only| read_only.as_bool())
+    {
+        return Err(os("act_on_node", "the node is read-only".into()));
+    }
+    match foreground_relative(window) {
+        TypingForeground::Bound => {
+            if typing_paused(TypingForeground::Bound, crate::idle::idle_time()) {
+                return Err(os(
+                    "act_on_node",
+                    "the user is typing or using the mouse; nothing was typed".into(),
+                ));
+            }
+        }
+        // The confirmation click put our own panel in front. It is the user's go-ahead: restore
+        // the bound window, then require that it actually came forward.
+        TypingForeground::OwnPanel => {
+            // SAFETY: the foreground window belongs to this process, so Windows allows the
+            // switch; failure is detected by the check below.
+            let _ = unsafe { SetForegroundWindow(window) };
+            if foreground_relative(window) != TypingForeground::Bound {
+                return Err(os(
+                    "act_on_node",
+                    "the bound window could not be brought to the foreground; nothing was typed"
+                        .into(),
+                ));
+            }
+        }
+        _ => {
+            return Err(os(
+                "act_on_node",
+                "the foreground app changed before typing; nothing was typed".into(),
+            ));
+        }
+    }
+    // SAFETY: focuses a live element inside the window just verified as foreground.
+    unsafe { element.SetFocus() }
+        .map_err(|error| os("act_on_node", format!("the node refused focus: {error}")))?;
+    if foreground_relative(window) != TypingForeground::Bound {
+        return Err(os(
+            "act_on_node",
+            "the foreground changed while the field was being focused; nothing was typed".into(),
+        ));
+    }
+    // SAFETY: reads the element's focus property; no state is changed.
+    if !unsafe { element.CurrentHasKeyboardFocus() }.is_ok_and(|focused| focused.as_bool()) {
+        return Err(os(
+            "act_on_node",
+            "the field did not take keyboard focus; nothing was typed".into(),
+        ));
+    }
+    match crate::send_text::send_text(text) {
+        Ok(()) => Ok(()),
+        // Nothing was typed, so the platform's refusal is the honest answer.
+        Err(crate::send_text::SendError::Refused) => Err(DriverError::Unsupported {
+            operation: "type",
+            platform: Platform::Windows,
+        }),
+        Err(crate::send_text::SendError::Partial) => Err(os(
+            "act_on_node",
+            "the system accepted only part of the text input".into(),
+        )),
+    }
+}
+
+/// What the foreground window is, relative to the window a type is bound to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TypingForeground {
+    /// The bound window itself (or a child of it) is in front.
+    Bound,
+    /// Tweakie's own process is in front: the user answered a card in the panel.
+    OwnPanel,
+    /// Another app is in front.
+    Elsewhere,
+    /// There is no foreground window.
+    None,
+}
+
+/// Classify one foreground reading. The bound window wins over the pid rule, so a window of
+/// Tweakie's own process is only the panel when it is not the bound window.
+fn typing_foreground(
+    foreground: HWND,
+    foreground_pid: u32,
+    bound: HWND,
+    own_pid: u32,
+) -> TypingForeground {
+    if foreground.is_invalid() {
+        TypingForeground::None
+    } else if foreground == bound {
+        TypingForeground::Bound
+    } else if foreground_pid == own_pid {
+        TypingForeground::OwnPanel
+    } else {
+        TypingForeground::Elsewhere
+    }
+}
+
+/// The foreground root relative to the bound window, read fresh.
+fn foreground_relative(bound: HWND) -> TypingForeground {
+    // SAFETY: no arguments; returns the current foreground window or null.
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground.is_invalid() {
+        return TypingForeground::None;
+    }
+    // SAFETY: `foreground` is a live window handle; the ancestor query changes nothing.
+    let root = unsafe { GetAncestor(foreground, GA_ROOT) };
+    let root = if root.is_invalid() { foreground } else { root };
+    let mut pid = 0u32;
+    // SAFETY: `pid` is a valid out-pointer.
+    unsafe { GetWindowThreadProcessId(root, Some(&mut pid)) };
+    typing_foreground(root, pid, bound, std::process::id())
+}
+
+/// How recently the user must have touched the keyboard or mouse for a type in the bound window
+/// to be refused: the user is working there and synthetic input would race them.
+const TYPE_IDLE_GUARD: Duration = Duration::from_millis(500);
+
+/// Whether recent input in the bound window pauses typing. An unreadable idle time is no signal,
+/// like the content write's guard; the panel case is exempt because its click is the go-ahead.
+fn typing_paused(
+    foreground: TypingForeground,
+    idle: std::result::Result<Option<Duration>, DriverError>,
+) -> bool {
+    matches!(foreground, TypingForeground::Bound)
+        && matches!(idle, Ok(Some(idle)) if idle < TYPE_IDLE_GUARD)
 }
 
 /// The Scroll pattern, when the provider offers one.
@@ -1712,6 +1870,26 @@ fn observe_target(
             observation.value = value_pattern
                 .filter(|_| read)
                 .and_then(|pattern| {
+                    // SAFETY: value read on a live element and a held pattern; no state is
+                    // changed.
+                    unsafe { pattern.CurrentValue() }.ok()
+                })
+                .map(|value| bounded_verbatim(&value.to_string(), MAX_ACTION_VALUE_CHARS));
+        }
+        NodeAction::Type(_) => {
+            // The same bounded value read a value write gets, so the engine can decide whether
+            // the text changed. A control without a value pattern leaves it unknown.
+            observation.value = read
+                .then(|| {
+                    // SAFETY: pattern lookup on a live element; no state is changed.
+                    unsafe {
+                        element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                    }
+                    .ok()
+                })
+                .flatten()
+                .and_then(|pattern| {
+                    ready(deadline)?;
                     // SAFETY: value read on a live element and a held pattern; no state is
                     // changed.
                     unsafe { pattern.CurrentValue() }.ok()
@@ -2206,6 +2384,9 @@ fn node_from(element: &IUIAutomationElement, display: Option<RECT>) -> UiNode {
 struct PatternSupport {
     invoke: bool,
     value: bool,
+    /// The node takes text input (TextPattern). Advertised for `type`, which does not write
+    /// through the pattern.
+    text: bool,
     toggle: bool,
     select: bool,
     expand_collapse: bool,
@@ -2220,6 +2401,9 @@ fn actions_for(support: PatternSupport) -> Vec<NodeActionKind> {
     }
     if support.value {
         actions.push(NodeActionKind::Value);
+    }
+    if support.text {
+        actions.push(NodeActionKind::Text);
     }
     if support.toggle {
         actions.push(NodeActionKind::Toggle);
@@ -2250,6 +2434,7 @@ fn should_probe(role: UiRole, deadline: Instant) -> bool {
 enum PatternQuery {
     Invoke,
     Value,
+    Text,
     Toggle,
     Select,
     ExpandCollapse,
@@ -2284,7 +2469,7 @@ fn probe_node(element: &IUIAutomationElement, role: UiRole, deadline: Instant) -
     })
 }
 
-/// Run the six pattern queries in order. A step that reaches its deadline is a cut, never a
+/// Run the seven pattern queries in order. A step that reaches its deadline is a cut, never a
 /// partial answer; `pattern_facts` applies the same check before every provider call.
 fn probe_with(
     deadline: Instant,
@@ -2302,6 +2487,7 @@ fn probe_with(
     let found = step(PatternQuery::Value)?;
     support.value = found.present;
     state.value = found.value;
+    support.text = step(PatternQuery::Text)?.present;
     let found = step(PatternQuery::Toggle)?;
     support.toggle = found.present;
     state.toggled = found.toggled;
@@ -2336,6 +2522,16 @@ fn pattern_facts(
             Some(PatternFacts {
                 present: unsafe {
                     element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                }
+                .is_ok(),
+                ..PatternFacts::default()
+            })
+        }
+        PatternQuery::Text => {
+            ready(deadline)?;
+            Some(PatternFacts {
+                present: unsafe {
+                    element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
                 }
                 .is_ok(),
                 ..PatternFacts::default()
@@ -2966,6 +3162,7 @@ mod tests {
             actions_for(PatternSupport {
                 invoke: true,
                 value: true,
+                text: true,
                 toggle: true,
                 select: true,
                 expand_collapse: true,
@@ -2974,6 +3171,7 @@ mod tests {
             vec![
                 NodeActionKind::Invoke,
                 NodeActionKind::Value,
+                NodeActionKind::Text,
                 NodeActionKind::Toggle,
                 NodeActionKind::Select,
                 NodeActionKind::Expand,
@@ -2997,6 +3195,7 @@ mod tests {
             UiRole::CheckBox,
             UiRole::RadioButton,
             UiRole::ComboBox,
+            UiRole::Document,
         ] {
             assert!(role.is_interactive(), "{role:?} is interactive");
         }
@@ -3005,11 +3204,67 @@ mod tests {
             UiRole::StaticText,
             UiRole::Image,
             UiRole::Group,
-            UiRole::Document,
             UiRole::Unknown,
         ] {
             assert!(!role.is_interactive(), "{role:?} is not probed");
         }
+    }
+
+    #[test]
+    fn a_checked_control_is_the_one_whose_actions_advertise_typing() {
+        // A text field advertises both writes: the pattern one (`value`) and the input one.
+        let field = actions_for(PatternSupport {
+            value: true,
+            text: true,
+            ..PatternSupport::default()
+        });
+        assert_eq!(field, vec![NodeActionKind::Value, NodeActionKind::Text]);
+        assert_eq!(
+            NodeActionKind::Text.verb().map(|verb| verb.as_str()),
+            Some("type")
+        );
+    }
+
+    #[test]
+    fn the_foreground_rule_only_restores_tweakies_own_panel() {
+        let bound = HWND(7 as *mut core::ffi::c_void);
+        let panel = HWND(9 as *mut core::ffi::c_void);
+        assert_eq!(
+            typing_foreground(bound, 42, bound, 5),
+            TypingForeground::Bound
+        );
+        assert_eq!(
+            typing_foreground(panel, 5, bound, 5),
+            TypingForeground::OwnPanel
+        );
+        assert_eq!(
+            typing_foreground(panel, 43, bound, 5),
+            TypingForeground::Elsewhere
+        );
+        assert_eq!(
+            typing_foreground(HWND(std::ptr::null_mut()), 0, bound, 5),
+            TypingForeground::None
+        );
+    }
+
+    #[test]
+    fn recent_input_in_the_target_pauses_typing_but_the_panel_click_does_not() {
+        assert!(typing_paused(
+            TypingForeground::Bound,
+            Ok(Some(Duration::from_millis(10)))
+        ));
+        assert!(!typing_paused(
+            TypingForeground::Bound,
+            Ok(Some(Duration::from_secs(2)))
+        ));
+        // The confirmation click is the newest input and leaves the panel in front; it must not
+        // refuse the action it authorized.
+        assert!(!typing_paused(
+            TypingForeground::OwnPanel,
+            Ok(Some(Duration::from_millis(10)))
+        ));
+        // An unreadable idle time is no signal, like the content write's guard.
+        assert!(!typing_paused(TypingForeground::Bound, Ok(None)));
     }
 
     #[test]
@@ -3078,6 +3333,7 @@ mod tests {
             vec![
                 NodeActionKind::Invoke,
                 NodeActionKind::Value,
+                NodeActionKind::Text,
                 NodeActionKind::Toggle,
                 NodeActionKind::Select,
                 NodeActionKind::Expand,

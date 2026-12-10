@@ -13,6 +13,9 @@ All synthetic (docs/specs/2026-10-23-use-cases.md §9).
 | `windows-scroll-controls.toml` | the role, name and advertised actions of the list and button | written for this suite |
 | `windows-menu.ps1` | a WPF button that opens a context menu in its own popup window | written for this suite |
 | `windows-menu.toml` | the button and the menu item, the item optional while the menu is closed | written for this suite |
+| `windows-type.ps1` | a WPF text field that advertises both the value and the input write | written for this suite |
+| `windows-type.toml` | the field's role, name and advertised actions | written for this suite |
 | `policy-granted.json` | a policy fixture that grants every semantic verb to the fixture app within budget | written for this suite |
+| `policy-type.json` | the granted policy with the input verb added | written for this suite |
 | `policy-stopped.json` | the same grant with the e-stop set | written for this suite |
 | `policy-empty.json` | the default-deny policy | written for this suite |

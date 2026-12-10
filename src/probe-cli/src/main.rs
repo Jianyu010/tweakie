@@ -2485,7 +2485,7 @@ fn node_actions(args: Vec<String>) -> ExitCode {
     let Some(root) = foreground_tree("node actions gate") else {
         return ExitCode::FAILURE;
     };
-    let mut stats: BTreeMap<String, [usize; 8]> = BTreeMap::new();
+    let mut stats: BTreeMap<String, [usize; 9]> = BTreeMap::new();
     let mut totals = ActionTotals::default();
     count_actions(&root, &mut stats, &mut totals);
     println!(
@@ -2531,7 +2531,7 @@ struct ActionTotals {
 
 fn count_actions(
     node: &UiNode,
-    stats: &mut BTreeMap<String, [usize; 8]>,
+    stats: &mut BTreeMap<String, [usize; 9]>,
     totals: &mut ActionTotals,
 ) {
     totals.nodes += 1;
@@ -2548,7 +2548,7 @@ fn count_actions(
         if !node.actions.is_empty() {
             totals.with_actions += 1;
         }
-        let counts = stats.entry(format!("{:?}", node.role)).or_insert([0; 8]);
+        let counts = stats.entry(format!("{:?}", node.role)).or_insert([0; 9]);
         counts[0] += 1;
         for action in &node.actions {
             counts[action_index(*action) + 1] += 1;
@@ -2570,6 +2570,7 @@ fn action_index(action: NodeActionKind) -> usize {
         NodeActionKind::Expand => 4,
         NodeActionKind::Collapse => 5,
         NodeActionKind::Scroll => 6,
+        NodeActionKind::Text => 7,
     }
 }
 
@@ -3195,7 +3196,7 @@ mod tests {
             totals.misreported, 1,
             "a non-interactive node must not report actions"
         );
-        assert_eq!(stats["Button"], [1, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(stats["Button"], [1, 1, 0, 0, 0, 0, 0, 0, 0]);
     }
 
     #[test]

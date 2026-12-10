@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 use ambient_rt::api::{ActTools, ActionGate, DesktopBinding, DesktopTools, ToolDispatchPort};
 use common::Cancel;
 use contracts::{
-    ActionRequest, ActionTarget, EvidenceContent, Issue, IssueKind, NodeId, NodeRef, SnapshotScope,
-    ToolCall, ToolCallId, ToolResult, TweakieTool,
+    ActionOutcome, ActionRequest, ActionSummary, ActionTarget, EvidenceContent, Issue, IssueKind,
+    NodeId, NodeRef, SnapshotScope, ToolCall, ToolCallId, ToolResult, TweakieTool,
 };
 use driver::{
     ExpandedState, NodeResolution, OsDriver, SnapshotPublisher, SnapshotResolver, SnapshotStore,
@@ -235,6 +235,7 @@ impl Live {
         node: &str,
         verb: &str,
         value: Option<&str>,
+        text: Option<&str>,
         direction: Option<&str>,
         name: Option<&str>,
         role: Option<&str>,
@@ -268,6 +269,9 @@ impl Live {
         let mut args = serde_json::Map::new();
         if let Some(value) = value {
             args.insert("value".into(), value.into());
+        }
+        if let Some(text) = text {
+            args.insert("text".into(), text.into());
         }
         if let Some(direction) = direction {
             args.insert("direction".into(), direction.into());
@@ -336,6 +340,8 @@ impl Live {
             "dispatched" => dispatched,
             "unverified" => dispatched && !summary.verified,
             "needs-authorization" => summary.needs_authorization && !dispatched,
+            // An input verb asks every time; nothing ran, and a later `confirm` step answers it.
+            "needs-confirmation" => summary.needs_confirmation && !dispatched,
             // A scroll expired the old tree and installed exactly one new snapshot. The case
             // holds the result to the id it names and to the old reference no longer resolving.
             "renewed" => {
@@ -404,6 +410,59 @@ impl Live {
                 "the {verb} act did not meet `{expect}` (dispatched {dispatched}, verified {}, \
                  needs authorization {})",
                 summary.verified, summary.needs_authorization
+            ));
+        }
+        Ok(())
+    }
+
+    /// Answer the action a prior `act` left waiting for the user's confirmation, standing in for
+    /// the panel click a live run cannot make. The confirmed action runs through the same
+    /// registry and Guard path the panel's click takes, with the same renewal applied, and is
+    /// held to `expect` (`verified`, `dispatched` or `unverified`).
+    pub fn confirm(&self, expect: &str) -> Result<(), String> {
+        let offer = self
+            .act
+            .take_offer()
+            .ok_or("no action waits for confirmation")?;
+        let ActionOutcome::NeedsConfirmation(ticket) = &offer.report.outcome else {
+            return Err("the waiting action does not need confirmation".into());
+        };
+        let renewal = self.act.action_renewal();
+        let menu_before = renewal
+            .menu_baseline(&offer.request)
+            .map_err(|issue| issue.message)?;
+        let mut report =
+            self.act
+                .engines()
+                .invoke_confirmed(&offer.request, &offer.app, offer.mode, ticket);
+        renewal.renew_report(&offer.request, &mut report, &menu_before);
+        if let ActionOutcome::NotDone(issue) = &report.outcome {
+            return Err(format!(
+                "the confirmed action did not run: {}",
+                issue.message
+            ));
+        }
+        let issues: Vec<&str> = report
+            .receipt
+            .issues
+            .iter()
+            .filter(|issue| issue.kind != IssueKind::Downgraded)
+            .map(|issue| kind_name(issue.kind))
+            .collect();
+        if !issues.is_empty() {
+            return Err(format!("the confirmed action returned issues {issues:?}"));
+        }
+        let summary = ActionSummary::of(&offer.request, &report);
+        let met = match expect {
+            "verified" => summary.dispatched && summary.verified,
+            "dispatched" => summary.dispatched,
+            "unverified" => summary.dispatched && !summary.verified,
+            other => return Err(format!("unknown confirm outcome `{other}`")),
+        };
+        if !met {
+            return Err(format!(
+                "the confirmed action did not meet `{expect}` (dispatched {}, verified {})",
+                summary.dispatched, summary.verified
             ));
         }
         Ok(())

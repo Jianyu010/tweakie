@@ -1,0 +1,38 @@
+id = "live-type"
+title = "Type focuses an advertising field, asks its own confirmation, and verifies the value"
+tier = "weekly"
+status = "probation"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["any"]
+repeats = 1
+budget_minutes = 2
+notes = """
+Live on the committed WPF fixture app; there is no nightly Windows desktop, so this runs
+when a person selects it on Windows. The field advertises `text`, so a granted `type` still asks
+for confirmation and nothing runs: the receipt says needs-confirmation and reports no dispatch.
+The confirmed action focuses the field in the bound window, sends the text as key events without
+touching the clipboard, and verifies it by the changed value; the result carries no text.
+"""
+
+[setup]
+recent_activity = false
+allow = ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"]
+policy = "../../fixtures/policy-type.json"
+binding = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+snapshot = "../../fixtures/windows-type.toml"
+
+[[steps]]
+open = { app = "powershell.exe", file = "../../fixtures/windows-type.ps1" }
+
+[[steps]]
+wait = 2.0
+
+[[steps]]
+snapshot = "controls"
+
+[[steps]]
+act = { node = "field", verb = "type", text = "typed", expect = "needs-confirmation" }
+
+[[steps]]
+confirm = "verified"

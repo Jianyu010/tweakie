@@ -53,17 +53,20 @@ EVAL_FAMILIES = {"context-quality"}
 PLATFORMS = {"macos", "windows"}
 BACKENDS = {"any", "claude-code", "anthropic-api", "openai-compatible"}
 DIFFERS_BY = {"wording", "state", "route"}
-STEPS = {"open", "front", "wait", "act", "look", "ask", "snapshot", "read"}
+STEPS = {"open", "front", "wait", "act", "confirm", "look", "ask", "snapshot", "read"}
 # The outcomes a live act step's receipt may be held to (#520).
 ACT_OUTCOMES = {
     "verified",
     "dispatched",
     "unverified",
     "needs-authorization",
+    "needs-confirmation",
     "renewed",
     "in-view",
     "opened",
 }
+# The outcomes a `confirm` step's receipt may be held to.
+CONFIRM_OUTCOMES = {"verified", "dispatched", "unverified"}
 # The keys and codes `FixtureControl` accepts (src/usecase/src/tree.rs).
 FIXTURE_KEYS = {
     "alias",
@@ -76,7 +79,7 @@ FIXTURE_KEYS = {
     "expanded",
     "optional",
 }
-FIXTURE_ACTIONS = {"invoke", "value", "toggle", "select", "expand", "collapse", "scroll"}
+FIXTURE_ACTIONS = {"invoke", "value", "toggle", "select", "expand", "collapse", "scroll", "text"}
 FIXTURE_STATES = {
     "toggled": {"on", "off", "indeterminate"},
     "selected": {"selected", "unselected"},
@@ -429,7 +432,7 @@ def check_case(c: Case) -> list[str]:
     has_look = any("look" in step for step in steps)
     has_ask = any("ask" in step for step in steps)
     checks = any(
-        isinstance(step, dict) and any(k in step for k in ("snapshot", "read", "act"))
+        isinstance(step, dict) and any(k in step for k in ("snapshot", "read", "act", "confirm"))
         for step in steps
     )
     if c.runnable and not expect and not d.get("judge") and not has_look and not checks:
@@ -490,6 +493,7 @@ def check_steps(where: str, c: Case) -> list[str]:
                 "node",
                 "verb",
                 "value",
+                "text",
                 "direction",
                 "name",
                 "role",
@@ -509,6 +513,7 @@ def check_steps(where: str, c: Case) -> list[str]:
                     for k in (
                         "snapshot",
                         "value",
+                        "text",
                         "direction",
                         "name",
                         "role",
@@ -575,6 +580,24 @@ def check_steps(where: str, c: Case) -> list[str]:
                     )
                 if "role" in value and not value["role"].strip():
                     out.append(f"{where}: step {i} `act.role` must not be blank")
+                # `type` carries its string in `text`; no other verb reads it.
+                if value["verb"] == "type":
+                    if not value.get("text", "").strip():
+                        out.append(
+                            f"{where}: step {i} `act` with verb `type` needs a non-empty `text`"
+                        )
+                    if any(k in value for k in ("value", "direction", "name", "role")):
+                        out.append(
+                            f"{where}: step {i} `act` with verb `type` takes only `text`"
+                        )
+                elif "text" in value:
+                    out.append(f"{where}: step {i} `act.text` belongs to the `type` verb")
+        elif kind == "confirm" and (
+            not isinstance(value, str) or value not in CONFIRM_OUTCOMES
+        ):
+            out.append(
+                f"{where}: step {i} `confirm` must be one of {sorted(CONFIRM_OUTCOMES)}"
+            )
         elif kind == "snapshot" and (not isinstance(value, str) or not value.strip()):
             out.append(f"{where}: step {i} `snapshot` takes a label")
         elif kind == "read":
@@ -627,7 +650,9 @@ def check_steps(where: str, c: Case) -> list[str]:
             out.append(f"{where}: step {i} `ask` takes the question")
     asks = [i for i, s in enumerate(steps) if "ask" in s]
     looks = [i for i, s in enumerate(steps) if "look" in s]
-    checks = [i for i, s in enumerate(steps) if any(k in s for k in ("snapshot", "read", "act"))]
+    checks = [
+        i for i, s in enumerate(steps) if any(k in s for k in ("snapshot", "read", "act", "confirm"))
+    ]
     if looks:
         if asks:
             out.append(f"{where}: a case takes either `ask` or `look`, never both")

@@ -1025,6 +1025,9 @@ impl UiRole {
                 | Self::CheckBox
                 | Self::RadioButton
                 | Self::ComboBox
+                // A document accepts text and often scrolls: probing it is what lets `type`
+                // prove the node takes input before anything is focused.
+                | Self::Document
         )
     }
 }
@@ -1040,6 +1043,9 @@ pub enum NodeActionKind {
     Expand,
     Collapse,
     Scroll,
+    /// The node takes text input (UI Automation TextPattern). Advertised only, never executed
+    /// here: `type` focuses the node and sends text through the platform input path.
+    Text,
 }
 
 impl NodeActionKind {
@@ -1053,6 +1059,7 @@ impl NodeActionKind {
             Self::Expand => "expand",
             Self::Collapse => "collapse",
             Self::Scroll => "scroll",
+            Self::Text => "text",
         }
     }
 
@@ -1067,6 +1074,7 @@ impl NodeActionKind {
             Self::Expand => Some(contracts::NodeVerb::Expand),
             Self::Collapse => Some(contracts::NodeVerb::Collapse),
             Self::Scroll => Some(contracts::NodeVerb::Scroll),
+            Self::Text => Some(contracts::NodeVerb::Type),
         }
     }
 }
@@ -1165,8 +1173,9 @@ pub enum MouseButton {
 
 // ---- quiet node actions (P6) -----------------------------------------------------------
 
-/// What to do to one accessibility node through its platform pattern.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What to do to one accessibility node. Every variant but `Type` acts through the node's
+/// platform pattern; `Type` focuses the node and sends text as input.
+#[derive(Clone, PartialEq, Eq)]
 pub enum NodeAction {
     /// Activate the node (UI Automation InvokePattern, AX `AXPress`).
     Invoke,
@@ -1195,6 +1204,35 @@ pub enum NodeAction {
         role: Option<String>,
         direction: ScrollDirection,
     },
+    /// Focus the node and send `text` as input. The one action that changes focus and types; it
+    /// never writes the clipboard, and its payload is kept out of every `Debug` rendering.
+    Type(String),
+}
+
+impl fmt::Debug for NodeAction {
+    /// The typed text is a payload the record must never carry, so it is redacted even when a
+    /// caller formats a request for a log or an error.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invoke => f.write_str("Invoke"),
+            Self::SetValue(value) => write!(f, "SetValue({value:?})"),
+            Self::Toggle => f.write_str("Toggle"),
+            Self::Select => f.write_str("Select"),
+            Self::Expand => f.write_str("Expand"),
+            Self::Collapse => f.write_str("Collapse"),
+            Self::Scroll(direction) => write!(f, "Scroll({})", direction.as_str()),
+            Self::ScrollTo {
+                name,
+                role,
+                direction,
+            } => write!(
+                f,
+                "ScrollTo {{ name: {name:?}, role: {role:?}, direction: {} }}",
+                direction.as_str()
+            ),
+            Self::Type(_) => f.write_str("Type(<redacted>)"),
+        }
+    }
 }
 
 /// The direction a scroll moves a container's viewport.
@@ -1751,6 +1789,14 @@ mod tests {
         assert_eq!(policy.exclusion(&own), Exclusion::SelfPanel);
         // The existing deny answer still covers every non-allowed case.
         assert!(policy.is_excluded(&own));
+    }
+
+    #[test]
+    fn a_type_payload_never_reaches_a_debug_rendering() {
+        let action = NodeAction::Type("private words".into());
+        let rendered = format!("{action:?}");
+        assert_eq!(rendered, "Type(<redacted>)");
+        assert!(!rendered.contains("private"));
     }
 
     #[test]

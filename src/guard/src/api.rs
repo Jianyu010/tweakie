@@ -555,7 +555,11 @@ impl Guard {
             };
         book.usage.begin_hour(now);
         book.usage.check(&budget, grant.as_ref())?;
-        if policy.irreversible.iter().any(|verb| verb == &request.verb) {
+        // An input verb is confirmed by contract even when no policy names it, so a policy edit
+        // can never turn a standing grant into a silent write.
+        if contracts::always_confirmed(&request.verb)
+            || policy.irreversible.iter().any(|verb| verb == &request.verb)
+        {
             book.tickets.prune(ticket_now);
             let ticket = book.tickets.issue(
                 ticket_fingerprint(app, mode, request),
@@ -1004,6 +1008,32 @@ mod tests {
             .check_at(action(&request, ActMode::Inline), t0())
             .unwrap_err();
         assert_eq!(budget_spent.kind, IssueKind::OverBudget);
+    }
+
+    #[test]
+    fn an_input_verb_needs_confirmation_even_when_no_policy_names_it() {
+        // A standing grant covers `type`, but the contract still asks the user every time; a
+        // policy file that omits the irreversible list cannot make the write silent.
+        let mut policy = policy(&["type"], budget(1, 1));
+        policy.irreversible.clear();
+        let (guard, _, _) = guard(policy);
+        let request = ActionRequest {
+            verb: "type".into(),
+            target: None,
+            args: serde_json::json!({ "text": "hello" }),
+        };
+        let GuardVerdict::NeedsConfirmation(ticket) = guard
+            .check_at(action(&request, ActMode::Inline), t0())
+            .unwrap()
+        else {
+            panic!("an input verb must need confirmation");
+        };
+        assert_eq!(
+            guard
+                .check_confirmed_at(action(&request, ActMode::Inline), &ticket, t0())
+                .unwrap(),
+            GuardVerdict::Allow
+        );
     }
 
     #[test]

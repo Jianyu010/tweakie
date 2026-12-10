@@ -27,6 +27,7 @@ mod process;
 mod proxy;
 mod screen;
 mod screenshot;
+mod send_text;
 mod uia;
 mod winevent;
 

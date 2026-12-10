@@ -613,6 +613,7 @@ fn steps(
                 node,
                 verb,
                 value,
+                text,
                 direction,
                 name,
                 role,
@@ -627,6 +628,7 @@ fn steps(
                             node,
                             verb,
                             value.as_deref(),
+                            text.as_deref(),
                             direction.as_deref(),
                             name.as_deref(),
                             role.as_deref(),
@@ -655,6 +657,17 @@ fn steps(
                     )
                     .map_err(|reason| format!("step {}: {reason}", i + 1))?;
                 }
+            }
+            Step::Confirm(expect) => {
+                if case.file.setup.binding.is_none() {
+                    return Err(format!(
+                        "step {}: `confirm` needs a live case with `setup.binding`",
+                        i + 1
+                    ));
+                }
+                live_tools(&mut live, case, driver, host, workdir)?
+                    .confirm(expect)
+                    .map_err(|reason| format!("step {}: {reason}", i + 1))?;
             }
             Step::Ask(_) => {
                 // Watches start before the timer, so registering them is not mistaken for
