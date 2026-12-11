@@ -14,9 +14,9 @@
   bound window by its handle after those checks; macOS reports the capability unsupported.
   Nothing is written to the app, so the read remains read-only.
 
-  Visibility and stopping use what the read already has: every result carries the existing
-  evidence trail (tool, time, method) so a background read is distinguishable from a foreground
-  one, and the session's cancellation and pause still stop it — there is no separate indicator,
+  Visibility and stopping use what the read already has: it stays a model-requested, read-only
+  tool call, and its result keeps the existing evidence provenance (tool, time and method),
+  while the session's cancellation and pause still stop it — there is no separate indicator,
   audit line or policy switch.
 
   The local gates pass: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets
