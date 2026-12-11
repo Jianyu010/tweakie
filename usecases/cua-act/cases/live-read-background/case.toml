@@ -1,0 +1,47 @@
+id = "live-read-background"
+title = "A read of the bound window succeeds while another app is in front"
+tier = "weekly"
+status = "probation"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["any"]
+repeats = 1
+budget_minutes = 2
+notes = """
+Live on the committed WinForms fixture app; there is no nightly Windows desktop, so this runs
+when a person selects it on Windows. The case binds the PowerShell fixture window, then opens a
+second app in front. A background snapshot still describes the bound window and resolves every
+fixture control, a read of the earlier reference recovers through a background re-read, and the
+same read without `background` is refused because the foreground app is not the captured one.
+"""
+
+[setup]
+recent_activity = false
+allow = ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"]
+policy = "../../fixtures/policy-granted.json"
+binding = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+snapshot = "../../fixtures/windows-controls.toml"
+
+[[steps]]
+open = { app = "powershell.exe", file = "../../fixtures/windows-controls.ps1" }
+
+[[steps]]
+wait = 2.0
+
+[[steps]]
+snapshot = "bound"
+
+[[steps]]
+open = { app = "notepad.exe", file = "../../fixtures/note.txt" }
+
+[[steps]]
+wait = 1.5
+
+[[steps]]
+snapshot_background = "behind"
+
+[[steps]]
+read = { snapshot = "bound", node = "toggle", expect = "recovered", background = true }
+
+[[steps]]
+read = { snapshot = "behind", node = "toggle", expect = "failed" }

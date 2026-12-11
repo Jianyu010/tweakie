@@ -130,11 +130,19 @@ pub enum TweakieTool {
     /// the read it is based on and is gated by Guard in a later step.
     ContentEdit { request: ContentEditRequest },
     /// Read the captured (or bound) window's accessibility tree and make its nodes addressable
-    /// inside one snapshot. Read-only: no screenshot, pixel or focus read.
-    DesktopSnapshot { scope: SnapshotScope },
+    /// inside one snapshot. Read-only: no screenshot, pixel or focus read. A background read
+    /// reads the bound window while another window may be in front; it needs a bound window.
+    DesktopSnapshot {
+        scope: SnapshotScope,
+        background: bool,
+    },
     /// Read one node by a reference from the current snapshot. Read-only and bounded; an
-    /// expired, ambiguous or missing reference is a note, never a positional guess.
-    DesktopRead { reference: NodeRef },
+    /// expired, ambiguous or missing reference is a note, never a positional guess. Background
+    /// reads the bound window without the foreground rule.
+    DesktopRead {
+        reference: NodeRef,
+        background: bool,
+    },
     /// Act on the captured window through the quiet accessibility engine, behind Guard (P6).
     /// The model names a verb, a target and explicitly the mode; it never names an engine or
     /// confirms its own action.
@@ -250,6 +258,7 @@ mod tests {
         assert_eq!(ToolName::parse(read.name()), Some(ToolName::ContentRead));
         let snapshot = TweakieTool::DesktopSnapshot {
             scope: SnapshotScope::Foreground,
+            background: false,
         };
         assert_eq!(snapshot.name(), DESKTOP_SNAPSHOT);
         let node = TweakieTool::DesktopRead {
@@ -257,6 +266,7 @@ mod tests {
                 snapshot: crate::SnapshotId("s-1".into()),
                 node: crate::NodeId("n-1".into()),
             },
+            background: false,
         };
         assert_eq!(node.name(), DESKTOP_READ);
         let act = TweakieTool::DesktopAct {

@@ -68,16 +68,20 @@ pub(crate) fn tool_input(tool: &TweakieTool) -> Value {
             }
             Value::Object(object)
         }
-        TweakieTool::DesktopSnapshot { scope } => {
+        TweakieTool::DesktopSnapshot { scope, background } => {
             let scope = match scope {
                 SnapshotScope::Foreground => "foreground",
                 SnapshotScope::BoundWindow => "bound-window",
             };
-            serde_json::json!({ "scope": scope })
+            serde_json::json!({ "scope": scope, "background": background })
         }
-        TweakieTool::DesktopRead { reference } => serde_json::json!({
+        TweakieTool::DesktopRead {
+            reference,
+            background,
+        } => serde_json::json!({
             "snapshot": reference.snapshot.0,
             "node": reference.node.0,
+            "background": background,
         }),
         TweakieTool::DesktopAct { request, mode } => serde_json::json!({
             "verb": request.verb,
@@ -118,15 +122,20 @@ pub(crate) fn parse_tool(name: &str, input: &Value) -> TweakieTool {
         Some(ToolName::ContentRead) => parse_content_read(input).unwrap_or_else(unknown),
         Some(ToolName::ContentEdit) => parse_content_edit(input).unwrap_or_else(unknown),
         Some(ToolName::DesktopSnapshot) => {
-            match input.get("scope").and_then(|value| value.as_str()) {
-                Some("foreground") => TweakieTool::DesktopSnapshot {
-                    scope: SnapshotScope::Foreground,
-                },
-                Some("bound-window") => TweakieTool::DesktopSnapshot {
-                    scope: SnapshotScope::BoundWindow,
-                },
-                _ => unknown(),
+            let scope = match input.get("scope").and_then(|value| value.as_str()) {
+                Some("foreground") => SnapshotScope::Foreground,
+                Some("bound-window") => SnapshotScope::BoundWindow,
+                _ => return unknown(),
+            };
+            let Some(background) = parse_background(input) else {
+                return unknown();
+            };
+            // Background reads the bound window; a foreground scope names whatever window is
+            // in front, so the two choices contradict each other.
+            if background && scope == SnapshotScope::Foreground {
+                return unknown();
             }
+            TweakieTool::DesktopSnapshot { scope, background }
         }
         Some(ToolName::DesktopRead) => match (
             input.get("snapshot").and_then(|value| value.as_str()),
@@ -135,11 +144,15 @@ pub(crate) fn parse_tool(name: &str, input: &Value) -> TweakieTool {
             (Some(snapshot), Some(node))
                 if !snapshot.trim().is_empty() && !node.trim().is_empty() =>
             {
+                let Some(background) = parse_background(input) else {
+                    return unknown();
+                };
                 TweakieTool::DesktopRead {
                     reference: NodeRef {
                         snapshot: contracts::SnapshotId(snapshot.into()),
                         node: contracts::NodeId(node.into()),
                     },
+                    background,
                 }
             }
             _ => unknown(),
@@ -156,6 +169,16 @@ fn optional_text(object: &Map<String, Value>, key: &str) -> Result<Option<String
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) if !text.trim().is_empty() => Ok(Some(text.clone())),
         Some(_) => Err(()),
+    }
+}
+
+/// A read's explicit background choice: absent is `false`, a boolean is read, and any other
+/// type is refused. `None` means the call is malformed.
+fn parse_background(input: &Value) -> Option<bool> {
+    match input.get("background") {
+        None => Some(false),
+        Some(Value::Bool(background)) => Some(*background),
+        Some(_) => None,
     }
 }
 
@@ -567,13 +590,14 @@ mod tests {
         assert_eq!(
             snapshot,
             TweakieTool::DesktopSnapshot {
-                scope: SnapshotScope::BoundWindow
+                scope: SnapshotScope::BoundWindow,
+                background: false,
             }
         );
         assert_eq!(snapshot.name(), "desktop.snapshot");
         assert_eq!(
             tool_input(&snapshot),
-            serde_json::json!({ "scope": "bound-window" })
+            serde_json::json!({ "scope": "bound-window", "background": false })
         );
 
         let read = parse_tool(
@@ -586,13 +610,63 @@ mod tests {
                 reference: NodeRef {
                     snapshot: contracts::SnapshotId("s-1".into()),
                     node: contracts::NodeId("uia-rt:1.2".into()),
-                }
+                },
+                background: false,
             }
         );
         assert_eq!(
             tool_input(&read),
-            serde_json::json!({ "snapshot": "s-1", "node": "uia-rt:1.2" })
+            serde_json::json!({ "snapshot": "s-1", "node": "uia-rt:1.2", "background": false })
         );
+    }
+
+    #[test]
+    fn a_background_read_is_explicit_and_kept() {
+        let snapshot = parse_tool(
+            "desktop.snapshot",
+            &serde_json::json!({ "scope": "bound-window", "background": true }),
+        );
+        assert!(
+            matches!(&snapshot, TweakieTool::DesktopSnapshot { background, .. } if *background),
+            "{snapshot:?}"
+        );
+        assert_eq!(tool_input(&snapshot)["background"], true);
+
+        let read = parse_tool(
+            "desktop.read",
+            &serde_json::json!({ "snapshot": "s-1", "node": "n-1", "background": true }),
+        );
+        assert!(
+            matches!(&read, TweakieTool::DesktopRead { background, .. } if *background),
+            "{read:?}"
+        );
+        assert_eq!(tool_input(&read)["background"], true);
+    }
+
+    #[test]
+    fn a_contradictory_or_malformed_background_request_is_refused() {
+        for (name, input) in [
+            // A foreground scope names whatever window is in front; background names the bound
+            // window. Sending both is ambiguous.
+            (
+                "desktop.snapshot",
+                serde_json::json!({ "scope": "foreground", "background": true }),
+            ),
+            (
+                "desktop.snapshot",
+                serde_json::json!({ "scope": "bound-window", "background": "yes" }),
+            ),
+            (
+                "desktop.read",
+                serde_json::json!({ "snapshot": "s-1", "node": "n-1", "background": 1 }),
+            ),
+        ] {
+            let tool = parse_tool(name, &input);
+            assert!(
+                matches!(&tool, TweakieTool::Unknown { name: seen, .. } if seen == name),
+                "{input} parsed to {tool:?}"
+            );
+        }
     }
 
     #[test]

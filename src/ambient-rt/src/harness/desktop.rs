@@ -47,13 +47,19 @@ pub fn desktop_snapshot_spec() -> AgentToolSpec {
                       actions= list names the semantic actions the node reports; no list means \
                       unknown, not unsupported. selected, unselected, expanded, collapsed, \
                       toggled= and value= facets show the state the node's platform reports; an \
-                      absent facet is unknown. Read-only: it never screenshots, focuses or \
-                      moves the pointer."
+                      absent facet is unknown. A background read reads the bound window while \
+                      another window is in front, without raising or focusing it. Read-only: it \
+                      never screenshots, focuses or moves the pointer."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
-                "scope": { "type": "string", "enum": ["foreground", "bound-window"] }
+                "scope": { "type": "string", "enum": ["foreground", "bound-window"] },
+                "background": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Read the bound window even while another window is in front. Needs `scope: \"bound-window\"` and a live binding; the window, process and capture checks still apply. Default false."
+                }
             },
             "required": ["scope"]
         }),
@@ -70,14 +76,20 @@ pub fn desktop_read_spec() -> AgentToolSpec {
                       facet the node's platform does not report is omitted, never guessed. A \
                       reference from an earlier snapshot, or no current snapshot, is re-read \
                       once in a fresh snapshot and the result names its id; a node missing from \
-                      the current snapshot, or an ambiguous one, is not re-snapshotted. \
-                      Read-only."
+                      the current snapshot, or an ambiguous one, is not re-snapshotted. A \
+                      background read reads the bound window while another window is in front; \
+                      an ordinary read keeps the foreground rule. Read-only."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
                 "snapshot": { "type": "string" },
-                "node": { "type": "string" }
+                "node": { "type": "string" },
+                "background": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Read the bound window even while another window is in front, skipping the foreground rule but keeping every binding check. A refresh caused by an expired reference follows the same choice. Default false."
+                }
             },
             "required": ["snapshot", "node"]
         }),
@@ -127,7 +139,13 @@ impl DesktopTools {
         }
     }
 
-    fn snapshot(&self, call: &ToolCall, cancel: &Cancel, scope: SnapshotScope) -> ToolResult {
+    fn snapshot(
+        &self,
+        call: &ToolCall,
+        cancel: &Cancel,
+        scope: SnapshotScope,
+        background: bool,
+    ) -> ToolResult {
         if cancel.is_cancelled() {
             return cancelled(call);
         }
@@ -141,7 +159,9 @@ impl DesktopTools {
                 ),
             );
         };
-        if scope == SnapshotScope::BoundWindow && binding.window.is_none() {
+        // A background read is of the bound window; without one there is nothing to read while
+        // another window is in front.
+        if (background || scope == SnapshotScope::BoundWindow) && binding.window.is_none() {
             return ToolResult::failed(
                 call.id.clone(),
                 Issue::new(
@@ -157,6 +177,7 @@ impl DesktopTools {
             expected_pid: Some(binding.pid),
             expected_window: binding.window,
             expected_started_at: binding.started_at,
+            allow_background: background,
             ..UiTreeRequest::default()
         };
         let root = match self.driver.ui_tree(&request) {
@@ -207,9 +228,31 @@ impl DesktopTools {
         }
     }
 
-    fn read(&self, call: &ToolCall, cancel: &Cancel, reference: &NodeRef) -> ToolResult {
+    fn read(
+        &self,
+        call: &ToolCall,
+        cancel: &Cancel,
+        reference: &NodeRef,
+        background: bool,
+    ) -> ToolResult {
         if cancel.is_cancelled() {
             return cancelled(call);
+        }
+        // A background read is of the bound window; without one there is nothing to read while
+        // another window is in front.
+        if background
+            && self
+                .binding
+                .as_ref()
+                .is_some_and(|binding| binding.window.is_none())
+        {
+            return ToolResult::failed(
+                call.id.clone(),
+                Issue::new(
+                    IssueKind::PermissionDenied,
+                    "this app exposes no bound top-level window to read",
+                ),
+            );
         }
         let mut refreshed = None;
         let (snapshot, node_id) = match self.snapshots.resolve(reference) {
@@ -232,10 +275,10 @@ impl DesktopTools {
                 if let Err(issue) = self.check_binding(binding, DESKTOP_READ) {
                     return ToolResult::failed(call.id.clone(), issue);
                 }
-                if let Err(issue) = self.check_foreground(binding, DESKTOP_READ) {
+                if !background && let Err(issue) = self.check_foreground(binding, DESKTOP_READ) {
                     return ToolResult::failed(call.id.clone(), issue);
                 }
-                match self.refresh(binding, call, reference, expiry, cancel) {
+                match self.refresh(binding, call, reference, expiry, cancel, background) {
                     Ok((snapshot, node, id)) => {
                         refreshed = Some(id);
                         (snapshot, node)
@@ -285,7 +328,7 @@ impl DesktopTools {
             if let Err(issue) = self.check_binding(binding, DESKTOP_READ) {
                 return ToolResult::failed(call.id.clone(), issue);
             }
-            if let Err(issue) = self.check_foreground(binding, DESKTOP_READ) {
+            if !background && let Err(issue) = self.check_foreground(binding, DESKTOP_READ) {
                 return ToolResult::failed(call.id.clone(), issue);
             }
         }
@@ -348,11 +391,13 @@ impl DesktopTools {
         reference: &NodeRef,
         expiry: driver::Expiry,
         cancel: &Cancel,
+        background: bool,
     ) -> Result<(Arc<UiSnapshot>, NodeId, SnapshotId), Box<ToolResult>> {
         let request = UiTreeRequest {
             expected_pid: Some(binding.pid),
             expected_window: binding.window,
             expected_started_at: binding.started_at,
+            allow_background: background,
             ..UiTreeRequest::default()
         };
         let root = match self.driver.ui_tree(&request) {
@@ -625,8 +670,13 @@ pub(crate) fn check_foreground(
 impl ToolDispatchPort for DesktopTools {
     fn call(&self, call: &ToolCall, cancel: &Cancel) -> ToolResult {
         match &call.tool {
-            TweakieTool::DesktopSnapshot { scope } => self.snapshot(call, cancel, *scope),
-            TweakieTool::DesktopRead { reference } => self.read(call, cancel, reference),
+            TweakieTool::DesktopSnapshot { scope, background } => {
+                self.snapshot(call, cancel, *scope, *background)
+            }
+            TweakieTool::DesktopRead {
+                reference,
+                background,
+            } => self.read(call, cancel, reference, *background),
             // `ToolHost` routes by the catalog name before dispatch, so this handler never
             // receives another tool (or a malformed one) in production. A direct caller gets a
             // note instead of an untyped run.
@@ -948,6 +998,7 @@ mod tests {
             tools,
             TweakieTool::DesktopSnapshot {
                 scope: SnapshotScope::Foreground,
+                background: false,
             },
         )
     }
@@ -972,6 +1023,7 @@ mod tests {
                     snapshot: snapshot.clone(),
                     node: contracts::NodeId(node.into()),
                 },
+                background: false,
             },
         )
     }
@@ -1330,6 +1382,7 @@ mod tests {
             &tools,
             TweakieTool::DesktopSnapshot {
                 scope: SnapshotScope::BoundWindow,
+                background: false,
             },
         );
         assert_eq!(bounded.issues[0].kind, IssueKind::PermissionDenied);
@@ -1362,6 +1415,7 @@ mod tests {
                 id: ToolCallId("call-1".into()),
                 tool: TweakieTool::DesktopSnapshot {
                     scope: SnapshotScope::Foreground,
+                    background: false,
                 },
             },
             &cancel,
@@ -1438,5 +1492,166 @@ mod tests {
             unbound.check(ActMode::Background).unwrap_err().kind,
             IssueKind::PermissionDenied
         );
+    }
+
+    fn background_snapshot(tools: &DesktopTools) -> ToolResult {
+        call(
+            tools,
+            TweakieTool::DesktopSnapshot {
+                scope: SnapshotScope::BoundWindow,
+                background: true,
+            },
+        )
+    }
+
+    fn background_read(tools: &DesktopTools, snapshot: &SnapshotId, node: &str) -> ToolResult {
+        call(
+            tools,
+            TweakieTool::DesktopRead {
+                reference: NodeRef {
+                    snapshot: snapshot.clone(),
+                    node: contracts::NodeId(node.into()),
+                },
+                background: true,
+            },
+        )
+    }
+
+    fn another_app_in_front(fake: &Fake) {
+        fake.set(|state| {
+            state.foreground_id = Some("other.app".into());
+            state.foreground_pid = 99;
+        });
+    }
+
+    #[test]
+    fn a_background_snapshot_and_read_the_bound_window_while_another_app_is_in_front() {
+        let fake = std::sync::Arc::new(Fake::new(tree()));
+        let tools = tools(&fake);
+        another_app_in_front(&fake);
+
+        let taken = background_snapshot(&tools);
+        assert!(taken.issues.is_empty(), "{:?}", taken.issues);
+        {
+            let requests = fake.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].allow_background);
+            assert_eq!(requests[0].expected_window, Some(WINDOW));
+            assert_eq!(requests[0].expected_pid, Some(PID));
+        }
+        let id = snapshot_id(&taken);
+
+        // The ordinary read keeps its foreground rule and is refused while another app is in
+        // front, even though the reference itself is current.
+        let ordinary = read(&tools, &id, "uia-rt:1.1");
+        assert_eq!(ordinary.issues[0].kind, IssueKind::Failed);
+        assert_eq!(fake.performed.load(Ordering::Relaxed), 0);
+
+        // The background read skips only that rule: the same reference, the same binding.
+        let read = background_read(&tools, &id, "uia-rt:1.1");
+        assert!(read.issues.is_empty(), "{:?}", read.issues);
+        assert!(text(&read).contains("name: \"Save\""), "{}", text(&read));
+        assert_eq!(fake.performed.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_background_reference_refresh_reads_the_bound_window() {
+        let fake = std::sync::Arc::new(Fake::new(tree()));
+        let tools = tools(&fake);
+        let first = snapshot_id(&snapshot(&tools));
+        another_app_in_front(&fake);
+        // A second read replaces the store, so the first reference is expired and its read must
+        // go back to the driver; the refresh has to carry the background choice too.
+        let second = background_snapshot(&tools);
+        assert!(second.issues.is_empty(), "{:?}", second.issues);
+
+        let recovered = background_read(&tools, &first, "uia-rt:1.1");
+        assert!(recovered.issues.is_empty(), "{:?}", recovered.issues);
+        assert!(
+            text(&recovered).contains("the earlier reference expired"),
+            "{}",
+            text(&recovered)
+        );
+        let requests = fake.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            3,
+            "snapshot, background snapshot and refresh"
+        );
+        assert!(!requests[0].allow_background);
+        assert!(requests[1].allow_background);
+        assert!(
+            requests[2].allow_background,
+            "the refresh carries the choice"
+        );
+    }
+
+    #[test]
+    fn a_background_read_refuses_without_a_binding_or_a_bound_window() {
+        let fake = std::sync::Arc::new(Fake::new(tree()));
+        fake.policy.set(vec![APP.into()]);
+        let unbound = DesktopTools::new(
+            fake.clone(),
+            fake.policy.clone(),
+            None,
+            std::sync::Arc::new(SnapshotStore::new()),
+        );
+        let result = background_snapshot(&unbound);
+        assert_eq!(result.issues[0].kind, IssueKind::PermissionDenied);
+        assert!(result.issues[0].message.contains("no live binding"));
+
+        let windowless = DesktopTools::new(
+            fake.clone(),
+            fake.policy.clone(),
+            Some(DesktopBinding {
+                window: None,
+                ..binding()
+            }),
+            std::sync::Arc::new(SnapshotStore::new()),
+        );
+        let result = background_snapshot(&windowless);
+        assert_eq!(result.issues[0].kind, IssueKind::PermissionDenied);
+        assert!(
+            result.issues[0]
+                .message
+                .contains("no bound top-level window")
+        );
+        let result = background_read(&windowless, &SnapshotId("s-1".into()), "n-1");
+        assert_eq!(result.issues[0].kind, IssueKind::PermissionDenied);
+        assert!(
+            result.issues[0]
+                .message
+                .contains("no bound top-level window")
+        );
+        assert_eq!(fake.reads.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_background_read_still_refuses_a_closed_window_a_reused_pid_or_a_pause() {
+        let fake = std::sync::Arc::new(Fake::new(tree()));
+        let tools = tools(&fake);
+        another_app_in_front(&fake);
+
+        fake.set(|state| state.window_open = false);
+        let closed = background_snapshot(&tools);
+        assert_eq!(closed.issues[0].kind, IssueKind::Expired);
+        assert!(closed.issues[0].message.contains("closed"));
+
+        fake.set(|state| {
+            state.window_open = true;
+            state.current_started_at = Some(2_000);
+        });
+        let reused = background_snapshot(&tools);
+        assert_eq!(reused.issues[0].kind, IssueKind::Expired);
+        assert!(reused.issues[0].message.contains("reused"));
+
+        fake.set(|state| {
+            state.current_started_at = Some(1_000);
+            state.paused = true;
+        });
+        let paused = background_snapshot(&tools);
+        assert_eq!(paused.issues[0].kind, IssueKind::PermissionDenied);
+        assert!(paused.issues[0].message.contains("paused"));
+        assert_eq!(fake.reads.load(Ordering::Relaxed), 0);
     }
 }

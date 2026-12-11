@@ -5676,6 +5676,7 @@ mod tests {
                 id: ToolCallId("live-snapshot".into()),
                 tool: TweakieTool::DesktopSnapshot {
                     scope: SnapshotScope::Foreground,
+                    background: false,
                 },
             },
             &Cancel::default(),
@@ -5713,6 +5714,7 @@ mod tests {
                         snapshot: SnapshotId(snapshot_id),
                         node: NodeId(node),
                     },
+                    background: false,
                 },
             },
             &Cancel::default(),

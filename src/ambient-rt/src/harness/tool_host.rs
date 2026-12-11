@@ -300,6 +300,7 @@ mod tests {
             &host,
             TweakieTool::DesktopSnapshot {
                 scope: SnapshotScope::Foreground,
+                background: false,
             },
         );
         assert_eq!(snapshot.issues[0].kind, IssueKind::PermissionDenied);

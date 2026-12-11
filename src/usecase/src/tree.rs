@@ -270,13 +270,18 @@ pub enum Step {
     /// control the case's snapshot fixture names must resolve to exactly one node that
     /// advertises the actions and state the fixture declares.
     Snapshot(String),
+    /// The same read, taken while another window is in front, proving the bound window is read
+    /// through its binding rather than because it happens to be the foreground window.
+    SnapshotBackground(String),
     /// One bounded `desktop.read` through a reference from an earlier snapshot label. `expect`
     /// is `recovered` (the read took one fresh snapshot and returned only the node's detail), or
-    /// the issue kind a refusal must carry.
+    /// the issue kind a refusal must carry. `background` skips the foreground rule.
     Read {
         snapshot: String,
         node: String,
         expect: String,
+        #[serde(default)]
+        background: bool,
     },
     /// One `act` through the same dispatcher, Guard and engine ladder the model's tool call
     /// takes (P6, #470). A literal `snapshot`/`node` pair names a reference the run's store cannot
@@ -426,7 +431,11 @@ impl Case {
         self.file.steps.iter().any(|step| {
             matches!(
                 step,
-                Step::Snapshot(_) | Step::Read { .. } | Step::Act { .. } | Step::Batch { .. }
+                Step::Snapshot(_)
+                    | Step::SnapshotBackground(_)
+                    | Step::Read { .. }
+                    | Step::Act { .. }
+                    | Step::Batch { .. }
             )
         })
     }
@@ -658,7 +667,7 @@ fn numbers(file: &CaseFile) -> Result<(), String> {
                     ));
                 }
             }
-            Step::Snapshot(label) if label.trim().is_empty() => {
+            Step::Snapshot(label) | Step::SnapshotBackground(label) if label.trim().is_empty() => {
                 return Err(format!(
                     "step {}: `snapshot` label must not be blank",
                     i + 1
@@ -869,7 +878,7 @@ fn shape(file: &CaseFile) -> Result<(), String> {
     let last = file.steps.len().checked_sub(1);
     let mut labels = std::collections::BTreeSet::new();
     for (i, step) in file.steps.iter().enumerate() {
-        if let Step::Snapshot(label) = step
+        if let Step::Snapshot(label) | Step::SnapshotBackground(label) = step
             && !labels.insert(label)
         {
             return Err(format!(
@@ -904,7 +913,11 @@ fn shape(file: &CaseFile) -> Result<(), String> {
         || file.steps.iter().any(|step| {
             matches!(
                 step,
-                Step::Snapshot(_) | Step::Read { .. } | Step::Confirm(_) | Step::Batch { .. }
+                Step::Snapshot(_)
+                    | Step::SnapshotBackground(_)
+                    | Step::Read { .. }
+                    | Step::Confirm(_)
+                    | Step::Batch { .. }
             ) || matches!(step, Step::Act { snapshot: None, .. })
         });
     if live {
@@ -926,7 +939,7 @@ fn shape(file: &CaseFile) -> Result<(), String> {
         let mut earlier = std::collections::BTreeSet::new();
         for (i, step) in file.steps.iter().enumerate() {
             match step {
-                Step::Snapshot(label) => {
+                Step::Snapshot(label) | Step::SnapshotBackground(label) => {
                     earlier.insert(label.as_str());
                 }
                 Step::Act {
@@ -1022,7 +1035,11 @@ fn shape(file: &CaseFile) -> Result<(), String> {
         if !file.steps.iter().any(|step| {
             matches!(
                 step,
-                Step::Snapshot(_) | Step::Read { .. } | Step::Act { .. } | Step::Confirm(_)
+                Step::Snapshot(_)
+                    | Step::SnapshotBackground(_)
+                    | Step::Read { .. }
+                    | Step::Act { .. }
+                    | Step::Confirm(_)
             )
         }) {
             return Err("a case has exactly one `ask`, as its last step".into());

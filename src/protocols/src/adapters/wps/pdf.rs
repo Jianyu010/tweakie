@@ -142,6 +142,7 @@ impl PdfBackend {
             expected_pid: Some(pid),
             expected_window: window,
             expected_started_at: started_at,
+            allow_background: false,
         };
         let tree = self.uia.ui_tree(&request).map_err(|error| {
             Issue::new(

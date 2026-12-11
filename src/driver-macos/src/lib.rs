@@ -379,6 +379,11 @@ impl OsDriver for MacDriver {
     // (#240). The walk is bounded by depth and node count and never changes the user's state.
     fn ui_tree(&self, request: &UiTreeRequest) -> Result<UiNode> {
         autoreleasepool(|_| {
+            // The AX walk follows the app's AX-focused window, which is only the bound one while
+            // the app is frontmost. A background read is not open on this platform yet.
+            if request.allow_background {
+                return Err(DriverError::unsupported("ui_tree", Platform::MacOs));
+            }
             if !ax::trusted() {
                 return Err(DriverError::PermissionDenied(Permission::Accessibility));
             }
