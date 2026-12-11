@@ -779,11 +779,17 @@ impl ContentTools {
                     ));
                 }
                 if !applied.undo_record_closed {
-                    issues.push(Issue::new(
-                        IssueKind::Downgraded,
-                        "the edit was applied, but Word did not close its undo record; it may not \
-                         be one undo step",
-                    ));
+                    let note = match applied.source {
+                        ContentSource::Input => {
+                            "the edit was applied, but the typed cell edit could not be shown to \
+                             be one undo step"
+                        }
+                        _ => {
+                            "the edit was applied, but Word did not close its undo record; it may \
+                             not be one undo step"
+                        }
+                    };
+                    issues.push(Issue::new(IssueKind::Downgraded, note));
                 }
                 ToolResult {
                     id: call.id.clone(),

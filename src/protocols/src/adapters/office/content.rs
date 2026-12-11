@@ -651,13 +651,6 @@ impl ExcelContentReader {
                 "Excel replaces one cell; it does not insert text",
             ));
         }
-        // Refused before the read: a formula is never written, and spending a COM read on it
-        // would only delay the same answer.
-        if edit.value.starts_with('=') {
-            return Ok(PreparedExcel::Refused(ExcelContentApply::NotDone(
-                ExcelEditReason::FormulaValue,
-            )));
-        }
         // A target whose bounds moved is a refusal, not a read failure: the apply's contract is
         // one `NotDone` channel for every kind of move.
         let read = match self.read(context, None, Some(&edit.reference), None, deadline, cancel) {
@@ -1669,18 +1662,19 @@ mod tests {
     }
 
     #[test]
-    fn a_formula_value_is_refused_without_a_second_read() {
-        let (reader, backend, node) =
-            primed(vec![Some(snapshot(&[(1, 1, "alpha")], None, (1, 1, 1, 1)))]);
+    fn a_formula_like_value_reaches_the_editor_as_a_literal_entry() {
+        let snap = snapshot(&[(1, 1, "alpha")], None, (1, 1, 1, 1));
+        let (reader, _, node) = primed(vec![Some(snap.clone()), Some(snap)]);
         let edit_backend = FakeEdit::new(ExcelEditOutcome::Applied(edit_receipt(Some(
             "sha1:written",
         ))));
-        let editor = ExcelEditor::with_backend(edit_backend);
-        assert_eq!(
-            apply(&reader, &editor, &edit_for(&node, "=SUM(A1:A2)")),
-            ExcelContentApply::NotDone(ExcelEditReason::FormulaValue)
-        );
-        assert_eq!(backend.reads().len(), 1, "the initial read is the only one");
+        let editor = ExcelEditor::with_backend(edit_backend.clone());
+        let ExcelContentApply::Applied(_) =
+            apply(&reader, &editor, &edit_for(&node, "=SUM(A1:A2)"))
+        else {
+            panic!("a formula-like value is stored as text, not refused");
+        };
+        assert_eq!(edit_backend.edits().len(), 1);
     }
 
     #[test]

@@ -43,6 +43,7 @@ mod binding {
         ExcelEdit, ExcelEditBackend, ExcelEditEffects, ExcelEditOutcome, ExcelEditReason,
         ExcelEditReceipt, ExcelEditRefusal, ExcelFillOutcome, ExcelFillReceipt, ExcelFillRoundTrip,
         ExcelRegionFill, ExcelRoundTrip, ExcelUndo, ExcelUndoOutcome, ExcelUndoReceipt,
+        literal_prefix,
     };
     use super::super::{
         OfficeApp, OfficeBackend, OfficeSnapshot, bounded_count, counted, same_path,
@@ -171,10 +172,6 @@ mod binding {
                 ));
             }
             let saved = workbook.boolean("Saved").ok();
-            // Both write-state properties must say the workbook is writable; an unreadable one
-            // leaves the cell nodes with no write capability.
-            let writable = workbook.boolean("ReadOnly").ok() == Some(false)
-                && workbook.boolean("HasPassword").ok() == Some(false);
             let sheet = workbook.object("ActiveSheet").map_err(|error| {
                 Issue::new(
                     IssueKind::Failed,
@@ -184,6 +181,12 @@ mod binding {
                     ),
                 )
             })?;
+            // Every write-state property must say writable; an unreadable one leaves the cell
+            // nodes with no write capability. A protected sheet blocks typing into its locked
+            // cells, so it is part of the same answer.
+            let writable = workbook.boolean("ReadOnly").ok() == Some(false)
+                && workbook.boolean("HasPassword").ok() == Some(false)
+                && sheet.boolean("ProtectContents").ok() == Some(false);
             let sheet_name = sheet.text("Name").map_err(|error| {
                 Issue::new(
                     IssueKind::Failed,
@@ -705,13 +708,15 @@ mod binding {
     }
 
     /// Enter `value` into the selected cell(s) as one native edit: Delete for an empty value,
-    /// otherwise the text committed with Ctrl+Enter. Returns only once the whole entry landed;
-    /// a refused or partial entry is abandoned with Escape so the cell keeps its text.
+    /// otherwise the text committed with Ctrl+Enter. A formula-like value is typed with the
+    /// literal-text prefix so Excel stores it. Returns only once the whole entry landed; a
+    /// refused or partial entry is abandoned with Escape so the cell keeps its text.
     fn enter_value(value: &str) -> bool {
         if value.is_empty() {
             return native_input::press(CellKey::Delete).is_ok();
         }
-        match native_input::type_text(value) {
+        let entry = format!("{}{value}", literal_prefix(value));
+        match native_input::type_text(&entry) {
             Ok(()) => {}
             Err(InputError::Refused) => return false,
             Err(InputError::Partial) => {
@@ -814,6 +819,19 @@ mod binding {
         if excel_ime_composing(application) {
             restore_selection(previous.as_ref());
             return Ok(refused(ExcelEditReason::ImeComposing));
+        }
+        // The selection work above makes COM calls; the foreground can change before the input,
+        // so the last check sits immediately before the keys.
+        match typing_ready(state.window, edit.user_initiated) {
+            TypingReadiness::Ready => {}
+            TypingReadiness::NotForeground => {
+                restore_selection(previous.as_ref());
+                return Ok(refused(ExcelEditReason::NotForeground));
+            }
+            TypingReadiness::GridNotFocused => {
+                restore_selection(previous.as_ref());
+                return Ok(refused(ExcelEditReason::GridNotFocused));
+            }
         }
         // The one side-effecting step: a native entry of the value, committed as a single Excel
         // edit so one Ctrl+Z takes it back.
@@ -941,6 +959,17 @@ mod binding {
             }
             row += 1;
         }
+        // A validation rule anywhere in the rectangle can turn the one commit into a modal
+        // dialog; the gate refuses the whole fill before the permission is asked for.
+        for (cell_row, cell_col, _) in &before {
+            let cell =
+                state
+                    .sheet_object
+                    .call2_object("Cells", *cell_row as i32, *cell_col as i32)?;
+            if let Some(reason) = cell_input_blocker(&cell)? {
+                return Ok(fill_refused(reason));
+            }
+        }
         if excel_ime_composing(application) {
             return Ok(fill_refused(ExcelEditReason::ImeComposing));
         }
@@ -989,6 +1018,17 @@ mod binding {
         }
         if excel_ime_composing(application) {
             return Ok(fill_refused(ExcelEditReason::ImeComposing));
+        }
+        // The selection work above makes COM calls; the foreground can change before the input,
+        // so the last check sits immediately before the keys.
+        match typing_ready(state.window, fill.user_initiated) {
+            TypingReadiness::Ready => {}
+            TypingReadiness::NotForeground => {
+                return Ok(fill_refused(ExcelEditReason::NotForeground));
+            }
+            TypingReadiness::GridNotFocused => {
+                return Ok(fill_refused(ExcelEditReason::GridNotFocused));
+            }
         }
         // One typed entry committed into the selected rectangle: one Excel edit, one undo step.
         if !enter_value(&fill.value) {

@@ -99,9 +99,6 @@ pub enum ExcelEditReason {
     /// The system accepted none of the typed key events, or only a prefix (which was abandoned
     /// with Escape), so the cell keeps its text.
     InputNotAccepted,
-    /// The value starts with `=`, which Excel would treat as a formula. Tweakie writes values,
-    /// never formulas, so the edit is refused rather than setting one.
-    FormulaValue,
     /// The value contains a line break or tab, which cannot be entered into one cell as typed
     /// text without changing what the commit means.
     UnsupportedText,
@@ -133,11 +130,7 @@ impl ExcelEditReason {
                  written"
             }
             Self::InputNotAccepted => {
-                "the system did not accept the typed key events; the cell was left unchanged"
-            }
-            Self::FormulaValue => {
-                "the value starts with `=`, which Excel would evaluate as a formula; nothing was \
-                 written"
+                "the system accepted only part of the typed key events; the cell may have changed"
             }
             Self::UnsupportedText => {
                 "the value contains a line break or tab, which a typed cell entry cannot hold; \
@@ -474,8 +467,8 @@ impl ExcelEditor {
         )
     }
 
-    /// The checks that need no COM call: the app, the value's shape and its size. A formula-like
-    /// or multi-line value is refused here too, so no caller can type it into a cell.
+    /// The checks that need no COM call: the app and the value's shape and size. A multi-line
+    /// value is refused here too, so no caller can type it into a cell.
     fn refuse(
         &self,
         context: &ReaderContext,
@@ -488,12 +481,10 @@ impl ExcelEditor {
     }
 }
 
-/// Refuse a value that Excel would evaluate, or one longer than the read cap. A formula-like
-/// value is a refusal (the reason channel the caller reports); an oversized one is over budget.
+/// Refuse a value longer than the read cap or one a typed entry cannot carry. A formula-like
+/// value is not refused: [`literal_prefix`] makes the entry text, so Excel stores the value
+/// exactly as proposed instead of evaluating it.
 fn check_value(value: &str) -> Result<Option<ExcelEditRefusal>, Issue> {
-    if value.starts_with('=') {
-        return Ok(Some(ExcelEditRefusal::new(ExcelEditReason::FormulaValue)));
-    }
     // A typed entry cannot carry a line break or tab into one cell: those keys commit or move
     // the selection instead of adding text, so the value would land differently than proposed.
     if value.contains(['\r', '\n', '\t']) {
@@ -512,6 +503,25 @@ fn check_value(value: &str) -> Result<Option<ExcelEditRefusal>, Issue> {
     Ok(None)
 }
 
+/// The prefix that makes a typed entry store `value` as literal text. Excel parses a leading
+/// `=`, `+` or `@` (and a `-` that does not start a number) as a formula, so such an entry is
+/// preceded by the apostrophe text marker, which Excel stores nothing of. A leading apostrophe
+/// in the value itself is a text marker too, so it needs one more to survive. A negative number
+/// is typed as is: Excel stores it as a value, not a formula.
+pub(super) fn literal_prefix(value: &str) -> &'static str {
+    let trimmed = value.trim_start();
+    let formula_like = match trimmed.chars().next() {
+        Some('=' | '+' | '@') => true,
+        Some('-') => trimmed.trim().parse::<f64>().is_err(),
+        _ => false,
+    };
+    if formula_like || value.starts_with('\'') {
+        "'"
+    } else {
+        ""
+    }
+}
+
 impl Default for ExcelEditor {
     fn default() -> Self {
         Self::new()
@@ -527,8 +537,15 @@ mod tests {
     }
 
     #[test]
-    fn a_formula_like_value_is_refused_before_any_input() {
-        assert_eq!(reason("=SUM(A1:A2)"), Some(ExcelEditReason::FormulaValue));
+    fn a_formula_like_value_is_typed_literally() {
+        for value in ["=SUM(A1:A2)", "+1 555 0100", "+5", "@5", "-5 items", "-"] {
+            assert_eq!(literal_prefix(value), "'", "{value:?}");
+        }
+        for value in ["done", "5", "-5", "-0.5", "", "a-b"] {
+            assert_eq!(literal_prefix(value), "", "{value:?}");
+        }
+        // The apostrophe is Excel's text marker, so a literal one needs a second.
+        assert_eq!(literal_prefix("'quoted"), "'");
     }
 
     #[test]

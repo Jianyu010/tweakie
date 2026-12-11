@@ -730,8 +730,8 @@ fn excel_gate(args: Vec<String>) -> ExitCode {
         eprintln!("excel gate: --runs must be between 1 and 15 (the hourly authorization budget)");
         return usage();
     }
-    if replacement.is_empty() || replacement.starts_with('=') {
-        eprintln!("excel gate: --replacement must not be empty or start with `=` (a formula)");
+    if replacement.is_empty() {
+        eprintln!("excel gate: --replacement must not be empty");
         return usage();
     }
 

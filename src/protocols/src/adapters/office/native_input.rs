@@ -63,7 +63,8 @@ pub(crate) fn type_text(text: &str) -> Result<(), InputError> {
     Ok(())
 }
 
-/// Press one of the cell keys above.
+/// Press one of the cell keys above. A batch the system accepted only in part is followed by a
+/// release of every key, so the caller's cleanup key cannot arrive with a modifier still down.
 pub(crate) fn press(key: CellKey) -> Result<(), InputError> {
     let inputs = match key {
         CellKey::CtrlEnter => vec![
@@ -75,7 +76,17 @@ pub(crate) fn press(key: CellKey) -> Result<(), InputError> {
         CellKey::Escape => vec![key_event(VK_ESCAPE, false), key_event(VK_ESCAPE, true)],
         CellKey::Delete => vec![key_event(VK_DELETE, false), key_event(VK_DELETE, true)],
     };
-    send(&inputs)
+    let result = send(&inputs);
+    if result == Err(InputError::Partial) {
+        release_keys();
+    }
+    result
+}
+
+/// Release every key this module presses. A key that is not down ignores the release.
+fn release_keys() {
+    let inputs = [VK_CONTROL, VK_RETURN, VK_ESCAPE, VK_DELETE].map(|key| key_event(key, true));
+    let _ = send(&inputs);
 }
 
 fn send(inputs: &[INPUT]) -> Result<(), InputError> {
