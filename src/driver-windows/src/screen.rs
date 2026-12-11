@@ -21,9 +21,11 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
     SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetShellWindow,
-    GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetShellWindow, GetWindow, GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible,
+    WS_EX_TOOLWINDOW,
 };
 use windows::core::BOOL;
 
@@ -207,6 +209,58 @@ pub(crate) fn visible_windows(policy: &CapturePolicy) -> Result<Vec<VisibleWindo
         return Err(os("visible_windows", "EnumWindows failed".into()));
     }
     Ok(search.out)
+}
+
+/// Visible modal dialogs: enabled windows whose owner is disabled, which is what Windows does
+/// while a modal dialog is up. Read-only; it never activates, closes or inspects the dialog.
+pub(crate) fn modal_dialogs(pid: Option<u32>) -> Result<usize> {
+    let mut search = ModalSearch { pid, count: 0 };
+    // SAFETY: the callback only touches `search` during this synchronous enumeration.
+    let ok = unsafe {
+        EnumWindows(
+            Some(collect_modal),
+            LPARAM(&mut search as *mut ModalSearch as isize),
+        )
+    };
+    if ok.is_err() {
+        return Err(os("modal_dialogs", "EnumWindows failed".into()));
+    }
+    Ok(search.count)
+}
+
+struct ModalSearch {
+    pid: Option<u32>,
+    count: usize,
+}
+
+unsafe extern "system" fn collect_modal(window: HWND, param: LPARAM) -> BOOL {
+    // SAFETY: `modal_dialogs` passes a live `ModalSearch` that outlives the synchronous
+    // enumeration.
+    let search = unsafe { &mut *(param.0 as *mut ModalSearch) };
+    // SAFETY: plain state queries on the enumerated window; no borrowed state.
+    if !unsafe { IsWindowVisible(window) }.as_bool()
+        || unsafe { IsIconic(window) }.as_bool()
+        || !unsafe { IsWindowEnabled(window) }.as_bool()
+        || process::window_owner(window) == std::process::id()
+        || search
+            .pid
+            .is_some_and(|pid| process::window_owner(window) != pid)
+    {
+        return BOOL(1);
+    }
+    // Cloaked and tool windows are secondary surfaces, never modal. No size floor here: a
+    // compact confirmation box is a real dialog, and the disabled owner below is what
+    // distinguishes a dialog from a helper.
+    let style = unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32;
+    if style & WS_EX_TOOLWINDOW.0 != 0 || is_system_window(window) || is_cloaked(window) {
+        return BOOL(1);
+    }
+    if let Ok(owner) = (unsafe { GetWindow(window, GW_OWNER) })
+        && !unsafe { IsWindowEnabled(owner) }.as_bool()
+    {
+        search.count += 1;
+    }
+    BOOL(1)
 }
 
 unsafe extern "system" fn collect_visible(window: HWND, param: LPARAM) -> BOOL {

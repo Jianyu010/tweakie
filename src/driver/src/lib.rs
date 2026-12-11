@@ -183,6 +183,14 @@ pub trait OsDriver: Send + Sync {
         Err(DriverError::unsupported("visible_windows", self.platform()))
     }
 
+    /// How many visible top-level windows are modal dialogs right now, counted as a visible,
+    /// enabled window whose owner is disabled. `pid` narrows the count to one app; `None` counts
+    /// the session. Read-only; the default is unsupported.
+    fn modal_dialogs(&self, pid: Option<u32>) -> Result<usize> {
+        let _ = pid;
+        Err(DriverError::unsupported("modal_dialogs", self.platform()))
+    }
+
     /// Watch window geometry without changing it. `on_change` runs on a driver-owned thread when
     /// a window moved, was resized, shown, hidden, closed or reordered, so a caller that scores
     /// occlusion from [`OsDriver::visible_windows`] re-reads it on change instead of on a timer.
@@ -214,6 +222,36 @@ pub trait OsDriver: Send + Sync {
     /// driver returns an error instead of the tree when the foreground app is unallowed or its
     /// stable identity cannot be read (fail closed).
     fn ui_tree(&self, request: &UiTreeRequest) -> Result<UiNode>;
+
+    /// The menu or popup window `owner` just opened, read as its own accessibility tree. A menu
+    /// can live in a top-level window outside the bound window's tree; this bounded read finds
+    /// that window and walks it instead. Exactly one candidate is accepted: none by the deadline
+    /// is `Expired`, several are [`DriverError::Ambiguous`], and the caller never picks one by
+    /// position. The default reports `Unsupported`.
+    fn popup_tree(&self, _request: &PopupTreeRequest) -> Result<PopupTree> {
+        Err(DriverError::unsupported("popup_tree", self.platform()))
+    }
+
+    /// Whether this driver can read the popup window an action opened. `open-menu` is refused
+    /// before the press when it cannot, so a platform without the follow-up read never presses
+    /// blindly. The default is `false`.
+    fn supports_popup_tree(&self) -> bool {
+        false
+    }
+
+    /// Whether this driver can send text into a focused node. `type` is refused before Guard
+    /// when it cannot, so a platform without input synthesis answers `Unsupported` instead of
+    /// offering a confirmation card for an action that cannot run. The default is `false`.
+    fn supports_input(&self) -> bool {
+        false
+    }
+
+    /// The popup windows visible now, for the baseline an `open-menu` read compares against. The
+    /// caller samples this before the action and passes it as [`PopupTreeRequest::before`]. The
+    /// default reports [`DriverError::Unsupported`].
+    fn popup_windows(&self, _request: &PopupWindowRequest) -> Result<Vec<WindowId>> {
+        Err(DriverError::unsupported("popup_windows", self.platform()))
+    }
 
     /// The focused text control's caret line, column and a bounded line window (Windows UI
     /// Automation TextPattern; #236). Read-only: the driver must not focus, click, type, scroll,
@@ -776,6 +814,63 @@ impl Default for UiTreeRequest {
     }
 }
 
+/// A bounded read of the menu/popup window a control just opened (#543). `owner` is the window
+/// the action ran in; the popup must belong to the same process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PopupTreeRequest {
+    pub expected_pid: u32,
+    pub owner: WindowId,
+    pub expected_started_at: Option<u64>,
+    pub max_depth: u32,
+    pub max_nodes: u32,
+    /// The popup windows visible before the action. The read accepts only a candidate absent
+    /// from this list, so a window that was already open is never installed as the one the
+    /// action opened.
+    pub before: Vec<WindowId>,
+    /// How long to wait for the popup to appear. One bounded wait, never a retry loop.
+    pub wait: Duration,
+}
+
+impl PopupTreeRequest {
+    pub fn new(expected_pid: u32, owner: WindowId, max_depth: u32, max_nodes: u32) -> Self {
+        Self {
+            expected_pid,
+            owner,
+            expected_started_at: None,
+            max_depth,
+            max_nodes,
+            before: Vec::new(),
+            wait: Duration::from_millis(500),
+        }
+    }
+}
+
+/// The popup windows of `expected_pid` visible now, sampled before an action so the read after
+/// it can tell a newly opened menu from one that was already there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PopupWindowRequest {
+    pub expected_pid: u32,
+    pub owner: WindowId,
+    pub expected_started_at: Option<u64>,
+}
+
+impl PopupWindowRequest {
+    pub fn new(expected_pid: u32, owner: WindowId) -> Self {
+        Self {
+            expected_pid,
+            owner,
+            expected_started_at: None,
+        }
+    }
+}
+
+/// The one popup window found, and the tree read from it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PopupTree {
+    pub window: WindowId,
+    pub root: UiNode,
+}
+
 /// Which window a platform read may use after the foreground check (#418).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadSource {
@@ -937,6 +1032,9 @@ impl UiRole {
                 | Self::CheckBox
                 | Self::RadioButton
                 | Self::ComboBox
+                // A document accepts text and often scrolls: probing it is what lets `type`
+                // prove the node takes input before anything is focused.
+                | Self::Document
         )
     }
 }
@@ -952,6 +1050,9 @@ pub enum NodeActionKind {
     Expand,
     Collapse,
     Scroll,
+    /// The node takes text input (UI Automation TextPattern). Advertised only, never executed
+    /// here: `type` focuses the node and sends text through the platform input path.
+    Text,
 }
 
 impl NodeActionKind {
@@ -965,6 +1066,7 @@ impl NodeActionKind {
             Self::Expand => "expand",
             Self::Collapse => "collapse",
             Self::Scroll => "scroll",
+            Self::Text => "text",
         }
     }
 
@@ -979,6 +1081,7 @@ impl NodeActionKind {
             Self::Expand => Some(contracts::NodeVerb::Expand),
             Self::Collapse => Some(contracts::NodeVerb::Collapse),
             Self::Scroll => Some(contracts::NodeVerb::Scroll),
+            Self::Text => Some(contracts::NodeVerb::Type),
         }
     }
 }
@@ -1077,8 +1180,9 @@ pub enum MouseButton {
 
 // ---- quiet node actions (P6) -----------------------------------------------------------
 
-/// What to do to one accessibility node through its platform pattern.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What to do to one accessibility node. Every variant but `Type` acts through the node's
+/// platform pattern; `Type` focuses the node and sends text as input.
+#[derive(Clone, PartialEq, Eq)]
 pub enum NodeAction {
     /// Activate the node (UI Automation InvokePattern, AX `AXPress`).
     Invoke,
@@ -1107,6 +1211,35 @@ pub enum NodeAction {
         role: Option<String>,
         direction: ScrollDirection,
     },
+    /// Focus the node and send `text` as input. The one action that changes focus and types; it
+    /// never writes the clipboard, and its payload is kept out of every `Debug` rendering.
+    Type(String),
+}
+
+impl fmt::Debug for NodeAction {
+    /// The typed text is a payload the record must never carry, so it is redacted even when a
+    /// caller formats a request for a log or an error.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invoke => f.write_str("Invoke"),
+            Self::SetValue(value) => write!(f, "SetValue({value:?})"),
+            Self::Toggle => f.write_str("Toggle"),
+            Self::Select => f.write_str("Select"),
+            Self::Expand => f.write_str("Expand"),
+            Self::Collapse => f.write_str("Collapse"),
+            Self::Scroll(direction) => write!(f, "Scroll({})", direction.as_str()),
+            Self::ScrollTo {
+                name,
+                role,
+                direction,
+            } => write!(
+                f,
+                "ScrollTo {{ name: {name:?}, role: {role:?}, direction: {} }}",
+                direction.as_str()
+            ),
+            Self::Type(_) => f.write_str("Type(<redacted>)"),
+        }
+    }
 }
 
 /// The direction a scroll moves a container's viewport.
@@ -1221,8 +1354,9 @@ pub struct NodeObservation {
     pub window_exists: Option<bool>,
     /// The target held keyboard focus after the action.
     pub focused: Option<bool>,
-    /// The target's value after the action, bounded by [`ACTION_VALUE_READ_CAP`]. Read only for
-    /// a value write; `None` is unknown, never an empty value.
+    /// The target's value after the action, bounded by [`ACTION_VALUE_READ_CAP`], or by
+    /// [`MAX_INPUT_TEXT_CHARS`] for a `type`, whose verification window must cover its own
+    /// request. Read only for a value write or a type; `None` is unknown, never an empty value.
     pub value: Option<String>,
     /// The target's selection state after the action. Read only for `select`.
     pub selected: Option<bool>,
@@ -1240,6 +1374,12 @@ pub struct NodeObservation {
 pub struct NodeActionResult {
     pub dispatched: bool,
     pub observed_value: Option<String>,
+    /// The target's value read immediately before an input verb sent keys, bounded by
+    /// [`MAX_INPUT_TEXT_CHARS`] rather than [`ACTION_VALUE_READ_CAP`], so the verification window
+    /// covers everything the verb could have sent. A snapshot omits an empty value, so only this
+    /// read can tell an empty field from an unreadable one; a caller comparing it with the after
+    /// read knows the text changed. `None` for every other verb and when the read failed.
+    pub value_before: Option<String>,
     /// The target node's state after the action. Only facets the caller consumes are read, and
     /// only from the target element — never a tree re-read or a screenshot. A `set-value` reads
     /// back its value and reports it here as well as in `observed_value`; an `invoke` reads no
@@ -1254,6 +1394,13 @@ pub struct NodeActionResult {
 /// to this cap (never normalized), so a caller comparing it with the requested value knows that
 /// an observation shorter than the cap is complete and one at the cap may be a prefix.
 pub const ACTION_VALUE_READ_CAP: usize = 2_048;
+
+/// The most characters one `type` may send, and the widest read its before/after verification
+/// uses. The two bounds are one number on purpose: a typed string longer than the read window
+/// could never be found in it, so a type that would always stay unverifiable is refused at the
+/// request instead. A field already longer than this window can still hide the text past it,
+/// which stays an honest undecided, never a claim that nothing changed.
+pub const MAX_INPUT_TEXT_CHARS: usize = 4_096;
 
 // ---- hotkey types ----------------------------------------------------------------------
 
@@ -1663,6 +1810,14 @@ mod tests {
         assert_eq!(policy.exclusion(&own), Exclusion::SelfPanel);
         // The existing deny answer still covers every non-allowed case.
         assert!(policy.is_excluded(&own));
+    }
+
+    #[test]
+    fn a_type_payload_never_reaches_a_debug_rendering() {
+        let action = NodeAction::Type("private words".into());
+        let rendered = format!("{action:?}");
+        assert_eq!(rendered, "Type(<redacted>)");
+        assert!(!rendered.contains("private"));
     }
 
     #[test]

@@ -24,7 +24,7 @@ mod usage;
 pub use action::{
     ActMode, ActionBudget, ActionEffects, ActionGrant, ActionObservation, ActionOutcome,
     ActionPolicy, ActionReceipt, ActionReport, ActionRequest, ActionSummary, ActionTarget,
-    ConfirmTicket, NodeVerb,
+    ConfirmTicket, NodeVerb, always_confirmed,
 };
 pub use attention::{
     AttentionClip, AttentionEvent, AttentionEventKind, AttentionReport, AttentionTail, CursorCrop,
@@ -33,8 +33,8 @@ pub use attention::{
 pub use budget::Budget;
 pub use content::{
     ContentAction, ContentEditRequest, ContentKind, ContentNode, ContentRef, ContentSource,
-    ContentTarget, ContentValue, DocumentId, EditMode, EditOp, EditRequestRefusal, TargetAnchor,
-    TargetHash, TargetVersion, WorkspaceId, WorkspaceInfo, WorkspaceSelection,
+    ContentTarget, ContentValue, DocumentId, EditMode, EditOp, EditRequestRefusal, InsertPosition,
+    TargetAnchor, TargetHash, TargetVersion, WorkspaceId, WorkspaceInfo, WorkspaceSelection,
 };
 pub use evidence::{
     CaptureMethod, Confidence, Evidence, EvidenceContent, EvidenceHandle, Image, ImageRegion,
@@ -53,8 +53,9 @@ pub use packet::{
     ContextPacket, ContextSummary, EarlierFrame, ReaderSummary, RecorderSummary, describe_tail,
 };
 pub use payload::{
-    BodyAnchor, ContextPayload, Freshness, ImageConsent, ImagePart, ImageReason, MAX_DRAFT_CHARS,
-    ReaderPart, RecorderPart, SensorsPart, TargetKey, TextSpan, Verdict,
+    BodyAnchor, ContextPayload, DraftPayload, Freshness, ImageConsent, ImagePart, ImageReason,
+    MAX_DRAFT_CHARS, MAX_DRAFT_COMMENTARY_CHARS, MAX_DRAFT_FIELD_CHARS, ReaderPart, RecorderPart,
+    SensorsPart, TargetKey, TextSpan, Verdict,
 };
 pub use presentation::{
     AvatarAnimate, AvatarMove, DockEdge, OutputGrade, PresentationCommand, PresentationSurface,

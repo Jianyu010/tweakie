@@ -316,6 +316,25 @@ impl EditOp {
     }
 }
 
+/// Where an insert lands relative to the referenced slice. The default is `Before`, the
+/// original semantics; `After` writes at the slice's end and needs no caret anchor (#546).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InsertPosition {
+    #[default]
+    Before,
+    After,
+}
+
+impl InsertPosition {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Before => "before",
+            Self::After => "after",
+        }
+    }
+}
+
 /// One edit request as the model sent it. An apply must name the read it is based on, either as
 /// `expected_version` or as a runtime-held `proposal_id`; a request naming neither is refused.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -325,6 +344,9 @@ pub struct ContentEditRequest {
     pub op: EditOp,
     pub value: String,
     pub mode: EditMode,
+    /// For `insert`: where the value lands relative to the slice. Ignored by `replace`.
+    #[serde(default)]
+    pub position: InsertPosition,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_version: Option<TargetVersion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -472,6 +494,7 @@ mod tests {
             op: EditOp::Replace,
             value: "new".into(),
             mode: EditMode::Apply,
+            position: InsertPosition::Before,
             expected_version: None,
             proposal_id: None,
         };
@@ -625,6 +648,21 @@ mod tests {
         }
         assert_eq!(EditOp::Replace.action(), ContentAction::Replace);
         assert_eq!(EditOp::Insert.action(), ContentAction::Insert);
+    }
+
+    #[test]
+    fn an_insert_position_is_before_unless_named() {
+        assert_eq!(InsertPosition::default(), InsertPosition::Before);
+        assert_eq!(InsertPosition::Before.as_str(), "before");
+        assert_eq!(InsertPosition::After.as_str(), "after");
+        assert_eq!(
+            serde_json::to_value(InsertPosition::After).unwrap(),
+            serde_json::json!("after")
+        );
+        assert_eq!(
+            serde_json::from_str::<InsertPosition>("\"before\"").unwrap(),
+            InsertPosition::Before
+        );
     }
 
     #[test]

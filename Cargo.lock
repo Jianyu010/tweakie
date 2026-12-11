@@ -2986,6 +2986,7 @@ dependencies = [
  "protocols",
  "recorder",
  "rules",
+ "windows",
 ]
 
 [[package]]

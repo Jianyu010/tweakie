@@ -228,6 +228,40 @@ pub enum Freshness {
 /// want after the moment passed; it is not a document.
 pub const MAX_DRAFT_CHARS: usize = 600;
 
+/// The longest cat commentary that may sit beside a draft card.
+pub const MAX_DRAFT_COMMENTARY_CHARS: usize = 200;
+
+/// The longest optional draft field (subject, recipient, context or source).
+pub const MAX_DRAFT_FIELD_CHARS: usize = 120;
+
+/// A structured draft for the tray: the text the user may reuse, never prose the UI has to
+/// search for a body in. The body is what a copy writes; the other fields name what it answers
+/// and how it should be used.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftPayload {
+    /// The reusable text. Empty means there is no draft.
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub recipient: String,
+    #[serde(default)]
+    pub context: String,
+    /// What the draft answers: a message, a page or a selected line.
+    #[serde(default)]
+    pub source: String,
+    /// The cat's own note about the draft, shown above the body and never copied with it.
+    #[serde(default)]
+    pub commentary: String,
+}
+
+impl DraftPayload {
+    pub fn is_empty(&self) -> bool {
+        self.body.trim().is_empty()
+    }
+}
+
 /// The proactive judge's answer (`inference::judge`, #297 §4.3). It is a cross-crate value:
 /// `ambient-rt` reads it and the UI shows `line`, so it lives in `contracts` (D4).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,10 +272,10 @@ pub struct Verdict {
     pub line: String,
     /// Why it spoke or stayed silent; for logs and threshold tuning, never shown in the UI.
     pub why: String,
-    /// A bounded draft for the tray, never a bubble. Empty when there is nothing to keep. A
+    /// A structured draft for the tray, never a bubble. Empty when there is nothing to keep. A
     /// verdict that both speaks and offers a draft is a bubble: one look, one delivery.
     #[serde(default)]
-    pub draft: String,
+    pub draft: DraftPayload,
 }
 
 #[cfg(test)]

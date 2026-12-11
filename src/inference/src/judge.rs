@@ -7,7 +7,10 @@
 //! the budget the plan set for it.
 
 use common::Cancel;
-use contracts::{Budget, Issue, MAX_DRAFT_CHARS, Verdict};
+use contracts::{
+    Budget, DraftPayload, Issue, MAX_DRAFT_CHARS, MAX_DRAFT_COMMENTARY_CHARS,
+    MAX_DRAFT_FIELD_CHARS, Verdict,
+};
 use serde_json::{Value, json};
 
 use crate::api::{StructuredAgent, StructuredRequest};
@@ -34,9 +37,12 @@ repeat of what is already visible, no question that expects an answer. When you 
 leave the line empty. Put a short reason in why for our logs; the user never sees it.
 
 When the user would benefit from a longer text they can reuse — a reply, a sentence, a short \
-list — but it is not worth interrupting them, put it in draft (at most 600 characters) and \
-leave speak false. A draft waits in the tray; it never appears as a bubble. Never fill both \
-line and draft. Return the verdict as structured data.";
+list — but it is not worth interrupting them, fill draft and leave speak false. The draft's \
+body is the exact text the user may reuse (at most 600 characters); put your own note about \
+it in commentary, never inside the body. When the draft has a recipient, subject or the \
+context it answers, fill those fields too; source names the page, message or line it answers. \
+A draft waits in the tray; it never appears as a bubble. Never fill both line and draft. \
+Return the verdict as structured data.";
 
 /// What the judge receives: the interval digest already rendered by `ambient-rt`
 /// (`IntervalDigest::render`), and the lines it spoke recently, newest last. Plain strings keep
@@ -69,11 +75,48 @@ impl Schema for Verdict {
                                     the user.",
                 },
                 "draft": {
-                    "type": "string",
-                    "maxLength": MAX_DRAFT_CHARS,
-                    "description": "A bounded text for the tray when the user would benefit \
-                                    from it later but should not be interrupted now. Empty \
-                                    when there is no draft. Never set together with a line.",
+                    "type": "object",
+                    "properties": {
+                        "body": {
+                            "type": "string",
+                            "maxLength": MAX_DRAFT_CHARS,
+                            "description": "The exact text the user may reuse. Empty when \
+                                            there is no draft.",
+                        },
+                        "subject": {
+                            "type": "string",
+                            "maxLength": MAX_DRAFT_FIELD_CHARS,
+                            "description": "An optional subject line the draft belongs to.",
+                        },
+                        "recipient": {
+                            "type": "string",
+                            "maxLength": MAX_DRAFT_FIELD_CHARS,
+                            "description": "An optional person or channel the draft answers.",
+                        },
+                        "context": {
+                            "type": "string",
+                            "maxLength": MAX_DRAFT_FIELD_CHARS,
+                            "description": "Optional context that tells the user what the \
+                                            draft is about.",
+                        },
+                        "source": {
+                            "type": "string",
+                            "maxLength": MAX_DRAFT_FIELD_CHARS,
+                            "description": "Optional name of the message, page or selection \
+                                            the draft answers.",
+                        },
+                        "commentary": {
+                            "type": "string",
+                            "maxLength": MAX_DRAFT_COMMENTARY_CHARS,
+                            "description": "The cat's own note about the draft. Shown above \
+                                            the body and never copied with it.",
+                        },
+                    },
+                    "required": ["body"],
+                    "additionalProperties": false,
+                    "description": "A structured draft for the tray when the user would benefit \
+                                    from it later but should not be interrupted now. Never set \
+                                    together with a line.",
                 },
             },
             "required": ["speak", "line", "why"],
@@ -142,7 +185,7 @@ pub fn judge(
 /// provider, the bubble is one line, and a verdict may not contradict itself.
 fn normalize(mut verdict: Verdict) -> Verdict {
     verdict.line = one_line(&verdict.line);
-    verdict.draft = bounded_draft(&verdict.draft);
+    verdict.draft = bounded_payload(verdict.draft);
     if verdict.speak && verdict.line.is_empty() {
         verdict.speak = false;
         if verdict.why.trim().is_empty() {
@@ -157,9 +200,35 @@ fn normalize(mut verdict: Verdict) -> Verdict {
     } else {
         // One look, one delivery: an explicit interruption wins, and the tray gets no copy of
         // text the user is about to see anyway.
-        verdict.draft.clear();
+        verdict.draft = DraftPayload::default();
     }
     verdict
+}
+
+/// Keep only a draft with a visible body: a stray subject or commentary without one is not a
+/// card the user can act on, and must not leave a copy button pointing at nothing.
+fn bounded_payload(mut draft: DraftPayload) -> DraftPayload {
+    draft.body = bounded_draft(&draft.body);
+    draft.subject = bounded_field(&draft.subject);
+    draft.recipient = bounded_field(&draft.recipient);
+    draft.context = bounded_field(&draft.context);
+    draft.source = bounded_field(&draft.source);
+    draft.commentary = bounded_commentary(&draft.commentary);
+    if draft.body.is_empty() {
+        return DraftPayload::default();
+    }
+    draft
+}
+
+/// A one-line optional field, cleaned of controls and capped at [`MAX_DRAFT_FIELD_CHARS`].
+fn bounded_field(text: &str) -> String {
+    one_line_at(text, MAX_DRAFT_FIELD_CHARS)
+}
+
+/// The cat's note stays a single clean paragraph: the card shows it above the body, and it is
+/// never joined to what a copy writes.
+fn bounded_commentary(text: &str) -> String {
+    one_line_at(text, MAX_DRAFT_COMMENTARY_CHARS)
 }
 
 /// Clean a draft to the tray's contract: no carriage returns, at most two consecutive newlines,
@@ -215,6 +284,11 @@ fn bounded_draft(draft: &str) -> String {
 /// only between ASCII word characters, and is dropped elsewhere so CJK text gains no visible gap.
 /// The limit counts Unicode scalar values, which is what the schema's `maxLength` counts.
 fn one_line(line: &str) -> String {
+    one_line_at(line, MAX_LINE_CHARS)
+}
+
+/// [`one_line`] with an explicit limit, for the draft card's optional fields.
+fn one_line_at(line: &str, limit: usize) -> String {
     let chars: Vec<char> = line.chars().collect();
     let has_visible = chars
         .iter()
@@ -239,7 +313,7 @@ fn one_line(line: &str) -> String {
         }
     }
     let words: Vec<&str> = flat.split_whitespace().collect();
-    words.join(" ").chars().take(MAX_LINE_CHARS).collect()
+    words.join(" ").chars().take(limit).collect()
 }
 
 /// Whether the nearest visible character in this direction is an ASCII word character, i.e. the
@@ -283,6 +357,13 @@ mod tests {
         }
     }
 
+    fn draft(body: &str) -> DraftPayload {
+        DraftPayload {
+            body: body.into(),
+            ..DraftPayload::default()
+        }
+    }
+
     #[test]
     fn the_schema_requires_the_three_verdict_fields_and_caps_the_line() {
         let schema = Verdict::json_schema();
@@ -297,11 +378,23 @@ mod tests {
             json!(MAX_LINE_CHARS)
         );
         assert_eq!(schema["properties"]["why"]["type"], "string");
+        let draft = &schema["properties"]["draft"];
+        assert_eq!(draft["type"], "object", "a draft carries structured fields");
         assert_eq!(
-            schema["properties"]["draft"]["maxLength"],
+            draft["properties"]["body"]["maxLength"],
             json!(MAX_DRAFT_CHARS),
-            "the draft is optional and bounded"
+            "the copied body is bounded"
         );
+        assert_eq!(
+            draft["properties"]["commentary"]["maxLength"],
+            json!(MAX_DRAFT_COMMENTARY_CHARS),
+            "the cat's note is separate and bounded"
+        );
+        assert_eq!(
+            draft["properties"]["subject"]["maxLength"],
+            json!(MAX_DRAFT_FIELD_CHARS)
+        );
+        assert_eq!(draft["required"], json!(["body"]));
         assert!(
             !schema["required"]
                 .as_array()
@@ -314,40 +407,99 @@ mod tests {
 
     #[test]
     fn a_draft_is_cleaned_and_cut_to_the_tray_bound() {
-        let draft = normalize(Verdict {
+        let verdict = normalize(Verdict {
             speak: false,
             line: String::new(),
             why: "a draft is more useful than a bubble".into(),
-            draft: "Line one\r\nLine two\u{202e}\n\n\nLine three\tend".into(),
+            draft: draft("Line one\r\nLine two\u{202e}\n\n\nLine three\tend"),
         });
-        assert!(!draft.speak);
-        assert_eq!(draft.draft, "Line one\nLine two\n\nLine three end");
+        assert!(!verdict.speak);
+        assert_eq!(verdict.draft.body, "Line one\nLine two\n\nLine three end");
 
         let long = normalize(Verdict {
             speak: false,
             line: String::new(),
             why: "long".into(),
-            draft: "字".repeat(MAX_DRAFT_CHARS + 10),
+            draft: draft(&"字".repeat(MAX_DRAFT_CHARS + 10)),
         });
-        assert_eq!(long.draft.chars().count(), MAX_DRAFT_CHARS + 1);
-        assert!(long.draft.ends_with('…'));
+        assert_eq!(long.draft.body.chars().count(), MAX_DRAFT_CHARS + 1);
+        assert!(long.draft.body.ends_with('…'));
 
         let invisible = normalize(Verdict {
             speak: false,
             line: String::new(),
             why: "nothing".into(),
-            draft: "\u{200b}\u{202e} \n".into(),
+            draft: draft("\u{200b}\u{202e} \n"),
         });
-        assert_eq!(invisible.draft, "");
+        assert!(invisible.draft.is_empty());
+        assert_eq!(invisible.draft, DraftPayload::default());
 
         // Joiners survive normalization inside text, but a draft made only of them is invisible.
         let joiners = normalize(Verdict {
             speak: false,
             line: String::new(),
             why: "nothing".into(),
-            draft: "\u{200d}\u{200c}".into(),
+            draft: draft("\u{200d}\u{200c}"),
         });
-        assert_eq!(joiners.draft, "");
+        assert!(joiners.draft.is_empty());
+    }
+
+    #[test]
+    fn a_draft_keeps_its_fields_separate_and_drops_metadata_without_a_body() {
+        let verdict = normalize(Verdict {
+            speak: false,
+            line: String::new(),
+            why: "a reply is useful".into(),
+            draft: DraftPayload {
+                body: "Thanks, that works for me.".into(),
+                subject: "  Re:  launch\tplan ".into(),
+                recipient: "Priya".into(),
+                context: "Answering the launch thread".into(),
+                source: "Mail · launch thread".into(),
+                commentary: "A short reply that keeps the plan moving.".into(),
+            },
+        });
+        assert_eq!(verdict.draft.body, "Thanks, that works for me.");
+        assert_eq!(verdict.draft.subject, "Re: launch plan");
+        assert_eq!(verdict.draft.recipient, "Priya");
+        assert_eq!(
+            verdict.draft.commentary,
+            "A short reply that keeps the plan moving."
+        );
+        assert!(
+            !verdict.draft.body.contains("A short reply"),
+            "the cat's note never leaks into the copied body"
+        );
+
+        let commentary_only = normalize(Verdict {
+            speak: false,
+            line: String::new(),
+            why: "prose".into(),
+            draft: DraftPayload {
+                commentary: "You could say yes here.".into(),
+                ..DraftPayload::default()
+            },
+        });
+        assert_eq!(
+            commentary_only.draft,
+            DraftPayload::default(),
+            "a comment without a structured body yields no card"
+        );
+
+        let long_note = normalize(Verdict {
+            speak: false,
+            line: String::new(),
+            why: "long note".into(),
+            draft: DraftPayload {
+                body: "ok".into(),
+                commentary: "字".repeat(MAX_DRAFT_COMMENTARY_CHARS + 10),
+                ..DraftPayload::default()
+            },
+        });
+        assert_eq!(
+            long_note.draft.commentary.chars().count(),
+            MAX_DRAFT_COMMENTARY_CHARS
+        );
     }
 
     #[test]
@@ -356,11 +508,15 @@ mod tests {
             speak: true,
             line: "Try the other tab".into(),
             why: "worth it".into(),
-            draft: "a longer draft".into(),
+            draft: draft("a longer draft"),
         });
         assert!(verdict.speak);
         assert_eq!(verdict.line, "Try the other tab");
-        assert_eq!(verdict.draft, "", "one look delivers once; the bubble wins");
+        assert_eq!(
+            verdict.draft,
+            DraftPayload::default(),
+            "one look delivers once; the bubble wins"
+        );
     }
 
     #[test]
@@ -382,7 +538,7 @@ mod tests {
             speak: true,
             line: long,
             why: "test".into(),
-            draft: String::new(),
+            draft: DraftPayload::default(),
         });
         assert_eq!(verdict.line.chars().count(), MAX_LINE_CHARS);
         assert!(verdict.speak);
@@ -394,7 +550,7 @@ mod tests {
             speak: true,
             line: "   ".into(),
             why: String::new(),
-            draft: String::new(),
+            draft: DraftPayload::default(),
         });
         assert!(!verdict.speak);
         assert_eq!(verdict.line, "");
@@ -407,7 +563,7 @@ mod tests {
             speak: true,
             line: "Try\nthe\tother \u{200b} tab  ".into(),
             why: String::new(),
-            draft: String::new(),
+            draft: DraftPayload::default(),
         });
         assert_eq!(verdict.line, "Try the other tab");
         assert!(verdict.speak);
@@ -416,7 +572,7 @@ mod tests {
             speak: true,
             line: "Try\u{200b}the".into(),
             why: String::new(),
-            draft: String::new(),
+            draft: DraftPayload::default(),
         });
         assert_eq!(
             zero_width_space.line, "Try the",
@@ -427,7 +583,7 @@ mod tests {
             speak: true,
             line: "你好\u{200b}世界".into(),
             why: String::new(),
-            draft: String::new(),
+            draft: DraftPayload::default(),
         });
         assert_eq!(
             cjk_break.line, "你好世界",
@@ -439,7 +595,7 @@ mod tests {
                 speak: true,
                 line: line.into(),
                 why: String::new(),
-                draft: String::new(),
+                draft: DraftPayload::default(),
             });
             assert!(!invisible.speak, "{line:?} has nothing to show");
             assert_eq!(invisible.line, "");
@@ -449,7 +605,7 @@ mod tests {
             speak: true,
             line: "a\u{202e}b".into(),
             why: String::new(),
-            draft: String::new(),
+            draft: DraftPayload::default(),
         });
         assert_eq!(bidi.line, "ab", "bidi controls are dropped, not spaced");
 
@@ -457,7 +613,7 @@ mod tests {
             speak: true,
             line: "👩\u{200d}💻 می\u{200c}خواهم".into(),
             why: String::new(),
-            draft: String::new(),
+            draft: DraftPayload::default(),
         });
         assert_eq!(
             joined.line, "👩\u{200d}💻 می\u{200c}خواهم",
@@ -471,7 +627,7 @@ mod tests {
             speak: false,
             line: "You were on the docs tab".into(),
             why: "not worth it".into(),
-            draft: String::new(),
+            draft: DraftPayload::default(),
         });
         assert!(!verdict.speak);
         assert_eq!(verdict.line, "");
@@ -506,7 +662,7 @@ mod tests {
                 speak: true,
                 line: "Try the other tab".into(),
                 why: "the digest shows a return".into(),
-                draft: String::new(),
+                draft: DraftPayload::default(),
             }
         );
 

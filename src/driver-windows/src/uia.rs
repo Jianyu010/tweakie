@@ -21,8 +21,9 @@ use std::time::{Duration, Instant};
 
 use driver::{
     CaretField, CaretRequest, DriverError, ExpandedState, NodeAction, NodeActionKind,
-    NodeActionResult, NodeId, NodeObservation, NodeRef, NodeState, Rect, Result, ScrollDirection,
-    TextCaret, ToggleState, UiNode, UiRole, UiTreeRequest, snapshot_name_matches,
+    NodeActionResult, NodeId, NodeObservation, NodeRef, NodeState, PopupTree, PopupTreeRequest,
+    Rect, Result, ScrollDirection, TextCaret, ToggleState, UiNode, UiRole, UiTreeRequest,
+    snapshot_name_matches,
 };
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Com::{
@@ -31,7 +32,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Ole::{
     SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
 };
-use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::System::Variant::{VARIANT, VT_BOOL};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, ExpandCollapseState as UiaExpandCollapseState, ExpandCollapseState_Collapsed,
     ExpandCollapseState_Expanded, ExpandCollapseState_LeafNode,
@@ -47,16 +48,20 @@ use windows::Win32::UI::Accessibility::{
     UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
     UIA_DataGridControlTypeId, UIA_DataItemControlTypeId, UIA_DocumentControlTypeId,
     UIA_EditControlTypeId, UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId,
-    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_ListControlTypeId,
-    UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
-    UIA_MenuItemControlTypeId, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId,
-    UIA_ScrollItemPatternId, UIA_ScrollPatternId, UIA_SelectionItemPatternId,
-    UIA_SplitButtonControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
-    UIA_TableControlTypeId, UIA_TextControlTypeId, UIA_TextPattern2Id, UIA_TextPatternId,
-    UIA_TogglePatternId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
-    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId,
+    UIA_IsReadOnlyAttributeId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
+    UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollItemPatternId,
+    UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_SplitButtonControlTypeId,
+    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId,
+    UIA_TextPattern2Id, UIA_TextPatternId, UIA_TogglePatternId, UIA_ToolBarControlTypeId,
+    UIA_ToolTipControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
+    UIA_WindowControlTypeId,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, IsWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, IsWindow,
+    SetForegroundWindow,
+};
 use windows::core::{BOOL, BSTR, IUnknown, Interface};
 
 use crate::browser::{self, Candidate};
@@ -71,6 +76,8 @@ const ELEMENT_AT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Stop walking before the caller's timeout, so a slow provider yields a partial tree instead of
 /// an error and the worker is free again for the next request.
 const UI_TREE_WALK_BUDGET: Duration = Duration::from_secs(8);
+/// A popup read waits for the menu window, then walks it inside the same budget.
+const POPUP_TREE_TIMEOUT: Duration = Duration::from_secs(12);
 /// A quiet action should stay low-latency: locate the node within this budget or refuse.
 const NODE_ACTION_TIMEOUT: Duration = Duration::from_secs(5);
 const NODE_ACTION_WALK_BUDGET: Duration = Duration::from_secs(3);
@@ -79,6 +86,9 @@ const NODE_ACTION_WALK_BUDGET: Duration = Duration::from_secs(3);
 const NODE_OBSERVATION_TIMEOUT: Duration = Duration::from_millis(500);
 /// The re-read value a set-value action reports back; the caller only compares it.
 const MAX_ACTION_VALUE_CHARS: usize = driver::ACTION_VALUE_READ_CAP;
+/// A type is verified against its own request, so its reads use the input window rather than
+/// the shorter value-write cap.
+const MAX_INPUT_VALUE_CHARS: usize = driver::MAX_INPUT_TEXT_CHARS;
 /// Hard caps even when a caller asks for more: an accessibility tree can be enormous and every
 /// node costs provider calls.
 const MAX_TREE_DEPTH: u32 = 16;
@@ -145,6 +155,12 @@ enum Request {
         window: isize,
         reply: Sender<Result<UiNode>>,
     },
+    PopupTree {
+        request: PopupTreeRequest,
+        /// The bound window the menu was opened from.
+        window: isize,
+        reply: Sender<Result<PopupTree>>,
+    },
     TextCaret {
         request: CaretRequest,
         /// The window the policy check resolved; the focused element must still sit inside it.
@@ -206,6 +222,20 @@ impl Uia {
             },
             UI_TREE_TIMEOUT,
             "ui_tree",
+        )
+    }
+
+    /// Finds the menu window `window` just opened and reads it as its own tree. The lookup is
+    /// bounded by [`PopupTreeRequest::wait`]; the tree walk uses the same limits as `ui_tree`.
+    pub(crate) fn popup_tree(&self, request: PopupTreeRequest, window: isize) -> Result<PopupTree> {
+        self.request(
+            |reply| Request::PopupTree {
+                request,
+                window,
+                reply,
+            },
+            POPUP_TREE_TIMEOUT,
+            "popup_tree",
         )
     }
 
@@ -486,6 +516,15 @@ fn serve(automation: &IUIAutomation, request: Request) {
         } => {
             let result = catch_unwind(AssertUnwindSafe(|| ui_tree(automation, request, window)))
                 .unwrap_or_else(|_| Err(os("ui_tree", "UI Automation panicked".into())));
+            let _ = reply.send(result);
+        }
+        Request::PopupTree {
+            request,
+            window,
+            reply,
+        } => {
+            let result = catch_unwind(AssertUnwindSafe(|| popup_tree(automation, request, window)))
+                .unwrap_or_else(|_| Err(os("popup_tree", "UI Automation panicked".into())));
             let _ = reply.send(result);
         }
         Request::TextCaret {
@@ -1265,6 +1304,7 @@ fn node_action(
                 result: NodeActionResult {
                     dispatched: true,
                     observed_value: None,
+                    value_before: None,
                     state: NodeState::default(),
                     observation: NodeObservation::default(),
                 },
@@ -1302,6 +1342,7 @@ fn node_action(
                 result: NodeActionResult {
                     dispatched: true,
                     observed_value: None,
+                    value_before: None,
                     state: NodeState::default(),
                     observation: NodeObservation::default(),
                 },
@@ -1433,7 +1474,250 @@ fn node_action(
             }
             Ok(acted_for_observation(element, window))
         }
+        NodeAction::Type(text) => {
+            let value_before = type_into(automation, &element, window, pid, text)?;
+            let mut acted = acted_for_observation(element, window);
+            acted.result.value_before = value_before;
+            Ok(acted)
+        }
     }
+}
+
+/// Focus `element` and type `text` as input. The target is proven editable by its keyboard
+/// focusable state and TextPattern before anything is focused; a read-only or password node is
+/// refused by the caller. The foreground is checked before and after the focus: the bound window
+/// must be in front, or Tweakie's own panel must be (the user just confirmed there), in which
+/// case the bound window is restored to the foreground. Any other app in front aborts without
+/// typing, and recent user input in the bound window aborts too, because the user is working
+/// there. The text never appears in an error message.
+fn type_into(
+    automation: &IUIAutomation,
+    element: &IUIAutomationElement,
+    window: HWND,
+    pid: u32,
+    text: &str,
+) -> Result<Option<String>> {
+    // SAFETY: property and pattern reads on a live element; no state is changed.
+    if !unsafe { element.CurrentIsKeyboardFocusable() }.is_ok_and(|focusable| focusable.as_bool()) {
+        return Err(os(
+            "act_on_node",
+            "the node cannot take keyboard focus".into(),
+        ));
+    }
+    let text_pattern =
+        unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
+            .map_err(|_| {
+                os(
+                    "act_on_node",
+                    "the node does not offer the text pattern".into(),
+                )
+            })?;
+    let value_pattern =
+        unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+            .ok();
+    let writable_value = match &value_pattern {
+        Some(value) => match unsafe { value.CurrentIsReadOnly() } {
+            Ok(read_only) if read_only.as_bool() => {
+                return Err(os("act_on_node", "the node is read-only".into()));
+            }
+            Ok(_) => true,
+            // An unreadable flag proves nothing; fall through to the text range below.
+            Err(_) => false,
+        },
+        None => false,
+    };
+    // Without a proven-writable value pattern, a document-shaped target can expose TextPattern
+    // while accepting no edits: keys sent to it would run page or document shortcuts instead of
+    // entering text. The document range's own read-only attribute is the editability proof, and
+    // an attribute that cannot be read fails closed.
+    if !writable_value {
+        let read_only = unsafe { text_pattern.DocumentRange() }
+            .ok()
+            .and_then(|range| {
+                // SAFETY: an attribute read on a live range; no state is changed.
+                unsafe { range.GetAttributeValue(UIA_IsReadOnlyAttributeId) }.ok()
+            })
+            .and_then(|value| text_attribute_bool(&value));
+        match read_only {
+            Some(false) => {}
+            Some(true) => return Err(os("act_on_node", "the node is read-only".into())),
+            None => {
+                return Err(os(
+                    "act_on_node",
+                    "the node does not prove it accepts text; nothing was typed".into(),
+                ));
+            }
+        }
+    }
+    match foreground_relative(window) {
+        TypingForeground::Bound => {
+            if typing_paused(TypingForeground::Bound, crate::idle::idle_time()) {
+                return Err(os(
+                    "act_on_node",
+                    "the user is typing or using the mouse; nothing was typed".into(),
+                ));
+            }
+        }
+        // The confirmation click put our own panel in front. It is the user's go-ahead: restore
+        // the bound window, then require that it actually came forward.
+        TypingForeground::OwnPanel => {
+            // SAFETY: the foreground window belongs to this process, so Windows allows the
+            // switch; failure is detected by the check below.
+            let _ = unsafe { SetForegroundWindow(window) };
+            if foreground_relative(window) != TypingForeground::Bound {
+                return Err(os(
+                    "act_on_node",
+                    "the bound window could not be brought to the foreground; nothing was typed"
+                        .into(),
+                ));
+            }
+        }
+        _ => {
+            return Err(os(
+                "act_on_node",
+                "the foreground app changed before typing; nothing was typed".into(),
+            ));
+        }
+    }
+    // SAFETY: focuses a live element inside the window just verified as foreground.
+    unsafe { element.SetFocus() }
+        .map_err(|error| os("act_on_node", format!("the node refused focus: {error}")))?;
+    if foreground_relative(window) != TypingForeground::Bound {
+        return Err(os(
+            "act_on_node",
+            "the foreground changed while the field was being focused; nothing was typed".into(),
+        ));
+    }
+    // SAFETY: reads the element's focus property; no state is changed.
+    if !unsafe { element.CurrentHasKeyboardFocus() }.is_ok_and(|focused| focused.as_bool()) {
+        return Err(os(
+            "act_on_node",
+            "the field did not take keyboard focus; nothing was typed".into(),
+        ));
+    }
+    // The driver's own before read is what verification compares against: a snapshot omits an
+    // empty value, so it cannot tell an empty field from an unreadable one. An unreadable read
+    // stays `None` and leaves the action unverified rather than guessing.
+    let before =
+        try_read_value(element).map(|value| bounded_verbatim(&value, MAX_INPUT_VALUE_CHARS));
+    // Read the focus owner last, immediately before the keys go out: keys follow whatever holds
+    // keyboard focus, and a document can hand it to a field the node check never saw. Fail
+    // closed: the read must succeed, stay in the bound window, and not be a password field.
+    let focused = match unsafe { automation.GetFocusedElement() } {
+        Ok(focused) => focused,
+        Err(_) => {
+            return Err(os(
+                "act_on_node",
+                "the focused field could not be read; nothing was typed".into(),
+            ));
+        }
+    };
+    // Web content in WebView2, CEF or Electron hosts reports the helper process, so the process
+    // check alone would refuse the very field the bound window hosts; the window containment
+    // check accepts it the same way a click does. Identity is proven separately below.
+    if !belongs_to(&focused, pid) && !inside_window(automation, &focused, window.0 as isize) {
+        return Err(os(
+            "act_on_node",
+            "keyboard focus left the bound window; nothing was typed".into(),
+        ));
+    }
+    // Keys follow focus, so the focused element must still be the node this call focused. A
+    // control in the same app can take focus during the before read; identity, not just the
+    // process, is what tells the two apart.
+    let focused_is_target = unsafe { automation.CompareElements(&focused, element) }
+        .map(|same| same.as_bool())
+        .unwrap_or(false);
+    if !focused_is_target {
+        return Err(os(
+            "act_on_node",
+            "keyboard focus moved to another control; nothing was typed".into(),
+        ));
+    }
+    if is_password(&focused) {
+        return Err(os(
+            "act_on_node",
+            "the focused field is a password field; nothing was typed".into(),
+        ));
+    }
+    match crate::send_text::send_text(text) {
+        Ok(()) => Ok(before),
+        // Input injection was blocked (an elevated or UIPI-restricted foreground): the target
+        // is reachable but refused, so this is a failure, not an unsupported verb.
+        Err(crate::send_text::SendError::Refused) => Err(os(
+            "act_on_node",
+            "the system refused the synthetic input; nothing was typed".into(),
+        )),
+        Err(crate::send_text::SendError::Partial) => Err(os(
+            "act_on_node",
+            "the system accepted only part of the text input; some text may have been typed".into(),
+        )),
+    }
+}
+
+/// What the foreground window is, relative to the window a type is bound to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TypingForeground {
+    /// The bound window itself (or a child of it) is in front.
+    Bound,
+    /// Tweakie's own process is in front: the user answered a card in the panel.
+    OwnPanel,
+    /// Another app is in front.
+    Elsewhere,
+    /// There is no foreground window.
+    None,
+}
+
+/// Classify one foreground reading. The bound window wins over the pid rule, so a window of
+/// Tweakie's own process is only the panel when it is not the bound window.
+fn typing_foreground(
+    foreground: HWND,
+    foreground_pid: u32,
+    bound: HWND,
+    own_pid: u32,
+) -> TypingForeground {
+    if foreground.is_invalid() {
+        TypingForeground::None
+    } else if foreground == bound {
+        TypingForeground::Bound
+    } else if foreground_pid == own_pid {
+        TypingForeground::OwnPanel
+    } else {
+        TypingForeground::Elsewhere
+    }
+}
+
+/// The foreground root relative to the bound window, read fresh.
+fn foreground_relative(bound: HWND) -> TypingForeground {
+    // SAFETY: no arguments; returns the current foreground window or null.
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground.is_invalid() {
+        return TypingForeground::None;
+    }
+    // SAFETY: `foreground` is a live window handle; the ancestor query changes nothing.
+    let root = unsafe { GetAncestor(foreground, GA_ROOT) };
+    let root = if root.is_invalid() { foreground } else { root };
+    let mut pid = 0u32;
+    // SAFETY: `pid` is a valid out-pointer.
+    unsafe { GetWindowThreadProcessId(root, Some(&mut pid)) };
+    typing_foreground(root, pid, bound, std::process::id())
+}
+
+/// How recently the user must have touched the keyboard or mouse for a type in the bound window
+/// to be refused: the user is working there and synthetic input would race them.
+const TYPE_IDLE_GUARD: Duration = Duration::from_millis(500);
+
+/// How long the observation waits before reading a type's value back, so a target that has not
+/// processed the queued keys yet is not misreported as unchanged.
+const TYPE_SETTLE: Duration = Duration::from_millis(25);
+
+/// Whether recent input in the bound window pauses typing. An unreadable idle time is no signal,
+/// like the content write's guard; the panel case is exempt because its click is the go-ahead.
+fn typing_paused(
+    foreground: TypingForeground,
+    idle: std::result::Result<Option<Duration>, DriverError>,
+) -> bool {
+    matches!(foreground, TypingForeground::Bound)
+        && matches!(idle, Ok(Some(idle)) if idle < TYPE_IDLE_GUARD)
 }
 
 /// The Scroll pattern, when the provider offers one.
@@ -1616,6 +1900,7 @@ fn acted_for_observation(element: IUIAutomationElement, window: HWND) -> Acted {
         result: NodeActionResult {
             dispatched: true,
             observed_value: None,
+            value_before: None,
             state: NodeState::default(),
             observation: NodeObservation::default(),
         },
@@ -1685,6 +1970,22 @@ fn observe_target(
                     unsafe { pattern.CurrentValue() }.ok()
                 })
                 .map(|value| bounded_verbatim(&value.to_string(), MAX_ACTION_VALUE_CHARS));
+        }
+        NodeAction::Type(_) => {
+            // A short settle lets a busy target drain the queued keystrokes before the provider
+            // answers; the read uses the same value-then-text fallback as the before read, so
+            // a TextPattern-only editor can still verify. A spent budget skips the wait so the
+            // shared worker is not held for a read that will not run.
+            if read && ready(deadline).is_some() {
+                std::thread::sleep(TYPE_SETTLE);
+            }
+            observation.value = read
+                .then(|| {
+                    ready(deadline)?;
+                    try_read_value(element)
+                })
+                .flatten()
+                .map(|value| bounded_verbatim(&value, MAX_INPUT_VALUE_CHARS));
         }
         NodeAction::Toggle => {
             observation.toggled = read
@@ -1921,6 +2222,52 @@ fn ui_tree(automation: &IUIAutomation, request: UiTreeRequest, window: isize) ->
     Ok(walk.node(&root, 0, "r", &mut remaining))
 }
 
+/// Find the menu window the bound window opened and read it with `ui_tree`'s walk. The caller
+/// resolved and checked the bound window; the menu must belong to the same process.
+fn popup_tree(
+    automation: &IUIAutomation,
+    popup: PopupTreeRequest,
+    window: isize,
+) -> Result<PopupTree> {
+    let owner = HWND(window as *mut _);
+    if owner.is_invalid() {
+        return Err(DriverError::Expired {
+            operation: "popup_tree",
+            message: "the window the menu was opened from is gone".into(),
+        });
+    }
+    let menu = crate::process::menu_window(popup.expected_pid, owner, popup.wait, &popup.before)?;
+    // A menu dismissed between discovery and the walk is an expired read, not a system failure.
+    if !crate::process::window_alive(menu, popup.expected_pid) {
+        return Err(DriverError::Expired {
+            operation: "popup_tree",
+            message: "the menu window closed before its tree could be read".into(),
+        });
+    }
+    let root = match ui_tree(
+        automation,
+        UiTreeRequest {
+            max_depth: popup.max_depth,
+            max_nodes: popup.max_nodes,
+            ..UiTreeRequest::default()
+        },
+        menu.0 as usize as isize,
+    ) {
+        Ok(root) => root,
+        Err(error) => {
+            return Err(if crate::process::window_alive(menu, popup.expected_pid) {
+                error
+            } else {
+                DriverError::Expired {
+                    operation: "popup_tree",
+                    message: "the menu window closed before its tree could be read".into(),
+                }
+            });
+        }
+    };
+    Ok(PopupTree { window: menu, root })
+}
+
 /// The caps a caller asked for, clamped to what the driver is willing to spend.
 fn tree_limits(request: &UiTreeRequest) -> (u32, u32) {
     (
@@ -2128,6 +2475,9 @@ fn node_from(element: &IUIAutomationElement, display: Option<RECT>) -> UiNode {
 struct PatternSupport {
     invoke: bool,
     value: bool,
+    /// The node takes text input (TextPattern). Advertised for `type`, which does not write
+    /// through the pattern.
+    text: bool,
     toggle: bool,
     select: bool,
     expand_collapse: bool,
@@ -2142,6 +2492,9 @@ fn actions_for(support: PatternSupport) -> Vec<NodeActionKind> {
     }
     if support.value {
         actions.push(NodeActionKind::Value);
+    }
+    if support.text {
+        actions.push(NodeActionKind::Text);
     }
     if support.toggle {
         actions.push(NodeActionKind::Toggle);
@@ -2172,6 +2525,7 @@ fn should_probe(role: UiRole, deadline: Instant) -> bool {
 enum PatternQuery {
     Invoke,
     Value,
+    Text,
     Toggle,
     Select,
     ExpandCollapse,
@@ -2206,7 +2560,7 @@ fn probe_node(element: &IUIAutomationElement, role: UiRole, deadline: Instant) -
     })
 }
 
-/// Run the six pattern queries in order. A step that reaches its deadline is a cut, never a
+/// Run the seven pattern queries in order. A step that reaches its deadline is a cut, never a
 /// partial answer; `pattern_facts` applies the same check before every provider call.
 fn probe_with(
     deadline: Instant,
@@ -2224,6 +2578,7 @@ fn probe_with(
     let found = step(PatternQuery::Value)?;
     support.value = found.present;
     state.value = found.value;
+    support.text = step(PatternQuery::Text)?.present;
     let found = step(PatternQuery::Toggle)?;
     support.toggle = found.present;
     state.toggled = found.toggled;
@@ -2258,6 +2613,16 @@ fn pattern_facts(
             Some(PatternFacts {
                 present: unsafe {
                     element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                }
+                .is_ok(),
+                ..PatternFacts::default()
+            })
+        }
+        PatternQuery::Text => {
+            ready(deadline)?;
+            Some(PatternFacts {
+                present: unsafe {
+                    element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
                 }
                 .is_ok(),
                 ..PatternFacts::default()
@@ -2527,12 +2892,18 @@ fn normalize_rect(rect: RECT, display: RECT) -> Option<Rect> {
 }
 
 fn read_value(element: &IUIAutomationElement) -> String {
+    try_read_value(element).unwrap_or_default()
+}
+
+/// The value through ValuePattern, or the document text through TextPattern. `None` only when
+/// neither pattern answers, so an empty field is `Some("")` rather than unknown.
+fn try_read_value(element: &IUIAutomationElement) -> Option<String> {
     // SAFETY: reads the Edit's value; the address bar exposes it through ValuePattern.
     if let Ok(pattern) =
         unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
         && let Ok(value) = unsafe { pattern.CurrentValue() }
     {
-        return value.to_string();
+        return Some(value.to_string());
     }
     // SAFETY: fallback for providers that expose text but not a value.
     if let Ok(pattern) =
@@ -2540,9 +2911,9 @@ fn read_value(element: &IUIAutomationElement) -> String {
         && let Ok(range) = unsafe { pattern.DocumentRange() }
         && let Ok(text) = unsafe { range.GetText(MAX_VALUE_CHARS as i32) }
     {
-        return text.to_string();
+        return Some(text.to_string());
     }
-    String::new()
+    None
 }
 
 fn property(value: windows::core::Result<windows::core::BSTR>) -> String {
@@ -2621,6 +2992,17 @@ fn password_guard(result: windows::core::Result<BOOL>) -> bool {
         Ok(password) => password.as_bool(),
         Err(_) => true,
     }
+}
+
+/// The boolean a text range attribute holds, or `None` when it is unavailable or not a boolean.
+fn text_attribute_bool(value: &VARIANT) -> Option<bool> {
+    // SAFETY: reads a live variant's tag; no ownership is taken.
+    let inner = unsafe { &value.Anonymous.Anonymous };
+    if inner.vt != VT_BOOL {
+        return None;
+    }
+    // SAFETY: the tag above says the active member is `boolVal`.
+    Some(unsafe { inner.Anonymous.boolVal }.0 != 0)
 }
 
 /// The value cap is a character count; `str::len` would measure UTF-8 bytes and reject long
@@ -2888,6 +3270,7 @@ mod tests {
             actions_for(PatternSupport {
                 invoke: true,
                 value: true,
+                text: true,
                 toggle: true,
                 select: true,
                 expand_collapse: true,
@@ -2896,6 +3279,7 @@ mod tests {
             vec![
                 NodeActionKind::Invoke,
                 NodeActionKind::Value,
+                NodeActionKind::Text,
                 NodeActionKind::Toggle,
                 NodeActionKind::Select,
                 NodeActionKind::Expand,
@@ -2919,6 +3303,7 @@ mod tests {
             UiRole::CheckBox,
             UiRole::RadioButton,
             UiRole::ComboBox,
+            UiRole::Document,
         ] {
             assert!(role.is_interactive(), "{role:?} is interactive");
         }
@@ -2927,11 +3312,67 @@ mod tests {
             UiRole::StaticText,
             UiRole::Image,
             UiRole::Group,
-            UiRole::Document,
             UiRole::Unknown,
         ] {
             assert!(!role.is_interactive(), "{role:?} is not probed");
         }
+    }
+
+    #[test]
+    fn a_checked_control_is_the_one_whose_actions_advertise_typing() {
+        // A text field advertises both writes: the pattern one (`value`) and the input one.
+        let field = actions_for(PatternSupport {
+            value: true,
+            text: true,
+            ..PatternSupport::default()
+        });
+        assert_eq!(field, vec![NodeActionKind::Value, NodeActionKind::Text]);
+        assert_eq!(
+            NodeActionKind::Text.verb().map(|verb| verb.as_str()),
+            Some("type")
+        );
+    }
+
+    #[test]
+    fn the_foreground_rule_only_restores_tweakies_own_panel() {
+        let bound = HWND(7 as *mut core::ffi::c_void);
+        let panel = HWND(9 as *mut core::ffi::c_void);
+        assert_eq!(
+            typing_foreground(bound, 42, bound, 5),
+            TypingForeground::Bound
+        );
+        assert_eq!(
+            typing_foreground(panel, 5, bound, 5),
+            TypingForeground::OwnPanel
+        );
+        assert_eq!(
+            typing_foreground(panel, 43, bound, 5),
+            TypingForeground::Elsewhere
+        );
+        assert_eq!(
+            typing_foreground(HWND(std::ptr::null_mut()), 0, bound, 5),
+            TypingForeground::None
+        );
+    }
+
+    #[test]
+    fn recent_input_in_the_target_pauses_typing_but_the_panel_click_does_not() {
+        assert!(typing_paused(
+            TypingForeground::Bound,
+            Ok(Some(Duration::from_millis(10)))
+        ));
+        assert!(!typing_paused(
+            TypingForeground::Bound,
+            Ok(Some(Duration::from_secs(2)))
+        ));
+        // The confirmation click is the newest input and leaves the panel in front; it must not
+        // refuse the action it authorized.
+        assert!(!typing_paused(
+            TypingForeground::OwnPanel,
+            Ok(Some(Duration::from_millis(10)))
+        ));
+        // An unreadable idle time is no signal, like the content write's guard.
+        assert!(!typing_paused(TypingForeground::Bound, Ok(None)));
     }
 
     #[test]
@@ -3000,6 +3441,7 @@ mod tests {
             vec![
                 NodeActionKind::Invoke,
                 NodeActionKind::Value,
+                NodeActionKind::Text,
                 NodeActionKind::Toggle,
                 NodeActionKind::Select,
                 NodeActionKind::Expand,

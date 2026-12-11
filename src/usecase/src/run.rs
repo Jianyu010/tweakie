@@ -4,6 +4,7 @@
 //! agent and the judge. No keystrokes, no tray UI.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -18,7 +19,7 @@ use contracts::{
     IssueKind, NodeId, NodeRef, SnapshotId, ToolCall, ToolCallId, TweakieTool, Verdict,
 };
 use driver::{
-    Exclusion, OsDriver, PauseReason, SnapshotPublisher, SnapshotResolver, SnapshotStore,
+    Exclusion, OsDriver, PauseReason, SnapshotPublisher, SnapshotResolver, SnapshotStore, WatchId,
 };
 use engines::api::{Engines, QuietNodeEngine, quiet_rung};
 use guard::api::{AuditLog, Guard, PolicyStore};
@@ -482,6 +483,63 @@ enum Done {
 
 /// Runs the steps up to and including the case's decision step: `ask`'s capture, or the `look`
 /// the caller executes against the still-running recorder.
+/// What the ask's capture disturbs while it runs (#553): foreground changes and pointer moves,
+/// from the driver's listen-only watches. A platform without a watch leaves that count unknown
+/// instead of zero, and the input hook never sees keyboard events, so blocked keys stay unknown.
+struct Intrusion {
+    driver: Arc<dyn OsDriver>,
+    focus: Arc<AtomicUsize>,
+    moves: Arc<AtomicUsize>,
+    focus_watch: Option<WatchId>,
+    motion_watch: Option<WatchId>,
+}
+
+impl Intrusion {
+    fn start(driver: &Arc<dyn OsDriver>) -> Self {
+        let focus = Arc::new(AtomicUsize::new(0));
+        let moves = Arc::new(AtomicUsize::new(0));
+        let counter = focus.clone();
+        let focus_watch = driver
+            .watch_focus(Arc::new(move |_pid| {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }))
+            .ok();
+        let counter = moves.clone();
+        let motion_watch = driver
+            .watch_motion(Arc::new(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }))
+            .ok();
+        Self {
+            driver: driver.clone(),
+            focus,
+            moves,
+            focus_watch,
+            motion_watch,
+        }
+    }
+
+    fn focus_changes(&self) -> Option<usize> {
+        self.focus_watch.map(|_| self.focus.load(Ordering::Relaxed))
+    }
+
+    fn cursor_moves(&self) -> Option<usize> {
+        self.motion_watch
+            .map(|_| self.moves.load(Ordering::Relaxed))
+    }
+}
+
+impl Drop for Intrusion {
+    fn drop(&mut self) {
+        if let Some(watch) = self.focus_watch.take() {
+            let _ = self.driver.unwatch_focus(watch);
+        }
+        if let Some(watch) = self.motion_watch.take() {
+            let _ = self.driver.unwatch_motion(watch);
+        }
+    }
+}
+
 fn steps(
     case: &Case,
     driver: &Arc<dyn OsDriver>,
@@ -555,6 +613,7 @@ fn steps(
                 node,
                 verb,
                 value,
+                text,
                 direction,
                 name,
                 role,
@@ -569,6 +628,7 @@ fn steps(
                             node,
                             verb,
                             value.as_deref(),
+                            text.as_deref(),
                             direction.as_deref(),
                             name.as_deref(),
                             role.as_deref(),
@@ -590,6 +650,7 @@ fn steps(
                         node,
                         verb,
                         value.as_deref(),
+                        text.as_deref(),
                         direction.as_deref(),
                         name.as_deref(),
                         role.as_deref(),
@@ -598,17 +659,40 @@ fn steps(
                     .map_err(|reason| format!("step {}: {reason}", i + 1))?;
                 }
             }
+            Step::Confirm(expect) => {
+                if case.file.setup.binding.is_none() {
+                    return Err(format!(
+                        "step {}: `confirm` needs a live case with `setup.binding`",
+                        i + 1
+                    ));
+                }
+                live_tools(&mut live, case, driver, host, workdir)?
+                    .confirm(expect)
+                    .map_err(|reason| format!("step {}: {reason}", i + 1))?;
+            }
             Step::Ask(_) => {
+                // Watches start before the timer, so registering them is not mistaken for
+                // intrusion by the capture itself.
+                let intrusion = Intrusion::start(driver);
+                // Read the app before the capture: afterwards the count could name whichever
+                // window the user switched to meanwhile. Without a pid the count stays unknown;
+                // a session-wide count would blame other apps' dialogs on this ask.
+                let pid = driver.focused_app().ok().and_then(|app| app.pid);
                 let started = Instant::now();
                 let (packet, clip) = capture_scene(driver.as_ref(), || {
                     recorder.map(|recorder| recorder.snapshot(attention_window))
                 });
+                let capture_seconds = started.elapsed().as_secs_f64();
                 let metrics = Metrics {
-                    capture_seconds: Some(started.elapsed().as_secs_f64()),
+                    capture_seconds: Some(capture_seconds),
                     earlier_screens: Some(packet.earlier_frames.len()),
                     clip_frames: clip.as_ref().map(|c| c.frames.len()),
+                    focus_changes: intrusion.focus_changes(),
+                    cursor_moves: intrusion.cursor_moves(),
+                    modal_dialogs: pid.and_then(|pid| driver.modal_dialogs(Some(pid)).ok()),
                     ..Default::default()
                 };
+                drop(intrusion);
                 return Ok(Done::Ask(Box::new(packet), metrics));
             }
             Step::Look { .. } => return Ok(Done::Look),
@@ -959,8 +1043,8 @@ fn act_tools(driver: &Arc<dyn OsDriver>, workdir: &Path) -> ActTools {
 /// target never resolves in a case run, so the call cannot dispatch; the step passes only when
 /// the result carries exactly one issue, of that kind. A refusal is one issue by contract, so a
 /// second issue of any kind means the result is not the refusal the case claims.
-/// Arguments are built exactly as the live path builds them, so a scroll or scroll-to case that
-/// loads also reaches the engine with the verb's own fields.
+/// Arguments are built exactly as the live path builds them, so a `type`, scroll or scroll-to
+/// case that loads also reaches the engine with the verb's own fields.
 #[allow(clippy::too_many_arguments)] // one call site already holds the case's fields
 fn run_act(
     tools: &ActTools,
@@ -968,6 +1052,7 @@ fn run_act(
     node: &str,
     verb: &str,
     value: Option<&str>,
+    text: Option<&str>,
     direction: Option<&str>,
     name: Option<&str>,
     role: Option<&str>,
@@ -979,6 +1064,9 @@ fn run_act(
     let mut args = serde_json::Map::new();
     if let Some(value) = value {
         args.insert("value".into(), value.into());
+    }
+    if let Some(text) = text {
+        args.insert("text".into(), text.into());
     }
     if let Some(direction) = direction {
         args.insert("direction".into(), direction.into());
@@ -1159,6 +1247,34 @@ mod tests {
     use driver::*;
     use std::ffi::{OsStr, OsString};
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn a_driver_without_watches_leaves_intrusiveness_unknown() {
+        let driver: Arc<dyn OsDriver> = Arc::new(UnsupportedDriver);
+        let intrusion = Intrusion::start(&driver);
+        assert_eq!(intrusion.focus_changes(), None);
+        assert_eq!(intrusion.cursor_moves(), None);
+        assert_eq!(driver.modal_dialogs(None).ok(), None);
+    }
+
+    #[test]
+    fn intrusiveness_counts_watched_events_and_releases_the_watches() {
+        let mac = Arc::new(FakeMac::default());
+        mac.watches.store(true, Ordering::Relaxed);
+        let driver: Arc<dyn OsDriver> =
+            Arc::new(FakeDriver(mac.clone(), false, CapturePolicy::default()));
+        let intrusion = Intrusion::start(&driver);
+        let focus = mac.focus_watch.lock().unwrap().clone().unwrap();
+        let motion = mac.motion_watch.lock().unwrap().clone().unwrap();
+        focus(Some(7));
+        motion();
+        motion();
+        assert_eq!(intrusion.focus_changes(), Some(1));
+        assert_eq!(intrusion.cursor_moves(), Some(2));
+        drop(intrusion);
+        assert_eq!(mac.released.load(Ordering::Relaxed), 2);
+    }
 
     #[test]
     fn cleanup_notes_keep_the_hunts_notes() {
@@ -1189,6 +1305,13 @@ mod tests {
         front: Mutex<String>,
         opened: Mutex<Vec<String>>,
         closed: Mutex<Vec<String>>,
+        /// Whether focus and motion watches are supported; the recorder tests rely on the
+        /// default, unsupported, fallback.
+        watches: AtomicBool,
+        /// The watch callbacks, kept so a test can fire them.
+        focus_watch: Mutex<Option<FocusCallback>>,
+        motion_watch: Mutex<Option<MotionCallback>>,
+        released: AtomicUsize,
     }
 
     impl Host for FakeMac {
@@ -1289,6 +1412,28 @@ mod tests {
         fn watch_input(&self, _: InputEventCallback) -> Result<WatchId> {
             Ok(WatchId(1))
         }
+        fn watch_focus(&self, on_change: FocusCallback) -> Result<WatchId> {
+            if !self.0.watches.load(Ordering::Relaxed) {
+                return Err(DriverError::unsupported("watch_focus", self.platform()));
+            }
+            *self.0.focus_watch.lock().unwrap() = Some(on_change);
+            Ok(WatchId(2))
+        }
+        fn watch_motion(&self, on_move: MotionCallback) -> Result<WatchId> {
+            if !self.0.watches.load(Ordering::Relaxed) {
+                return Err(DriverError::unsupported("watch_motion", self.platform()));
+            }
+            *self.0.motion_watch.lock().unwrap() = Some(on_move);
+            Ok(WatchId(3))
+        }
+        fn unwatch_focus(&self, _: WatchId) -> Result<()> {
+            self.0.released.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn unwatch_motion(&self, _: WatchId) -> Result<()> {
+            self.0.released.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
     }
 
     #[test]
@@ -1311,6 +1456,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 "expired"
             )
             .is_ok()
@@ -1320,6 +1466,7 @@ mod tests {
             "snapshot-absent",
             "uia:1.1",
             "set-value",
+            None,
             None,
             None,
             None,
@@ -1338,6 +1485,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 "gone"
             )
             .is_err()
@@ -1349,6 +1497,7 @@ mod tests {
                 "snapshot-absent",
                 "uia:1.1",
                 "scroll-to",
+                None,
                 None,
                 Some("down"),
                 Some("Target"),

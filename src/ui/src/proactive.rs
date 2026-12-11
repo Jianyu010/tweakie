@@ -16,8 +16,8 @@ use ambient_rt::api::{
     reservation_for_limits, route, spoken_line, workspace_kind,
 };
 use contracts::{
-    AttentionEvent, AttentionEventKind, Budget, DocumentId, Issue, OutputGrade, TargetAnchor,
-    TargetHash, TargetVersion, UsageMode, Verdict, WorkspaceId,
+    AttentionEvent, AttentionEventKind, Budget, DocumentId, DraftPayload, Issue, OutputGrade,
+    TargetAnchor, TargetHash, TargetVersion, UsageMode, Verdict, WorkspaceId,
 };
 use inference::api::{JudgeInput, StructuredAgent, judge as judge_call};
 use model_call::api::AgentProvider;
@@ -554,7 +554,7 @@ pub fn spawn_look(
                 Route::Draft => result
                     .as_ref()
                     .ok()
-                    .is_some_and(|verdict| !verdict.draft.trim().is_empty()),
+                    .is_some_and(|verdict| !verdict.draft.is_empty()),
             };
             let current_version = match (delivers, look.target_version.is_some()) {
                 (true, true)
@@ -649,7 +649,10 @@ pub fn spawn_look(
                                     look.epoch,
                                     &look.topic,
                                     Some(front_id.clone()),
-                                    &line,
+                                    DraftPayload {
+                                        body: line.clone(),
+                                        ..DraftPayload::default()
+                                    },
                                     DraftSource::Degraded,
                                 )
                         };
@@ -681,7 +684,7 @@ pub fn spawn_look(
                                 look.epoch,
                                 &look.topic,
                                 Some(front_id.clone()),
-                                &draft,
+                                draft,
                                 DraftSource::Routed,
                             )
                     };
@@ -698,7 +701,7 @@ pub fn spawn_look(
                         result
                             .as_ref()
                             .ok()
-                            .map(|verdict| verdict.draft.trim().chars().count()
+                            .map(|verdict| verdict.draft.body.trim().chars().count()
                                 .max(verdict.line.trim().chars().count()))
                             .unwrap_or(0)
                     );

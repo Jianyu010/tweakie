@@ -62,6 +62,8 @@ pub struct UsageTotals {
     pub cached_tokens: u64,
     pub images: u64,
     pub spoke: u64,
+    /// Calls that ended in a tool call without visible text (step-by-step rounds).
+    pub tool: u64,
     pub silent: u64,
     pub errors: u64,
     pub over_budget: u64,
@@ -79,6 +81,7 @@ impl UsageTotals {
         self.cached_tokens = self.cached_tokens.saturating_add(bucket.cached_tokens);
         self.images = self.images.saturating_add(bucket.images);
         self.spoke = self.spoke.saturating_add(bucket.spoke);
+        self.tool = self.tool.saturating_add(bucket.tool);
         self.silent = self.silent.saturating_add(bucket.silent);
         self.errors = self.errors.saturating_add(bucket.errors);
         self.over_budget = self.over_budget.saturating_add(bucket.over_budget);
@@ -443,6 +446,7 @@ fn bucket_delta(record: &UsageRecord, hour: u64) -> UsageBucket {
     };
     match record.outcome {
         UsageOutcome::Spoke => delta.spoke = 1,
+        UsageOutcome::Tool => delta.tool = 1,
         UsageOutcome::Silent => delta.silent = 1,
         UsageOutcome::Error => delta.errors = 1,
         UsageOutcome::OverBudget => {
@@ -464,6 +468,7 @@ fn add_bucket(total: &mut UsageBucket, delta: &UsageBucket) {
     total.cached_tokens = total.cached_tokens.saturating_add(delta.cached_tokens);
     total.images = total.images.saturating_add(delta.images);
     total.spoke = total.spoke.saturating_add(delta.spoke);
+    total.tool = total.tool.saturating_add(delta.tool);
     total.silent = total.silent.saturating_add(delta.silent);
     total.errors = total.errors.saturating_add(delta.errors);
     total.over_budget = total.over_budget.saturating_add(delta.over_budget);
