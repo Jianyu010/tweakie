@@ -7,9 +7,11 @@
 
 use std::mem::size_of;
 
+use driver::NodeKey;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_CONTROL,
+    KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT,
+    VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
 };
 
 /// Code units per `SendInput` call: each becomes a key-down and a key-up event.
@@ -41,15 +43,7 @@ pub(crate) fn send_text(text: &str) -> Result<(), SendError> {
                 KEYBD_EVENT_FLAGS(KEYEVENTF_UNICODE.0 | KEYEVENTF_KEYUP.0),
             ));
         }
-        // SAFETY: every entry is a fully initialized keyboard event of the size passed.
-        let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
-        if sent as usize != inputs.len() {
-            return Err(if sent == 0 {
-                SendError::Refused
-            } else {
-                SendError::Partial
-            });
-        }
+        send_all(&inputs)?;
     }
     Ok(())
 }
@@ -58,9 +52,21 @@ pub(crate) fn send_text(text: &str) -> Result<(), SendError> {
 /// clipboard and established that the focus is the node it focused. A partial insertion releases
 /// both keys before reporting, so a chord cut in half cannot leave Control held down.
 pub(crate) fn send_paste_chord() -> Result<(), SendError> {
-    let inputs = paste_events();
+    send_all(&paste_events())
+}
+
+/// Press one allowlisted key into whatever holds the keyboard focus. The caller has established
+/// that the focus is the node it focused.
+pub(crate) fn send_key(key: NodeKey) -> Result<(), SendError> {
+    let vk = virtual_key(key);
+    send_all(&[key_event(vk, false), key_event(vk, true)])
+}
+
+/// Send every event in one `SendInput` call. A refusal or a partial delivery is reported as a
+/// count, never by echoing what was sent.
+fn send_all(inputs: &[INPUT]) -> Result<(), SendError> {
     // SAFETY: every entry is a fully initialized keyboard event of the size passed.
-    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
     if sent as usize != inputs.len() {
         if sent != 0 {
             // SendInput inserts a prefix; an up for a key that did go down frees it, and an up
@@ -73,6 +79,21 @@ pub(crate) fn send_paste_chord() -> Result<(), SendError> {
         return Err(SendError::Refused);
     }
     Ok(())
+}
+
+/// The Windows virtual-key code of an allowlisted key. The mapping is exhaustive over the closed
+/// set, so no name outside it can become a key.
+fn virtual_key(key: NodeKey) -> u16 {
+    match key {
+        NodeKey::Enter => VK_RETURN.0,
+        NodeKey::Escape => VK_ESCAPE.0,
+        NodeKey::Tab => VK_TAB.0,
+        NodeKey::Backspace => VK_BACK.0,
+        NodeKey::ArrowUp => VK_UP.0,
+        NodeKey::ArrowDown => VK_DOWN.0,
+        NodeKey::ArrowLeft => VK_LEFT.0,
+        NodeKey::ArrowRight => VK_RIGHT.0,
+    }
 }
 
 /// The chord in one `SendInput` call: Ctrl down, V down, V up, Ctrl up. One call keeps another
@@ -161,6 +182,22 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![false, false, true, true]
         );
+    }
+
+    #[test]
+    fn every_allowlisted_key_maps_to_its_virtual_key() {
+        for (key, vk) in [
+            (NodeKey::Enter, VK_RETURN.0),
+            (NodeKey::Escape, VK_ESCAPE.0),
+            (NodeKey::Tab, VK_TAB.0),
+            (NodeKey::Backspace, VK_BACK.0),
+            (NodeKey::ArrowUp, VK_UP.0),
+            (NodeKey::ArrowDown, VK_DOWN.0),
+            (NodeKey::ArrowLeft, VK_LEFT.0),
+            (NodeKey::ArrowRight, VK_RIGHT.0),
+        ] {
+            assert_eq!(virtual_key(key), vk, "{}", key.as_str());
+        }
     }
 
     #[test]

@@ -457,7 +457,7 @@ impl OsDriver for MacDriver {
         // before any accessibility check or focus change.
         if matches!(
             request.action,
-            driver::NodeAction::Type(_) | driver::NodeAction::Paste(_)
+            driver::NodeAction::Type(_) | driver::NodeAction::Paste(_) | driver::NodeAction::Key(_)
         ) {
             return Err(DriverError::unsupported("input", Platform::MacOs));
         }

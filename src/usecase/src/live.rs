@@ -236,6 +236,7 @@ impl Live {
         verb: &str,
         value: Option<&str>,
         text: Option<&str>,
+        key: Option<&str>,
         direction: Option<&str>,
         name: Option<&str>,
         role: Option<&str>,
@@ -272,6 +273,9 @@ impl Live {
         }
         if let Some(text) = text {
             args.insert("text".into(), text.into());
+        }
+        if let Some(key) = key {
+            args.insert("key".into(), key.into());
         }
         if let Some(direction) = direction {
             args.insert("direction".into(), direction.into());

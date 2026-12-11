@@ -239,6 +239,7 @@ impl FixtureControl {
 }
 
 /// One step; exactly one key each (spec §5.1).
+#[allow(clippy::large_enum_variant)] // a descriptor built once per step; boxing would churn every loader arm
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Step {
@@ -275,6 +276,10 @@ pub enum Step {
         /// The string a `type` or `paste` act sends into the node.
         #[serde(default)]
         text: Option<String>,
+        /// The allowlisted key a `key` act sends: `enter`, `escape`, `tab`, `backspace`, `up`,
+        /// `down`, `left` or `right`.
+        #[serde(default)]
+        key: Option<String>,
         /// A scroll or scroll-to direction: `up`, `down`, `left` or `right`.
         #[serde(default)]
         direction: Option<String>,
@@ -475,6 +480,7 @@ fn numbers(file: &CaseFile) -> Result<(), String> {
                 verb,
                 value,
                 text,
+                key,
                 direction,
                 name,
                 role,
@@ -541,6 +547,31 @@ fn numbers(file: &CaseFile) -> Result<(), String> {
                 } else if text.is_some() {
                     return Err(format!(
                         "step {}: `act.text` belongs to the `type` and `paste` verbs",
+                        i + 1
+                    ));
+                }
+                if verb == "key" {
+                    if key.as_deref().and_then(driver::NodeKey::parse).is_none() {
+                        return Err(format!(
+                            "step {}: `act` with verb `key` needs one of enter, escape, tab, \
+                             backspace, up, down, left or right",
+                            i + 1
+                        ));
+                    }
+                    if value.is_some()
+                        || text.is_some()
+                        || direction.is_some()
+                        || name.is_some()
+                        || role.is_some()
+                    {
+                        return Err(format!(
+                            "step {}: `act` with verb `key` takes only `key`",
+                            i + 1
+                        ));
+                    }
+                } else if key.is_some() {
+                    return Err(format!(
+                        "step {}: `act.key` belongs to the `key` verb",
                         i + 1
                     ));
                 }
@@ -1169,6 +1200,32 @@ mod tests {
             ))
             .is_err()
         );
+        // A key is a closed set, and only a `key` act reads it.
+        assert!(
+            numbers(&scroll(
+                "verb = \"key\", key = \"tab\", expect = \"dispatched\""
+            ))
+            .is_ok()
+        );
+        assert!(
+            numbers(&scroll(
+                "verb = \"key\", key = \"ctrl+a\", expect = \"dispatched\""
+            ))
+            .is_err()
+        );
+        assert!(numbers(&scroll("verb = \"key\", expect = \"dispatched\"")).is_err());
+        assert!(
+            numbers(&scroll(
+                "verb = \"key\", key = \"tab\", text = \"x\", expect = \"dispatched\""
+            ))
+            .is_err()
+        );
+        assert!(
+            numbers(&scroll(
+                "verb = \"invoke\", key = \"tab\", expect = \"dispatched\""
+            ))
+            .is_err()
+        );
         assert!(numbers(&with("[judge]\nrequired_facts = []\nmin_score = nan\n")).is_err());
         assert!(numbers(&with("[judge]\nrequired_facts = []\nmin_score = 0.8\n")).is_ok());
         let mut none = with("");
@@ -1232,6 +1289,7 @@ mod tests {
                     expect_contains: None,
                     expect: None,
                     text: None,
+                    key: None,
                 },
                 Step::Ask("what?".into()),
             ]

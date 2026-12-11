@@ -10,10 +10,11 @@ says whether the write was verified; a stale ref is refused instead of retried; 
 container one bounded page and renews the snapshot, a scroll-to brings a named offscreen node
 into view in the same one-read renewal, an open-menu reads the menu's own window as the new
 snapshot so its items become addressable, a type focuses a field that advertises the input
-write, runs only after its own confirmation and verifies the changed value, and a paste places
-the same kind of text through the clipboard after saving and restoring the user's text-only
-clipboard; and the e-stop refuses every later action and is audited (#425, #466, #468, #488,
-#528, #530, #548, #557)."""
+write, runs only after its own confirmation and verifies the changed value, a paste places the
+same kind of text through the clipboard after saving and restoring the user's text-only
+clipboard, and a key sends one allowlisted key to the focused node after its own confirmation;
+and the e-stop refuses every later action and is audited (#425, #466, #468, #488, #528, #530,
+#548, #557, #559)."""
 family = "cua-act"
 feature_issue = 466
 owner = "@tong493"

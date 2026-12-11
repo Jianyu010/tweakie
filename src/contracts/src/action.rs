@@ -40,12 +40,12 @@ impl fmt::Debug for ActionRequest {
     }
 }
 
-/// The verbs `desktop.act` accepts for a snapshot node. All but `type` and `paste` act through
-/// the node's accessibility pattern (UI Automation on Windows, AX on macOS) and never move the
-/// pointer or write the clipboard. `type` and `paste` are the input verbs: they locate and focus
-/// the node through accessibility, then send the requested text as keystrokes or as a paste;
-/// `paste` saves and restores the user's clipboard around the write. Both run only inline. Key
-/// chords are a separate class and never these verbs.
+/// The verbs `desktop.act` accepts for a snapshot node. All but the input verbs act through the
+/// node's accessibility pattern (UI Automation on Windows, AX on macOS) and never move the
+/// pointer or write the clipboard. `type`, `paste` and `key` are the input verbs: they locate and
+/// focus the node through accessibility, then send text as keystrokes or a paste, or one
+/// allowlisted key. `paste` saves and restores the user's clipboard around the write. All three
+/// run only inline. Key chords are a separate class and never these verbs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NodeVerb {
     Invoke,
@@ -65,11 +65,14 @@ pub enum NodeVerb {
     /// after. Only a text-only clipboard is replaced; a clipboard holding anything else is
     /// refused untouched. Runs only inline and is confirmed every time, like `type`.
     Paste,
+    /// Focus the node and send it one allowlisted key. Chords and macros are refused, so a key
+    /// cannot become a shortcut or a text payload. Runs only inline and is confirmed every time.
+    Key,
 }
 
 impl NodeVerb {
     /// Every semantic verb, in the order the tool schema lists them.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Invoke,
         Self::SetValue,
         Self::Toggle,
@@ -81,6 +84,7 @@ impl NodeVerb {
         Self::ScrollTo,
         Self::Type,
         Self::Paste,
+        Self::Key,
     ];
 
     /// The verb's model-facing name.
@@ -97,6 +101,7 @@ impl NodeVerb {
             Self::OpenMenu => "open-menu",
             Self::Type => "type",
             Self::Paste => "paste",
+            Self::Key => "key",
         }
     }
 
@@ -109,7 +114,7 @@ impl NodeVerb {
     /// input verb changes content the user must see the moment it happens, so a standing grant
     /// authorizes the attempt, never the write. Guard and the panel both read this one rule.
     pub const fn needs_confirmation(self) -> bool {
-        matches!(self, Self::Type | Self::Paste)
+        matches!(self, Self::Type | Self::Paste | Self::Key)
     }
 }
 
@@ -355,9 +360,10 @@ mod tests {
     fn only_an_input_verb_is_confirmed_by_contract() {
         assert!(always_confirmed("type"));
         assert!(always_confirmed("paste"));
+        assert!(always_confirmed("key"));
         for verb in NodeVerb::ALL
             .into_iter()
-            .filter(|verb| *verb != NodeVerb::Type && *verb != NodeVerb::Paste)
+            .filter(|verb| !verb.needs_confirmation())
         {
             assert!(!always_confirmed(verb.as_str()), "{}", verb.as_str());
         }

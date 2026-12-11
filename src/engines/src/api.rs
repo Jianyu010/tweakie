@@ -101,6 +101,9 @@ impl QuietNodeEngine {
             NodeVerb::Scroll | NodeVerb::ScrollTo => None,
             // The menu window is the postcondition, and the handler reads it.
             NodeVerb::OpenMenu => None,
+            // A key has no generic postcondition: what Enter or Tab means belongs to the app,
+            // and the receipt reports the dispatch rather than guessing an effect.
+            NodeVerb::Key => None,
             // A type is verified only by the driver's own read of the value immediately before
             // and after the keys: a snapshot omits an empty value, so its before side cannot
             // tell an empty field from an unreadable one. An unreadable side leaves it
@@ -208,6 +211,18 @@ impl QuietNodeEngine {
                 }),
             NodeVerb::Type => Self::input_text(NodeVerb::Type, request).map(NodeAction::Type),
             NodeVerb::Paste => Self::input_text(NodeVerb::Paste, request).map(NodeAction::Paste),
+            NodeVerb::Key => request
+                .args
+                .get("key")
+                .and_then(|key| key.as_str())
+                .and_then(driver::NodeKey::parse)
+                .map(NodeAction::Key)
+                .ok_or_else(|| {
+                    Issue::new(
+                        IssueKind::Failed,
+                        "key needs one of enter, escape, tab, backspace, up, down, left or right",
+                    )
+                }),
             NodeVerb::ScrollTo => {
                 let name = request
                     .args
@@ -285,7 +300,7 @@ impl ActionEngine for QuietNodeEngine {
         // window; a background write would have no focused element to land in.
         if matches!(
             NodeVerb::parse(&request.verb),
-            Some(NodeVerb::Type | NodeVerb::Paste)
+            Some(NodeVerb::Type | NodeVerb::Paste | NodeVerb::Key)
         ) && mode != ActMode::Inline
         {
             return not_done(Issue::new(
@@ -1233,6 +1248,79 @@ mod tests {
         );
         assert!(matches!(
             &report.outcome,
+            ActionOutcome::NotDone(issue) if issue.kind == IssueKind::Unsupported
+        ));
+        assert!(driver.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_key_dispatches_the_allowlisted_key_and_claims_no_text_change() {
+        let driver = Arc::new(FakeDriver::ok(None));
+        let engine = QuietNodeEngine::new(
+            driver.clone(),
+            Arc::new(FakeSnapshots(text_found(Some(""), false))),
+            "uia",
+        );
+        let report = engine.invoke(
+            &request(
+                "key",
+                serde_json::json!({ "key": "tab" }),
+                Some(ActionTarget::Node(reference())),
+            ),
+            ActMode::Inline,
+        );
+        // No generic postcondition exists for a key, so the honest receipt is a dispatch that is
+        // not verified; focus was not observed moving.
+        assert!(matches!(
+            report.outcome,
+            ActionOutcome::Done {
+                verified: false,
+                ..
+            }
+        ));
+        assert!(report.receipt.dispatched);
+        assert!(!report.receipt.effects.text_changed);
+        assert!(!report.receipt.effects.focus_changed);
+        assert!(!report.receipt.effects.clipboard_changed);
+        assert_eq!(
+            driver.calls.lock().unwrap()[0].action,
+            NodeAction::Key(driver::NodeKey::Tab)
+        );
+    }
+
+    #[test]
+    fn a_key_needs_an_allowlisted_name_and_runs_only_inline() {
+        let driver = Arc::new(FakeDriver::ok(None));
+        let engine = QuietNodeEngine::new(
+            driver.clone(),
+            Arc::new(FakeSnapshots(text_found(Some(""), true))),
+            "uia",
+        );
+        for args in [
+            serde_json::json!({}),
+            serde_json::json!({ "key": "ctrl+a" }),
+            serde_json::json!({ "key": "f1" }),
+        ] {
+            let report = engine.invoke(
+                &request("key", args, Some(ActionTarget::Node(reference()))),
+                ActMode::Inline,
+            );
+            assert!(matches!(
+                &report.outcome,
+                ActionOutcome::NotDone(issue)
+                    if issue.kind == IssueKind::Failed && issue.message.contains("key needs")
+            ));
+        }
+        let report = engine.invoke(
+            &request(
+                "key",
+                serde_json::json!({ "key": "enter" }),
+                Some(ActionTarget::Node(reference())),
+            ),
+            ActMode::Background,
+        );
+        assert!(matches!(
+            report.outcome,
             ActionOutcome::NotDone(issue) if issue.kind == IssueKind::Unsupported
         ));
         assert!(driver.calls.lock().unwrap().is_empty());

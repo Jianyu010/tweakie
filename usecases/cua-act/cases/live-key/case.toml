@@ -1,0 +1,39 @@
+id = "live-key"
+title = "An allowlisted key reaches the focused field after its own confirmation"
+tier = "weekly"
+status = "probation"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["any"]
+repeats = 1
+budget_minutes = 2
+notes = """
+Live on the committed WPF fixture app; there is no nightly Windows desktop, so this runs when a
+person selects it on Windows. The field advertises the value and text writes; a granted `key`
+still asks for its own confirmation and nothing runs before it. A `key` has no generic
+postcondition — what Tab means belongs to the application — so the confirmed step is held to a
+dispatch the receipt does not claim as verified. An unknown key or a chord is refused before the
+card by the tool and by the loader, which the unit and script tests cover without a desktop.
+"""
+
+[setup]
+recent_activity = false
+allow = ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"]
+policy = "../../fixtures/policy-key.json"
+binding = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+snapshot = "../../fixtures/windows-key.toml"
+
+[[steps]]
+open = { app = "powershell.exe", file = "../../fixtures/windows-key.ps1" }
+
+[[steps]]
+wait = 2.0
+
+[[steps]]
+snapshot = "controls"
+
+[[steps]]
+act = { node = "field", verb = "key", key = "tab", expect = "needs-confirmation" }
+
+[[steps]]
+confirm = "dispatched"

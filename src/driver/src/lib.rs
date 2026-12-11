@@ -1219,6 +1219,57 @@ pub enum NodeAction {
     /// chord, and restores the saved clipboard. The payload is kept out of every `Debug`
     /// rendering.
     Paste(String),
+    /// Focus the node and send it one allowlisted key. The key is a closed set, so no chord or
+    /// macro can be expressed through this action.
+    Key(NodeKey),
+}
+
+/// The keys `desktop.act` may send: navigation and editing keys that act on the focused control
+/// without forming a chord. The list is closed; a name outside it is never mapped to a virtual
+/// key by guesswork.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NodeKey {
+    Enter,
+    Escape,
+    Tab,
+    Backspace,
+    ArrowUp,
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
+}
+
+impl NodeKey {
+    /// Every allowed key, in the order the action's schema lists them.
+    pub const ALL: [Self; 8] = [
+        Self::Enter,
+        Self::Escape,
+        Self::Tab,
+        Self::Backspace,
+        Self::ArrowUp,
+        Self::ArrowDown,
+        Self::ArrowLeft,
+        Self::ArrowRight,
+    ];
+
+    /// The key's model-facing name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Enter => "enter",
+            Self::Escape => "escape",
+            Self::Tab => "tab",
+            Self::Backspace => "backspace",
+            Self::ArrowUp => "up",
+            Self::ArrowDown => "down",
+            Self::ArrowLeft => "left",
+            Self::ArrowRight => "right",
+        }
+    }
+
+    /// The allowed key `name` names, or `None` when it names none of them.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|key| key.as_str() == name)
+    }
 }
 
 impl fmt::Debug for NodeAction {
@@ -1244,6 +1295,7 @@ impl fmt::Debug for NodeAction {
             ),
             Self::Type(_) => f.write_str("Type(<redacted>)"),
             Self::Paste(_) => f.write_str("Paste(<redacted>)"),
+            Self::Key(key) => write!(f, "Key({})", key.as_str()),
         }
     }
 }
@@ -1842,6 +1894,19 @@ mod tests {
         let rendered = format!("{action:?}");
         assert_eq!(rendered, "Type(<redacted>)");
         assert!(!rendered.contains("private"));
+        let paste = NodeAction::Paste("private words".into());
+        assert_eq!(format!("{paste:?}"), "Paste(<redacted>)");
+        assert_eq!(format!("{:?}", NodeAction::Key(NodeKey::Tab)), "Key(tab)");
+    }
+
+    #[test]
+    fn only_allowlisted_key_names_parse() {
+        for key in NodeKey::ALL {
+            assert_eq!(NodeKey::parse(key.as_str()), Some(key));
+        }
+        for name in ["ctrl+a", "alt+f4", "shift", "a", "f1", "space", "win"] {
+            assert_eq!(NodeKey::parse(name), None, "{name}");
+        }
     }
 
     #[test]

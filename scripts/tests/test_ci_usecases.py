@@ -571,6 +571,34 @@ def test_a_paste_act_needs_its_text(tmp_path):
     assert any("verb `paste` needs a non-empty `text`" in p for p in found)
 
 
+def test_a_key_act_needs_an_allowlisted_key(tmp_path):
+    for name, extra in (("missing", ""), ("chord", 'key = "ctrl+a", ')):
+        text = LIVE_CASE + (
+            '[[steps]]\nact = { snapshot = "first", node = "toggle", verb = "key", '
+            f'{extra}expect_issue = "expired" }}\n'
+        )
+        found = problems(live_tree(tmp_path / name, text))
+        assert any("verb `key` needs one of" in p for p in found), found
+
+
+def test_a_key_act_takes_only_its_key(tmp_path):
+    text = LIVE_CASE + (
+        '[[steps]]\nact = { snapshot = "first", node = "toggle", verb = "key", '
+        'key = "tab", text = "x", expect_issue = "expired" }\n'
+    )
+    found = problems(live_tree(tmp_path, text))
+    assert any("verb `key` takes only `key`" in p for p in found), found
+
+
+def test_a_key_on_another_verb_is_rejected(tmp_path):
+    text = LIVE_CASE.replace(
+        'verb = "toggle", expect_issue = "expired"',
+        'verb = "toggle", key = "tab", expect_issue = "expired"',
+    )
+    found = problems(live_tree(tmp_path, text))
+    assert any("`act.key` belongs to the `key` verb" in p for p in found), found
+
+
 def test_a_type_act_needs_a_non_empty_text(tmp_path):
     missing = type_live_case("")
     empty = type_live_case('text = ""')

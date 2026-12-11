@@ -1,0 +1,9 @@
+# The stable identities of windows-key.ps1 (a WPF window with one text field). The field
+# advertises the value and text writes; a `key` needs only keyboard focus, which the driver
+# proves before it sends.
+
+[[control]]
+alias = "field"
+role = "Edit"
+name = "Fixture key field"
+actions = ["value", "text"]
