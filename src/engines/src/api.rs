@@ -2661,6 +2661,35 @@ mod tests {
     }
 
     #[test]
+    fn the_gate_refuses_a_batch_over_the_current_policy_cap() {
+        // The tool checks the cap before offering, but a direct caller or a card offered under
+        // a higher cap must meet the gate's own re-read: the limit is policy, not a UI rule.
+        let engine = Arc::new(Counting::done());
+        let (engines, _) = guarded(
+            contracts::ActionPolicy {
+                budget: contracts::ActionBudget {
+                    per_session: 10,
+                    per_hour: 10,
+                },
+                ..policy(&["toggle", "select"], &[])
+            },
+            vec![Box::new(Shared(Arc::clone(&engine)))],
+        );
+        let requests = [
+            request("toggle", serde_json::json!({}), None),
+            request("select", serde_json::json!({}), None),
+        ];
+        let batch = engines.invoke_batch(&requests, "com.apple.TextEdit", ActMode::Inline);
+        let ActionOutcome::NotDone(issue) = batch.outcome else {
+            panic!("a batch over the cap must be refused: {batch:?}");
+        };
+        assert_eq!(issue.kind, IssueKind::PermissionDenied);
+        assert!(issue.message.contains("at most 1"), "{}", issue.message);
+        assert_eq!(batch.remaining, 2);
+        assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn a_batch_samples_each_step_after_the_earlier_ones_ran() {
         // The panel samples the popup baseline through this hook. It has to run immediately
         // before the step it belongs to: for a last open-menu, the popup an earlier step opened

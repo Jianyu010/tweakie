@@ -651,6 +651,7 @@ impl Guard {
         if self.stop.load(Ordering::SeqCst) || policy.stopped {
             return Err(stopped_issue());
         }
+        check_batch_cap(requests, &policy)?;
         let step_grants: Vec<Option<(ActionBudget, Option<GrantKey>)>> = requests
             .iter()
             .map(|request| step_grant(&policy, &book.session_grants, app, request, mode))
@@ -756,6 +757,7 @@ impl Guard {
         if self.stop.load(Ordering::SeqCst) || policy.stopped {
             return Err(stopped_issue());
         }
+        check_batch_cap(requests, &policy)?;
         let step_grants: Vec<Option<(ActionBudget, Option<GrantKey>)>> = requests
             .iter()
             .map(|request| step_grant(&policy, &book.session_grants, app, request, mode))
@@ -913,6 +915,23 @@ fn check_batch_steps(requests: &[ActionRequest]) -> Result<(), Issue> {
             format!(
                 "`{}` cannot run in a batch; input verbs run one call at a time",
                 request.verb
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The active policy's per-run limit, re-read at the gate. A batch offered under a higher cap
+/// (or dispatched straight through the registry) cannot outlive a lowering of it.
+fn check_batch_cap(requests: &[ActionRequest], policy: &ActionPolicy) -> Result<(), Issue> {
+    let cap = policy.actions_per_run();
+    if requests.len() as u32 > cap {
+        return Err(Issue::new(
+            IssueKind::PermissionDenied,
+            format!(
+                "the action policy allows at most {cap} action(s) per run; the batch of {} was \
+                 not run",
+                requests.len()
             ),
         ));
     }

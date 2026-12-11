@@ -512,15 +512,24 @@ impl Live {
                 return Err("the waiting batch does not need confirmation".into());
             };
             let last = offer.steps.last().ok_or("the waiting batch has no steps")?;
-            let menu_before = renewal.menu_baseline(last).map_err(|issue| issue.message)?;
-            let mut batch = self.act.engines().invoke_batch_confirmed(
+            // Sample the last step's baseline after the earlier steps ran, as the panel does:
+            // a popup they opened must not pass for the menu the last open-menu press opened.
+            let mut menu_before = None;
+            let mut sample_last = |index: usize, request: &ActionRequest| {
+                if index + 1 == offer.steps.len() {
+                    menu_before = Some(renewal.menu_baseline(request)?);
+                }
+                Ok(())
+            };
+            let mut batch = self.act.engines().invoke_batch_confirmed_with(
                 &offer.steps,
                 &offer.app,
                 offer.mode,
                 ticket,
+                &mut sample_last,
             );
             if let Some(report) = batch.reports.get_mut(offer.steps.len() - 1) {
-                renewal.renew_report(last, report, &menu_before);
+                renewal.renew_report(last, report, menu_before.as_deref().unwrap_or(&[]));
             }
             let summary = ActionSummary::of_batch(&offer.steps, &batch);
             if let Some(rest) = expect.strip_prefix("stopped:") {
