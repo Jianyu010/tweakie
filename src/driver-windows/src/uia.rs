@@ -113,8 +113,8 @@ const MAX_SELECTED_BYTES: usize = 16 * 1024;
 /// The most document characters one browser text read returns; the adapter pages within it.
 const MAX_BROWSER_DOCUMENT_CHARS: usize = 65_536;
 
-/// How many document controls one browser window search inspects before giving up. A Chromium
-/// window exposes one document per open tab, so the active page can sit past the first few.
+/// How many document controls one browser window search tries to read before giving up. Every
+/// document is ranked by visibility first, so this only bounds text reads, not which page wins.
 const MAX_BROWSER_DOCUMENTS: usize = 64;
 /// Stop looking at Edit controls once the candidate set is this large; address bars rank among the
 /// first controls in the window anyway.
@@ -826,15 +826,15 @@ fn browser_text(
             )
         })?;
     let total = unsafe { documents.Length() }.unwrap_or(0);
-    let count = total.min(MAX_BROWSER_DOCUMENTS as i32);
     let window_rect = unsafe { root.CurrentBoundingRectangle() }.ok().map(rect);
     // A window can expose several documents (one per open tab, docked developer tools, a side
     // panel). Rank the visible ones by how much of the window they cover, so the page wins over a
     // smaller panel, and never fall back to an off-screen document: an inactive tab's text must
     // not be returned as the captured page. A single document is read even when its provider calls
-    // it off screen — there is no other page to confuse it with.
+    // it off screen — there is no other page to confuse it with. Every document is ranked, so a
+    // long tab strip cannot hide the active page past the text-read budget below.
     let mut candidates = Vec::new();
-    for index in 0..count {
+    for index in 0..total {
         let Ok(element) = (unsafe { documents.GetElement(index) }) else {
             continue;
         };
@@ -852,7 +852,7 @@ fn browser_text(
         candidates.push((area, element));
     }
     candidates.sort_by_key(|(area, _)| std::cmp::Reverse(*area));
-    for (_, element) in candidates {
+    for (_, element) in candidates.into_iter().take(MAX_BROWSER_DOCUMENTS) {
         if let Some(result) = element_text(&element, max_chars) {
             return result.map(Some);
         }
