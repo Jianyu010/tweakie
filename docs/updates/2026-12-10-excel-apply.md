@@ -1,27 +1,40 @@
 - 2026-12-10 — **`content.edit(mode=apply)` writes one spreadsheet cell, or one bounded region,
-  and a single undo restores it (#554)**. A cell the model proposed against can now be applied:
+  and one Ctrl+Z restores it (#554)**. A cell the model proposed against can now be applied:
   the edit re-reads the ref, checks the echoed version and the cell's declared `replace`, and
   then writes it through the live Excel channel. A read-only or protected workbook never offers
   the action, so an apply against it is refused instead of reaching COM; a value starting with
   `=` is refused as a formula rather than evaluated; a target whose bounds moved, whose workbook
   changed, or whose cell no longer matches the version is refused as a conflict with the target
-  left untouched. Insert is unsupported: Excel replaces a cell's value.
+  left untouched. A value holding a line break or tab is refused because a typed cell entry
+  cannot carry it. Insert is unsupported: Excel replaces a cell's value.
 
-  The write is one `Range.Value2` assignment. Excel has no per-record undo, so the editor cannot
-  close a named undo record the way the Word editor does; it proves the write by reading the
-  cell back and hashing it, and calls it one undo step only when the read-back matched the
-  replacement and the cell actually changed. The undo path re-reads the cell, refuses if it
-  moved since the write, runs `Application.Undo` (the programmatic equivalent of one Ctrl+Z) and
-  verifies the original hash came back. A delayed undo could take back a user's later action, so
-  the gate pairs apply and undo in one round trip; the tool's apply leaves the undo to the user.
-  The write keeps the Word editor's safety shape: a busy guard, a bounded worker, the write
-  permit handshake, the foreground and idle check before the permit and again immediately before
-  the assignment, the shared IME-composition gate, and no abandonment once the permit is taken.
+  Excel records neither a COM `Range.Value2` assignment nor any other automation write in its
+  undo history: `Application.Undo` fails with 0x800A03EC and a focused Ctrl+Z leaves the cell
+  unchanged, while the same value typed by keyboard is one edit. The write therefore selects the
+  checked cell and types the value as Unicode key events, committing with Ctrl+Enter; the
+  read-back hashes the cell, and the receipt reports one undo step only when the read-back
+  matched the replacement and the cell changed. An empty replacement presses Delete, which
+  clears the cell as one undo step. Typing reaches the foreground window, so the apply requires
+  Excel in front with the sheet grid focused: a write the app started on its own is refused when
+  another app is in front, a user-granted apply may bring Excel forward from Tweakie's own panel
+  (the same rule as a confirmed typed node action), and a minimized window or a focused ribbon or
+  formula bar is refused rather than typed into. A refused or partial key batch is abandoned with
+  Escape, so the cell keeps its text. The user's previous selection is restored after the edit
+  (a following undo may in turn place the selection on the edited cell).
 
-  A live gate can also fill the whole selected rectangle (at most 100 cells): every cell is read
-  before the permission, re-read before the write and refused if any changed, then filled in one
-  `Range` assignment, read back cell by cell, and undone once, so one Ctrl+Z restores the entire
-  region. Region fill is gate evidence, not a tool action the model can ask for.
+  A data-validation rule can turn the commit into a modal dialog the adapter cannot predict, so a
+  validated cell is refused. Excel raises instead of returning a type for a cell without a rule;
+  the adapter reads the rule through a helper that treats that raise as "no rule" and reports any
+  other read failure as a failure with nothing written. The write keeps the Word editor's safety
+  shape: a busy guard, a bounded worker, the write permit handshake, the foreground and idle
+  check before the permit and again immediately before the input, the shared IME-composition gate,
+  and no abandonment once the permit is taken.
+
+  The live gate can also fill the rectangle it read (at most 100 cells) in one typed commit:
+  every cell is read before the permission and again after it and the fill is refused if any
+  changed, the stored address is selected, one Ctrl+Enter enters the value into the whole
+  selection, every cell is read back, and one `Application.Undo` must restore all of them. Region
+  fill is gate evidence, not a tool action the model can ask for.
 
   The toolbar's apply card now dispatches through one content edit shape to whichever Office
   channel the captured app uses, so Excel applies the same way Word does; an Excel selection is
@@ -30,16 +43,26 @@
 
   `probe-cli excel-gate` runs the live Windows path: it reads the selection, proposes one
   replacement, authorizes it through Guard, applies and undoes it `--runs` times (re-authorizing
-  when the per-conversation budget is spent), then fills the selected rectangle and undoes it
-  once. It prints counts, bounds, flags, hashes and timings only, never the cell text, the sheet
-  name or the workbook path.
+  when the per-conversation budget is spent), then fills the rectangle the first read reported
+  and undoes it once. It prints counts, bounds, flags, hashes and timings only, never the cell
+  text, the sheet name or the workbook path.
 
-  **Live evidence (Windows 11, 2026-12-10).** EVIDENCE_PLACEHOLDER
+  **Live evidence (Windows 11, Microsoft 365, 2026-12-11).** On a scratch workbook with Excel in
+  front, the gate applied and undid two rounds: both replacement read-backs verified, both
+  receipts reported one undo step, and one `Application.Undo` restored the original text each
+  time. The region fill wrote four cells by one Ctrl+Enter and one undo restored all four. The
+  foreground did not change (0 focus transfers). Timings over the run: read p50 15.6 ms / p95
+  83.7 ms; edit p50 152.9 ms
+  / p95 206.9 ms; undo p50 21.2 ms / p95 33.5 ms. Typed Delete for an empty value and a CJK value
+  were verified with the same input path in live probes. The gate's output holds counts, bounds,
+  flags, hashes and timings only.
 
   Unit tests cover the applied receipt and ref mapping, a stale version, a changed cell, a moved
-  target, a read-only cell and a formula value each refused before any write, the apply-and-undo
-  outcome mapping, and the region fill receipt. The local gates pass: `cargo fmt --all --check`;
+  target, a read-only cell, a formula value and a value a typed entry cannot hold each refused
+  before any write, the apply-and-undo outcome mapping, the region fill receipt, the foreground
+  classifier, and the typed-input event shape. The local gates pass: `cargo fmt --all --check`;
   `cargo clippy --workspace --all-targets --locked -- -D warnings`; `cargo test --workspace
-  --locked` (TEST_COUNT passed); and, with `PYTHONUTF8=1 py -3.12`, `scripts/ci_layers.py`,
-  `scripts/ci_i18n.py`, `scripts/ci_usecases.py` (7 scenarios, 49 cases) and the script tests.
+  --locked` (2477 passed, 17 ignored); and, with `PYTHONUTF8=1 py -3.12`, `scripts/ci_layers.py`,
+  `scripts/ci_i18n.py`, `scripts/ci_usecases.py` (7 scenarios, 53 cases) and `scripts/tests`
+  (374 passed).
   - Closes [#554](https://github.com/Jianyu010/tweakie/issues/554), part of #205.

@@ -2,21 +2,22 @@
 //!
 //! One accepted cell edit is applied to the cell the read hashed, and nothing else: the cell is
 //! re-read through `Range.Text`, the workbook identity, active sheet, target bounds and cell hash
-//! are compared with the read, and the value is written with one `Range.Value2` assignment. A
-//! refusal is an outcome, not an error: the caller falls back to a read and a suggestion.
+//! are compared with the read, and the value is entered natively. A refusal is an outcome, not
+//! an error: the caller falls back to a read and a suggestion.
 //!
 //! Excel has no `UndoRecord` equivalent to Word's, and a COM write is not added to Excel's undo
 //! history at all: Undo takes back the last action the user took, so an automation write cannot
 //! be restored with Ctrl+Z. Measured live (Windows 11, Microsoft 365): after `Range.Value2`,
 //! `Application.Undo` fails with 0x800A03EC, the Undo command is disabled, and a focused Ctrl+Z
-//! leaves the cell unchanged, while the same value typed by keyboard is undoable. A single
-//! `Range.Value2` assignment is still one assignment, but it is not one user undo step, so this
-//! channel must not be enabled as a user-facing apply until the write can go through the native
-//! type action. The round trip below is gate-only; it reports the platform refusal instead of
-//! pretending an undo happened.
+//! leaves the cell unchanged, while the same value typed by keyboard is undoable.
 //!
-//! The live gate also fills one user-selected rectangle with a scalar in one assignment; the same
-//! undo caveat applies. The tool-facing apply would never write more than the one cell its
+//! The write therefore selects the cell and types the value, then commits it with Ctrl+Enter: a
+//! native entry is one Excel edit and exactly one Ctrl+Z takes it back. Typing reaches the
+//! foreground window, so the apply requires Excel in front with its sheet grid focused; a
+//! user-granted write may bring Excel forward from Tweakie's own panel, and the user's selection
+//! is restored afterwards. The live gate also fills one rectangle it read the same way — it
+//! selects the stored address, Ctrl+Enter enters one value into every selected cell — and proves
+//! one undo restores them all. The tool-facing apply never writes more than the one cell its
 //! proposal named.
 //!
 //! The COM binding is Windows-only. Other platforms report `Unsupported` for a recognized Excel,
@@ -63,6 +64,10 @@ pub struct ExcelEdit {
     pub expected_hash: String,
     /// The text that replaces the cell, at most [`MAX_EXCEL_CELL_CHARS`] characters.
     pub replacement: String,
+    /// Whether the user's own action authorizes bringing Excel forward to type. A write the app
+    /// started on its own must find Excel already in the foreground; a card's click may restore
+    /// it, exactly as the confirmation of a typed node action does.
+    pub user_initiated: bool,
 }
 
 /// Why an edit was not applied. Every reason falls back to a read and a suggestion.
@@ -82,9 +87,24 @@ pub enum ExcelEditReason {
     TargetChanged,
     /// The user is composing text with an input method.
     ImeComposing,
+    /// Excel is not in the foreground (or could not be brought forward), so a typed value would
+    /// land in another app.
+    NotForeground,
+    /// Excel is in the foreground, but its sheet grid does not hold the keyboard focus, so the
+    /// keys would reach the ribbon or the formula bar instead of the cell.
+    GridNotFocused,
+    /// The cell carries a data-validation rule the adapter cannot test; committing a value that
+    /// breaks it would raise a modal dialog.
+    ValidatedCell,
+    /// The system accepted none of the typed key events, or only a prefix (which was abandoned
+    /// with Escape), so the cell keeps its text.
+    InputNotAccepted,
     /// The value starts with `=`, which Excel would treat as a formula. Tweakie writes values,
     /// never formulas, so the edit is refused rather than setting one.
     FormulaValue,
+    /// The value contains a line break or tab, which cannot be entered into one cell as typed
+    /// text without changing what the commit means.
+    UnsupportedText,
     /// An undo was asked for without a verified post-edit hash, so it could take back a user's
     /// later action instead of this one.
     UnverifiedUndo,
@@ -100,9 +120,28 @@ impl ExcelEditReason {
             Self::TargetMoved => "the Excel selection or used region moved since the cell was read",
             Self::TargetChanged => "the cell or its target bounds changed since it was read",
             Self::ImeComposing => "the user is composing text with an input method",
+            Self::NotForeground => {
+                "Excel is not in the foreground; bring it to the front and retry, nothing was \
+                 written"
+            }
+            Self::GridNotFocused => {
+                "Excel is in front but a cell is not focused; click a cell and retry, nothing was \
+                 written"
+            }
+            Self::ValidatedCell => {
+                "the cell has a data-validation rule; Tweakie does not type into it, nothing was \
+                 written"
+            }
+            Self::InputNotAccepted => {
+                "the system did not accept the typed key events; the cell was left unchanged"
+            }
             Self::FormulaValue => {
                 "the value starts with `=`, which Excel would evaluate as a formula; nothing was \
                  written"
+            }
+            Self::UnsupportedText => {
+                "the value contains a line break or tab, which a typed cell entry cannot hold; \
+                 nothing was written"
             }
             Self::UnverifiedUndo => {
                 "the applied value could not be verified after the edit, so it was not undone"
@@ -127,9 +166,10 @@ impl ExcelEditRefusal {
     }
 }
 
-/// What the edit did to the app around it. A quiet COM write keeps the foreground app; that is
-/// measured rather than assumed. The live selection is a cell range, not the character offsets
-/// the shared effect fields carry, so it is reported as unobserved.
+/// What the edit did to the app around it. The foreground app is measured before and after the
+/// write; a user-granted apply may bring Excel forward and leaves it there for the user to see
+/// the value. The live selection is a cell range, not the character offsets the shared effect
+/// fields carry, so it is reported as unobserved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExcelEditEffects {
     pub focus_changed: bool,
@@ -137,8 +177,9 @@ pub struct ExcelEditEffects {
 
 /// One applied edit. `hash` is the hash of what the cell holds now (`None` when Excel could not
 /// be read back). `verified` says the read-back hashed to the replacement itself, not merely to
-/// whatever landed. `undo_record_closed` says the write was one `Range` assignment and the
-/// read-back proved the cell changed, so it is one undo step.
+/// whatever landed; a value Excel reformats (a number, a date) is applied but not verified.
+/// `undo_record_closed` says the value was entered as one native edit and the read-back proved
+/// the cell changed, so one Ctrl+Z takes it back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExcelEditReceipt {
     pub document_id: String,
@@ -219,7 +260,7 @@ pub struct ExcelRoundTrip {
     pub undo_time: Duration,
 }
 
-/// One scalar written to every cell in a rectangle in one assignment.
+/// One scalar entered into every cell of a rectangle by one typed commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExcelRegionFill {
     /// The workbook id the selection read reported.
@@ -227,6 +268,8 @@ pub struct ExcelRegionFill {
     pub sheet: String,
     pub bounds: (u32, u32, u32, u32),
     pub value: String,
+    /// Whether the user's own action authorizes bringing Excel forward, as for [`ExcelEdit`].
+    pub user_initiated: bool,
 }
 
 /// One region fill and its one undo. `changed` says at least one cell held different text after
@@ -373,8 +416,8 @@ impl ExcelEditor {
         )
     }
 
-    /// Fills a user-selected rectangle with one scalar in one assignment, then proves one undo
-    /// restores every cell. Used by the live gate to size the one-undo claim.
+    /// Fills a user-selected rectangle by typing one scalar into it and committing once, then
+    /// proves one undo restores every cell. Used by the live gate to size the one-undo claim.
     pub fn fill_and_undo(
         &self,
         context: &ReaderContext,
@@ -432,7 +475,7 @@ impl ExcelEditor {
     }
 
     /// The checks that need no COM call: the app, the value's shape and its size. A formula-like
-    /// value is refused here too, so no caller can reach `Range.Value2` with it.
+    /// or multi-line value is refused here too, so no caller can type it into a cell.
     fn refuse(
         &self,
         context: &ReaderContext,
@@ -451,6 +494,13 @@ fn check_value(value: &str) -> Result<Option<ExcelEditRefusal>, Issue> {
     if value.starts_with('=') {
         return Ok(Some(ExcelEditRefusal::new(ExcelEditReason::FormulaValue)));
     }
+    // A typed entry cannot carry a line break or tab into one cell: those keys commit or move
+    // the selection instead of adding text, so the value would land differently than proposed.
+    if value.contains(['\r', '\n', '\t']) {
+        return Ok(Some(ExcelEditRefusal::new(
+            ExcelEditReason::UnsupportedText,
+        )));
+    }
     if value.chars().count() > MAX_EXCEL_CELL_CHARS {
         return Err(Issue::new(
             IssueKind::OverBudget,
@@ -465,5 +515,39 @@ fn check_value(value: &str) -> Result<Option<ExcelEditRefusal>, Issue> {
 impl Default for ExcelEditor {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reason(value: &str) -> Option<ExcelEditReason> {
+        check_value(value).unwrap().map(|refusal| refusal.reason)
+    }
+
+    #[test]
+    fn a_formula_like_value_is_refused_before_any_input() {
+        assert_eq!(reason("=SUM(A1:A2)"), Some(ExcelEditReason::FormulaValue));
+    }
+
+    #[test]
+    fn a_value_a_typed_entry_cannot_hold_is_refused() {
+        for value in ["two\nlines", "tab\there", "carriage\rreturn"] {
+            assert_eq!(
+                reason(value),
+                Some(ExcelEditReason::UnsupportedText),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_text_numbers_and_an_empty_value_pass() {
+        // An empty value is a Delete, which clears the cell and is one undo step like a typed
+        // entry.
+        for value in ["done", "-5", "0.5", "", "a b  c"] {
+            assert_eq!(reason(value), None, "{value:?}");
+        }
     }
 }

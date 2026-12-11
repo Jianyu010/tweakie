@@ -10,7 +10,9 @@
 use std::time::Instant;
 
 use common::Cancel;
-use contracts::{ContentTarget, EditOp, Issue, IssueKind, TargetVersion, WorkspaceInfo};
+use contracts::{
+    ContentTarget, EditOp, InsertPosition, Issue, IssueKind, TargetVersion, WorkspaceInfo,
+};
 
 use super::office::{
     ExcelContentApply, ExcelContentEdit, ExcelContentRead, ExcelContentReader, ExcelEditor,
@@ -106,7 +108,13 @@ pub struct OfficeContentEdit {
     pub reference: String,
     pub op: EditOp,
     pub value: String,
+    /// Where an insert lands relative to the slice. Excel has no insert and refuses it, so the
+    /// field is passed through only to the Word channel.
+    pub position: InsertPosition,
     pub expected: TargetVersion,
+    /// Whether the user's own action authorized this write. Excel may then bring its window
+    /// forward to type the value; Word's write does not need the foreground.
+    pub user_initiated: bool,
 }
 
 /// What one apply found, kept in the channel that served it.
@@ -207,6 +215,7 @@ impl OfficeContentReader {
                     reference: edit.reference.clone(),
                     op: edit.op,
                     value: edit.value.clone(),
+                    position: edit.position,
                     expected: edit.expected.clone(),
                 };
                 self.word
@@ -219,6 +228,7 @@ impl OfficeContentReader {
                     op: edit.op,
                     value: edit.value.clone(),
                     expected: edit.expected.clone(),
+                    user_initiated: edit.user_initiated,
                 };
                 self.excel
                     .apply(context, excel_editor, &excel_edit, deadline, cancel)

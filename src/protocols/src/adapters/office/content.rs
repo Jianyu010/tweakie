@@ -181,6 +181,9 @@ pub struct ExcelContentEdit {
     pub op: EditOp,
     pub value: String,
     pub expected: TargetVersion,
+    /// Whether the user's own action authorized this write. It only decides whether Excel may be
+    /// brought to the foreground for the typed entry; the gates apply either way.
+    pub user_initiated: bool,
 }
 
 /// One applied cell edit. `hash` is the read-back hash of what the cell holds now, and
@@ -581,7 +584,7 @@ impl ExcelContentReader {
     /// Applies an edit to the cell `edit.reference` names. The cell is re-read first, and its
     /// workbook, anchor, bounds and hash are compared with `edit.expected`; a mismatch is a
     /// refusal, not a retry. The write goes through [`ExcelEditor`], which re-checks everything
-    /// inside its worker and uses one `Range.Value2` assignment.
+    /// inside its worker and types the value into the selected cell as one native edit.
     pub fn apply(
         &self,
         context: &ReaderContext,
@@ -724,6 +727,7 @@ impl ExcelContentReader {
                 bounds,
                 expected_hash: cell.version.target_hash.0.clone(),
                 replacement: edit.value.clone(),
+                user_initiated: edit.user_initiated,
             },
             target,
         })
@@ -1550,6 +1554,7 @@ mod tests {
             op: EditOp::Replace,
             value: value.into(),
             expected: node.version.clone(),
+            user_initiated: false,
         }
     }
 
@@ -1749,6 +1754,7 @@ mod tests {
                     sheet: "Data".into(),
                     bounds: (1, 1, 2, 2),
                     value: "gate".into(),
+                    user_initiated: false,
                 },
                 None,
                 &Cancel::default(),

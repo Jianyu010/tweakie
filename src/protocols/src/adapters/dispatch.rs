@@ -172,6 +172,20 @@ mod binding {
             }
         }
 
+        /// Like [`Self::integer`], but a getter that raises the automation exception reports
+        /// `Ok(None)`. Excel raises instead of returning a value for a property that does not
+        /// apply, such as `Validation.Type` on a cell without a data-validation rule.
+        pub(crate) fn integer_or_raised(&self, name: &str) -> Result<Option<i32>, Issue> {
+            const DISP_E_EXCEPTION: u32 = 0x8002_0009;
+            match self.invoke(name, DISPATCH_PROPERTYGET, &mut []) {
+                Ok(Value::Int(value)) => Ok(Some(value)),
+                Ok(Value::Empty) => Ok(None),
+                Ok(_) => Err(self.type_issue(name, "an integer")),
+                Err(error) if error.code == Some(DISP_E_EXCEPTION) => Ok(None),
+                Err(error) => Err(error.into()),
+            }
+        }
+
         pub(crate) fn boolean(&self, name: &str) -> Result<bool, Issue> {
             match self.invoke(name, DISPATCH_PROPERTYGET, &mut [])? {
                 Value::Bool(value) => Ok(value),
@@ -191,7 +205,9 @@ mod binding {
         /// `Range.SetRange(Start, End)` on a detached range copy.
         pub(crate) fn call2(&self, name: &str, first: i32, second: i32) -> Result<(), Issue> {
             let mut args = [integer_argument(second), integer_argument(first)];
-            self.invoke(name, DISPATCH_METHOD, &mut args).map(|_| ())
+            self.invoke(name, DISPATCH_METHOD, &mut args)
+                .map(|_| ())
+                .map_err(Into::into)
         }
 
         pub(crate) fn call_integer(&self, name: &str, arg: i32) -> Result<i32, Issue> {
@@ -204,13 +220,17 @@ mod binding {
 
         /// A no-argument method whose result is not used, such as `Application.Undo`.
         pub(crate) fn call(&self, name: &str) -> Result<(), Issue> {
-            self.invoke(name, DISPATCH_METHOD, &mut []).map(|_| ())
+            self.invoke(name, DISPATCH_METHOD, &mut [])
+                .map(|_| ())
+                .map_err(Into::into)
         }
 
         /// A method with one text argument, such as `UndoRecord.StartCustomRecord(name)`.
         pub(crate) fn call_text(&self, name: &str, arg: &str) -> Result<(), Issue> {
             let mut args = [text_argument(arg)];
-            self.invoke(name, DISPATCH_METHOD, &mut args).map(|_| ())
+            self.invoke(name, DISPATCH_METHOD, &mut args)
+                .map(|_| ())
+                .map_err(Into::into)
         }
 
         /// A property or method with one text argument whose result is an object, such as
@@ -304,7 +324,7 @@ mod binding {
             name: &str,
             flags: DISPATCH_FLAGS,
             args: &mut [VARIANT],
-        ) -> Result<Value, Issue> {
+        ) -> Result<Value, InvokeError> {
             // Clear the arguments on the lookup-failure path too: a text argument owns a BSTR.
             let dispid = match self.dispid(name) {
                 Ok(dispid) => dispid,
@@ -314,7 +334,7 @@ mod binding {
                             let _ = VariantClear(arg);
                         }
                     }
-                    return Err(issue);
+                    return Err(issue.into());
                 }
             };
             let params = DISPPARAMS {
@@ -342,17 +362,18 @@ mod binding {
                     let _ = VariantClear(arg);
                 }
             }
-            outcome.map_err(|error| {
-                Issue::new(
+            outcome.map_err(|error| InvokeError {
+                code: Some(error.code().0 as u32),
+                issue: Issue::new(
                     IssueKind::Failed,
                     format!(
                         "{} could not read {name} (HRESULT {:#010x})",
                         self.label,
                         error.code().0 as u32
                     ),
-                )
+                ),
             })?;
-            take_value(&result, self.label)
+            take_value(&result, self.label).map_err(|issue| InvokeError { code: None, issue })
         }
 
         fn type_issue(&self, name: &str, expected: &str) -> Issue {
@@ -363,6 +384,25 @@ mod binding {
                     self.label
                 ),
             )
+        }
+    }
+
+    /// A failed `IDispatch` call. `code` is the HRESULT when the failure came from the call
+    /// itself, so a caller can tell an automation exception from a lookup or type failure.
+    struct InvokeError {
+        code: Option<u32>,
+        issue: Issue,
+    }
+
+    impl From<InvokeError> for Issue {
+        fn from(error: InvokeError) -> Self {
+            error.issue
+        }
+    }
+
+    impl From<Issue> for InvokeError {
+        fn from(issue: Issue) -> Self {
+            Self { code: None, issue }
         }
     }
 

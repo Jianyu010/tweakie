@@ -698,14 +698,15 @@ const EXCEL_GATE_VERB: &str = "content.edit";
 
 /// The live Excel gate (#554): read the selection's first non-empty cell, propose one
 /// replacement, authorize it through Guard, then for every run apply the edit and immediately
-/// undo it once. Afterwards it fills the whole selected rectangle with one value in one
-/// assignment and undoes that once, proving a single undo restores the region. Prints counts,
-/// bounds, flags, hashes and timings only — never the cell text, the workbook path or the sheet
-/// name.
+/// undo it once. Afterwards it fills the whole selected rectangle with one typed value and undoes
+/// that once, proving a single undo restores the region. Prints counts, bounds, flags, hashes and
+/// timings only — never the cell text, the workbook path or the sheet name.
 ///
 /// `--accept` is the user's authorization; without it the gate reads, prints the proposal and
 /// stops before anything is written. Excel has no undo record of its own, so the undo here is
-/// the programmatic equivalent of one Ctrl+Z and runs inside the same round trip.
+/// the programmatic equivalent of one Ctrl+Z and runs inside the same round trip. The write is
+/// typed into the sheet, so Excel must be the foreground app with a cell focused when the gate
+/// runs; a refused foreground is reported as such and writes nothing.
 fn excel_gate(args: Vec<String>) -> ExitCode {
     let mut replacement = "Tweakie gate".to_string();
     let mut runs = 3usize;
@@ -844,6 +845,7 @@ fn excel_gate(args: Vec<String>) -> ExitCode {
             op: EditOp::Replace,
             value: replacement.clone(),
             expected: cell.version.clone(),
+            user_initiated: accept,
         };
         match gate_authorize("excel gate", &guard, &excel.id, EXCEL_GATE_VERB, accept) {
             Ok(true) => {}
@@ -955,8 +957,8 @@ fn excel_gate(args: Vec<String>) -> ExitCode {
         wait(Duration::from_millis(50));
     }
 
-    // The region fill proves one Ctrl+Z takes back a whole rectangle: one `Range` assignment,
-    // one `Application.Undo`, every cell read back to its pre-write text.
+    // The region fill proves one Ctrl+Z takes back a whole rectangle: one typed entry committed
+    // with Ctrl+Enter, one `Application.Undo`, every cell read back to its pre-write text.
     let mut fill_state: Option<bool> = None;
     if let Some((document_id, sheet, bounds)) = selection {
         let (top, left, bottom, right) = bounds;
@@ -983,6 +985,7 @@ fn excel_gate(args: Vec<String>) -> ExitCode {
                 sheet,
                 bounds,
                 value: replacement.clone(),
+                user_initiated: accept,
             };
             let trip = match editor.fill_and_undo(&context, &fill, None, &cancel) {
                 Ok(trip) => trip,

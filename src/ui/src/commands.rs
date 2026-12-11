@@ -297,6 +297,7 @@ impl LiveWorkspace {
             value: request.value.clone(),
             position: request.position,
             expected: request.expected_version.clone(),
+            user_initiated,
         };
         match self.content.apply(
             &self.context,
@@ -336,6 +337,7 @@ fn word_content_apply(applied: protocols::api::WordContentApply) -> ContentApply
                 )),
                 version,
                 source: ContentSource::Com,
+                rung: "word-range".into(),
                 verified: applied.verified,
                 undo_record_closed: applied.undo_record_closed,
                 effects: ContentApplyEffects {
@@ -389,7 +391,10 @@ fn excel_content_apply(applied: protocols::api::ExcelContentApply) -> ContentApp
             ContentApply::Applied(ContentApplied {
                 reference: ContentRef(applied.reference),
                 version,
-                source: ContentSource::Com,
+                // The value is typed into the cell: Excel keeps a COM assignment out of its
+                // undo history.
+                source: ContentSource::Input,
+                rung: "excel-typing".into(),
                 verified: applied.verified,
                 undo_record_closed: applied.undo_record_closed,
                 effects: ContentApplyEffects {
@@ -1104,9 +1109,9 @@ fn run_authorized_content(
                 );
                 match applied {
                     ContentApply::Applied(applied) => ActionOutcomeView::Done {
-                        // Word applies the edit through one COM range write; the adapter
-                        // verified the replacement when it could read it back.
-                        rung: "word-range".into(),
+                        // The port names the rung it applied through; the adapter verified the
+                        // replacement when it could read it back.
+                        rung: applied.rung,
                         dispatched: true,
                         verified: applied.verified,
                     },
