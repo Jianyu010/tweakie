@@ -773,7 +773,8 @@ impl ActTools {
         if cancel.is_cancelled() {
             return self.refused_batch(call, steps, cancelled_issue());
         }
-        // Sampled before the press; only a last open-menu step opens a menu to read.
+        // Refuse the card early when a last open-menu step's popup list cannot be sampled at
+        // all. The press happens after the card, so the panel samples again just before it.
         if let Err(issue) = self.action_renewal().menu_baseline(&steps[total - 1]) {
             return self.refused_batch(call, steps, issue);
         }

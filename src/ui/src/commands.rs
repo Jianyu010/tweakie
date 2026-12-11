@@ -752,12 +752,6 @@ fn refresh_batch_verified(batch: &mut ActionBatchReport) {
     }
 }
 
-/// The request whose verb decides the card's menu baseline and renewal: a batch's last step, the
-/// one action otherwise.
-fn card_request(pending: &PendingAction) -> &ActionRequest {
-    pending.offer.steps.last().unwrap_or(&pending.offer.request)
-}
-
 /// The card for one action. The ticket is present only while the action waits for the user's yes.
 pub(crate) fn action_view_of(offer: &ActionOffer) -> ActionView {
     ActionView {
@@ -950,7 +944,27 @@ pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
                 kind: issue_kind(&issue),
                 message: issue.message,
             },
-            Ok(()) => match pending.renewal.menu_baseline(card_request(&pending)) {
+            Ok(()) if !pending.offer.steps.is_empty() => {
+                // The ticket covers the whole preview. Each step that runs spends its own
+                // budget; the first failure stops the batch and leaves the rest unrun.
+                let mut menu_before = None;
+                let mut sample_last = |index: usize, request: &ActionRequest| {
+                    if index + 1 == pending.offer.steps.len() {
+                        menu_before = Some(pending.renewal.menu_baseline(request)?);
+                    }
+                    Ok(())
+                };
+                let mut batch = pending.engines.invoke_batch_confirmed_with(
+                    &pending.offer.steps,
+                    &pending.offer.app,
+                    pending.offer.mode,
+                    &ConfirmTicket(ticket),
+                    &mut sample_last,
+                );
+                renew_batch_last(&pending, &mut batch, menu_before.as_deref().unwrap_or(&[]));
+                batch_outcome_view(&batch)
+            }
+            Ok(()) => match pending.renewal.menu_baseline(&pending.offer.request) {
                 // Without the baseline an older popup could be read as the menu the press
                 // opened, so the press is refused instead of risking that.
                 Err(issue) => ActionOutcomeView::NotDone {
@@ -958,41 +972,25 @@ pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
                     message: issue.message,
                 },
                 Ok(menu_before) => {
-                    if pending.offer.steps.is_empty() {
-                        let mut report = pending.engines.invoke_confirmed(
-                            &pending.offer.request,
-                            &pending.offer.app,
-                            pending.offer.mode,
-                            &ConfirmTicket(ticket),
-                        );
-                        // A scroll confirmed here moves the tree under every reference; renew
-                        // the store the model's references came from, as the inline path does.
-                        pending.renewal.renew_report(
-                            &pending.offer.request,
-                            &mut report,
-                            &menu_before,
-                        );
-                        record_verified_renewal(
-                            &pending.engines,
-                            &pending.offer.app,
-                            pending.offer.mode,
-                            &pending.offer.request,
-                            &report,
-                        );
-                        action_outcome_view(&report)
-                    } else {
-                        // The ticket covers the whole preview. Each step that runs spends its
-                        // own budget; the first failure stops the batch and leaves the rest
-                        // unrun.
-                        let mut batch = pending.engines.invoke_batch_confirmed(
-                            &pending.offer.steps,
-                            &pending.offer.app,
-                            pending.offer.mode,
-                            &ConfirmTicket(ticket),
-                        );
-                        renew_batch_last(&pending, &mut batch, &menu_before);
-                        batch_outcome_view(&batch)
-                    }
+                    let mut report = pending.engines.invoke_confirmed(
+                        &pending.offer.request,
+                        &pending.offer.app,
+                        pending.offer.mode,
+                        &ConfirmTicket(ticket),
+                    );
+                    // A scroll confirmed here moves the tree under every reference; renew
+                    // the store the model's references came from, as the inline path does.
+                    pending
+                        .renewal
+                        .renew_report(&pending.offer.request, &mut report, &menu_before);
+                    record_verified_renewal(
+                        &pending.engines,
+                        &pending.offer.app,
+                        pending.offer.mode,
+                        &pending.offer.request,
+                        &report,
+                    );
+                    action_outcome_view(&report)
                 }
             },
         };
@@ -1101,29 +1099,6 @@ fn run_authorized_action(
 ) {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<App>();
-        // Sampled before the press, so an older popup cannot be read as the menu it opened.
-        let menu_before = match pending.renewal.menu_baseline(card_request(&pending)) {
-            Ok(before) => before,
-            Err(issue) => {
-                let mut action = lock(&state.action);
-                if action.epoch != epoch {
-                    return;
-                }
-                action.pending = None;
-                action.last = Some(ActionView {
-                    outcome: Some(ActionOutcomeView::NotDone {
-                        kind: issue_kind(&issue),
-                        message: issue.message,
-                    }),
-                    ticket: None,
-                    needs_authorization: false,
-                    ..action_view_of(&pending.offer)
-                });
-                drop(action);
-                emit_panel(&app);
-                return;
-            }
-        };
         if let Err(issue) = pending.gate.check() {
             let mut action = lock(&state.action);
             if action.epoch != epoch {
@@ -1146,6 +1121,29 @@ fn run_authorized_action(
         // One click grants every verb the card names and runs it. A batch stops at its first
         // failure; the card shows that step's issue.
         let outcome = if pending.offer.steps.is_empty() {
+            // Sampled before the press, so an older popup cannot be read as the menu it opened.
+            let menu_before = match pending.renewal.menu_baseline(&pending.offer.request) {
+                Ok(before) => before,
+                Err(issue) => {
+                    let mut action = lock(&state.action);
+                    if action.epoch != epoch {
+                        return;
+                    }
+                    action.pending = None;
+                    action.last = Some(ActionView {
+                        outcome: Some(ActionOutcomeView::NotDone {
+                            kind: issue_kind(&issue),
+                            message: issue.message,
+                        }),
+                        ticket: None,
+                        needs_authorization: false,
+                        ..action_view_of(&pending.offer)
+                    });
+                    drop(action);
+                    emit_panel(&app);
+                    return;
+                }
+            };
             let mut report = pending.engines.invoke_authorized_in(
                 &pending.offer.request,
                 &pending.offer.app,
@@ -1167,14 +1165,24 @@ fn run_authorized_action(
             );
             action_outcome_view(&report)
         } else {
-            let mut batch = pending.engines.invoke_batch_authorized_in(
+            // The last step's baseline is sampled after the earlier steps ran, so a popup they
+            // opened cannot be read as the menu the last open-menu press opened.
+            let mut menu_before = None;
+            let mut sample_last = |index: usize, request: &ActionRequest| {
+                if index + 1 == pending.offer.steps.len() {
+                    menu_before = Some(pending.renewal.menu_baseline(request)?);
+                }
+                Ok(())
+            };
+            let mut batch = pending.engines.invoke_batch_authorized_in_with(
                 &pending.offer.steps,
                 &pending.offer.app,
                 pending.offer.mode,
                 scope,
                 pending.generation,
+                &mut sample_last,
             );
-            renew_batch_last(&pending, &mut batch, &menu_before);
+            renew_batch_last(&pending, &mut batch, menu_before.as_deref().unwrap_or(&[]));
             batch_outcome_view(&batch)
         };
         // Compare and write under the same lock the clear uses, so an outcome finishing as the
