@@ -508,6 +508,7 @@ fn check_value(value: &str) -> Result<Option<ExcelEditRefusal>, Issue> {
 /// preceded by the apostrophe text marker, which Excel stores nothing of. A leading apostrophe
 /// in the value itself is a text marker too, so it needs one more to survive. A negative number
 /// is typed as is: Excel stores it as a value, not a formula.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn literal_prefix(value: &str) -> &'static str {
     let trimmed = value.trim_start();
     let formula_like = match trimmed.chars().next() {
