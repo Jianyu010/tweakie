@@ -744,6 +744,16 @@ def check_steps(where: str, c: Case) -> list[str]:
                         out.append(
                             f"{where}: step {i} batch entry {j} `role` must not be blank"
                         )
+                    if entry["verb"] == "set-value" and "value" not in entry:
+                        out.append(
+                            f"{where}: step {i} batch entry {j} with verb `set-value` needs a "
+                            f"`value`"
+                        )
+                    elif entry["verb"] != "set-value" and "value" in entry:
+                        out.append(
+                            f"{where}: step {i} batch entry {j} `value` belongs to the "
+                            f"`set-value` verb"
+                        )
                     if entry["verb"] in {"scroll", "scroll-to", "open-menu"} and j != len(
                         entries
                     ):

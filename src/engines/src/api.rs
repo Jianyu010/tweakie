@@ -271,6 +271,14 @@ impl QuietNodeEngine {
     }
 }
 
+/// Checks the verb's required arguments without a snapshot or a dispatch. The runtime uses it
+/// before it offers a batch card, so a step that could never run refuses the whole preview; the
+/// engine applies the same rules when it dispatches. Issues name the argument in the engine's
+/// own words and never carry its value.
+pub fn check_action_args(request: &ActionRequest) -> Result<(), Issue> {
+    QuietNodeEngine::node_action(request).map(|_| ())
+}
+
 impl ActionEngine for QuietNodeEngine {
     fn name(&self) -> &str {
         self.rung

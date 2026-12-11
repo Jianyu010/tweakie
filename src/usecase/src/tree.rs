@@ -766,6 +766,12 @@ fn numbers(file: &CaseFile) -> Result<(), String> {
                     {
                         return Err(format!("{at}: `role` must not be blank"));
                     }
+                    if verb == contracts::NodeVerb::SetValue && step.value.is_none() {
+                        return Err(format!("{at}: `verb` `set-value` needs a `value`"));
+                    }
+                    if verb != contracts::NodeVerb::SetValue && step.value.is_some() {
+                        return Err(format!("{at}: `value` belongs to the `set-value` verb"));
+                    }
                     if matches!(
                         verb,
                         contracts::NodeVerb::Scroll
@@ -1482,6 +1488,29 @@ mod tests {
         ))
         .unwrap_err();
         assert!(error.contains("batch.expect"), "{error}");
+    }
+
+    #[test]
+    fn a_batch_rejects_a_value_on_the_wrong_verb_and_a_set_value_without_one() {
+        let error = numbers(&batch_case(
+            r#"{ node = "a", verb = "toggle", value = "x" }, { node = "b", verb = "select" }"#,
+            r#"expect = "needs-confirmation""#,
+        ))
+        .unwrap_err();
+        assert!(error.contains("belongs to the `set-value` verb"), "{error}");
+        let error = numbers(&batch_case(
+            r#"{ node = "a", verb = "toggle" }, { node = "b", verb = "set-value" }"#,
+            r#"expect = "needs-confirmation""#,
+        ))
+        .unwrap_err();
+        assert!(error.contains("needs a `value`"), "{error}");
+        assert!(
+            numbers(&batch_case(
+                r#"{ node = "a", verb = "set-value", value = "x" }, { node = "b", verb = "toggle" }"#,
+                r#"expect = "needs-confirmation""#,
+            ))
+            .is_ok()
+        );
     }
 
     #[test]

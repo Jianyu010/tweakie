@@ -546,6 +546,34 @@ def test_a_batch_rejects_an_input_verb_and_a_non_last_renewal(tmp_path):
     assert any("`batch` needs 2 to 5 `steps`" in p for p in found)
 
 
+def test_a_batch_associates_value_with_set_value(tmp_path):
+    def with_batch(entries: str) -> str:
+        return LIVE_CASE.replace(
+            'act = { snapshot = "first", node = "toggle", verb = "toggle", '
+            'expect_issue = "expired" }',
+            f'batch = {{ snapshot = "first", steps = [\n{entries}], '
+            f'expect = "needs-confirmation" }}',
+        )
+
+    stray = with_batch(
+        '  { node = "toggle", verb = "toggle", value = "x" },\n'
+        '  { node = "toggle", verb = "select" },\n'
+    )
+    found = problems(live_tree(tmp_path / "stray", stray))
+    assert any("`value` belongs to the `set-value` verb" in p for p in found)
+    missing = with_batch(
+        '  { node = "toggle", verb = "toggle" },\n'
+        '  { node = "toggle", verb = "set-value" },\n'
+    )
+    found = problems(live_tree(tmp_path / "missing", missing))
+    assert any("needs a `value`" in p for p in found)
+    ok = with_batch(
+        '  { node = "toggle", verb = "set-value", value = "x" },\n'
+        '  { node = "toggle", verb = "toggle" },\n'
+    )
+    assert problems(live_tree(tmp_path / "ok", ok)) == []
+
+
 def test_a_confirm_after_a_refusal_act_is_rejected(tmp_path):
     text = LIVE_CASE + '[[steps]]\nconfirm = "verified"\n'
     found = problems(live_tree(tmp_path, text))

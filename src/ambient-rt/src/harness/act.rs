@@ -19,7 +19,7 @@ use driver::{
     NodeResolution, PopupTreeRequest, PopupWindowRequest, SnapshotPublisher, UiSnapshot,
     UiTreeRequest, snapshot_name_matches,
 };
-use engines::api::Engines;
+use engines::api::{Engines, check_action_args};
 use model_call::api::AgentToolSpec;
 
 use crate::harness::desktop::{ActionGate, any_truncated, evidence, next_snapshot_id};
@@ -735,6 +735,11 @@ impl ActTools {
                         ),
                     ),
                 );
+            }
+            // The same argument rules the engine applies at dispatch: a step missing its
+            // direction, name or value refuses the preview instead of failing after the card.
+            if let Err(issue) = check_action_args(request) {
+                return self.refused_batch(call, steps, step_issue(index, total, issue));
             }
             if let Err(issue) = advertised(verb, &resolved.0, &resolved.1) {
                 return self.refused_batch(call, steps, step_issue(index, total, issue));
@@ -1841,6 +1846,47 @@ mod tests {
         assert_eq!(control.calls.load(Ordering::SeqCst), 0);
         assert_eq!(result.issues[0].kind, IssueKind::Expired);
         assert!(result.issues[0].message.starts_with("step 1 of 2:"));
+    }
+
+    #[test]
+    fn a_batch_refuses_a_step_missing_its_arguments_before_the_card() {
+        // The engine would refuse these at dispatch; the preview must fail before the user is
+        // asked to confirm a run that cannot complete.
+        let (scroll_tools, control) = tools(batch_policy(&["toggle", "scroll"], 3), found());
+        let result = scroll_tools.call(
+            &batch_call(vec![node_request("toggle"), node_request("scroll")]),
+            &Cancel::default(),
+        );
+        assert_eq!(control.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(result.issues[0].kind, IssueKind::Failed);
+        assert!(
+            result.issues[0].message.starts_with("step 2 of 2:"),
+            "{}",
+            result.issues[0].message
+        );
+        assert!(
+            result.issues[0].message.contains("direction"),
+            "{}",
+            result.issues[0].message
+        );
+
+        let (value_tools, control) = tools(batch_policy(&["toggle", "set-value"], 3), found());
+        let result = value_tools.call(
+            &batch_call(vec![node_request("toggle"), node_request("set-value")]),
+            &Cancel::default(),
+        );
+        assert_eq!(control.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(result.issues[0].kind, IssueKind::Failed);
+        assert!(
+            result.issues[0].message.starts_with("step 2 of 2:"),
+            "{}",
+            result.issues[0].message
+        );
+        assert!(
+            result.issues[0].message.contains("value"),
+            "{}",
+            result.issues[0].message
+        );
     }
 
     #[test]
