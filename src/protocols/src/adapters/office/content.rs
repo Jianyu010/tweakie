@@ -882,7 +882,8 @@ fn node_header_tokens(document_id: &str, reference: &str, anchor: &str, hash: &s
 
 /// The version hash of one cell's raw text. The masked text is cut exactly as a read cuts the
 /// node, because the truncation flag is part of the hash; both a read and a write's read-back
-/// use this one rule, so their hashes cannot drift.
+/// use this one rule, so their hashes cannot drift. Used by the Windows edit binding only.
+#[cfg(windows)]
 pub(super) fn cell_version_hash(
     document_id: &str,
     sheet: &str,
