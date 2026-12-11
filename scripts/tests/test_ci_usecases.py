@@ -508,6 +508,29 @@ def test_a_confirm_after_a_refusal_act_is_rejected(tmp_path):
     assert any("needs an earlier `act` with" in p for p in found)
 
 
+def test_a_confirm_after_a_wait_keeps_the_needs_confirmation_act(tmp_path):
+    text = LIVE_CASE.replace(
+        'act = { snapshot = "first", node = "toggle", verb = "toggle", expect_issue = "expired" }',
+        'act = { snapshot = "first", node = "toggle", verb = "toggle", '
+        'expect = "needs-confirmation" }',
+    )
+    text += '[[steps]]\nwait = 1\n[[steps]]\nconfirm = "verified"\n'
+    assert problems(live_tree(tmp_path, text)) == []
+
+
+def test_a_confirm_after_a_later_refusal_act_is_rejected(tmp_path):
+    text = LIVE_CASE.replace(
+        'act = { snapshot = "first", node = "toggle", verb = "toggle", expect_issue = "expired" }',
+        'act = { snapshot = "first", node = "toggle", verb = "toggle", '
+        'expect = "needs-confirmation" }\n\n[[steps]]\n'
+        'act = { snapshot = "first", node = "toggle", verb = "toggle", '
+        'expect_issue = "expired" }',
+    )
+    text += '[[steps]]\nconfirm = "verified"\n'
+    found = problems(live_tree(tmp_path, text))
+    assert any("needs an earlier `act` with" in p for p in found)
+
+
 def test_a_lone_confirm_makes_a_case_live(tmp_path):
     text = LIVE_CASE.split("[[steps]]")[0].replace('binding = "powershell.exe"\n', "")
     text += '[[steps]]\nconfirm = "verified"\n'

@@ -758,14 +758,16 @@ def check_live_inputs(where: str, c: Case, setup: dict) -> list[str]:
             if set(step) == {"snapshot"} and isinstance(step["snapshot"], str):
                 labels.add(step["snapshot"])
             # A confirmation answers the action the nearest earlier act left waiting, and only
-            # an act held to needs-confirmation can leave one, like the loader.
+            # an act held to needs-confirmation can leave one, like the loader. Steps between
+            # that act and the confirm (a wait, a snapshot) do not clear it; only an act does.
             if "confirm" in step and not acted:
                 out.append(
                     f"{where}: step {i} `confirm` needs an earlier `act` with "
                     f"`expect = \"needs-confirmation\"`"
                 )
             act = step.get("act")
-            acted = isinstance(act, dict) and act.get("expect") == "needs-confirmation"
+            if isinstance(act, dict):
+                acted = act.get("expect") == "needs-confirmation"
             if isinstance(act, dict) and isinstance(act.get("snapshot"), str):
                 if act["snapshot"] not in labels:
                     out.append(

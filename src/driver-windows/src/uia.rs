@@ -1515,17 +1515,22 @@ fn type_into(
     let value_pattern =
         unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
             .ok();
-    if let Some(value) = &value_pattern
-        && unsafe { value.CurrentIsReadOnly() }.is_ok_and(|read_only| read_only.as_bool())
-    {
-        return Err(os("act_on_node", "the node is read-only".into()));
-    }
-    // Without a value pattern there is no read-only flag above, and a document-shaped target can
-    // expose TextPattern while accepting no edits: keys sent to it would run page or document
-    // shortcuts instead of entering text. The document range's own read-only attribute is the
-    // editability proof, and an attribute that cannot be read fails closed. A writable value
-    // pattern already proves the target takes text.
-    if value_pattern.is_none() {
+    let writable_value = match &value_pattern {
+        Some(value) => match unsafe { value.CurrentIsReadOnly() } {
+            Ok(read_only) if read_only.as_bool() => {
+                return Err(os("act_on_node", "the node is read-only".into()));
+            }
+            Ok(_) => true,
+            // An unreadable flag proves nothing; fall through to the text range below.
+            Err(_) => false,
+        },
+        None => false,
+    };
+    // Without a proven-writable value pattern, a document-shaped target can expose TextPattern
+    // while accepting no edits: keys sent to it would run page or document shortcuts instead of
+    // entering text. The document range's own read-only attribute is the editability proof, and
+    // an attribute that cannot be read fails closed.
+    if !writable_value {
         let read_only = unsafe { text_pattern.DocumentRange() }
             .ok()
             .and_then(|range| {
