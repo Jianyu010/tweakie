@@ -126,10 +126,13 @@ pub struct ContentApplied {
     /// is stale from this moment on.
     pub version: Option<TargetVersion>,
     pub source: ContentSource,
+    /// The mechanism the port applied through, shown to the user ("word-range", "excel-typing").
+    pub rung: String,
     /// Whether the adapter proved the replacement landed, not merely that a write ran.
     pub verified: bool,
     /// Whether the write is one undo step. Word exposes no record id; the closed record is the
-    /// evidence a single Ctrl+Z takes the whole edit back.
+    /// evidence a single Ctrl+Z takes the whole edit back. An Excel typed entry is one native
+    /// edit in the app's undo history for the same reason.
     pub undo_record_closed: bool,
     pub effects: ContentApplyEffects,
 }
@@ -776,11 +779,17 @@ impl ContentTools {
                     ));
                 }
                 if !applied.undo_record_closed {
-                    issues.push(Issue::new(
-                        IssueKind::Downgraded,
-                        "the edit was applied, but Word did not close its undo record; it may not \
-                         be one undo step",
-                    ));
+                    let note = match applied.source {
+                        ContentSource::Input => {
+                            "the edit was applied, but the typed cell edit could not be shown to \
+                             be one undo step"
+                        }
+                        _ => {
+                            "the edit was applied, but Word did not close its undo record; it may \
+                             not be one undo step"
+                        }
+                    };
+                    issues.push(Issue::new(IssueKind::Downgraded, note));
                 }
                 ToolResult {
                     id: call.id.clone(),
@@ -1191,7 +1200,11 @@ fn apply_receipt(
     field(
         &mut text,
         "undo.id",
-        "none (Word groups the edit in one record)",
+        match applied.source {
+            // A typed cell entry is its own record; neither app exposes a record id.
+            ContentSource::Input => "none (one native cell edit)",
+            _ => "none (Word groups the edit in one record)",
+        },
     );
     field(
         &mut text,
@@ -2341,6 +2354,7 @@ mod tests {
                 target_hash: TargetHash(hash.into()),
             }),
             source: ContentSource::Com,
+            rung: "word-range".into(),
             verified: true,
             undo_record_closed: true,
             effects: ContentApplyEffects {

@@ -130,7 +130,8 @@ fn write_ready(
 struct LiveWorkspace {
     reader: protocols::api::OfficeWorkspaceReader,
     content: protocols::api::OfficeContentReader,
-    editor: protocols::api::WordEditor,
+    word_editor: protocols::api::WordEditor,
+    excel_editor: protocols::api::ExcelEditor,
     context: protocols::api::ReaderContext,
     driver: Arc<dyn driver::OsDriver>,
     guard: Arc<Guard>,
@@ -145,7 +146,8 @@ impl LiveWorkspace {
         Self {
             reader: protocols::api::OfficeWorkspaceReader::new(),
             content: protocols::api::OfficeContentReader::new(),
-            editor: protocols::api::WordEditor::new(),
+            word_editor: protocols::api::WordEditor::new(),
+            excel_editor: protocols::api::ExcelEditor::new(),
             context: protocols::api::context_from_capture(packet, None),
             driver,
             guard,
@@ -289,74 +291,144 @@ impl LiveWorkspace {
         ) {
             return ContentApply::NotDone(issue);
         }
-        let edit = protocols::api::WordContentEdit {
+        let edit = protocols::api::OfficeContentEdit {
             reference: request.reference.0.clone(),
             op: request.op,
             value: request.value.clone(),
             position: request.position,
             expected: request.expected_version.clone(),
+            user_initiated,
         };
-        match self
-            .content
-            .apply(&self.context, &self.editor, &edit, None, cancel)
-        {
-            Ok(protocols::api::WordContentApply::Applied(applied)) => {
-                let version = applied.hash.map(|hash| TargetVersion {
-                    workspace_id: WorkspaceId(protocols::api::WORD_WORKSPACE_ID.into()),
-                    document_id: DocumentId(applied.document_id.clone()),
-                    target_anchor: TargetAnchor(format!(
-                        "{}:{}",
-                        applied.target.as_str(),
-                        applied.chunk_start
-                    )),
-                    target_hash: TargetHash(hash),
-                });
-                ContentApply::Applied(ContentApplied {
-                    reference: ContentRef(protocols::api::word_ref(
-                        &applied.document_id,
-                        applied.target,
-                        applied.chunk_start,
-                    )),
-                    version,
-                    source: ContentSource::Com,
-                    verified: applied.verified,
-                    undo_record_closed: applied.undo_record_closed,
-                    effects: ContentApplyEffects {
-                        focus_changed: applied.effects.focus_changed,
-                        selection_known: applied.effects.selection_known,
-                        selection_start: applied.effects.selection_start,
-                        selection_end: applied.effects.selection_end,
-                    },
-                })
-            }
-            Ok(protocols::api::WordContentApply::NotDone(reason)) => {
-                let issue = Issue::new(
-                    IssueKind::Failed,
-                    format!("{}; the edit was not applied", reason.message()),
-                );
-                // The document, target or selection moved under the read. A distinct outcome
-                // keeps these out of the other refusals in the evaluation.
-                if matches!(
-                    reason,
-                    protocols::api::WordEditReason::TargetChanged
-                        | protocols::api::WordEditReason::DocumentChanged
-                        | protocols::api::WordEditReason::SelectionMoved
-                ) {
-                    ContentApply::Conflict(issue)
-                } else {
-                    ContentApply::NotDone(issue)
-                }
-            }
-            Ok(protocols::api::WordContentApply::NotWord) => ContentApply::NotDone(Issue::new(
-                IssueKind::Unsupported,
-                "the focused app is not Word; nothing was written",
-            )),
-            Ok(protocols::api::WordContentApply::NoDocument) => ContentApply::NotDone(Issue::new(
-                IssueKind::Unsupported,
-                "Word has no open document; nothing was written",
-            )),
+        match self.content.apply(
+            &self.context,
+            &self.word_editor,
+            &self.excel_editor,
+            &edit,
+            None,
+            cancel,
+        ) {
+            Ok(protocols::api::OfficeContentApply::Word(applied)) => word_content_apply(applied),
+            Ok(protocols::api::OfficeContentApply::Excel(applied)) => excel_content_apply(applied),
+            Ok(protocols::api::OfficeContentApply::NotWorkspace) => ContentApply::NotWorkspace,
             Err(issue) => ContentApply::NotDone(issue),
         }
+    }
+}
+
+/// One Word apply as the shared write-port outcome.
+fn word_content_apply(applied: protocols::api::WordContentApply) -> ContentApply {
+    match applied {
+        protocols::api::WordContentApply::Applied(applied) => {
+            let version = applied.hash.map(|hash| TargetVersion {
+                workspace_id: WorkspaceId(protocols::api::WORD_WORKSPACE_ID.into()),
+                document_id: DocumentId(applied.document_id.clone()),
+                target_anchor: TargetAnchor(format!(
+                    "{}:{}",
+                    applied.target.as_str(),
+                    applied.chunk_start
+                )),
+                target_hash: TargetHash(hash),
+            });
+            ContentApply::Applied(ContentApplied {
+                reference: ContentRef(protocols::api::word_ref(
+                    &applied.document_id,
+                    applied.target,
+                    applied.chunk_start,
+                )),
+                version,
+                source: ContentSource::Com,
+                rung: "word-range".into(),
+                verified: applied.verified,
+                undo_record_closed: applied.undo_record_closed,
+                effects: ContentApplyEffects {
+                    focus_changed: applied.effects.focus_changed,
+                    selection_known: applied.effects.selection_known,
+                    selection_start: applied.effects.selection_start,
+                    selection_end: applied.effects.selection_end,
+                },
+            })
+        }
+        protocols::api::WordContentApply::NotDone(reason) => {
+            let issue = Issue::new(
+                IssueKind::Failed,
+                format!("{}; the edit was not applied", reason.message()),
+            );
+            // The document, target or selection moved under the read. A distinct outcome keeps
+            // these out of the other refusals in the evaluation.
+            if matches!(
+                reason,
+                protocols::api::WordEditReason::TargetChanged
+                    | protocols::api::WordEditReason::DocumentChanged
+                    | protocols::api::WordEditReason::SelectionMoved
+            ) {
+                ContentApply::Conflict(issue)
+            } else {
+                ContentApply::NotDone(issue)
+            }
+        }
+        protocols::api::WordContentApply::NotWord => ContentApply::NotDone(Issue::new(
+            IssueKind::Unsupported,
+            "the focused app is not Word; nothing was written",
+        )),
+        protocols::api::WordContentApply::NoDocument => ContentApply::NotDone(Issue::new(
+            IssueKind::Unsupported,
+            "Word has no open document; nothing was written",
+        )),
+    }
+}
+
+/// One Excel apply as the shared write-port outcome. An Excel selection is a cell range, not
+/// the character offsets the shared effect fields carry, so it is reported as unobserved.
+fn excel_content_apply(applied: protocols::api::ExcelContentApply) -> ContentApply {
+    match applied {
+        protocols::api::ExcelContentApply::Applied(applied) => {
+            let version = applied.hash.map(|hash| TargetVersion {
+                workspace_id: WorkspaceId(protocols::api::EXCEL_WORKSPACE_ID.into()),
+                document_id: DocumentId(applied.document_id.clone()),
+                target_anchor: TargetAnchor(applied.anchor.clone()),
+                target_hash: TargetHash(hash),
+            });
+            ContentApply::Applied(ContentApplied {
+                reference: ContentRef(applied.reference),
+                version,
+                // The value is typed into the cell: Excel keeps a COM assignment out of its
+                // undo history.
+                source: ContentSource::Input,
+                rung: "excel-typing".into(),
+                verified: applied.verified,
+                undo_record_closed: applied.undo_record_closed,
+                effects: ContentApplyEffects {
+                    focus_changed: applied.effects.focus_changed,
+                    selection_known: false,
+                    selection_start: 0,
+                    selection_end: 0,
+                },
+            })
+        }
+        protocols::api::ExcelContentApply::NotDone(reason) => {
+            let issue = Issue::new(
+                IssueKind::Failed,
+                format!("{}; the edit was not applied", reason.message()),
+            );
+            if matches!(
+                reason,
+                protocols::api::ExcelEditReason::TargetChanged
+                    | protocols::api::ExcelEditReason::TargetMoved
+                    | protocols::api::ExcelEditReason::DocumentChanged
+            ) {
+                ContentApply::Conflict(issue)
+            } else {
+                ContentApply::NotDone(issue)
+            }
+        }
+        protocols::api::ExcelContentApply::NotExcel => ContentApply::NotDone(Issue::new(
+            IssueKind::Unsupported,
+            "the focused app is not Excel; nothing was written",
+        )),
+        protocols::api::ExcelContentApply::NoDocument => ContentApply::NotDone(Issue::new(
+            IssueKind::Unsupported,
+            "Excel has no open workbook; nothing was written",
+        )),
     }
 }
 
@@ -1037,9 +1109,9 @@ fn run_authorized_content(
                 );
                 match applied {
                     ContentApply::Applied(applied) => ActionOutcomeView::Done {
-                        // Word applies the edit through one COM range write; the adapter
-                        // verified the replacement when it could read it back.
-                        rung: "word-range".into(),
+                        // The port names the rung it applied through; the adapter verified the
+                        // replacement when it could read it back.
+                        rung: applied.rung,
                         dispatched: true,
                         verified: applied.verified,
                     },

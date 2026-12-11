@@ -10,14 +10,20 @@
 use std::time::Instant;
 
 use common::Cancel;
-use contracts::{ContentTarget, Issue, IssueKind, WorkspaceInfo};
+use contracts::{
+    ContentTarget, EditOp, InsertPosition, Issue, IssueKind, TargetVersion, WorkspaceInfo,
+};
 
 use super::office::{
-    ExcelContentRead, ExcelContentReader, ExcelTarget, ExcelWorkspaceRead, ExcelWorkspaceReader,
-    OfficeApp, office_app,
+    ExcelContentApply, ExcelContentEdit, ExcelContentRead, ExcelContentReader, ExcelEditor,
+    ExcelTarget, ExcelWorkspaceRead, ExcelWorkspaceReader, OfficeApp, office_app,
 };
-use super::word_live::content::{WordContentRead, WordContentReader, WordTarget};
-use super::word_live::{WordWorkspaceRead, WordWorkspaceReader};
+use super::word_live::WordWorkspaceRead;
+use super::word_live::WordWorkspaceReader;
+use super::word_live::content::{
+    WordContentApply, WordContentEdit, WordContentRead, WordContentReader, WordTarget,
+};
+use super::word_live::edit::WordEditor;
 use crate::readers::ReaderContext;
 
 /// What one workspace read found. An absent workspace or document is an ordinary answer; only
@@ -88,12 +94,34 @@ impl Default for OfficeWorkspaceReader {
     }
 }
 
-/// What one content read found, kept in the channel that served it. Applying an edit stays
-/// Word-only, so the two slices keep their own shapes.
+/// What one content read found, kept in the channel that served it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OfficeContentRead {
     Word(WordContentRead),
     Excel(ExcelContentRead),
+    NotWorkspace,
+}
+
+/// One content edit for whichever channel the captured app uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfficeContentEdit {
+    pub reference: String,
+    pub op: EditOp,
+    pub value: String,
+    /// Where an insert lands relative to the slice. Excel has no insert and refuses it, so the
+    /// field is passed through only to the Word channel.
+    pub position: InsertPosition,
+    pub expected: TargetVersion,
+    /// Whether the user's own action authorized this write. Excel may then bring its window
+    /// forward to type the value; Word's write does not need the foreground.
+    pub user_initiated: bool,
+}
+
+/// What one apply found, kept in the channel that served it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OfficeContentApply {
+    Word(WordContentApply),
+    Excel(ExcelContentApply),
     NotWorkspace,
 }
 
@@ -170,17 +198,44 @@ impl OfficeContentReader {
 }
 
 impl OfficeContentReader {
-    /// Applies one edit through the Word channel. Excel has no write channel yet, so its slice
-    /// can never be applied.
+    /// Applies one edit through the captured app's channel. The shared edit shape keeps the
+    /// caller from choosing a channel; the context does, exactly as the read does.
     pub fn apply(
         &self,
         context: &ReaderContext,
-        editor: &crate::adapters::word_live::edit::WordEditor,
-        edit: &crate::adapters::word_live::content::WordContentEdit,
+        word_editor: &WordEditor,
+        excel_editor: &ExcelEditor,
+        edit: &OfficeContentEdit,
         deadline: Option<Instant>,
         cancel: &Cancel,
-    ) -> Result<crate::adapters::word_live::content::WordContentApply, Issue> {
-        self.word.apply(context, editor, edit, deadline, cancel)
+    ) -> Result<OfficeContentApply, Issue> {
+        match office_app(context) {
+            Some(OfficeApp::Word) => {
+                let word_edit = WordContentEdit {
+                    reference: edit.reference.clone(),
+                    op: edit.op,
+                    value: edit.value.clone(),
+                    position: edit.position,
+                    expected: edit.expected.clone(),
+                };
+                self.word
+                    .apply(context, word_editor, &word_edit, deadline, cancel)
+                    .map(OfficeContentApply::Word)
+            }
+            Some(OfficeApp::Excel) => {
+                let excel_edit = ExcelContentEdit {
+                    reference: edit.reference.clone(),
+                    op: edit.op,
+                    value: edit.value.clone(),
+                    expected: edit.expected.clone(),
+                    user_initiated: edit.user_initiated,
+                };
+                self.excel
+                    .apply(context, excel_editor, &excel_edit, deadline, cancel)
+                    .map(OfficeContentApply::Excel)
+            }
+            Some(OfficeApp::PowerPoint) | None => Ok(OfficeContentApply::NotWorkspace),
+        }
     }
 }
 

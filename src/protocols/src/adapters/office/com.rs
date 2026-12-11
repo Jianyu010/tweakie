@@ -3,9 +3,11 @@
 //! Late binding through `IDispatch` keeps this dependency to the small property surface the
 //! adapter names, without a generated Office type library. `GetActiveObject` attaches only to
 //! an already-running automation server: there is no `CoCreateInstance` path, so a closed
-//! Office is never started. Every call is a property get or a read-only method such as
-//! `ComputeStatistics`; `DISPATCH_PROPERTYPUT` is never used and Open/Save/Close/Activate are
-//! never called.
+//! Office is never started. Reads are property gets and read-only methods such as
+//! `ComputeStatistics`; Open/Save/Close are never called. The only write is the user-authorized
+//! Excel cell apply, and it is not a COM write: the cell is selected and the value is typed
+//! natively, because Excel keeps a `Range.Value2` assignment out of its undo history while a
+//! typed entry is one undo step (#554).
 
 #[cfg(not(windows))]
 #[path = "unsupported.rs"]
@@ -16,20 +18,36 @@ pub(crate) use unsupported::ComBackend;
 #[cfg(windows)]
 mod binding {
     use std::path::Path;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use common::Cancel;
     use contracts::{Issue, IssueKind};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GUITHREADINFO, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
+        GetWindowThreadProcessId, IsIconic, SetForegroundWindow,
+    };
     use windows::core::GUID;
 
+    use super::super::native_input::{self, CellKey, CommitOutcome};
+
     use crate::adapters::dispatch::{self, Object, Session};
+    use crate::adapters::live::WritePermit;
 
     use super::super::content::{
-        ExcelContentBackend, ExcelContentSnapshot, ExcelTarget, scan_page,
+        ExcelContentBackend, ExcelContentSnapshot, ExcelTarget, cell_address, cell_version_hash,
+        scan_page,
+    };
+    use super::super::excel_edit::{
+        ExcelEdit, ExcelEditBackend, ExcelEditEffects, ExcelEditOutcome, ExcelEditReason,
+        ExcelEditReceipt, ExcelEditRefusal, ExcelFillOutcome, ExcelFillReceipt, ExcelFillRoundTrip,
+        ExcelRegionFill, ExcelRoundTrip, ExcelUndo, ExcelUndoOutcome, ExcelUndoReceipt,
+        literal_prefix,
     };
     use super::super::{
         OfficeApp, OfficeBackend, OfficeSnapshot, bounded_count, counted, same_path,
-        select_document,
+        select_document, workbook_identity,
     };
 
     /// The CLSIDs of the three running automation servers.
@@ -154,10 +172,6 @@ mod binding {
                 ));
             }
             let saved = workbook.boolean("Saved").ok();
-            // Both write-state properties must say the workbook is writable; an unreadable one
-            // leaves the cell nodes with no write capability.
-            let writable = workbook.boolean("ReadOnly").ok() == Some(false)
-                && workbook.boolean("HasPassword").ok() == Some(false);
             let sheet = workbook.object("ActiveSheet").map_err(|error| {
                 Issue::new(
                     IssueKind::Failed,
@@ -167,6 +181,12 @@ mod binding {
                     ),
                 )
             })?;
+            // Every write-state property must say writable; an unreadable one leaves the cell
+            // nodes with no write capability. A protected sheet blocks typing into its locked
+            // cells, so it is part of the same answer.
+            let writable = workbook.boolean("ReadOnly").ok() == Some(false)
+                && workbook.boolean("HasPassword").ok() == Some(false)
+                && sheet.boolean("ProtectContents").ok() == Some(false);
             let sheet_name = sheet.text("Name").map_err(|error| {
                 Issue::new(
                     IssueKind::Failed,
@@ -249,6 +269,880 @@ mod binding {
                 cells,
                 next,
             }))
+        }
+    }
+
+    impl ExcelEditBackend for ComBackend {
+        fn apply(
+            &self,
+            edit: ExcelEdit,
+            deadline: Option<Instant>,
+            cancel: &Cancel,
+            permit: WritePermit,
+        ) -> Result<ExcelEditOutcome, Issue> {
+            let _session = Session::enter("Office")?;
+            let Some(application) = attached_excel(deadline, cancel)? else {
+                return Ok(refused(ExcelEditReason::NoDocument));
+            };
+            apply_inner(&application, edit, deadline, cancel, permit)
+        }
+
+        fn apply_and_undo(
+            &self,
+            edit: ExcelEdit,
+            deadline: Option<Instant>,
+            cancel: &Cancel,
+            permit: WritePermit,
+        ) -> Result<ExcelRoundTrip, Issue> {
+            let _session = Session::enter("Office")?;
+            let Some(application) = attached_excel(deadline, cancel)? else {
+                return Ok(ExcelRoundTrip {
+                    edit: refused(ExcelEditReason::NoDocument),
+                    undo: None,
+                    undo_issue: None,
+                    edit_time: std::time::Duration::ZERO,
+                    undo_time: std::time::Duration::ZERO,
+                });
+            };
+            let started = Instant::now();
+            let edit_outcome = apply_inner(&application, edit.clone(), deadline, cancel, permit)?;
+            let edit_time = started.elapsed();
+            let (undo, undo_issue, undo_time) = match &edit_outcome {
+                ExcelEditOutcome::Refused(_) => (None, None, std::time::Duration::ZERO),
+                // The undo runs only when the read-back proved the write landed and changed the
+                // cell. An unchanged value may leave no undo entry, so `Application.Undo` could
+                // then take back an older user action instead.
+                ExcelEditOutcome::Applied(receipt)
+                    if receipt.verified && receipt.undo_record_closed && receipt.hash.is_some() =>
+                {
+                    let undo = ExcelUndo::for_edit(&edit, receipt);
+                    let started = Instant::now();
+                    match undo_inner(&application, undo) {
+                        Ok(outcome) => (Some(outcome), None, started.elapsed()),
+                        Err(issue) => (None, Some(issue), started.elapsed()),
+                    }
+                }
+                ExcelEditOutcome::Applied(_) => (None, None, std::time::Duration::ZERO),
+            };
+            Ok(ExcelRoundTrip {
+                edit: edit_outcome,
+                undo,
+                undo_issue,
+                edit_time,
+                undo_time,
+            })
+        }
+
+        fn fill_and_undo(
+            &self,
+            fill: ExcelRegionFill,
+            deadline: Option<Instant>,
+            cancel: &Cancel,
+            permit: WritePermit,
+        ) -> Result<ExcelFillRoundTrip, Issue> {
+            let _session = Session::enter("Office")?;
+            let Some(application) = attached_excel(deadline, cancel)? else {
+                return Ok(ExcelFillRoundTrip {
+                    fill: ExcelFillOutcome::Refused(ExcelEditRefusal::new(
+                        ExcelEditReason::NoDocument,
+                    )),
+                    undo_issue: None,
+                    fill_time: std::time::Duration::ZERO,
+                    undo_time: std::time::Duration::ZERO,
+                });
+            };
+            fill_inner(&application, fill, deadline, cancel, permit)
+        }
+    }
+
+    /// The workbook state a write re-checks, read from the active workbook in one pass.
+    struct ExcelWriteState {
+        document_id: String,
+        sheet: String,
+        sheet_object: Object,
+        writable: bool,
+        /// Excel's own top-level window, which is where a typed value must land.
+        window: isize,
+        bounds: (u32, u32, u32, u32),
+    }
+
+    /// Attach to a running Excel with an open workbook, or `None` when there is nothing to act
+    /// on. Never starts Excel.
+    fn attached_excel(deadline: Option<Instant>, cancel: &Cancel) -> Result<Option<Object>, Issue> {
+        let Some(application) = attach(OfficeApp::Excel)? else {
+            return Ok(None);
+        };
+        check(deadline, cancel)?;
+        let workbooks = application.object("Workbooks")?;
+        if workbooks.integer("Count")? <= 0 {
+            return Ok(None);
+        }
+        Ok(Some(application))
+    }
+
+    fn excel_write_state(
+        application: &Object,
+        target: ExcelTarget,
+    ) -> Result<ExcelWriteState, Issue> {
+        let workbook = application.object("ActiveWorkbook").map_err(|error| {
+            Issue::new(
+                IssueKind::Failed,
+                format!(
+                    "the active Excel workbook could not be read: {}",
+                    error.message
+                ),
+            )
+        })?;
+        let full_name = workbook.text("FullName").unwrap_or_default();
+        let name = workbook.text("Name").unwrap_or_default();
+        if full_name.trim().is_empty() && name.trim().is_empty() {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                "the active Excel workbook could not be identified; nothing was written",
+            ));
+        }
+        let (document_id, _) = workbook_identity(&full_name, &name);
+        let sheet_object = workbook.object("ActiveSheet")?;
+        // A protected sheet turns a typed value into a dialog or a silent no-op instead of an
+        // error, so it is refused before any input is sent. Workbook protection that leaves
+        // cells editable is not visible here and would be refused the same way.
+        let writable = workbook.boolean("ReadOnly").ok() == Some(false)
+            && workbook.boolean("HasPassword").ok() == Some(false)
+            && sheet_object.boolean("ProtectContents").ok() == Some(false);
+        let window = application.integer("Hwnd").unwrap_or(0) as isize;
+        let sheet = sheet_object.text("Name")?;
+        let range = match target {
+            ExcelTarget::Selection => application.object("Selection").map_err(|error| {
+                Issue::new(
+                    IssueKind::Failed,
+                    format!(
+                        "the active Excel selection could not be read: {}",
+                        error.message
+                    ),
+                )
+            })?,
+            ExcelTarget::Region => sheet_object.object("UsedRange").map_err(|error| {
+                Issue::new(
+                    IssueKind::Failed,
+                    format!("the used region could not be read: {}", error.message),
+                )
+            })?,
+        };
+        single_area(&range)?;
+        let bounds = excel_bounds(&range)?;
+        Ok(ExcelWriteState {
+            document_id,
+            sheet,
+            sheet_object,
+            writable,
+            window,
+            bounds,
+        })
+    }
+
+    /// A selection with several areas has no single `Range` to write; refuse it like the read.
+    fn single_area(range: &Object) -> Result<(), Issue> {
+        if range.object("Areas").is_err() {
+            return Err(Issue::new(
+                IssueKind::Unsupported,
+                "the active Excel selection is not a cell range; select one range",
+            ));
+        }
+        if let Some(areas) = range
+            .object("Areas")
+            .and_then(|areas| areas.integer("Count"))
+            .ok()
+            && areas > 1
+        {
+            return Err(Issue::new(
+                IssueKind::Unsupported,
+                format!("the active Excel selection has {areas} areas; select one range"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_edit_target(state: &ExcelWriteState, edit: &ExcelEdit) -> Option<ExcelEditReason> {
+        if state.document_id != edit.document_id {
+            return Some(ExcelEditReason::DocumentChanged);
+        }
+        if !state.writable {
+            return Some(ExcelEditReason::ReadOnly);
+        }
+        if state.sheet != edit.sheet || state.bounds != edit.bounds {
+            return Some(ExcelEditReason::TargetMoved);
+        }
+        None
+    }
+
+    fn check_fill_target(
+        state: &ExcelWriteState,
+        fill: &ExcelRegionFill,
+    ) -> Option<ExcelEditReason> {
+        if state.document_id != fill.document_id {
+            return Some(ExcelEditReason::DocumentChanged);
+        }
+        if !state.writable {
+            return Some(ExcelEditReason::ReadOnly);
+        }
+        // The rectangle is not compared with the live selection: the fill selects its own stored
+        // address and proves the selection covers it, and the undo of the preceding gate run
+        // legitimately resets the selection.
+        if state.sheet != fill.sheet {
+            return Some(ExcelEditReason::TargetMoved);
+        }
+        None
+    }
+
+    fn cell_text(sheet: &Object, row: u32, col: u32) -> Result<String, Issue> {
+        let cell = sheet
+            .call2_object("Cells", row as i32, col as i32)
+            .map_err(|error| {
+                Issue::new(
+                    IssueKind::Failed,
+                    format!("an Excel cell could not be read: {}", error.message),
+                )
+            })?;
+        cell.text_or_empty("Text").map_err(|error| {
+            Issue::new(
+                IssueKind::Failed,
+                format!("an Excel cell's text could not be read: {}", error.message),
+            )
+        })
+    }
+
+    fn cell_hash(state_sheet: &str, row: u32, col: u32, text: &str, edit: &ExcelEdit) -> String {
+        cell_version_hash(&edit.document_id, state_sheet, row, col, text, edit.bounds)
+    }
+
+    /// Whether the user is composing in Excel. The window comes from Excel's own `Hwnd`
+    /// property; the IME rules are shared with Word.
+    fn excel_ime_composing(application: &Object) -> bool {
+        let Ok(raw) = application.integer("Hwnd") else {
+            return false;
+        };
+        raw != 0 && crate::adapters::live::ime_composing(raw as isize)
+    }
+
+    fn foreground() -> isize {
+        // SAFETY: the call reads the thread's foreground window handle.
+        unsafe { GetForegroundWindow().0 as isize }
+    }
+
+    /// Which window the typed value would reach.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum TypingForeground {
+        /// The checked Excel window.
+        Bound,
+        /// A window of Tweakie's own process, such as the panel holding the authorization card.
+        OwnPanel,
+        /// Any other app.
+        Other,
+    }
+
+    /// Classify the foreground window for typing. Split from the Win32 reads so the rule can be
+    /// pinned by tests on any platform.
+    fn classify_foreground(
+        foreground: isize,
+        bound: isize,
+        foreground_pid: u32,
+        own_pid: u32,
+    ) -> TypingForeground {
+        if bound != 0 && foreground == bound {
+            TypingForeground::Bound
+        } else if foreground_pid != 0 && foreground_pid == own_pid {
+            TypingForeground::OwnPanel
+        } else {
+            TypingForeground::Other
+        }
+    }
+
+    /// The grid window class of an Excel sheet. Typing is only safe while this child holds the
+    /// keyboard focus: with the ribbon or the formula bar focused, the same keys would run
+    /// commands or insert into an existing entry instead of replacing the cell.
+    const EXCEL_GRID_CLASS: &str = "EXCEL7";
+
+    /// Whether Excel's grid holds the keyboard focus right now.
+    fn grid_has_focus(window: isize) -> bool {
+        if window == 0 {
+            return false;
+        }
+        let application = HWND(window as *mut core::ffi::c_void);
+        // SAFETY: the handle came from Excel's own `Hwnd` property.
+        let thread = unsafe { GetWindowThreadProcessId(application, None) };
+        if thread == 0 {
+            return false;
+        }
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `cbSize` is set and the thread id is the one the window reported.
+        if unsafe { GetGUIThreadInfo(thread, &mut info) }.is_err() || info.hwndFocus.0.is_null() {
+            return false;
+        }
+        // SAFETY: reads the class name of the focused window into the provided buffer.
+        let mut name = [0u16; 16];
+        let length = unsafe { GetClassNameW(info.hwndFocus, &mut name) };
+        length > 0 && String::from_utf16_lossy(&name[..length as usize]) == EXCEL_GRID_CLASS
+    }
+
+    /// Why a typed entry may not start.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum TypingReadiness {
+        Ready,
+        /// Excel is not the foreground app, or it could not be brought forward.
+        NotForeground,
+        /// Excel is in front but its sheet grid does not hold the keyboard focus.
+        GridNotFocused,
+    }
+
+    /// Whether typing may proceed, after making sure Excel is in front. A user-granted write may
+    /// bring Excel forward from Tweakie's own panel (the card's click is the go-ahead); any
+    /// other foreground app refuses, because the value would be typed into it.
+    fn typing_ready(window: isize, user_initiated: bool) -> TypingReadiness {
+        if window == 0 {
+            return TypingReadiness::NotForeground;
+        }
+        let bound = HWND(window as *mut core::ffi::c_void);
+        // A minimized window cannot take keyboard input usefully; restoring it is the user's
+        // decision, not a side effect of an apply.
+        // SAFETY: reads a state bit of a live window handle.
+        if unsafe { IsIconic(bound) }.as_bool() {
+            return TypingReadiness::NotForeground;
+        }
+        let foreground_here = || {
+            let foreground = HWND(foreground() as *mut core::ffi::c_void);
+            let mut pid = 0u32;
+            // SAFETY: `pid` is a valid out-pointer; a null foreground leaves it at zero.
+            if !foreground.0.is_null() {
+                unsafe { GetWindowThreadProcessId(foreground, Some(&mut pid)) };
+            }
+            // SAFETY: reads this process's id.
+            classify_foreground(foreground.0 as isize, window, pid, unsafe {
+                GetCurrentProcessId()
+            })
+        };
+        match foreground_here() {
+            TypingForeground::Bound => {}
+            TypingForeground::OwnPanel if user_initiated => {
+                // SAFETY: the foreground window is this process's, so Windows allows the switch.
+                let _ = unsafe { SetForegroundWindow(bound) };
+                // Activation and the app's focus restore are not instant; wait inside the
+                // granted write, never before it.
+                let mut bound_now = false;
+                for _ in 0..20 {
+                    std::thread::sleep(Duration::from_millis(10));
+                    if foreground_here() == TypingForeground::Bound {
+                        bound_now = true;
+                        break;
+                    }
+                }
+                if !bound_now {
+                    return TypingReadiness::NotForeground;
+                }
+            }
+            _ => return TypingReadiness::NotForeground,
+        }
+        if !grid_has_focus(window) {
+            return TypingReadiness::GridNotFocused;
+        }
+        TypingReadiness::Ready
+    }
+
+    /// The cell's own rules that make a typed entry unsafe: a data-validation rule can turn the
+    /// commit into a modal dialog that blocks the app, and the adapter cannot predict whether
+    /// the value passes it. A cell without a rule reports no type (Excel raises instead of
+    /// returning the input-only value), so `None` means the cell is clear.
+    fn cell_input_blocker(cell: &Object) -> Result<Option<ExcelEditReason>, Issue> {
+        let unreadable = |error: Issue| {
+            Issue::new(
+                IssueKind::Failed,
+                format!(
+                    "the cell's validation rule could not be read; nothing was written: {}",
+                    error.message
+                ),
+            )
+        };
+        let validation = match cell.object("Validation") {
+            Ok(validation) => validation,
+            Err(error) => return Err(unreadable(error)),
+        };
+        match validation.integer_or_raised("Type") {
+            Ok(Some(0)) | Ok(None) => Ok(None),
+            Ok(Some(_)) => Ok(Some(ExcelEditReason::ValidatedCell)),
+            Err(error) => Err(unreadable(error)),
+        }
+    }
+
+    fn active_cell_is(application: &Object, row: u32, col: u32) -> bool {
+        let (Ok(row), Ok(col)) = (i32::try_from(row), i32::try_from(col)) else {
+            return false;
+        };
+        let Ok(active) = application.object("ActiveCell") else {
+            return false;
+        };
+        active.integer("Row").ok() == Some(row) && active.integer("Column").ok() == Some(col)
+    }
+
+    /// Whether the live selection is exactly the rectangle the fill will write.
+    fn selection_covers(
+        application: &Object,
+        top: u32,
+        left: u32,
+        bottom: u32,
+        right: u32,
+    ) -> bool {
+        let Ok(selection) = application.object("Selection") else {
+            return false;
+        };
+        excel_bounds(&selection).ok() == Some((top, left, bottom, right))
+    }
+
+    fn restore_selection(previous: Option<&Object>) {
+        if let Some(previous) = previous {
+            // Best effort: the write has landed, and a selection that cannot be restored must
+            // not be reported as a failed write.
+            let _ = previous.call("Select");
+        }
+    }
+
+    /// Enter `value` into the selected cell(s) as one native edit: Delete for an empty value,
+    /// otherwise the text committed with Ctrl+Enter. A formula-like value is typed with the
+    /// literal-text prefix so Excel stores it. Returns false only when no commit was sent; a
+    /// refused or partial entry is abandoned with Escape so the cell keeps its text.
+    fn enter_value(value: &str) -> bool {
+        if value.is_empty() {
+            return native_input::press(CellKey::Delete).is_ok();
+        }
+        let entry = format!("{}{value}", literal_prefix(value));
+        if native_input::type_text(&entry).is_err() {
+            // Even a fully refused batch may follow one that landed, so the editor can hold a
+            // prefix; Escape abandons it uncommitted.
+            let _ = native_input::press(CellKey::Escape);
+            return false;
+        }
+        match native_input::commit_entry() {
+            // The Return key-down landed, so the value may be committed even though the batch
+            // was not completed; the caller's read-back decides, and Escape is not pressed
+            // because it could cancel or narrow an entry that already committed.
+            CommitOutcome::Delivered | CommitOutcome::MaybeDelivered => true,
+            CommitOutcome::NotDelivered => {
+                // The text is in the editor but not committed; Escape abandons it.
+                let _ = native_input::press(CellKey::Escape);
+                false
+            }
+        }
+    }
+
+    /// A cell read that tolerates the moment right after a typed commit, while Excel may still
+    /// be busy. A read that never succeeds stays `None` rather than guessing.
+    fn settled_cell_text(sheet: &Object, row: u32, col: u32) -> Option<String> {
+        for _ in 0..10 {
+            if let Ok(text) = cell_text(sheet, row, col) {
+                return Some(text);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
+    fn refused(reason: ExcelEditReason) -> ExcelEditOutcome {
+        ExcelEditOutcome::Refused(ExcelEditRefusal::new(reason))
+    }
+
+    /// The write half. The full gate runs before the permit and again immediately before any
+    /// input is sent, so a document switch, moved target, new composition or changed cell in the
+    /// meantime is refused instead of overwritten.
+    fn apply_inner(
+        application: &Object,
+        edit: ExcelEdit,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+        permit: WritePermit,
+    ) -> Result<ExcelEditOutcome, Issue> {
+        let state = excel_write_state(application, edit.target)?;
+        check(deadline, cancel)?;
+        if let Some(reason) = check_edit_target(&state, &edit) {
+            return Ok(refused(reason));
+        }
+        let current = cell_text(&state.sheet_object, edit.row, edit.col)?;
+        if cell_hash(&state.sheet, edit.row, edit.col, &current, &edit) != edit.expected_hash {
+            return Ok(refused(ExcelEditReason::TargetChanged));
+        }
+        if excel_ime_composing(application) {
+            return Ok(refused(ExcelEditReason::ImeComposing));
+        }
+        if !permit.begin() {
+            return Err(Issue::new(
+                IssueKind::Cancelled,
+                "the Excel edit was not started because its caller stopped waiting",
+            ));
+        }
+        let state = excel_write_state(application, edit.target)?;
+        if let Some(reason) = check_edit_target(&state, &edit) {
+            return Ok(refused(reason));
+        }
+        let current = cell_text(&state.sheet_object, edit.row, edit.col)?;
+        if cell_hash(&state.sheet, edit.row, edit.col, &current, &edit) != edit.expected_hash {
+            return Ok(refused(ExcelEditReason::TargetChanged));
+        }
+        if excel_ime_composing(application) {
+            return Ok(refused(ExcelEditReason::ImeComposing));
+        }
+        let focus_before = foreground();
+        let cell = state
+            .sheet_object
+            .call2_object("Cells", edit.row as i32, edit.col as i32)?;
+        if let Some(reason) = cell_input_blocker(&cell)? {
+            return Ok(refused(reason));
+        }
+        // Typing reaches the foreground window's focused control, so Excel must be in front with
+        // its grid focused. A user-granted write may bring it forward from Tweakie's own panel.
+        match typing_ready(state.window, edit.user_initiated) {
+            TypingReadiness::Ready => {}
+            TypingReadiness::NotForeground => {
+                return Ok(refused(ExcelEditReason::NotForeground));
+            }
+            TypingReadiness::GridNotFocused => {
+                return Ok(refused(ExcelEditReason::GridNotFocused));
+            }
+        }
+        let previous = application.object("Selection").ok();
+        cell.call("Select")?;
+        if !active_cell_is(application, edit.row, edit.col) {
+            restore_selection(previous.as_ref());
+            return Ok(refused(ExcelEditReason::TargetMoved));
+        }
+        if !grid_has_focus(state.window) {
+            restore_selection(previous.as_ref());
+            return Ok(refused(ExcelEditReason::GridNotFocused));
+        }
+        if excel_ime_composing(application) {
+            restore_selection(previous.as_ref());
+            return Ok(refused(ExcelEditReason::ImeComposing));
+        }
+        // The selection work above makes COM calls; the foreground can change before the input,
+        // so the last check sits immediately before the keys.
+        match typing_ready(state.window, edit.user_initiated) {
+            TypingReadiness::Ready => {}
+            TypingReadiness::NotForeground => {
+                restore_selection(previous.as_ref());
+                return Ok(refused(ExcelEditReason::NotForeground));
+            }
+            TypingReadiness::GridNotFocused => {
+                restore_selection(previous.as_ref());
+                return Ok(refused(ExcelEditReason::GridNotFocused));
+            }
+        }
+        // The one side-effecting step: a native entry of the value, committed as a single Excel
+        // edit so one Ctrl+Z takes it back.
+        if !enter_value(&edit.replacement) {
+            restore_selection(previous.as_ref());
+            return Ok(refused(ExcelEditReason::InputNotAccepted));
+        }
+
+        // The write is done. Every observation below is best effort: an unreadable receipt must
+        // not become an error the caller retries, because that would write twice.
+        let read_back = settled_cell_text(&state.sheet_object, edit.row, edit.col);
+        restore_selection(previous.as_ref());
+        let hash = read_back
+            .as_deref()
+            .map(|text| cell_hash(&state.sheet, edit.row, edit.col, text, &edit));
+        let expected_written =
+            cell_hash(&state.sheet, edit.row, edit.col, &edit.replacement, &edit);
+        let verified = hash.as_deref() == Some(expected_written.as_str());
+        let changed = hash.as_deref() != Some(edit.expected_hash.as_str());
+        Ok(ExcelEditOutcome::Applied(ExcelEditReceipt {
+            document_id: edit.document_id.clone(),
+            target: edit.target,
+            sheet: state.sheet,
+            row: edit.row,
+            col: edit.col,
+            bounds: edit.bounds,
+            hash,
+            verified,
+            undo_record_closed: verified && changed,
+            effects: ExcelEditEffects {
+                focus_changed: focus_before != foreground(),
+            },
+        }))
+    }
+
+    /// The undo half, run immediately after an applied edit in the same worker. No deadline or
+    /// cancellation check: the write has been granted and the caller is waiting for this result.
+    fn undo_inner(application: &Object, undo: ExcelUndo) -> Result<ExcelUndoOutcome, Issue> {
+        let workbook = application.object("ActiveWorkbook")?;
+        let full_name = workbook.text("FullName").unwrap_or_default();
+        let name = workbook.text("Name").unwrap_or_default();
+        let (document_id, _) = workbook_identity(&full_name, &name);
+        if document_id != undo.document_id {
+            return Ok(ExcelUndoOutcome::Refused(ExcelEditRefusal::new(
+                ExcelEditReason::DocumentChanged,
+            )));
+        }
+        let sheet = workbook.object("ActiveSheet")?;
+        if sheet.text("Name")? != undo.sheet {
+            return Ok(ExcelUndoOutcome::Refused(ExcelEditRefusal::new(
+                ExcelEditReason::TargetMoved,
+            )));
+        }
+        // Only undo when the cell still holds what the edit wrote; otherwise the newest action
+        // may belong to someone else. This proves the target, not that no user action happened
+        // outside the cell since the read-back; Excel offers no per-record undo.
+        let Some(applied_hash) = &undo.applied_hash else {
+            return Ok(ExcelUndoOutcome::Refused(ExcelEditRefusal::new(
+                ExcelEditReason::UnverifiedUndo,
+            )));
+        };
+        let text = cell_text(&sheet, undo.row, undo.col)?;
+        let hash = cell_version_hash(
+            &document_id,
+            &undo.sheet,
+            undo.row,
+            undo.col,
+            &text,
+            undo.bounds,
+        );
+        if hash != *applied_hash {
+            return Ok(ExcelUndoOutcome::Refused(ExcelEditRefusal::new(
+                ExcelEditReason::TargetChanged,
+            )));
+        }
+        let focus_before = foreground();
+        application.call("Undo")?;
+        let hash = settled_cell_text(&sheet, undo.row, undo.col).map(|text| {
+            cell_version_hash(
+                &document_id,
+                &undo.sheet,
+                undo.row,
+                undo.col,
+                &text,
+                undo.bounds,
+            )
+        });
+        let restored = hash.as_deref() == Some(undo.expected_hash.as_str());
+        Ok(ExcelUndoOutcome::Undone(ExcelUndoReceipt {
+            restored,
+            pre_state_verified: true,
+            hash,
+            effects: ExcelEditEffects {
+                focus_changed: focus_before != foreground(),
+            },
+        }))
+    }
+
+    /// Fill one rectangle with one scalar in one assignment and prove one undo restores every
+    /// cell. Every cell's hash is read before the write, after the write and after the undo, so
+    /// a claim of one undo step is measured, not assumed.
+    fn fill_inner(
+        application: &Object,
+        fill: ExcelRegionFill,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+        permit: WritePermit,
+    ) -> Result<ExcelFillRoundTrip, Issue> {
+        let started = Instant::now();
+        let state = excel_write_state(application, ExcelTarget::Selection)?;
+        check(deadline, cancel)?;
+        if let Some(reason) = check_fill_target(&state, &fill) {
+            return Ok(fill_refused(reason));
+        }
+        let (top, left, bottom, right) = fill.bounds;
+        let mut before = Vec::new();
+        let mut row = top;
+        while row <= bottom {
+            let mut col = left;
+            while col <= right {
+                check(deadline, cancel)?;
+                let text = cell_text(&state.sheet_object, row, col)?;
+                before.push((row, col, text));
+                col += 1;
+            }
+            row += 1;
+        }
+        // A validation rule anywhere in the rectangle can turn the one commit into a modal
+        // dialog; the gate refuses the whole fill before the permission is asked for.
+        for (cell_row, cell_col, _) in &before {
+            let cell =
+                state
+                    .sheet_object
+                    .call2_object("Cells", *cell_row as i32, *cell_col as i32)?;
+            if let Some(reason) = cell_input_blocker(&cell)? {
+                return Ok(fill_refused(reason));
+            }
+        }
+        if excel_ime_composing(application) {
+            return Ok(fill_refused(ExcelEditReason::ImeComposing));
+        }
+        if !permit.begin() {
+            return Err(Issue::new(
+                IssueKind::Cancelled,
+                "the Excel fill was not started because its caller stopped waiting",
+            ));
+        }
+        let state = excel_write_state(application, ExcelTarget::Selection)?;
+        if let Some(reason) = check_fill_target(&state, &fill) {
+            return Ok(fill_refused(reason));
+        }
+        // Nothing may be overwritten that changed while the permit was answered.
+        for (cell_row, cell_col, text) in &before {
+            let now = cell_text(&state.sheet_object, *cell_row, *cell_col)?;
+            if now != *text {
+                return Ok(fill_refused(ExcelEditReason::TargetChanged));
+            }
+        }
+        if excel_ime_composing(application) {
+            return Ok(fill_refused(ExcelEditReason::ImeComposing));
+        }
+        let address = format!(
+            "{}:{}",
+            cell_address(top, left),
+            cell_address(bottom, right)
+        );
+        let range = state.sheet_object.call_text_object("Range", &address)?;
+        let focus_before = foreground();
+        match typing_ready(state.window, fill.user_initiated) {
+            TypingReadiness::Ready => {}
+            TypingReadiness::NotForeground => {
+                return Ok(fill_refused(ExcelEditReason::NotForeground));
+            }
+            TypingReadiness::GridNotFocused => {
+                return Ok(fill_refused(ExcelEditReason::GridNotFocused));
+            }
+        }
+        range.call("Select")?;
+        if !selection_covers(application, top, left, bottom, right) {
+            return Ok(fill_refused(ExcelEditReason::TargetMoved));
+        }
+        if !grid_has_focus(state.window) {
+            return Ok(fill_refused(ExcelEditReason::GridNotFocused));
+        }
+        if excel_ime_composing(application) {
+            return Ok(fill_refused(ExcelEditReason::ImeComposing));
+        }
+        // The selection work above makes COM calls; the foreground can change before the input,
+        // so the last check sits immediately before the keys.
+        match typing_ready(state.window, fill.user_initiated) {
+            TypingReadiness::Ready => {}
+            TypingReadiness::NotForeground => {
+                return Ok(fill_refused(ExcelEditReason::NotForeground));
+            }
+            TypingReadiness::GridNotFocused => {
+                return Ok(fill_refused(ExcelEditReason::GridNotFocused));
+            }
+        }
+        // One typed entry committed into the selected rectangle: one Excel edit, one undo step.
+        if !enter_value(&fill.value) {
+            return Ok(fill_refused(ExcelEditReason::InputNotAccepted));
+        }
+        let fill_time = started.elapsed();
+
+        let mut verified = true;
+        let mut changed = false;
+        let mut readable = true;
+        let mut after = Vec::with_capacity(before.len());
+        for (cell_row, cell_col, _) in &before {
+            let Some(text) = settled_cell_text(&state.sheet_object, *cell_row, *cell_col) else {
+                readable = false;
+                verified = false;
+                continue;
+            };
+            let hash = cell_version_hash(
+                &fill.document_id,
+                &fill.sheet,
+                *cell_row,
+                *cell_col,
+                &text,
+                fill.bounds,
+            );
+            let expected = cell_version_hash(
+                &fill.document_id,
+                &fill.sheet,
+                *cell_row,
+                *cell_col,
+                &fill.value,
+                fill.bounds,
+            );
+            verified &= hash == expected;
+            after.push((*cell_row, *cell_col, text));
+        }
+        if readable {
+            changed = before
+                .iter()
+                .zip(&after)
+                .any(|((_, _, before), (_, _, after))| before != after);
+        }
+        let cells = before.len();
+        let mut receipt = ExcelFillReceipt {
+            document_id: fill.document_id.clone(),
+            sheet: fill.sheet.clone(),
+            bounds: fill.bounds,
+            cells,
+            verified,
+            changed,
+            undone: false,
+            restored: false,
+            pre_state_verified: verified,
+            effects: ExcelEditEffects {
+                focus_changed: focus_before != foreground(),
+            },
+        };
+        let mut undo_issue = None;
+        let mut undo_time = std::time::Duration::ZERO;
+        // An unchanged fill may leave no undo entry, so `Application.Undo` could then take back
+        // an older user action instead of this one.
+        if verified && changed {
+            let undo_started = Instant::now();
+            match application.call("Undo") {
+                Ok(()) => {
+                    receipt.undone = true;
+                    let mut restored = true;
+                    for (cell_row, cell_col, text) in &before {
+                        let Some(now) =
+                            settled_cell_text(&state.sheet_object, *cell_row, *cell_col)
+                        else {
+                            restored = false;
+                            break;
+                        };
+                        let hash = cell_version_hash(
+                            &fill.document_id,
+                            &fill.sheet,
+                            *cell_row,
+                            *cell_col,
+                            &now,
+                            fill.bounds,
+                        );
+                        let expected = cell_version_hash(
+                            &fill.document_id,
+                            &fill.sheet,
+                            *cell_row,
+                            *cell_col,
+                            text,
+                            fill.bounds,
+                        );
+                        restored &= hash == expected;
+                    }
+                    receipt.restored = restored;
+                }
+                Err(error) => undo_issue = Some(error),
+            }
+            undo_time = undo_started.elapsed();
+        }
+        Ok(ExcelFillRoundTrip {
+            fill: ExcelFillOutcome::Filled(receipt),
+            undo_issue,
+            fill_time,
+            undo_time,
+        })
+    }
+
+    fn fill_refused(reason: ExcelEditReason) -> ExcelFillRoundTrip {
+        ExcelFillRoundTrip {
+            fill: ExcelFillOutcome::Refused(ExcelEditRefusal::new(reason)),
+            undo_issue: None,
+            fill_time: std::time::Duration::ZERO,
+            undo_time: std::time::Duration::ZERO,
         }
     }
 
@@ -646,6 +1540,30 @@ mod binding {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn typing_targets_only_the_bound_window_or_our_own_panel() {
+            let bound = 40;
+            let own = 9;
+            assert_eq!(
+                classify_foreground(bound, bound, 7, own),
+                TypingForeground::Bound
+            );
+            assert_eq!(
+                classify_foreground(50, bound, own, own),
+                TypingForeground::OwnPanel
+            );
+            // Another app's window: its pid is neither Excel's nor ours.
+            assert_eq!(
+                classify_foreground(50, bound, 7, own),
+                TypingForeground::Other
+            );
+            // No foreground window at all.
+            assert_eq!(
+                classify_foreground(0, bound, 0, own),
+                TypingForeground::Other
+            );
+        }
 
         #[test]
         fn an_empty_collection_with_a_skip_note_is_a_failure() {

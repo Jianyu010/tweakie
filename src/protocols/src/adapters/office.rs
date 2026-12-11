@@ -4,8 +4,9 @@
 //! `PowerPoint.Application` through the Windows ROT (`GetActiveObject`) and reads only
 //! properties: the document's `FullName`, display name, `Saved` flag, the current
 //! page/sheet/slide, totals and selection metadata. It never starts an app, opens, saves,
-//! closes, activates or modifies a document, and reads no document text. The Excel content
-//! channel reads only the bounded cell page `content.read` asks for.
+//! closes or modifies a document from a read, and reads no document text outside the requested
+//! content page. The one write is the Excel cell apply the user authorized: it types the value
+//! into the cell the read named, because only a native edit lands in Excel's undo history.
 //!
 //! The reader consumes this adapter through [`DocumentPositionProvider`]; [`ExcelWorkspaceReader`]
 //! reuses the same snapshot for `workspace.current`, answering with the workbook's identity,
@@ -42,10 +43,20 @@ use super::live::{document_identity, fresh_guards, run_bounded, target_path};
 
 mod com;
 mod content;
+mod excel_edit;
+#[cfg(windows)]
+mod native_input;
 
 pub use content::{
-    ExcelContentRead, ExcelContentReader, ExcelContentResult, ExcelTarget, MAX_EXCEL_CELL_CHARS,
+    ExcelContentApplied, ExcelContentApply, ExcelContentEdit, ExcelContentRead, ExcelContentReader,
+    ExcelContentResult, ExcelContentRoundTrip, ExcelTarget, MAX_EXCEL_CELL_CHARS,
     MAX_EXCEL_CELL_NODES, excel_cursor, excel_ref,
+};
+pub use excel_edit::{
+    EXCEL_WRITE_TIMEOUT, ExcelEdit, ExcelEditEffects, ExcelEditOutcome, ExcelEditReason,
+    ExcelEditReceipt, ExcelEditRefusal, ExcelEditor, ExcelFillOutcome, ExcelFillReceipt,
+    ExcelFillRoundTrip, ExcelRegionFill, ExcelRoundTrip, ExcelUndo, ExcelUndoOutcome,
+    ExcelUndoReceipt, MAX_EXCEL_FILL_CELLS,
 };
 
 /// The opener property the saved flag comes from; rendered as `source.dirty_source`.

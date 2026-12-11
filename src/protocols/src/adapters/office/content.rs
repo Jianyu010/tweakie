@@ -22,19 +22,22 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use common::Cancel;
 use common::redact;
 use common::tokens::text_tokens;
 use contracts::{
-    ContentAction, ContentKind, ContentNode, ContentRef, ContentSource, DocumentId, Issue,
+    ContentAction, ContentKind, ContentNode, ContentRef, ContentSource, DocumentId, EditOp, Issue,
     IssueKind, TargetAnchor, TargetHash, TargetVersion, WorkspaceId,
 };
 use sha1::{Digest, Sha1};
 
 use super::super::live::{fresh_guards, run_bounded};
 use super::com::ComBackend;
+use super::excel_edit::{
+    ExcelEdit, ExcelEditEffects, ExcelEditOutcome, ExcelEditReason, ExcelEditor, ExcelUndoOutcome,
+};
 use super::{EXCEL_WORKSPACE_ID, OFFICE_COM_TIMEOUT, OfficeApp, office_app, workbook_identity};
 use crate::readers::ReaderContext;
 
@@ -57,6 +60,23 @@ pub(super) const SCAN_CELLS_PER_READ: usize = 200;
 /// Appended to a cell cut at the character cap, so the model never mistakes it for the whole
 /// value. Kept inside the cap.
 const TRUNCATION_MARKER: &str = "\n[truncated at 1500 characters]";
+
+/// The refusal a follow-up read gets when the ref's target bounds changed. An apply reports it
+/// as a target move rather than a read failure, so a caller sees one refusal channel.
+pub(super) const REF_TARGET_MOVED: &str =
+    "the ref's target moved since that read; read again without a ref";
+
+/// The refusal a ref read from another workbook gets. An apply reports it as a document change.
+pub(super) const REF_OTHER_WORKBOOK: &str =
+    "the ref was read from another workbook; read this workbook again";
+
+pub(super) fn is_ref_target_moved(issue: &Issue) -> bool {
+    issue.kind == IssueKind::Failed && issue.message == REF_TARGET_MOVED
+}
+
+pub(super) fn is_ref_other_workbook(issue: &Issue) -> bool {
+    issue.kind == IssueKind::Failed && issue.message == REF_OTHER_WORKBOOK
+}
 
 /// What a read targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +149,14 @@ pub(crate) trait ExcelContentBackend: Send + Sync {
 pub struct ExcelContentResult {
     pub nodes: Vec<ContentNode>,
     pub cursor: Option<String>,
+    /// The workbook id the page was read from, so a caller can target the same workbook even
+    /// when the page holds no node.
+    pub document_id: String,
+    /// The active sheet the page was read from.
+    pub sheet: String,
+    /// The target's absolute 1-based bounds: top row, left column, bottom row, right column.
+    /// An edit re-checks them so a moved selection or used region is refused, not clamped.
+    pub bounds: (u32, u32, u32, u32),
     /// Whether the shared rule masked anything in a node.
     pub redacted: bool,
     /// `None` when the workbook could not report it.
@@ -143,6 +171,59 @@ pub enum ExcelContentRead {
     Empty,
     NoDocument,
     NotExcel,
+}
+
+/// One bounded cell edit: the cell a read named, the op, the value and the version that read
+/// returned. Excel replaces a cell; it has no insert.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExcelContentEdit {
+    pub reference: String,
+    pub op: EditOp,
+    pub value: String,
+    pub expected: TargetVersion,
+    /// Whether the user's own action authorized this write. It only decides whether Excel may be
+    /// brought to the foreground for the typed entry; the gates apply either way.
+    pub user_initiated: bool,
+}
+
+/// One applied cell edit. `hash` is the read-back hash of what the cell holds now, and
+/// `reference` and `anchor` name the cell so the caller can read it again; `verified` says the
+/// read-back was the replacement itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExcelContentApplied {
+    pub document_id: String,
+    pub reference: String,
+    pub target: ExcelTarget,
+    pub sheet: String,
+    pub row: u32,
+    pub col: u32,
+    pub bounds: (u32, u32, u32, u32),
+    /// `sheet!A1` for the cell, the same anchor a read reports.
+    pub anchor: String,
+    pub hash: Option<String>,
+    pub verified: bool,
+    pub undo_record_closed: bool,
+    pub effects: ExcelEditEffects,
+}
+
+/// What one bounded edit attempt found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExcelContentApply {
+    Applied(ExcelContentApplied),
+    /// The gate refused before writing; the reason says which fact changed.
+    NotDone(ExcelEditReason),
+    NotExcel,
+    NoDocument,
+}
+
+/// One content apply followed immediately by one undo, for the live gate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExcelContentRoundTrip {
+    pub edit: ExcelContentApply,
+    pub undo: Option<ExcelUndoOutcome>,
+    pub undo_issue: Option<Issue>,
+    pub edit_time: Duration,
+    pub undo_time: Duration,
 }
 
 /// One cell position this reader handed out.
@@ -380,10 +461,7 @@ impl ExcelContentReader {
         if let Some(digest) = reference_digest.as_deref()
             && digest != current_digest
         {
-            return Err(Issue::new(
-                IssueKind::Failed,
-                "the ref was read from another workbook; read this workbook again",
-            ));
+            return Err(Issue::new(IssueKind::Failed, REF_OTHER_WORKBOOK));
         }
         let bounds = snapshot.bounds;
         if let Some((parsed, sheet, row, col)) = &reference_position {
@@ -397,10 +475,7 @@ impl ExcelContentReader {
                 ));
             }
             if !self.was_issued_in(&current_digest, *parsed, sheet, *row, *col, bounds) {
-                return Err(Issue::new(
-                    IssueKind::Failed,
-                    "the ref's target moved since that read; read again without a ref",
-                ));
+                return Err(Issue::new(IssueKind::Failed, REF_TARGET_MOVED));
             }
         }
         if let Some((parsed, sheet, row, col)) = &cursor_position {
@@ -498,10 +573,203 @@ impl ExcelContentReader {
         Ok(ExcelContentRead::Cells(ExcelContentResult {
             nodes,
             cursor,
+            document_id,
+            sheet: snapshot.sheet.clone(),
+            bounds,
             redacted,
             dirty: snapshot.saved.map(|saved| !saved),
         }))
     }
+
+    /// Applies an edit to the cell `edit.reference` names. The cell is re-read first, and its
+    /// workbook, anchor, bounds and hash are compared with `edit.expected`; a mismatch is a
+    /// refusal, not a retry. The write goes through [`ExcelEditor`], which re-checks everything
+    /// inside its worker and types the value into the selected cell as one native edit.
+    pub fn apply(
+        &self,
+        context: &ReaderContext,
+        editor: &ExcelEditor,
+        edit: &ExcelContentEdit,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<ExcelContentApply, Issue> {
+        match self.prepare(context, edit, deadline, cancel)? {
+            PreparedExcel::Refused(outcome) => Ok(outcome),
+            PreparedExcel::Ready { edit, target } => {
+                let outcome = editor.apply(context, &edit, deadline, cancel)?;
+                Ok(content_applied(target, outcome))
+            }
+        }
+    }
+
+    /// Applies the edit and immediately undoes it, proving the cell came back. Only the live
+    /// gate uses this; the tool's apply leaves the write for the user's own undo.
+    pub fn apply_and_undo(
+        &self,
+        context: &ReaderContext,
+        editor: &ExcelEditor,
+        edit: &ExcelContentEdit,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<ExcelContentRoundTrip, Issue> {
+        match self.prepare(context, edit, deadline, cancel)? {
+            PreparedExcel::Refused(outcome) => Ok(ExcelContentRoundTrip {
+                edit: outcome,
+                undo: None,
+                undo_issue: None,
+                edit_time: Duration::ZERO,
+                undo_time: Duration::ZERO,
+            }),
+            PreparedExcel::Ready { edit, target } => {
+                let trip = editor.apply_and_undo(context, &edit, deadline, cancel)?;
+                Ok(ExcelContentRoundTrip {
+                    edit: content_applied(target, trip.edit),
+                    undo: trip.undo,
+                    undo_issue: trip.undo_issue,
+                    edit_time: trip.edit_time,
+                    undo_time: trip.undo_time,
+                })
+            }
+        }
+    }
+
+    /// The checks before any COM write: the app, the op, the value, and a fresh read of the ref
+    /// whose version must still match. A refusal keeps the proposal unspent.
+    fn prepare(
+        &self,
+        context: &ReaderContext,
+        edit: &ExcelContentEdit,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<PreparedExcel, Issue> {
+        if office_app(context) != Some(OfficeApp::Excel) {
+            return Ok(PreparedExcel::Refused(ExcelContentApply::NotExcel));
+        }
+        if edit.op != EditOp::Replace {
+            return Err(Issue::new(
+                IssueKind::Unsupported,
+                "Excel replaces one cell; it does not insert text",
+            ));
+        }
+        // A target whose bounds moved is a refusal, not a read failure: the apply's contract is
+        // one `NotDone` channel for every kind of move.
+        let read = match self.read(context, None, Some(&edit.reference), None, deadline, cancel) {
+            Ok(read) => read,
+            Err(issue) if is_ref_target_moved(&issue) => {
+                return Ok(PreparedExcel::Refused(ExcelContentApply::NotDone(
+                    ExcelEditReason::TargetMoved,
+                )));
+            }
+            Err(issue) if is_ref_other_workbook(&issue) => {
+                return Ok(PreparedExcel::Refused(ExcelContentApply::NotDone(
+                    ExcelEditReason::DocumentChanged,
+                )));
+            }
+            Err(issue) => return Err(issue),
+        };
+        let (cell, bounds) = match read {
+            ExcelContentRead::Cells(result) => {
+                let Some(cell) = result
+                    .nodes
+                    .iter()
+                    .find(|node| node.reference.0 == edit.reference)
+                else {
+                    // The ref named an empty cell a moment ago and does not now: the cell changed
+                    // under the read.
+                    return Ok(PreparedExcel::Refused(ExcelContentApply::NotDone(
+                        ExcelEditReason::TargetChanged,
+                    )));
+                };
+                (cell.clone(), result.bounds)
+            }
+            ExcelContentRead::Empty => {
+                return Ok(PreparedExcel::Refused(ExcelContentApply::NotDone(
+                    ExcelEditReason::TargetChanged,
+                )));
+            }
+            ExcelContentRead::NoDocument => {
+                return Ok(PreparedExcel::Refused(ExcelContentApply::NoDocument));
+            }
+            ExcelContentRead::NotExcel => {
+                return Ok(PreparedExcel::Refused(ExcelContentApply::NotExcel));
+            }
+        };
+        // Only a writable workbook declares `replace`; a read-only or protected one never does.
+        if !cell.actions.contains(&ContentAction::Replace) {
+            return Ok(PreparedExcel::Refused(ExcelContentApply::NotDone(
+                ExcelEditReason::ReadOnly,
+            )));
+        }
+        if !edit.expected.matches(&cell.version) {
+            return Ok(PreparedExcel::Refused(ExcelContentApply::NotDone(
+                ExcelEditReason::TargetChanged,
+            )));
+        }
+        let Some((_digest, target, sheet, row, col)) = parse_ref(&edit.reference) else {
+            return Ok(PreparedExcel::Refused(ExcelContentApply::NotDone(
+                ExcelEditReason::TargetChanged,
+            )));
+        };
+        Ok(PreparedExcel::Ready {
+            edit: ExcelEdit {
+                document_id: cell.version.document_id.0.clone(),
+                target,
+                sheet,
+                row,
+                col,
+                bounds,
+                expected_hash: cell.version.target_hash.0.clone(),
+                replacement: edit.value.clone(),
+                user_initiated: edit.user_initiated,
+            },
+            target,
+        })
+    }
+}
+
+/// The apply's outcome before the write, or the edit the worker will re-check.
+enum PreparedExcel {
+    Ready {
+        edit: ExcelEdit,
+        target: ExcelTarget,
+    },
+    Refused(ExcelContentApply),
+}
+
+/// Map the editor's receipt into the content channel's applied shape.
+fn content_applied(target: ExcelTarget, outcome: ExcelEditOutcome) -> ExcelContentApply {
+    let receipt = match outcome {
+        ExcelEditOutcome::Refused(refusal) => {
+            return ExcelContentApply::NotDone(refusal.reason);
+        }
+        ExcelEditOutcome::Applied(receipt) => receipt,
+    };
+    let anchor = format!(
+        "{}!{}",
+        receipt.sheet,
+        cell_address(receipt.row, receipt.col)
+    );
+    let reference = excel_ref(
+        &receipt.document_id,
+        target,
+        &receipt.sheet,
+        receipt.row,
+        receipt.col,
+    );
+    ExcelContentApply::Applied(ExcelContentApplied {
+        document_id: receipt.document_id,
+        reference,
+        target,
+        sheet: receipt.sheet,
+        row: receipt.row,
+        col: receipt.col,
+        bounds: receipt.bounds,
+        anchor,
+        hash: receipt.hash,
+        verified: receipt.verified,
+        undo_record_closed: receipt.undo_record_closed,
+        effects: receipt.effects,
+    })
 }
 
 impl Default for ExcelContentReader {
@@ -531,7 +799,7 @@ pub fn excel_cursor(target: ExcelTarget, sheet: &str, row: u32, col: u32) -> Str
     format!("excel:{}:{sheet}:{row}:{col}", target.as_str())
 }
 
-fn parse_ref(reference: &str) -> Option<(String, ExcelTarget, String, u32, u32)> {
+pub(super) fn parse_ref(reference: &str) -> Option<(String, ExcelTarget, String, u32, u32)> {
     let mut parts = reference.splitn(6, ':');
     if parts.next()? != "excel" {
         return None;
@@ -605,6 +873,30 @@ fn node_header_tokens(document_id: &str, reference: &str, anchor: &str, hash: &s
     FRAME_TOKENS + fields.iter().map(|field| text_tokens(field)).sum::<u64>()
 }
 
+/// The version hash of one cell's raw text. The masked text is cut exactly as a read cuts the
+/// node, because the truncation flag is part of the hash; both a read and a write's read-back
+/// use this one rule, so their hashes cannot drift. Used by the Windows edit binding only.
+#[cfg(windows)]
+pub(super) fn cell_version_hash(
+    document_id: &str,
+    sheet: &str,
+    row: u32,
+    col: u32,
+    raw: &str,
+    bounds: (u32, u32, u32, u32),
+) -> String {
+    let (masked, _) = redact::redact_secrets(raw);
+    let (_, truncated) = cut_cell(&masked);
+    cell_hash(
+        document_id,
+        sheet,
+        &cell_address(row, col),
+        raw,
+        truncated,
+        bounds,
+    )
+}
+
 /// `sha1:` of the workbook, sheet, address, raw text, target bounds and truncation flag. A cell
 /// that changes never keeps its version, and neither does a target whose bounds changed.
 fn cell_hash(
@@ -675,7 +967,7 @@ pub(super) fn scan_page(
 }
 
 /// A cell's absolute A1 address.
-fn cell_address(row: u32, col: u32) -> String {
+pub(super) fn cell_address(row: u32, col: u32) -> String {
     let mut letters = String::new();
     let mut column = col;
     while column > 0 {
@@ -691,7 +983,12 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
+    use super::super::excel_edit::{
+        ExcelEditBackend, ExcelEditReceipt, ExcelEditRefusal, ExcelFillOutcome, ExcelFillReceipt,
+        ExcelFillRoundTrip, ExcelRegionFill, ExcelRoundTrip, ExcelUndoReceipt,
+    };
     use super::*;
+    use crate::adapters::live::WritePermit;
     use crate::readers::ReaderApp;
 
     /// The target and start each backend read was asked for.
@@ -1148,5 +1445,321 @@ mod tests {
         );
         assert_eq!(parse_cursor("excel:selection::1:1"), None);
         assert_eq!(parse_ref("excel:nothex:selection:Data:1:1"), None);
+    }
+
+    /// The edit backend records what the content channel handed it and answers with a prepared
+    /// outcome, so the mapping and the pre-write checks are tested without COM.
+    struct FakeEdit {
+        outcome: ExcelEditOutcome,
+        trip: Option<ExcelRoundTrip>,
+        fill: Option<ExcelFillRoundTrip>,
+        edits: Mutex<Vec<ExcelEdit>>,
+    }
+
+    impl FakeEdit {
+        fn new(outcome: ExcelEditOutcome) -> Arc<Self> {
+            Arc::new(Self {
+                outcome,
+                trip: None,
+                fill: None,
+                edits: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn with_trip(outcome: ExcelEditOutcome, trip: ExcelRoundTrip) -> Arc<Self> {
+            Arc::new(Self {
+                outcome,
+                trip: Some(trip),
+                fill: None,
+                edits: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn with_fill(fill: ExcelFillRoundTrip) -> Arc<Self> {
+            Arc::new(Self {
+                outcome: ExcelEditOutcome::Refused(ExcelEditRefusal::new(
+                    ExcelEditReason::NotExcel,
+                )),
+                trip: None,
+                fill: Some(fill),
+                edits: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn edits(&self) -> Vec<ExcelEdit> {
+            self.edits.lock().unwrap().clone()
+        }
+    }
+
+    impl ExcelEditBackend for FakeEdit {
+        fn apply(
+            &self,
+            edit: ExcelEdit,
+            _: Option<Instant>,
+            _: &Cancel,
+            _: WritePermit,
+        ) -> Result<ExcelEditOutcome, Issue> {
+            self.edits.lock().unwrap().push(edit);
+            Ok(self.outcome.clone())
+        }
+
+        fn apply_and_undo(
+            &self,
+            edit: ExcelEdit,
+            _: Option<Instant>,
+            _: &Cancel,
+            _: WritePermit,
+        ) -> Result<ExcelRoundTrip, Issue> {
+            self.edits.lock().unwrap().push(edit);
+            Ok(self.trip.clone().expect("a prepared round trip"))
+        }
+
+        fn fill_and_undo(
+            &self,
+            _: ExcelRegionFill,
+            _: Option<Instant>,
+            _: &Cancel,
+            _: WritePermit,
+        ) -> Result<ExcelFillRoundTrip, Issue> {
+            Ok(self.fill.clone().expect("a prepared fill round trip"))
+        }
+    }
+
+    fn edit_receipt(hash: Option<&str>) -> ExcelEditReceipt {
+        ExcelEditReceipt {
+            document_id: r"C:\docs\book.xlsx".into(),
+            target: ExcelTarget::Selection,
+            sheet: "Data".into(),
+            row: 1,
+            col: 1,
+            bounds: (1, 1, 1, 1),
+            hash: hash.map(Into::into),
+            verified: hash.is_some(),
+            undo_record_closed: hash.is_some(),
+            effects: ExcelEditEffects {
+                focus_changed: false,
+            },
+        }
+    }
+
+    fn edit_for(node: &ContentNode, value: &str) -> ExcelContentEdit {
+        ExcelContentEdit {
+            reference: node.reference.0.clone(),
+            op: EditOp::Replace,
+            value: value.into(),
+            expected: node.version.clone(),
+            user_initiated: false,
+        }
+    }
+
+    fn apply(
+        reader: &ExcelContentReader,
+        editor: &ExcelEditor,
+        edit: &ExcelContentEdit,
+    ) -> ExcelContentApply {
+        reader
+            .apply(&context(), editor, edit, None, &Cancel::default())
+            .unwrap()
+    }
+
+    /// The reader primed with a read that hands out one cell, and that cell.
+    fn primed(
+        snapshots: Vec<Option<ExcelContentSnapshot>>,
+    ) -> (ExcelContentReader, Arc<FakeExcel>, ContentNode) {
+        let backend = FakeExcel::new(snapshots);
+        let reader = ExcelContentReader::with_backend(backend.clone());
+        let node = cells(read(&reader, None, None, None).unwrap()).nodes[0].clone();
+        (reader, backend, node)
+    }
+
+    #[test]
+    fn an_applied_edit_maps_the_receipt_onto_the_cell_ref() {
+        let snap = snapshot(&[(1, 1, "alpha")], None, (1, 1, 1, 1));
+        let (reader, _, node) = primed(vec![Some(snap.clone()), Some(snap)]);
+        let edit_backend = FakeEdit::new(ExcelEditOutcome::Applied(edit_receipt(Some(
+            "sha1:written",
+        ))));
+        let editor = ExcelEditor::with_backend(edit_backend.clone());
+        let ExcelContentApply::Applied(applied) = apply(&reader, &editor, &edit_for(&node, "beta"))
+        else {
+            panic!("a prepared outcome must map to an applied answer");
+        };
+        assert_eq!(applied.reference, node.reference.0);
+        assert_eq!(applied.anchor, "Data!A1");
+        assert_eq!(applied.hash.as_deref(), Some("sha1:written"));
+        assert!(applied.verified);
+        assert!(applied.undo_record_closed);
+        let sent = edit_backend.edits();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].replacement, "beta");
+        assert_eq!(sent[0].expected_hash, node.version.target_hash.0);
+        assert_eq!(sent[0].document_id, r"C:\docs\book.xlsx");
+    }
+
+    #[test]
+    fn a_stale_version_is_refused_before_the_write() {
+        let snap = snapshot(&[(1, 1, "alpha")], None, (1, 1, 1, 1));
+        let (reader, _, node) = primed(vec![Some(snap.clone()), Some(snap)]);
+        let edit_backend = FakeEdit::new(ExcelEditOutcome::Applied(edit_receipt(Some(
+            "sha1:written",
+        ))));
+        let editor = ExcelEditor::with_backend(edit_backend.clone());
+        let mut edit = edit_for(&node, "beta");
+        edit.expected.target_hash.0 = "sha1:stale".into();
+        assert_eq!(
+            apply(&reader, &editor, &edit),
+            ExcelContentApply::NotDone(ExcelEditReason::TargetChanged)
+        );
+        assert!(edit_backend.edits().is_empty());
+    }
+
+    #[test]
+    fn a_changed_cell_is_refused_before_the_write() {
+        let before = snapshot(&[(1, 1, "alpha")], None, (1, 1, 1, 1));
+        let after = snapshot(&[(1, 1, "changed")], None, (1, 1, 1, 1));
+        let (reader, _, node) = primed(vec![Some(before), Some(after)]);
+        let edit_backend = FakeEdit::new(ExcelEditOutcome::Applied(edit_receipt(Some(
+            "sha1:written",
+        ))));
+        let editor = ExcelEditor::with_backend(edit_backend.clone());
+        assert_eq!(
+            apply(&reader, &editor, &edit_for(&node, "beta")),
+            ExcelContentApply::NotDone(ExcelEditReason::TargetChanged)
+        );
+        assert!(edit_backend.edits().is_empty());
+    }
+
+    #[test]
+    fn a_moved_target_is_refused_before_the_write() {
+        let before = snapshot(&[(1, 1, "alpha")], None, (1, 1, 1, 1));
+        let moved = snapshot(&[(1, 1, "alpha")], None, (1, 1, 2, 2));
+        let (reader, _, node) = primed(vec![Some(before), Some(moved)]);
+        let edit_backend = FakeEdit::new(ExcelEditOutcome::Applied(edit_receipt(Some(
+            "sha1:written",
+        ))));
+        let editor = ExcelEditor::with_backend(edit_backend.clone());
+        assert_eq!(
+            apply(&reader, &editor, &edit_for(&node, "beta")),
+            ExcelContentApply::NotDone(ExcelEditReason::TargetMoved)
+        );
+        assert!(edit_backend.edits().is_empty());
+    }
+
+    #[test]
+    fn a_read_only_cell_is_refused_before_the_write() {
+        let mut snap = snapshot(&[(1, 1, "alpha")], None, (1, 1, 1, 1));
+        snap.writable = false;
+        let (reader, _, node) = primed(vec![Some(snap.clone()), Some(snap)]);
+        let edit_backend = FakeEdit::new(ExcelEditOutcome::Applied(edit_receipt(Some(
+            "sha1:written",
+        ))));
+        let editor = ExcelEditor::with_backend(edit_backend.clone());
+        assert_eq!(
+            apply(&reader, &editor, &edit_for(&node, "beta")),
+            ExcelContentApply::NotDone(ExcelEditReason::ReadOnly)
+        );
+        assert!(edit_backend.edits().is_empty());
+    }
+
+    #[test]
+    fn a_formula_like_value_reaches_the_editor_as_a_literal_entry() {
+        let snap = snapshot(&[(1, 1, "alpha")], None, (1, 1, 1, 1));
+        let (reader, _, node) = primed(vec![Some(snap.clone()), Some(snap)]);
+        let edit_backend = FakeEdit::new(ExcelEditOutcome::Applied(edit_receipt(Some(
+            "sha1:written",
+        ))));
+        let editor = ExcelEditor::with_backend(edit_backend.clone());
+        let ExcelContentApply::Applied(_) =
+            apply(&reader, &editor, &edit_for(&node, "=SUM(A1:A2)"))
+        else {
+            panic!("a formula-like value is stored as text, not refused");
+        };
+        assert_eq!(edit_backend.edits().len(), 1);
+    }
+
+    #[test]
+    fn a_round_trip_keeps_the_write_and_undo_outcomes_apart() {
+        let snap = snapshot(&[(1, 1, "alpha")], None, (1, 1, 1, 1));
+        let (reader, _, node) = primed(vec![Some(snap.clone()), Some(snap)]);
+        let trip = ExcelRoundTrip {
+            edit: ExcelEditOutcome::Applied(edit_receipt(Some("sha1:written"))),
+            undo: Some(ExcelUndoOutcome::Undone(ExcelUndoReceipt {
+                restored: true,
+                pre_state_verified: true,
+                hash: Some("sha1:alpha".into()),
+                effects: ExcelEditEffects {
+                    focus_changed: false,
+                },
+            })),
+            undo_issue: None,
+            edit_time: std::time::Duration::from_millis(4),
+            undo_time: std::time::Duration::from_millis(2),
+        };
+        let editor = ExcelEditor::with_backend(FakeEdit::with_trip(
+            ExcelEditOutcome::Refused(ExcelEditRefusal::new(ExcelEditReason::NotExcel)),
+            trip,
+        ));
+        let trip = reader
+            .apply_and_undo(
+                &context(),
+                &editor,
+                &edit_for(&node, "beta"),
+                None,
+                &Cancel::default(),
+            )
+            .unwrap();
+        let ExcelContentApply::Applied(receipt) = trip.edit else {
+            panic!("the prepared edit must map to an applied answer");
+        };
+        assert!(receipt.verified);
+        let Some(ExcelUndoOutcome::Undone(undo)) = trip.undo else {
+            panic!("the prepared undo must map to an undone answer");
+        };
+        assert!(undo.restored);
+        assert!(undo.pre_state_verified);
+        assert_eq!(undo.hash.as_deref(), Some("sha1:alpha"));
+    }
+
+    #[test]
+    fn a_fill_round_trip_reports_every_restored_cell() {
+        let editor = ExcelEditor::with_backend(FakeEdit::with_fill(ExcelFillRoundTrip {
+            fill: ExcelFillOutcome::Filled(ExcelFillReceipt {
+                document_id: r"C:\docs\book.xlsx".into(),
+                sheet: "Data".into(),
+                bounds: (1, 1, 2, 2),
+                cells: 4,
+                verified: true,
+                changed: true,
+                undone: true,
+                restored: true,
+                pre_state_verified: true,
+                effects: ExcelEditEffects {
+                    focus_changed: false,
+                },
+            }),
+            undo_issue: None,
+            fill_time: std::time::Duration::from_millis(5),
+            undo_time: std::time::Duration::from_millis(3),
+        }));
+        let trip = editor
+            .fill_and_undo(
+                &context(),
+                &ExcelRegionFill {
+                    document_id: r"C:\docs\book.xlsx".into(),
+                    sheet: "Data".into(),
+                    bounds: (1, 1, 2, 2),
+                    value: "gate".into(),
+                    user_initiated: false,
+                },
+                None,
+                &Cancel::default(),
+            )
+            .unwrap();
+        let ExcelFillOutcome::Filled(receipt) = trip.fill else {
+            panic!("a prepared fill must map to a filled answer");
+        };
+        assert_eq!(receipt.cells, 4);
+        assert!(receipt.verified && receipt.changed && receipt.undone);
+        assert!(receipt.restored && receipt.pre_state_verified);
     }
 }

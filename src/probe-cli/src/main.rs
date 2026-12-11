@@ -2,6 +2,7 @@
 //! [--attention <seconds>] [--allow <app-id>]... [--stop-recorder]`
 //! `cargo run -p probe-cli -- daemon [--port <port>] [--allow <stable-id>]... [--remember-text]`
 //! `cargo run -p probe-cli -- word-gate [--replacement <text>] [--runs <1-15>] [--accept]`
+//! `cargo run -p probe-cli -- excel-gate [--replacement <text>] [--runs <1-15>] [--accept]`
 //! `cargo run -p probe-cli -- workspace-gate [--app word|excel] [--runs <1-50>]`
 //! `cargo run -p probe-cli -- content-gate [--app word|excel] [--runs <1-50>]`
 //! `cargo run -p probe-cli -- web-gate [--app chrome|edge|auto] [--runs <1-50>] [--wait <0-120>]`
@@ -69,12 +70,14 @@ use probe::api::{
 #[cfg(windows)]
 use protocols::api::render_snapshot_tree;
 use protocols::api::{
-    AccessibleTextReader, AudioReader, DocumentReader, ExcelContentRead, ExcelContentReader,
-    ExcelTarget, LivePositionProviders, MAX_EXCEL_CELL_NODES, NotepadPositionProvider,
-    OfficePositionProvider, OfficeWorkspaceRead, OfficeWorkspaceReader, PdfReader, ReaderApp,
-    ReaderContext, ReaderRegistry, VideoReader, WebPageReader, WordContentRead, WordContentReader,
-    WordEdit, WordEditOutcome, WordEditor, WordLiveRead, WordRoundTrip, WordSelectionReader,
-    WordTarget, WordUndoOutcome, WpsPositionProvider, word_cursor, word_ref,
+    AccessibleTextReader, AudioReader, DocumentReader, ExcelContentApply, ExcelContentEdit,
+    ExcelContentRead, ExcelContentReader, ExcelContentRoundTrip, ExcelEditor, ExcelFillOutcome,
+    ExcelRegionFill, ExcelTarget, ExcelUndoOutcome, LivePositionProviders, MAX_EXCEL_CELL_NODES,
+    MAX_EXCEL_FILL_CELLS, NotepadPositionProvider, OfficePositionProvider, OfficeWorkspaceRead,
+    OfficeWorkspaceReader, PdfReader, ReaderApp, ReaderContext, ReaderRegistry, VideoReader,
+    WebPageReader, WordContentRead, WordContentReader, WordEdit, WordEditOutcome, WordEditor,
+    WordLiveRead, WordRoundTrip, WordSelectionReader, WordTarget, WordUndoOutcome,
+    WpsPositionProvider, word_cursor, word_ref,
 };
 use recorder::api::Recorder;
 use rules::DebounceRules;
@@ -100,6 +103,10 @@ fn main() -> ExitCode {
     if args.peek().is_some_and(|arg| arg == "word-gate") {
         args.next();
         return word_gate(args.collect());
+    }
+    if args.peek().is_some_and(|arg| arg == "excel-gate") {
+        args.next();
+        return excel_gate(args.collect());
     }
     if args.peek().is_some_and(|arg| arg == "workspace-gate") {
         args.next();
@@ -392,7 +399,6 @@ fn word_gate(args: Vec<String>) -> ExitCode {
     let mut selection_moves = 0usize;
     let mut undo_selection_moves = 0usize;
     let mut refused = false;
-    let mut authorized = false;
 
     for run in 1..=runs {
         let started = Instant::now();
@@ -450,76 +456,10 @@ fn word_gate(args: Vec<String>) -> ExitCode {
         }
 
         let edit = WordEdit::from_selection(&selection, replacement.clone());
-        let request = ActionRequest {
-            verb: WORD_GATE_VERB.into(),
-            target: None,
-            args: Default::default(),
-        };
-        if !accept {
-            return match guard.check(Subject::Action {
-                request: &request,
-                app: &word.id,
-                mode: ActMode::Inline,
-            }) {
-                Ok(GuardVerdict::NeedsAuthorization) => {
-                    println!(
-                        "word gate: no grant covers `{WORD_GATE_VERB}`; nothing was written. \
-                         Rerun with --accept to authorize this conversation and run the gate"
-                    );
-                    ExitCode::SUCCESS
-                }
-                Ok(verdict) => {
-                    println!(
-                        "word gate: the gate answered {verdict:?} without an authorization; \
-                         nothing was written"
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(issue) => {
-                    println!(
-                        "word gate: the gate refused the proposal: {}",
-                        issue.message
-                    );
-                    ExitCode::FAILURE
-                }
-            };
-        }
-        if !authorized {
-            match guard.authorize(
-                &word.id,
-                WORD_GATE_VERB,
-                ActMode::Inline,
-                AuthorizationScope::Session,
-            ) {
-                Ok(_) => {
-                    println!(
-                        "word gate: authorized `{WORD_GATE_VERB}` for this conversation ({} per \
-                         conversation, {} per hour)",
-                        DEFAULT_AUTHORIZATION_BUDGET.per_session,
-                        DEFAULT_AUTHORIZATION_BUDGET.per_hour
-                    );
-                    authorized = true;
-                }
-                Err(issue) => {
-                    println!("word gate: authorization failed: {}", issue.message);
-                    return ExitCode::FAILURE;
-                }
-            }
-        }
-        match guard.check(Subject::Action {
-            request: &request,
-            app: &word.id,
-            mode: ActMode::Inline,
-        }) {
-            Ok(GuardVerdict::Allow) => {}
-            Ok(verdict) => {
-                println!("word gate: the gate did not allow run {run}: {verdict:?}");
-                return ExitCode::FAILURE;
-            }
-            Err(issue) => {
-                println!("word gate: the gate refused run {run}: {}", issue.message);
-                return ExitCode::FAILURE;
-            }
+        match gate_authorize("word gate", &guard, &word.id, WORD_GATE_VERB, accept) {
+            Ok(true) => {}
+            Ok(false) => return ExitCode::SUCCESS,
+            Err(code) => return code,
         }
 
         // One call applies and immediately undoes the edit: Word cannot target a specific undo
@@ -663,6 +603,480 @@ fn word_gate(args: Vec<String>) -> ExitCode {
     // Every run must be proven end to end: the tangent read back after the write and the
     // original read back after the undo. A run whose hashes could not be read is not evidence.
     if applied > 0 && restored == applied && verified == runs && !refused {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Authorizes one gate run. Without `--accept` it makes the single check a product would make
+/// and reports whether a grant would be needed, writing nothing. With `--accept` it authorizes
+/// the verb for the conversation whenever the check answers `NeedsAuthorization`, so `--runs`
+/// can exceed the per-conversation budget. `Ok(false)` means the answer was printed and the run
+/// must stop without writing.
+fn gate_authorize(
+    gate: &str,
+    guard: &Guard,
+    app: &str,
+    verb: &str,
+    accept: bool,
+) -> Result<bool, ExitCode> {
+    let request = ActionRequest {
+        verb: verb.into(),
+        target: None,
+        args: Default::default(),
+    };
+    let check = |guard: &Guard| {
+        guard.check(Subject::Action {
+            request: &request,
+            app,
+            mode: ActMode::Inline,
+        })
+    };
+    if !accept {
+        return match check(guard) {
+            Ok(GuardVerdict::NeedsAuthorization) => {
+                println!(
+                    "{gate}: no grant covers `{verb}`; nothing was written. Rerun with --accept \
+                     to authorize this conversation and run the gate"
+                );
+                Ok(false)
+            }
+            Ok(verdict) => {
+                println!(
+                    "{gate}: the gate answered {verdict:?} without an authorization; nothing \
+                     was written"
+                );
+                Ok(false)
+            }
+            Err(issue) => {
+                println!("{gate}: the gate refused the proposal: {}", issue.message);
+                Err(ExitCode::FAILURE)
+            }
+        };
+    }
+    match check(guard) {
+        Ok(GuardVerdict::Allow) => return Ok(true),
+        Ok(GuardVerdict::NeedsAuthorization) => {}
+        Ok(verdict) => {
+            println!("{gate}: the gate did not allow the run: {verdict:?}");
+            return Err(ExitCode::FAILURE);
+        }
+        Err(issue) => {
+            println!("{gate}: the gate refused the run: {}", issue.message);
+            return Err(ExitCode::FAILURE);
+        }
+    }
+    match guard.authorize(app, verb, ActMode::Inline, AuthorizationScope::Session) {
+        Ok(_) => println!(
+            "{gate}: authorized `{verb}` for this conversation ({} per conversation, {} per hour)",
+            DEFAULT_AUTHORIZATION_BUDGET.per_session, DEFAULT_AUTHORIZATION_BUDGET.per_hour
+        ),
+        Err(issue) => {
+            println!("{gate}: authorization failed: {}", issue.message);
+            return Err(ExitCode::FAILURE);
+        }
+    }
+    match check(guard) {
+        Ok(GuardVerdict::Allow) => Ok(true),
+        Ok(verdict) => {
+            println!("{gate}: the gate did not allow the run after authorization: {verdict:?}");
+            Err(ExitCode::FAILURE)
+        }
+        Err(issue) => {
+            println!(
+                "{gate}: the gate refused the run after authorization: {}",
+                issue.message
+            );
+            Err(ExitCode::FAILURE)
+        }
+    }
+}
+
+/// The verb the Excel gate authorizes and spends. It is the apply half of the content edit tool.
+const EXCEL_GATE_VERB: &str = "content.edit";
+
+/// The live Excel gate (#554): read the selection's first non-empty cell, propose one
+/// replacement, authorize it through Guard, then for every run apply the edit and immediately
+/// undo it once. Afterwards it fills the whole selected rectangle with one typed value and undoes
+/// that once, proving a single undo restores the region. Prints counts, bounds, flags, hashes and
+/// timings only — never the cell text, the workbook path or the sheet name.
+///
+/// `--accept` is the user's authorization; without it the gate reads, prints the proposal and
+/// stops before anything is written. Excel has no undo record of its own, so the undo here is
+/// the programmatic equivalent of one Ctrl+Z and runs inside the same round trip. The write is
+/// typed into the sheet, so Excel must be the foreground app with a cell focused when the gate
+/// runs; a refused foreground is reported as such and writes nothing.
+fn excel_gate(args: Vec<String>) -> ExitCode {
+    let mut replacement = "Tweakie gate".to_string();
+    let mut runs = 3usize;
+    let mut accept = false;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--replacement" => match args.next() {
+                Some(value) => replacement = value,
+                None => return usage(),
+            },
+            "--runs" => match args.next().and_then(|value| value.parse().ok()) {
+                Some(value) => runs = value,
+                None => return usage(),
+            },
+            "--accept" => accept = true,
+            _ => return usage(),
+        }
+    }
+    if runs == 0 || runs > 15 {
+        eprintln!("excel gate: --runs must be between 1 and 15 (the hourly authorization budget)");
+        return usage();
+    }
+    if replacement.is_empty() {
+        eprintln!("excel gate: --replacement must not be empty");
+        return usage();
+    }
+
+    let apps = match current_driver().running_apps() {
+        Ok(apps) => apps,
+        Err(error) => {
+            println!("excel gate: the driver could not list running apps: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let Some(excel) = apps.iter().find(|app| is_excel_app(app)) else {
+        println!("excel gate: Excel is not running");
+        return ExitCode::FAILURE;
+    };
+    let context = ReaderContext {
+        app: Some(ReaderApp {
+            id: Some(excel.id.clone()),
+            name: Some(excel.label.clone()),
+            ..ReaderApp::default()
+        }),
+        ..ReaderContext::default()
+    };
+
+    let guard = Guard::new(Arc::new(GatePolicy), Arc::new(GateAudit));
+    let reader = ExcelContentReader::new();
+    let editor = ExcelEditor::new();
+    let cancel = Cancel::default();
+    let mut reads = Vec::new();
+    let mut edits = Vec::new();
+    let mut undos = Vec::new();
+    let mut applied = 0usize;
+    let mut restored = 0usize;
+    let mut verified = 0usize;
+    let mut focus_changes = 0usize;
+    let mut refused = false;
+    let mut selection = None;
+
+    for run in 1..=runs {
+        let started = Instant::now();
+        let read = match reader.read(
+            &context,
+            Some(ExcelTarget::Selection),
+            None,
+            None,
+            None,
+            &cancel,
+        ) {
+            Ok(read) => read,
+            Err(issue) => {
+                println!("excel gate: the selection read failed: {}", issue.message);
+                return ExitCode::FAILURE;
+            }
+        };
+        reads.push(started.elapsed());
+        let result = match read {
+            ExcelContentRead::Cells(result) => result,
+            ExcelContentRead::Empty => {
+                println!(
+                    "excel gate: the selection has no non-empty cell (run {run}); select a cell \
+                     with text and rerun"
+                );
+                return ExitCode::FAILURE;
+            }
+            ExcelContentRead::NoDocument => {
+                println!("excel gate: Excel has no open workbook");
+                return ExitCode::FAILURE;
+            }
+            ExcelContentRead::NotExcel => {
+                println!("excel gate: the focused window is not Excel");
+                return ExitCode::FAILURE;
+            }
+        };
+        let Some(cell) = result.nodes.first().cloned() else {
+            println!("excel gate: the selection page held no cell");
+            return ExitCode::FAILURE;
+        };
+        if run == 1 {
+            println!(
+                "excel gate: selection of {} non-empty cells, bounds rows {}..{} columns {}..{}, \
+                 redacted={}, dirty={}",
+                result.nodes.len(),
+                result.bounds.0,
+                result.bounds.2,
+                result.bounds.1,
+                result.bounds.3,
+                result.redacted,
+                match result.dirty {
+                    Some(true) => "yes",
+                    Some(false) => "no",
+                    None => "unknown",
+                }
+            );
+            println!(
+                "excel gate: workbook digest {}, first cell hash {}",
+                digest(&result.document_id),
+                cell.version.target_hash.0
+            );
+            println!(
+                "excel gate: proposal replaces the first cell with {} chars",
+                replacement.chars().count()
+            );
+            selection = Some((
+                result.document_id.clone(),
+                result.sheet.clone(),
+                result.bounds,
+            ));
+        }
+
+        let edit = ExcelContentEdit {
+            reference: cell.reference.0.clone(),
+            op: EditOp::Replace,
+            value: replacement.clone(),
+            expected: cell.version.clone(),
+            user_initiated: accept,
+        };
+        match gate_authorize("excel gate", &guard, &excel.id, EXCEL_GATE_VERB, accept) {
+            Ok(true) => {}
+            Ok(false) => return ExitCode::SUCCESS,
+            Err(code) => return code,
+        }
+
+        // One call applies and immediately undoes the edit: Excel offers no per-record undo, so
+        // a delayed programmatic undo could take back a user's later action.
+        let trip = match reader.apply_and_undo(&context, &editor, &edit, None, &cancel) {
+            Ok(trip) => trip,
+            Err(issue) => {
+                println!("excel gate: run {run} failed: {}", issue.message);
+                return ExitCode::FAILURE;
+            }
+        };
+        let ExcelContentRoundTrip {
+            edit: outcome,
+            undo,
+            undo_issue,
+            edit_time,
+            undo_time,
+        } = trip;
+        edits.push(edit_time);
+        let receipt = match outcome {
+            ExcelContentApply::Applied(receipt) => receipt,
+            ExcelContentApply::NotDone(reason) => {
+                println!("excel gate: run {run} was refused: {}", reason.message());
+                refused = true;
+                break;
+            }
+            ExcelContentApply::NotExcel => {
+                println!("excel gate: the focused window is not Excel");
+                return ExitCode::FAILURE;
+            }
+            ExcelContentApply::NoDocument => {
+                println!("excel gate: Excel has no open workbook");
+                return ExitCode::FAILURE;
+            }
+        };
+        applied += 1;
+        if receipt.effects.focus_changed {
+            focus_changes += 1;
+        }
+
+        let undo_receipt = match (undo, undo_issue) {
+            (Some(ExcelUndoOutcome::Undone(receipt)), _) => receipt,
+            (Some(ExcelUndoOutcome::Refused(refusal)), _) => {
+                println!(
+                    "excel gate: run {run} undo was refused: {}",
+                    refusal.message()
+                );
+                refused = true;
+                break;
+            }
+            (None, Some(issue)) => {
+                println!("excel gate: run {run} undo failed: {}", issue.message);
+                return ExitCode::FAILURE;
+            }
+            (None, None) => {
+                println!(
+                    "excel gate: run {run}: the edit was not read back as the replacement or \
+                     changed nothing; no undo was attempted because its target could not be \
+                     verified"
+                );
+                refused = true;
+                break;
+            }
+        };
+        undos.push(undo_time);
+        if undo_receipt.effects.focus_changed {
+            focus_changes += 1;
+        }
+        if undo_receipt.restored {
+            restored += 1;
+        }
+        if receipt.verified
+            && receipt.hash.is_some()
+            && receipt.undo_record_closed
+            && undo_receipt.pre_state_verified
+            && undo_receipt.hash.is_some()
+            && undo_receipt.restored
+        {
+            verified += 1;
+        }
+        println!(
+            "excel gate: run {run}: read {:.1} ms, edit {:.1} ms, undo {:.1} ms; cell {}:{} in \
+             bounds {:?}, replacement verified={}, one undo step={}, focus changed={}; undo \
+             restored={} pre-state verified={}",
+            millis(reads.last().copied().unwrap_or_default()),
+            millis(edit_time),
+            millis(undo_time),
+            receipt.row,
+            receipt.col,
+            receipt.bounds,
+            receipt.verified,
+            receipt.undo_record_closed,
+            receipt.effects.focus_changed,
+            undo_receipt.restored,
+            undo_receipt.pre_state_verified
+        );
+        if !undo_receipt.restored {
+            println!(
+                "excel gate: the undo did not restore the cell (hash {})",
+                undo_receipt.hash.as_deref().unwrap_or("unreadable")
+            );
+            break;
+        }
+        wait(Duration::from_millis(50));
+    }
+
+    // The region fill proves one Ctrl+Z takes back a whole rectangle: one typed entry committed
+    // with Ctrl+Enter, one `Application.Undo`, every cell read back to its pre-write text.
+    let mut fill_state: Option<bool> = None;
+    if let Some((document_id, sheet, bounds)) = selection {
+        let (top, left, bottom, right) = bounds;
+        let cells =
+            u64::from(bottom.saturating_sub(top) + 1) * u64::from(right.saturating_sub(left) + 1);
+        if bottom < top || right < left || cells <= 1 {
+            println!(
+                "excel gate: the selection is {cells} cell(s); the region fill case needs a \
+                 larger rectangle and was skipped"
+            );
+        } else if cells > MAX_EXCEL_FILL_CELLS as u64 {
+            println!(
+                "excel gate: the selection of {cells} cells is above the fill cap of \
+                 {MAX_EXCEL_FILL_CELLS}; the region fill case was skipped"
+            );
+        } else {
+            match gate_authorize("excel gate", &guard, &excel.id, EXCEL_GATE_VERB, accept) {
+                Ok(true) => {}
+                Ok(false) => return ExitCode::SUCCESS,
+                Err(code) => return code,
+            }
+            let fill = ExcelRegionFill {
+                document_id,
+                sheet,
+                bounds,
+                value: replacement.clone(),
+                user_initiated: accept,
+            };
+            let trip = match editor.fill_and_undo(&context, &fill, None, &cancel) {
+                Ok(trip) => trip,
+                Err(issue) => {
+                    println!("excel gate: the region fill failed: {}", issue.message);
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Some(issue) = &trip.undo_issue {
+                println!(
+                    "excel gate: the region fill undo reported: {}",
+                    issue.message
+                );
+            }
+            match trip.fill {
+                ExcelFillOutcome::Filled(receipt) => {
+                    if receipt.effects.focus_changed {
+                        focus_changes += 1;
+                    }
+                    println!(
+                        "excel gate: region fill of {} cells in bounds {:?}: fill {:.1} ms, undo \
+                         {:.1} ms; fill verified={}, changed={}, one undo={}, restored={}, \
+                         pre-state verified={}",
+                        receipt.cells,
+                        receipt.bounds,
+                        millis(trip.fill_time),
+                        millis(trip.undo_time),
+                        receipt.verified,
+                        receipt.changed,
+                        receipt.undone,
+                        receipt.restored,
+                        receipt.pre_state_verified
+                    );
+                    fill_state = Some(
+                        receipt.verified
+                            && receipt.changed
+                            && receipt.undone
+                            && receipt.restored
+                            && receipt.pre_state_verified,
+                    );
+                }
+                ExcelFillOutcome::Refused(refusal) => {
+                    println!(
+                        "excel gate: the region fill was refused: {}",
+                        refusal.message()
+                    );
+                    fill_state = Some(false);
+                }
+            }
+        }
+    } else {
+        println!("excel gate: no selection was read; the region fill case was skipped");
+        fill_state = Some(false);
+    }
+
+    let (read50, read95) = percentiles(reads);
+    let (edit50, edit95) = percentiles(edits);
+    let (undo50, undo95) = percentiles(undos);
+    println!(
+        "excel gate: applied={applied} restored={restored} verified={verified} refused={refused} \
+         focus changes={focus_changes} region fill {}",
+        match fill_state {
+            Some(true) => "ok",
+            Some(false) => "failed",
+            None => "skipped",
+        }
+    );
+    println!(
+        "excel gate: read p50={:.1} ms p95={:.1} ms; edit p50={:.1} ms p95={:.1} ms; undo p50={:.1} ms p95={:.1} ms",
+        millis(read50),
+        millis(read95),
+        millis(edit50),
+        millis(edit95),
+        millis(undo50),
+        millis(undo95)
+    );
+    // Every run must be proven end to end: the replacement read back after the write and the
+    // original read back after the undo. A green exit also requires the region-fill proof, so a
+    // run whose selection was a single cell is not mistaken for a full pass.
+    if fill_state.is_none() {
+        println!(
+            "excel gate: the region fill case did not run; this run does not prove the \
+             one-undo region fill and is not a full pass"
+        );
+    }
+    if applied > 0
+        && restored == applied
+        && verified == runs
+        && !refused
+        && fill_state == Some(true)
+    {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

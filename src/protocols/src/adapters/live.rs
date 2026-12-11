@@ -538,6 +538,52 @@ pub(crate) fn fresh_guards<const N: usize>() -> [Arc<AtomicBool>; N] {
     std::array::from_fn(|_| Arc::new(AtomicBool::new(false)))
 }
 
+/// Whether the window's app is composing text with an input method. The composition string is
+/// checked on the window that holds keyboard focus and again on the app's own window; an IME
+/// context that cannot be opened has no composition to commit.
+#[cfg(windows)]
+pub(crate) fn ime_composing(hwnd: isize) -> bool {
+    let app = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
+    // SAFETY: the handle came from the app's own window property.
+    let thread =
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(app, None) };
+    let mut info = windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO {
+        cbSize: std::mem::size_of::<windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO>()
+            as u32,
+        ..Default::default()
+    };
+    // SAFETY: `cbSize` is set and the thread id is the one the window reported.
+    let focus = if thread != 0
+        && unsafe { windows::Win32::UI::WindowsAndMessaging::GetGUIThreadInfo(thread, &mut info) }
+            .is_ok()
+        && !info.hwndFocus.0.is_null()
+    {
+        info.hwndFocus
+    } else {
+        app
+    };
+    composing_at(focus) || (focus != app && composing_at(app))
+}
+
+#[cfg(windows)]
+fn composing_at(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::UI::Input::Ime::{
+        GCS_COMPSTR, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
+    };
+    // SAFETY: `hwnd` is a live window handle; the context is released before returning.
+    let context = unsafe { ImmGetContext(hwnd) };
+    if context.0.is_null() {
+        return false;
+    }
+    // SAFETY: a null buffer asks only for the length of the composition string.
+    let length = unsafe { ImmGetCompositionStringW(context, GCS_COMPSTR, None, 0) };
+    // SAFETY: the context came from `ImmGetContext` and is released exactly once.
+    unsafe {
+        let _ = ImmReleaseContext(hwnd, context);
+    }
+    length > 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

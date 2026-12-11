@@ -1,0 +1,31 @@
+id = "spreadsheet-edit-apply"
+title = "An accepted ask fills the selected spreadsheet cells and one undo restores them"
+tier = "weekly"
+status = "documented"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["anthropic-api"]
+budget_minutes = 5
+notes = """
+Ask "Replace the range I selected with 'done'" over an open Excel workbook. The answer must go
+through `content.edit` in apply mode: an authorization card appears first, and after it is
+accepted the selection holds the value. Excel does not record a programmatic cell write in its
+undo history, so the value is typed natively into the checked cell and committed with Ctrl+Enter;
+that is one Excel edit, and exactly one Ctrl+Z restores it (Ctrl+Enter fills a whole selected
+rectangle in the same one edit). Typing needs Excel in front with a cell focused: a write the app
+started on its own is refused when Excel is behind another window, while the accepted card may
+bring Excel forward from Tweakie's panel. The user's previous selection is restored after the
+edit, and an empty replacement clears the cell. The receipt must say the write was read back and
+that it is one undo step. The runner cannot drive a tool round yet (the same blocker as
+`agent-loop-tool`), so the case is recorded but not yet replayable. Unblocks with the runner's
+tool-round support; then assert that the selection holds the value once accepted, that one undo
+restores every cell, that a declined card writes nothing, that a stale expected version is
+refused as a conflict without writing, that a formula-like value is stored as text rather than
+evaluated, that a value a typed entry cannot hold is refused, that a read-only, protected or
+validation-guarded cell never offers the write, and that a target which moved or changed after
+the read is refused instead of clamped. Excel automation is Windows-only; other platforms refuse
+the write.
+"""
+
+[setup]
+recent_activity = false
