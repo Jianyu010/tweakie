@@ -255,6 +255,13 @@ pub trait OsDriver: Send + Sync {
         false
     }
 
+    /// Whether this driver can read a bound window while another window is in front. `desktop.read`
+    /// asks before it uses a cached snapshot too, because that path never reaches `ui_tree` and
+    /// would otherwise report a background read this platform cannot make. The default is `false`.
+    fn supports_background_read(&self) -> bool {
+        false
+    }
+
     /// The popup windows visible now, for the baseline an `open-menu` read compares against. The
     /// caller samples this before the action and passes it as [`PopupTreeRequest::before`]. The
     /// default reports [`DriverError::Unsupported`].

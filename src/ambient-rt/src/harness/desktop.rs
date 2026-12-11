@@ -149,6 +149,26 @@ impl DesktopTools {
         if cancel.is_cancelled() {
             return cancelled(call);
         }
+        // The parser refuses this pair for the model; a direct caller is refused here instead of
+        // having a foreground scope quietly read some other window.
+        if background && scope == SnapshotScope::Foreground {
+            return ToolResult::failed(
+                call.id.clone(),
+                Issue::new(
+                    IssueKind::Failed,
+                    "a foreground snapshot cannot also ask for a background read",
+                ),
+            );
+        }
+        if background && !self.driver.supports_background_read() {
+            return ToolResult::failed(
+                call.id.clone(),
+                Issue::new(
+                    IssueKind::Unsupported,
+                    "a background read is not supported on this platform",
+                ),
+            );
+        }
         let Some(binding) = &self.binding else {
             return ToolResult::failed(
                 call.id.clone(),
@@ -237,6 +257,17 @@ impl DesktopTools {
     ) -> ToolResult {
         if cancel.is_cancelled() {
             return cancelled(call);
+        }
+        // A reference still in the store is served without calling `ui_tree`, so ask the driver
+        // here as well; otherwise a platform without a background read would succeed on cache.
+        if background && !self.driver.supports_background_read() {
+            return ToolResult::failed(
+                call.id.clone(),
+                Issue::new(
+                    IssueKind::Unsupported,
+                    "a background read is not supported on this platform",
+                ),
+            );
         }
         // A background read is of the bound window; without one there is nothing to read while
         // another window is in front.
@@ -802,6 +833,7 @@ mod tests {
         current_started_at: Option<u64>,
         foreground_pid: u32,
         foreground_id: Option<String>,
+        background_read: bool,
     }
 
     struct Fake {
@@ -824,6 +856,7 @@ mod tests {
                     current_started_at: Some(1_000),
                     foreground_pid: PID,
                     foreground_id: Some(APP.into()),
+                    background_read: true,
                 }),
                 policy: CapturePolicy::default(),
                 performed: AtomicUsize::new(0),
@@ -893,6 +926,10 @@ mod tests {
 
         fn screenshot(&self, _: &ScreenshotRequest) -> driver::Result<Screenshot> {
             Err(DriverError::unsupported("screenshot", Platform::Other))
+        }
+
+        fn supports_background_read(&self) -> bool {
+            self.state.lock().unwrap().background_read
         }
 
         fn ui_tree(&self, request: &UiTreeRequest) -> driver::Result<UiNode> {
@@ -1652,6 +1689,37 @@ mod tests {
         let paused = background_snapshot(&tools);
         assert_eq!(paused.issues[0].kind, IssueKind::PermissionDenied);
         assert!(paused.issues[0].message.contains("paused"));
+        assert_eq!(fake.reads.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_platform_without_a_background_read_refuses_the_snapshot_and_the_cached_read() {
+        let fake = std::sync::Arc::new(Fake::new(tree()));
+        fake.set(|state| state.background_read = false);
+        let tools = tools(&fake);
+        let id = snapshot_id(&snapshot(&tools));
+
+        let refused = background_snapshot(&tools);
+        assert_eq!(refused.issues[0].kind, IssueKind::Unsupported);
+        // A current reference never reaches `ui_tree`, so the read path asks the driver itself.
+        let cached = background_read(&tools, &id, "uia-rt:1.1");
+        assert_eq!(cached.issues[0].kind, IssueKind::Unsupported);
+        assert_eq!(fake.reads.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_direct_foreground_snapshot_asking_for_background_is_refused() {
+        let fake = std::sync::Arc::new(Fake::new(tree()));
+        let tools = tools(&fake);
+        let refused = call(
+            &tools,
+            TweakieTool::DesktopSnapshot {
+                scope: SnapshotScope::Foreground,
+                background: true,
+            },
+        );
+        assert_eq!(refused.issues[0].kind, IssueKind::Failed);
+        assert!(refused.issues[0].message.contains("foreground snapshot"));
         assert_eq!(fake.reads.load(Ordering::Relaxed), 0);
     }
 }

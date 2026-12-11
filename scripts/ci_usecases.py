@@ -471,7 +471,11 @@ def check_case(c: Case) -> list[str]:
     has_look = any("look" in step for step in steps)
     has_ask = any("ask" in step for step in steps)
     checks = any(
-        isinstance(step, dict) and any(k in step for k in ("snapshot", "read", "act", "batch", "confirm"))
+        isinstance(step, dict)
+        and any(
+            k in step
+            for k in ("snapshot", "snapshot_background", "read", "act", "batch", "confirm")
+        )
         for step in steps
     )
     if c.runnable and not expect and not d.get("judge") and not has_look and not checks:
@@ -934,6 +938,7 @@ def check_live_inputs(where: str, c: Case, setup: dict) -> list[str]:
         isinstance(step, dict)
         and (
             "snapshot" in step
+            or "snapshot_background" in step
             or "read" in step
             or "batch" in step
             or "confirm" in step
