@@ -1,6 +1,6 @@
 # Current status
 
-Updated 2026-12-02. This page is mutable current guidance, not a history log.
+Updated 2026-12-11. This page is mutable current guidance, not a history log.
 
 ## What is accepted and built on `main` today
 
@@ -64,6 +64,11 @@ Updated 2026-12-02. This page is mutable current guidance, not a history log.
 - **Default-deny capture policy**: `CapturePolicy` by stable app ID across macOS and Windows drivers,
   `Recorder`, `Session`, and `ConversationStore`, with prompt-injection sanitization in `model-call`
   (#164, #177, #187).
+- **Background CUA is accepted (ADR-0012, 2026-12-11)**: an explicit `background` mode may act on
+  the bound window without changing focus, behind an exact-mode grant and default deny; text
+  input, paste and keys stay inline-only. The mode is not reachable yet: its plumbing and
+  conflict checks land in separate changes, and background read is a separate capture exception
+  this record does not open.
 - **Automation and CI infrastructure**: self-hosted CI gate (`tweakie-gate`), AI review gate
   (`opencode-review`, [ADR-0005](adr/0005-ai-review-gate.md)), automatic merger (`tweakie-merge`,
   [ADR-0002](adr/0002-merge-gate-and-merger.md)), and 15-minute `gate-tick` sweep (`tweakie-tick`, #92).

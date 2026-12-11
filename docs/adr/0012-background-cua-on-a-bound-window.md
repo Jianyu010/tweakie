@@ -1,7 +1,8 @@
 # ADR-0012: Background CUA acts only on a bound window, behind an explicit mode
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-10
+- Accepted: 2026-12-11
 - Refs: #540, #466, #468, #488, ADR-0004, ADR-0011
 
 ## Context
@@ -100,8 +101,10 @@ known misjudgement bounds and prefers refusal.
   `ActMode::Inline` dispatch site in `ActTools` must pass the parsed mode instead.
 - The mode is not a permission. Selecting `background` grants nothing; `Guard` still decides the
   app, the verb, the mode and the budget.
-- Background read is a separate capture exception and needs its own policy, indicator and audit;
-  this record does not open it.
+- Background read is a separate capture exception; this record does not open it. Its first cut,
+  when a later change opens it, reads only the bound window through the existing binding and
+  evidence trail; that change states how the read is made visible and stoppable (recorded at
+  acceptance, 2026-12-11).
 - The window-listing tool, the conflict-check implementation and batch behavior are separate
   work. This record promises no code or UI.
 - macOS compiles the same interface and reports background as `Unsupported` until a platform
