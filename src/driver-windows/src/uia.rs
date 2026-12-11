@@ -1721,6 +1721,16 @@ fn paste_into(
             },
         ));
     }
+    // Count the text's occurrences before the chord goes out: after the chord a fast target may
+    // already have pasted, which would make the before-count include the new text and hide the
+    // paste. The count reads a wide text window (not the model-facing value cap); a long
+    // document can hold the pasted text far past the verification window, and this read never
+    // leaves the driver. A missing count proves nothing, so the clipboard is left for the target.
+    // The wide read runs before the focus checks so that only the cheap clipboard check stands
+    // between those checks and the chord; a read that long after `focus_for_input` would widen
+    // the window in which focus can move away from the target.
+    let seen_before =
+        try_read_value_capped(element, PASTE_READ_CHARS).map(|value| value.matches(text).count());
     let before = match focus_for_input(automation, element, window, pid) {
         Ok(before) => before,
         Err(error) => {
@@ -1731,13 +1741,6 @@ fn paste_into(
             ));
         }
     };
-    // Count the text's occurrences before the chord goes out: after the chord a fast target may
-    // already have pasted, which would make the before-count include the new text and hide the
-    // paste. The count reads a wide text window (not the model-facing value cap); a long
-    // document can hold the pasted text far past the verification window, and this read never
-    // leaves the driver. A missing count proves nothing, so the clipboard is left for the target.
-    let seen_before =
-        try_read_value_capped(element, PASTE_READ_CHARS).map(|value| value.matches(text).count());
     // Last check before the keys: if a copy replaced the written text after the write, Ctrl+V
     // would paste that copy instead. Leave the newer copy alone; it is not ours to restore over.
     match crate::clipboard::holds(text) {
