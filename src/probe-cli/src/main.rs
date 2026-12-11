@@ -3238,6 +3238,7 @@ fn take_desktop_snapshot(
             &format!("desktop-snapshot-{ordinal}"),
             TweakieTool::DesktopSnapshot {
                 scope: SnapshotScope::Foreground,
+                background: false,
             },
         ),
         cancel,
@@ -3273,6 +3274,7 @@ fn read_desktop_ref(tools: &DesktopTools, cancel: &Cancel, reference: &NodeRef) 
             "desktop-read",
             TweakieTool::DesktopRead {
                 reference: reference.clone(),
+                background: false,
             },
         ),
         cancel,

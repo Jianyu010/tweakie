@@ -148,10 +148,25 @@ impl Live {
     /// One accessibility-tree read of the bound window under `label`, with every control the
     /// fixture names resolved exactly once and held to its advertised actions and state.
     pub fn snapshot(&mut self, label: &str) -> Result<(), String> {
+        self.take_snapshot(label, false)
+    }
+
+    /// The same read while another window is in front. It must still describe the bound window,
+    /// which proves the window is reached through its binding, not because it is in front.
+    pub fn snapshot_background(&mut self, label: &str) -> Result<(), String> {
+        self.take_snapshot(label, true)
+    }
+
+    fn take_snapshot(&mut self, label: &str, background: bool) -> Result<(), String> {
         let call = ToolCall {
             id: ToolCallId(format!("snapshot-{label}")),
             tool: TweakieTool::DesktopSnapshot {
-                scope: SnapshotScope::Foreground,
+                scope: if background {
+                    SnapshotScope::BoundWindow
+                } else {
+                    SnapshotScope::Foreground
+                },
+                background,
             },
         };
         let result = self.desktop.call(&call, &Cancel::default());
@@ -185,11 +200,20 @@ impl Live {
 
     /// One bounded read through a reference from an earlier snapshot label. `expect` is
     /// `recovered`, or the issue kind a refusal must carry.
-    pub fn read(&self, snapshot: &str, node: &str, expect: &str) -> Result<(), String> {
+    pub fn read(
+        &self,
+        snapshot: &str,
+        node: &str,
+        expect: &str,
+        background: bool,
+    ) -> Result<(), String> {
         let reference = self.reference(Some(snapshot), node)?;
         let call = ToolCall {
             id: ToolCallId("live-read".into()),
-            tool: TweakieTool::DesktopRead { reference },
+            tool: TweakieTool::DesktopRead {
+                reference,
+                background,
+            },
         };
         let result = self.desktop.call(&call, &Cancel::default());
         if expect == "recovered" {

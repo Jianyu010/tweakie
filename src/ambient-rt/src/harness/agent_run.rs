@@ -551,6 +551,7 @@ mod tests {
             id: ToolCallId(id.into()),
             tool: TweakieTool::DesktopSnapshot {
                 scope: contracts::SnapshotScope::Foreground,
+                background: false,
             },
         }
     }

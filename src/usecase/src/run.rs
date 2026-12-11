@@ -599,13 +599,19 @@ fn steps(
                     .snapshot(label)
                     .map_err(|reason| format!("step {}: {reason}", i + 1))?;
             }
+            Step::SnapshotBackground(label) => {
+                live_tools(&mut live, case, driver, host, workdir)?
+                    .snapshot_background(label)
+                    .map_err(|reason| format!("step {}: {reason}", i + 1))?;
+            }
             Step::Read {
                 snapshot,
                 node,
                 expect,
+                background,
             } => {
                 live_tools(&mut live, case, driver, host, workdir)?
-                    .read(snapshot, node, expect)
+                    .read(snapshot, node, expect, *background)
                     .map_err(|reason| format!("step {}: {reason}", i + 1))?;
             }
             Step::Act {

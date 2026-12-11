@@ -53,7 +53,19 @@ EVAL_FAMILIES = {"context-quality"}
 PLATFORMS = {"macos", "windows"}
 BACKENDS = {"any", "claude-code", "anthropic-api", "openai-compatible"}
 DIFFERS_BY = {"wording", "state", "route"}
-STEPS = {"open", "front", "wait", "act", "batch", "confirm", "look", "ask", "snapshot", "read"}
+STEPS = {
+    "open",
+    "front",
+    "wait",
+    "act",
+    "batch",
+    "confirm",
+    "look",
+    "ask",
+    "snapshot",
+    "snapshot_background",
+    "read",
+}
 # The outcomes a live act step's receipt may be held to (#520).
 ACT_OUTCOMES = {
     "verified",
@@ -459,7 +471,11 @@ def check_case(c: Case) -> list[str]:
     has_look = any("look" in step for step in steps)
     has_ask = any("ask" in step for step in steps)
     checks = any(
-        isinstance(step, dict) and any(k in step for k in ("snapshot", "read", "act", "batch", "confirm"))
+        isinstance(step, dict)
+        and any(
+            k in step
+            for k in ("snapshot", "snapshot_background", "read", "act", "batch", "confirm")
+        )
         for step in steps
     )
     if c.runnable and not expect and not d.get("judge") and not has_look and not checks:
@@ -769,16 +785,23 @@ def check_steps(where: str, c: Case) -> list[str]:
                 f"{where}: step {i} `confirm` must be one of {sorted(CONFIRM_OUTCOMES)} or "
                 f"`stopped:<n>`"
             )
-        elif kind == "snapshot" and (not isinstance(value, str) or not value.strip()):
-            out.append(f"{where}: step {i} `snapshot` takes a label")
+        elif kind in {"snapshot", "snapshot_background"} and (
+            not isinstance(value, str) or not value.strip()
+        ):
+            out.append(f"{where}: step {i} `{kind}` takes a label")
         elif kind == "read":
             if (
                 not isinstance(value, dict)
-                or set(value) != {"snapshot", "node", "expect"}
-                or not all(isinstance(v, str) and v.strip() for v in value.values())
+                or set(value) - {"snapshot", "node", "expect", "background"}
+                or not all(
+                    isinstance(value.get(k), str) and value.get(k).strip()
+                    for k in ("snapshot", "node", "expect")
+                )
+                or not isinstance(value.get("background", False), bool)
             ):
                 out.append(
-                    f"{where}: step {i} `read` needs `snapshot`, `node` and `expect` strings"
+                    f"{where}: step {i} `read` needs `snapshot`, `node` and `expect` strings "
+                    f"and an optional boolean `background`"
                 )
             elif value["expect"] != "recovered" and value["expect"] not in ISSUE_KINDS:
                 out.append(
@@ -822,7 +845,12 @@ def check_steps(where: str, c: Case) -> list[str]:
     asks = [i for i, s in enumerate(steps) if "ask" in s]
     looks = [i for i, s in enumerate(steps) if "look" in s]
     checks = [
-        i for i, s in enumerate(steps) if any(k in s for k in ("snapshot", "read", "act", "batch", "confirm"))
+        i
+        for i, s in enumerate(steps)
+        if any(
+            k in s
+            for k in ("snapshot", "snapshot_background", "read", "act", "batch", "confirm")
+        )
     ]
     if looks:
         if asks:
@@ -915,6 +943,7 @@ def check_live_inputs(where: str, c: Case, setup: dict) -> list[str]:
         isinstance(step, dict)
         and (
             "snapshot" in step
+            or "snapshot_background" in step
             or "read" in step
             or "batch" in step
             or "confirm" in step
@@ -937,6 +966,10 @@ def check_live_inputs(where: str, c: Case, setup: dict) -> list[str]:
                 continue
             if set(step) == {"snapshot"} and isinstance(step["snapshot"], str):
                 labels.add(step["snapshot"])
+            if set(step) == {"snapshot_background"} and isinstance(
+                step["snapshot_background"], str
+            ):
+                labels.add(step["snapshot_background"])
             # A confirmation answers the action the nearest earlier act left waiting, and only
             # an act held to needs-confirmation can leave one, like the loader. Steps between
             # that act and the confirm (a wait, a snapshot) do not clear it; only an act does.

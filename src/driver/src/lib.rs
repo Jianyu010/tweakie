@@ -255,6 +255,13 @@ pub trait OsDriver: Send + Sync {
         false
     }
 
+    /// Whether this driver can read a bound window while another window is in front. `desktop.read`
+    /// asks before it uses a cached snapshot too, because that path never reaches `ui_tree` and
+    /// would otherwise report a background read this platform cannot make. The default is `false`.
+    fn supports_background_read(&self) -> bool {
+        false
+    }
+
     /// The popup windows visible now, for the baseline an `open-menu` read compares against. The
     /// caller samples this before the action and passes it as [`PopupTreeRequest::before`]. The
     /// default reports [`DriverError::Unsupported`].
@@ -809,6 +816,11 @@ pub struct UiTreeRequest {
     /// The process creation stamp sampled with the binding. A different stamp at read time means
     /// the pid was reused and the read expires; `None` when the platform cannot report it.
     pub expected_started_at: Option<u64>,
+    /// Read `expected_window` even when it is not the foreground window. The binding checks
+    /// still apply — live process and window, same creation stamp, capture allowlist and pause —
+    /// but the foreground rule is skipped. Requires `expected_window`; platforms without a
+    /// background read refuse it. `false` keeps the foreground behaviour.
+    pub allow_background: bool,
 }
 
 impl Default for UiTreeRequest {
@@ -819,6 +831,7 @@ impl Default for UiTreeRequest {
             expected_pid: None,
             expected_window: None,
             expected_started_at: None,
+            allow_background: false,
         }
     }
 }

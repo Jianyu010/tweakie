@@ -217,18 +217,51 @@ pub(crate) fn verify_bound_window(
     Ok(())
 }
 
-/// The foreground window for a UI Automation tree read.
+/// The window for a UI Automation tree read. A foreground read checks the window in front; a
+/// background read opens the bound window directly, after the same policy, pause and binding
+/// checks, so another app being in front neither hides nor swaps the window.
 pub(crate) fn ui_tree_window(
     policy: &CapturePolicy,
     request: &driver::UiTreeRequest,
 ) -> Result<Option<HWND>> {
-    foreground_checked_window(
-        policy,
-        request.expected_pid,
-        request.expected_window,
-        request.expected_started_at,
-        "ui_tree",
-    )
+    if !request.allow_background {
+        return foreground_checked_window(
+            policy,
+            request.expected_pid,
+            request.expected_window,
+            request.expected_started_at,
+            "ui_tree",
+        );
+    }
+    let Some(window) = request.expected_window else {
+        return Err(DriverError::Skipped {
+            operation: "ui_tree",
+            message: "a background read needs the bound window".into(),
+        });
+    };
+    let Some(pid) = request.expected_pid else {
+        return Err(DriverError::Skipped {
+            operation: "ui_tree",
+            message: "the read has no bound process".into(),
+        });
+    };
+    verify_bound_window(window, Some(pid), request.expected_started_at, "ui_tree")?;
+    if let Some(reason) = crate::pause::pause()? {
+        return Err(DriverError::Skipped {
+            operation: "ui_tree",
+            message: format!("the session is paused ({reason:?})"),
+        });
+    }
+    // The binding names the app process; its path is the policy key, as in `focused_app`.
+    let id = exe_path(pid).map(|path| path.to_string_lossy().into_owned());
+    if policy.exclusion_parts(id.as_deref(), Some(pid)) != Exclusion::Allowed {
+        // Policy refused: a failure, not the "nothing to do" a skip means (matches `popup_tree`).
+        return Err(DriverError::Os {
+            operation: "ui_tree",
+            message: "the app is not in the capture allowlist".into(),
+        });
+    }
+    Ok(Some(HWND(window.0 as usize as *mut core::ffi::c_void)))
 }
 
 const MENU_POLL: Duration = Duration::from_millis(25);

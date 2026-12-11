@@ -486,6 +486,36 @@ def test_a_live_act_names_an_earlier_snapshot_label(tmp_path):
     assert any("needs an earlier `snapshot` step" in p for p in found)
 
 
+def test_a_background_read_names_an_earlier_label_and_a_boolean_choice(tmp_path):
+    step = 'act = { snapshot = "first", node = "toggle", verb = "toggle", expect_issue = "expired" }'
+    text = LIVE_CASE.replace(
+        step,
+        'snapshot_background = "behind"\n\n[[steps]]\n'
+        'read = { snapshot = "behind", node = "toggle", expect = "recovered", '
+        "background = true }",
+    )
+    assert problems(live_tree(tmp_path / "ok", text)) == []
+
+    malformed = LIVE_CASE.replace(
+        step,
+        'read = { snapshot = "first", node = "toggle", expect = "recovered", '
+        'background = "yes" }',
+    )
+    found = problems(live_tree(tmp_path / "bad", malformed))
+    assert any("optional boolean `background`" in p for p in found)
+
+    # The detectors treat the new key like `snapshot`: a background-only step marks the case
+    # live and counts as a check, so no `act` or expectation is needed. Replace only the
+    # standalone step, then remove the act block entirely.
+    background_only = LIVE_CASE.replace(
+        '[[steps]]\nsnapshot = "first"', '[[steps]]\nsnapshot_background = "first"'
+    ).replace(f"[[steps]]\n{step}\n", "")
+    assert problems(live_tree(tmp_path / "check", background_only)) == []
+    unbound = background_only.replace('binding = "powershell.exe"\n', "")
+    found = problems(live_tree(tmp_path / "unbound", unbound))
+    assert any("a live step needs `setup.binding`" in p for p in found), found
+
+
 def test_a_confirm_needs_an_earlier_act_in_a_live_case(tmp_path):
     text = LIVE_CASE.split("[[steps]]")[0] + '[[steps]]\nconfirm = "verified"\n'
     found = problems(live_tree(tmp_path, text))
