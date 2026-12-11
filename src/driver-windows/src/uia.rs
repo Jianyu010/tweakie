@@ -1675,13 +1675,14 @@ fn type_into(
     }
 }
 
-/// Focus `element` and paste `text`. The clipboard is saved before anything is focused — a
-/// clipboard holding more than text is refused untouched — the text is written and the paste
-/// chord is sent to the node [`focus_for_input`] proved. A bounded drain lets the target read the
-/// clipboard before the original goes back; a target slower than that reads the restored
-/// clipboard and the receipt stays unverified instead of claiming the text landed. The restore
-/// is compared and read back, so a clipboard another program changed is reported, never
-/// overwritten. Returns the before value and what the clipboard saw.
+/// Save the clipboard, write `text`, focus `element` and paste into it. A clipboard holding more
+/// than text is refused untouched, and the write refuses a copy newer than the save. The focus
+/// checks run after the write and immediately before the chord, so the clipboard is theirs for
+/// the shortest possible window. The original goes back only after the target's own value read
+/// shows the pasted text, so a slow target can never be handed the previous clipboard; a target
+/// that never reports the text leaves the clipboard holding it and the receipt says so. The
+/// restore is compared and read back, so a copy another program made in between is reported,
+/// never overwritten. Returns the before value and what the clipboard saw.
 fn paste_into(
     automation: &IUIAutomation,
     element: &IUIAutomationElement,
@@ -1698,37 +1699,102 @@ fn paste_into(
             os("act_on_node", format!("{message}; nothing was pasted"))
         }
     })?;
-    let before = focus_for_input(automation, element, window, pid)?;
-    if let Err(message) = crate::clipboard::write(text) {
-        return Err(os("act_on_node", format!("{message}; nothing was pasted")));
+    // The write happens right after the save and before the focus checks, so the clipboard is
+    // ours for as short a window as possible; the checks then run immediately before the chord.
+    // A write that finds a newer copy refuses instead of overwriting it.
+    if let Err(error) = crate::clipboard::write(&saved, text) {
+        return Err(os(
+            "act_on_node",
+            match error {
+                crate::clipboard::WriteError::Changed => {
+                    "the clipboard changed after it was saved; nothing was pasted".into()
+                }
+                crate::clipboard::WriteError::Failed(message) => {
+                    let restored = crate::clipboard::put_back(&saved).is_ok();
+                    format!("{message}; nothing was pasted{}", restore_note(restored))
+                }
+            },
+        ));
     }
+    let before = match focus_for_input(automation, element, window, pid) {
+        Ok(before) => before,
+        Err(error) => {
+            let restored = crate::clipboard::restore(&saved, text).is_ok();
+            return Err(os(
+                "act_on_node",
+                format!("{}{}", error.issue().message, restore_note(restored)),
+            ));
+        }
+    };
     let chord = crate::send_text::send_paste_chord();
-    // The target applies WM_PASTE after the key event is queued; the clipboard must keep the
-    // text until then, so the restore waits out the drain even when the chord failed.
-    std::thread::sleep(PASTE_DRAIN);
-    let restore = crate::clipboard::restore(&saved, text);
     if let Err(error) = chord {
-        let mut message = match error {
+        let restored = crate::clipboard::restore(&saved, text).is_ok();
+        let message = match error {
             crate::send_text::SendError::Refused => {
-                "the system refused the synthetic input; nothing was pasted".to_string()
+                "the system refused the synthetic input; nothing was pasted"
             }
             crate::send_text::SendError::Partial => {
                 "the system accepted only part of the paste input; the text may be incomplete"
-                    .to_string()
             }
         };
-        if restore.is_err() {
-            message.push_str("; the clipboard could not be restored");
-        }
-        return Err(os("act_on_node", message));
+        return Err(os(
+            "act_on_node",
+            format!("{message}{}", restore_note(restored)),
+        ));
     }
+    // The target applies WM_PASTE on its own thread. Restoring on a timer could hand a slow
+    // target the previous clipboard instead of the requested text, so the clipboard stays until
+    // the target's own value read shows the text. A target that never reports it (a canvas, an
+    // unreadable provider) keeps the clipboard holding the pasted text; that is reported as an
+    // unrestored clipboard rather than risking the wrong content in the field.
+    if !paste_consumed(element, before.as_deref(), text) {
+        return Ok((
+            before,
+            driver::ClipboardOutcome {
+                changed: true,
+                restored: Some(false),
+                left_for_target: true,
+            },
+        ));
+    }
+    let restored = crate::clipboard::restore(&saved, text).is_ok();
     Ok((
         before,
         driver::ClipboardOutcome {
             changed: true,
-            restored: Some(restore.is_ok()),
+            restored: Some(restored),
+            left_for_target: false,
         },
     ))
+}
+
+/// The clipboard state a refused paste left behind, for the message that reports the refusal.
+fn restore_note(restored: bool) -> &'static str {
+    if restored {
+        "; the clipboard was restored"
+    } else {
+        "; the clipboard could not be restored"
+    }
+}
+
+/// Whether the target read the pasted text, judged by the node's own value reporting a new
+/// occurrence of it within the bounded wait. The check is deliberately conservative: an
+/// unchanged or unreadable value does not prove the paste was consumed.
+fn paste_consumed(element: &IUIAutomationElement, before: Option<&str>, text: &str) -> bool {
+    let before = before.unwrap_or_default();
+    let deadline = Instant::now() + PASTE_READ_BACK;
+    loop {
+        if let Some(after) = try_read_value(element) {
+            let after = bounded_verbatim(&after, MAX_INPUT_VALUE_CHARS);
+            if after.matches(text).count() > before.matches(text).count() {
+                return true;
+            }
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(PASTE_POLL);
+    }
 }
 
 /// What the foreground window is, relative to the window a type is bound to.
@@ -1787,9 +1853,14 @@ const TYPE_IDLE_GUARD: Duration = Duration::from_millis(500);
 /// processed the queued keys yet is not misreported as unchanged.
 const TYPE_SETTLE: Duration = Duration::from_millis(25);
 
-/// How long a paste waits before the clipboard is restored: the target applies the pending paste
-/// on its own thread, and restoring any earlier would hand it the original text instead.
-const PASTE_DRAIN: Duration = Duration::from_millis(150);
+/// How long a paste waits for the target to read the clipboard before giving up and leaving the
+/// pasted text in place. The target applies the pending paste on its own thread; restoring on a
+/// fixed timer would hand a slow target the original text instead of the requested one, so the
+/// restore waits for the target's own value read to show the result.
+const PASTE_READ_BACK: Duration = Duration::from_millis(500);
+
+/// How often that wait re-reads the target's value.
+const PASTE_POLL: Duration = Duration::from_millis(25);
 
 /// Whether recent input in the bound window pauses typing. An unreadable idle time is no signal,
 /// like the content write's guard; the panel case is exempt because its click is the go-ahead.

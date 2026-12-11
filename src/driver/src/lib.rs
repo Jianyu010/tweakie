@@ -1405,9 +1405,13 @@ pub struct NodeActionResult {
 pub struct ClipboardOutcome {
     /// The clipboard was replaced with the requested text for the paste.
     pub changed: bool,
-    /// The saved clipboard content was written back. `Some(false)` means the restore failed and
-    /// the clipboard is not what it was before the action.
+    /// The saved clipboard content was written back. `Some(false)` means the restore did not
+    /// happen and the clipboard is not what it was before the action.
     pub restored: Option<bool>,
+    /// The target had not read the pasted text by the bounded wait, so the clipboard was left
+    /// holding it rather than replaced under a target that may paste it later. Implies
+    /// `restored == Some(false)`.
+    pub left_for_target: bool,
 }
 
 /// The most characters a driver reads back after a `set-value`. The observation is verbatim up

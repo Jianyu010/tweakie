@@ -15,6 +15,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 /// Code units per `SendInput` call: each becomes a key-down and a key-up event.
 const BATCH: usize = 64;
 
+/// 'V' is the virtual-key code the paste shortcut uses.
+const V: u16 = 0x56;
+
 /// Why input injection stopped. Neither variant carries the text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SendError {
@@ -52,17 +55,22 @@ pub(crate) fn send_text(text: &str) -> Result<(), SendError> {
 }
 
 /// Press Ctrl+V into whatever holds the keyboard focus. The caller has written the text to the
-/// clipboard and established that the focus is the node it focused.
+/// clipboard and established that the focus is the node it focused. A partial insertion releases
+/// both keys before reporting, so a chord cut in half cannot leave Control held down.
 pub(crate) fn send_paste_chord() -> Result<(), SendError> {
     let inputs = paste_events();
     // SAFETY: every entry is a fully initialized keyboard event of the size passed.
     let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
     if sent as usize != inputs.len() {
-        return Err(if sent == 0 {
-            SendError::Refused
-        } else {
-            SendError::Partial
-        });
+        if sent != 0 {
+            // SendInput inserts a prefix; an up for a key that did go down frees it, and an up
+            // for one that did not is harmless.
+            let releases = [key_event(V, true), key_event(VK_CONTROL.0, true)];
+            // SAFETY: every entry is a fully initialized keyboard event of the size passed.
+            let _ = unsafe { SendInput(&releases, size_of::<INPUT>() as i32) };
+            return Err(SendError::Partial);
+        }
+        return Err(SendError::Refused);
     }
     Ok(())
 }
@@ -70,8 +78,6 @@ pub(crate) fn send_paste_chord() -> Result<(), SendError> {
 /// The chord in one `SendInput` call: Ctrl down, V down, V up, Ctrl up. One call keeps another
 /// program from interleaving its own key events between the halves.
 fn paste_events() -> [INPUT; 4] {
-    // 'V' is the virtual-key code the paste shortcut uses.
-    const V: u16 = 0x56;
     [
         key_event(VK_CONTROL.0, false),
         key_event(V, false),

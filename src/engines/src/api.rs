@@ -373,7 +373,12 @@ impl ActionEngine for QuietNodeEngine {
                     if clipboard.restored == Some(false) {
                         issues.push(Issue::new(
                             IssueKind::Failed,
-                            "the clipboard could not be restored to its previous content",
+                            if clipboard.left_for_target {
+                                "the target had not read the pasted text yet, so the clipboard \
+                                 was left holding it rather than restored under the target"
+                            } else {
+                                "the clipboard could not be restored to its previous content"
+                            },
                         ));
                     }
                 }
@@ -1089,6 +1094,7 @@ mod tests {
         result.clipboard = Some(driver::ClipboardOutcome {
             changed: true,
             restored,
+            left_for_target: false,
         });
         result
     }
@@ -1153,6 +1159,40 @@ mod tests {
         for issue in &report.receipt.issues {
             assert!(!issue.message.contains("hello"));
         }
+    }
+
+    #[test]
+    fn a_paste_that_left_the_clipboard_for_the_target_names_that_reason() {
+        // The target had not reported the pasted text in time, so the clipboard still holds it.
+        // The issue says why the restore was skipped instead of implying it failed.
+        let mut result = paste_result("", "hello", Some(false));
+        result.clipboard = Some(driver::ClipboardOutcome {
+            changed: true,
+            restored: Some(false),
+            left_for_target: true,
+        });
+        let engine = QuietNodeEngine::new(
+            Arc::new(FakeDriver::with(result)),
+            Arc::new(FakeSnapshots(text_found(Some(""), false))),
+            "uia",
+        );
+        let report = engine.invoke(
+            &request(
+                "paste",
+                serde_json::json!({ "text": "hello" }),
+                Some(ActionTarget::Node(reference())),
+            ),
+            ActMode::Inline,
+        );
+        assert!(report.receipt.effects.clipboard_changed);
+        assert!(
+            report
+                .receipt
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Failed
+                    && issue.message.contains("left holding it"))
+        );
     }
 
     #[test]

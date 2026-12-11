@@ -2411,6 +2411,7 @@ mod tests {
             clipboard: Some(driver::ClipboardOutcome {
                 changed: true,
                 restored: Some(true),
+                left_for_target: false,
             }),
         });
 
