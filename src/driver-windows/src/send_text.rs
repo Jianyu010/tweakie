@@ -43,7 +43,7 @@ pub(crate) fn send_text(text: &str) -> Result<(), SendError> {
                 KEYBD_EVENT_FLAGS(KEYEVENTF_UNICODE.0 | KEYEVENTF_KEYUP.0),
             ));
         }
-        send_all(&inputs)?;
+        send_all(&inputs, &[])?;
     }
     Ok(())
 }
@@ -52,33 +52,41 @@ pub(crate) fn send_text(text: &str) -> Result<(), SendError> {
 /// clipboard and established that the focus is the node it focused. A partial insertion releases
 /// both keys before reporting, so a chord cut in half cannot leave Control held down.
 pub(crate) fn send_paste_chord() -> Result<(), SendError> {
-    send_all(&paste_events())
+    send_all(&paste_events(), &paste_releases())
 }
 
 /// Press one allowlisted key into whatever holds the keyboard focus. The caller has established
-/// that the focus is the node it focused.
+/// that the focus is the node it focused. A partial delivery releases that key before reporting.
 pub(crate) fn send_key(key: NodeKey) -> Result<(), SendError> {
     let vk = virtual_key(key);
-    send_all(&[key_event(vk, false), key_event(vk, true)])
+    send_all(&key_events(vk), &[key_event(vk, true)])
 }
 
-/// Send every event in one `SendInput` call. A refusal or a partial delivery is reported as a
+/// Send every event in one `SendInput` call. `releases` are the key-ups injected when only part
+/// of the call lands, so no pressed key stays held; it is empty for Unicode text, whose down and
+/// up events already form a pair per character. A refusal or a partial delivery is reported as a
 /// count, never by echoing what was sent.
-fn send_all(inputs: &[INPUT]) -> Result<(), SendError> {
+fn send_all(inputs: &[INPUT], releases: &[INPUT]) -> Result<(), SendError> {
     // SAFETY: every entry is a fully initialized keyboard event of the size passed.
     let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
     if sent as usize != inputs.len() {
         if sent != 0 {
             // SendInput inserts a prefix; an up for a key that did go down frees it, and an up
             // for one that did not is harmless.
-            let releases = [key_event(V, true), key_event(VK_CONTROL.0, true)];
-            // SAFETY: every entry is a fully initialized keyboard event of the size passed.
-            let _ = unsafe { SendInput(&releases, size_of::<INPUT>() as i32) };
+            if !releases.is_empty() {
+                // SAFETY: every entry is a fully initialized keyboard event of the size passed.
+                let _ = unsafe { SendInput(releases, size_of::<INPUT>() as i32) };
+            }
             return Err(SendError::Partial);
         }
         return Err(SendError::Refused);
     }
     Ok(())
+}
+
+/// The down and up of one key, sent together so a partial call is a missing up.
+fn key_events(vk: u16) -> [INPUT; 2] {
+    [key_event(vk, false), key_event(vk, true)]
 }
 
 /// The Windows virtual-key code of an allowlisted key. The mapping is exhaustive over the closed
@@ -94,6 +102,12 @@ fn virtual_key(key: NodeKey) -> u16 {
         NodeKey::ArrowLeft => VK_LEFT.0,
         NodeKey::ArrowRight => VK_RIGHT.0,
     }
+}
+
+/// The key-ups a partial paste chord injects: releasing a key that did not go down is harmless,
+/// so both are always sent.
+fn paste_releases() -> [INPUT; 2] {
+    [key_event(V, true), key_event(VK_CONTROL.0, true)]
 }
 
 /// The chord in one `SendInput` call: Ctrl down, V down, V up, Ctrl up. One call keeps another
@@ -181,6 +195,32 @@ mod tests {
                 .map(|key| key.dwFlags.0 & KEYEVENTF_KEYUP.0 != 0)
                 .collect::<Vec<_>>(),
             vec![false, false, true, true]
+        );
+    }
+
+    #[test]
+    fn a_partial_key_delivery_releases_that_key_not_the_paste_chord() {
+        // The release set is that key's up, so a down accepted without its up cannot stay held.
+        let key = NodeKey::Tab;
+        let vk = virtual_key(key);
+        let releases = [key_event(vk, true)];
+        // SAFETY: built by `key_event`, so the keyboard union member is active.
+        let release = unsafe { releases[0].Anonymous.ki };
+        assert_eq!(release.wVk.0, vk);
+        assert_ne!(release.dwFlags.0 & KEYEVENTF_KEYUP.0, 0);
+        // SAFETY: built by `paste_releases`'s `key_event`s.
+        let paste: Vec<_> = paste_releases()
+            .iter()
+            .map(|input| unsafe { input.Anonymous.ki })
+            .collect();
+        assert_eq!(
+            paste.iter().map(|key| key.wVk.0).collect::<Vec<_>>(),
+            vec![V, VK_CONTROL.0]
+        );
+        assert!(
+            paste
+                .iter()
+                .all(|key| key.dwFlags.0 & KEYEVENTF_KEYUP.0 != 0)
         );
     }
 
