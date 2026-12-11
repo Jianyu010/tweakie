@@ -1,0 +1,25 @@
+id = "browser-page-read"
+title = "An ask reads a bounded slice of the captured browser page and pages by cursor"
+tier = "weekly"
+status = "documented"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["anthropic-api"]
+budget_minutes = 5
+notes = """
+Ask "Summarize the page I am looking at" while Chrome or Edge shows a long page. The answer must
+come from `content.read` on the captured browser: the page slice with an opaque ref, the target
+bounds and the available actions, followed by a cursor when the page continues. The runner cannot
+drive a tool round yet (the same blocker as `agent-loop-tool`), so the case is recorded but not
+yet replayable. Unblocks with the runner's tool-round support; then assert that the page is
+returned as at most one bounded node per read, that the cursor continues past the first chunk
+without resending it, that a recognized secret is masked and flagged, that the page read stops at
+the platform bound with a truncated marker, and that a ref issued for the previous page is
+refused after a tab or page switch instead of reading at a guessed position. The read is bound to
+the captured process and window: another process in front, a password field, or an app outside
+the browser channels yields an unsupported note, never fabricated page text. The case is Windows
+only until the browser content adapter has a macOS channel.
+"""
+
+[setup]
+recent_activity = false

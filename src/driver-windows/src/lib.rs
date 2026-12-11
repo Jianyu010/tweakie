@@ -37,12 +37,12 @@ use std::time::Duration;
 use windows::Win32::Foundation::HWND;
 
 use driver::{
-    CapturePolicy, CaretRequest, CursorPosition, DisplayId, DriverError, FocusCallback, FocusedApp,
-    GeometryCallback, HotKey, HotKeyCallback, HotKeyId, InputAction, InputEventCallback,
-    MotionCallback, NodeActionRequest, NodeActionResult, OsDriver, PauseReason, Permission,
-    PermissionStatus, Platform, PopupTree, PopupTreeRequest, PopupWindowRequest, ProcessIdentity,
-    Rect, Result, Screenshot, ScreenshotRequest, SystemProxy, TextCaret, UiNode, UiTreeRequest,
-    VisibleWindow, WatchId, WindowId,
+    BrowserText, BrowserTextRequest, CapturePolicy, CaretRequest, CursorPosition, DisplayId,
+    DriverError, FocusCallback, FocusedApp, GeometryCallback, HotKey, HotKeyCallback, HotKeyId,
+    InputAction, InputEventCallback, MotionCallback, NodeActionRequest, NodeActionResult, OsDriver,
+    PauseReason, Permission, PermissionStatus, Platform, PopupTree, PopupTreeRequest,
+    PopupWindowRequest, ProcessIdentity, Rect, Result, Screenshot, ScreenshotRequest, SystemProxy,
+    TextCaret, UiNode, UiTreeRequest, VisibleWindow, WatchId, WindowId,
 };
 
 #[derive(Debug)]
@@ -291,6 +291,25 @@ impl OsDriver for WindowsDriver {
             return Ok(None);
         };
         self.uia.text_caret(*request, window.0 as isize)
+    }
+
+    // UI Automation TextPattern on the browser's focused document: the selection and a bounded
+    // document prefix. The captured window and creation stamp let the read continue while
+    // Tweakie's panel is frontmost (#418); the worker then accepts only an element of the captured
+    // process or one that chains to the captured window, and refuses a password field before any
+    // text is read (#562). No focus, selection, scroll or clipboard change.
+    fn browser_text(&self, request: &BrowserTextRequest) -> Result<Option<BrowserText>> {
+        let Some(window) = process::foreground_checked_window(
+            &self.policy,
+            Some(request.expected_pid),
+            request.expected_window,
+            request.expected_started_at,
+            "browser_text",
+        )?
+        else {
+            return Ok(None);
+        };
+        self.uia.browser_text(*request, window.0 as isize)
     }
 
     // SendInput for mouse and keyboard (KEYEVENTF_UNICODE for TypeText). Not needed for the

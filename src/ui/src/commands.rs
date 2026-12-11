@@ -130,6 +130,8 @@ fn write_ready(
 struct LiveWorkspace {
     reader: protocols::api::OfficeWorkspaceReader,
     content: protocols::api::OfficeContentReader,
+    browser: protocols::api::BrowserContentReader,
+    browser_workspace: protocols::api::BrowserWorkspaceReader,
     word_editor: protocols::api::WordEditor,
     excel_editor: protocols::api::ExcelEditor,
     context: protocols::api::ReaderContext,
@@ -140,15 +142,18 @@ struct LiveWorkspace {
 impl LiveWorkspace {
     fn for_packet(
         packet: &contracts::ContextPacket,
+        live: Option<protocols::api::LiveHandle>,
         driver: Arc<dyn driver::OsDriver>,
         guard: Arc<Guard>,
     ) -> Self {
         Self {
             reader: protocols::api::OfficeWorkspaceReader::new(),
             content: protocols::api::OfficeContentReader::new(),
+            browser: protocols::api::BrowserContentReader::new(Arc::clone(&driver)),
+            browser_workspace: protocols::api::BrowserWorkspaceReader::new(),
             word_editor: protocols::api::WordEditor::new(),
             excel_editor: protocols::api::ExcelEditor::new(),
-            context: protocols::api::context_from_capture(packet, None),
+            context: protocols::api::context_from_capture(packet, live),
             driver,
             guard,
         }
@@ -157,6 +162,14 @@ impl LiveWorkspace {
 
 impl WorkspaceReadPort for LiveWorkspace {
     fn current(&self, cancel: &Cancel) -> WorkspaceRead {
+        if let protocols::api::BrowserWorkspaceRead::Workspace(info) =
+            self.browser_workspace.read(&self.context)
+        {
+            return WorkspaceRead::Found {
+                info: *info,
+                issues: Vec::new(),
+            };
+        }
         match self.reader.read(&self.context, None, cancel) {
             Ok(protocols::api::OfficeWorkspaceRead::Document { workspace, issues }) => {
                 WorkspaceRead::Found {
@@ -173,6 +186,48 @@ impl WorkspaceReadPort for LiveWorkspace {
 
 impl ContentReadPort for LiveWorkspace {
     fn read(&self, request: &ContentReadRequest, cancel: &Cancel) -> ContentRead {
+        if protocols::api::BrowserContentReader::claimed(&self.context).is_some() {
+            let target = match request.target {
+                None => None,
+                Some(contracts::ContentTarget::Selection) => {
+                    Some(protocols::api::BrowserTarget::Selection)
+                }
+                Some(contracts::ContentTarget::Page) => Some(protocols::api::BrowserTarget::Page),
+                Some(contracts::ContentTarget::Paragraph | contracts::ContentTarget::Region) => {
+                    return ContentRead::Failed(Issue::new(
+                        IssueKind::Unsupported,
+                        "a browser exposes a selection or a page; that target is not read",
+                    ));
+                }
+            };
+            return match self.browser.read(
+                &self.context,
+                target,
+                request
+                    .reference
+                    .as_ref()
+                    .map(|reference| reference.0.as_str()),
+                request.cursor.as_deref(),
+                None,
+                cancel,
+            ) {
+                Ok(protocols::api::BrowserContentRead::Slice(slice)) => {
+                    let cursor = slice
+                        .next
+                        .map(|next| protocols::api::browser_cursor(slice.target, next));
+                    let redacted = slice.redacted;
+                    ContentRead::Nodes(ContentReadResult {
+                        nodes: vec![browser_content_node(*slice)],
+                        cursor,
+                        redacted,
+                        dirty: None,
+                    })
+                }
+                Ok(protocols::api::BrowserContentRead::Empty) => ContentRead::Empty,
+                Ok(protocols::api::BrowserContentRead::NotBrowser) => ContentRead::NotWorkspace,
+                Err(issue) => ContentRead::Failed(issue),
+            };
+        }
         let read = self.content.read(
             &self.context,
             request.target,
@@ -250,6 +305,14 @@ impl LiveWorkspace {
         cancel: &Cancel,
         user_initiated: bool,
     ) -> ContentApply {
+        // The browser channel is read-only: a page ref cannot name an editable target, so the
+        // request is refused before Guard would offer a card for it.
+        if protocols::api::BrowserContentReader::claimed(&self.context).is_some() {
+            return ContentApply::NotDone(Issue::new(
+                IssueKind::Unsupported,
+                "a browser page is read-only through this channel; nothing was written",
+            ));
+        }
         // Guard comes first: an unauthorized apply makes no write. NeedsAuthorization is the
         // panel's card, and a granted card reruns the held request.
         let Some(app) = self.context.app.as_ref().and_then(|app| app.id.as_deref()) else {
@@ -429,6 +492,31 @@ fn excel_content_apply(applied: protocols::api::ExcelContentApply) -> ContentApp
             IssueKind::Unsupported,
             "Excel has no open workbook; nothing was written",
         )),
+    }
+}
+
+/// One browser slice as a content node. The ref carries the page fingerprint, target and chunk;
+/// the version hashes the raw slice, so a later read after a tab switch is refused.
+fn browser_content_node(slice: protocols::api::BrowserContentSlice) -> ContentNode {
+    ContentNode {
+        reference: ContentRef(protocols::api::browser_ref(
+            &slice.fingerprint,
+            slice.target,
+            slice.chunk_start,
+        )),
+        kind: slice.target.kind(),
+        text: Some(slice.text),
+        value: None,
+        actions: vec![ContentAction::Read],
+        version: TargetVersion {
+            workspace_id: WorkspaceId(protocols::api::BROWSER_WORKSPACE_ID.into()),
+            document_id: DocumentId(slice.document.id),
+            target_anchor: TargetAnchor(format!("{}:{}", slice.target.as_str(), slice.chunk_start)),
+            target_hash: TargetHash(slice.hash),
+        },
+        source: ContentSource::Uia,
+        revision: None,
+        children: Vec::new(),
     }
 }
 
@@ -1780,15 +1868,26 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         // The content tools read the bound workspace; the desktop tools read the accessibility
         // tree of the window this conversation captured. None of them captures again, clicks,
         // focuses or moves the pointer.
+        // The capture binding lets a browser read keep reading after the panel takes focus.
+        let desktop_binding = lock(&state.session).desktop_binding().cloned();
+        let live = desktop_binding
+            .as_ref()
+            .map(|binding| protocols::api::LiveHandle {
+                app_id: binding.app_id.clone(),
+                pid: binding.pid,
+                window: binding.window,
+                process_started_at: binding.started_at,
+            });
         let workspace = Arc::new(LiveWorkspace::for_packet(
             &packet,
+            live,
             state.driver.clone(),
             Arc::clone(&state.guard),
         ));
         let tools = ToolHost::new(
             state.driver.clone(),
             state.driver.capture_policy(),
-            lock(&state.session).desktop_binding().cloned(),
+            desktop_binding,
             workspace.clone(),
             workspace.clone(),
             workspace,

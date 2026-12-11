@@ -1,5 +1,10 @@
 //! The facade: everything other crates may use from `protocols`.
 
+pub use crate::adapters::browser::{
+    BROWSER_WORKSPACE_ID, BrowserContentRead, BrowserContentReader, BrowserContentSlice,
+    BrowserDocument, BrowserTarget, BrowserWorkspaceRead, BrowserWorkspaceReader,
+    MAX_BROWSER_NODE_CHARS, browser_cursor, browser_ref,
+};
 pub use crate::adapters::notepad::{
     NOTEPAD_LINE_TEXT_CHARS, NOTEPAD_TIMEOUT, NotepadPositionProvider,
 };

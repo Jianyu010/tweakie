@@ -111,6 +111,15 @@ pub trait OsDriver: Send + Sync {
     /// URL of the active tab when `app` is a supported browser, else `None`.
     fn browser_url(&self, app: &FocusedApp) -> Result<Option<String>>;
 
+    /// A bounded accessibility read of a browser's focused document: the current selection and
+    /// up to `max_chars` of the document text, never the page's DOM. The request names the
+    /// process and, when known, the captured window and creation stamp, so a focus change while
+    /// the read runs cannot return another app's text. `Ok(None)` means no bound process or no
+    /// window to read; the mode on a result says why a browser element could not be read.
+    fn browser_text(&self, _request: &BrowserTextRequest) -> Result<Option<BrowserText>> {
+        Err(DriverError::unsupported("browser_text", self.platform()))
+    }
+
     /// Cursor position on the display it is on.
     fn cursor(&self) -> Result<CursorPosition>;
 
@@ -993,6 +1002,47 @@ pub enum CaretField {
     Line,
     Column,
     LineText,
+}
+
+// ---- browser text types ----------------------------------------------------------------
+
+/// What to read through [`OsDriver::browser_text`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrowserTextRequest {
+    /// The captured browser process. A read without it is unbound and must return `Ok(None)`.
+    pub expected_pid: u32,
+    /// The captured window, so the read may continue while Tweakie's own panel is frontmost.
+    pub expected_window: Option<WindowId>,
+    /// The process creation stamp sampled with the window.
+    pub expected_started_at: Option<u64>,
+    /// The most characters of the document to return; a driver clamps it to its own bound.
+    pub max_chars: u32,
+}
+
+/// One bounded accessibility read of a browser's focused document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserText {
+    /// Why the read returned or refused text. Only [`BrowserTextMode::Text`] carries values.
+    pub mode: BrowserTextMode,
+    /// The current selection, when the focused document has one.
+    pub selection: Option<String>,
+    /// Up to the requested characters of the document from its start.
+    pub document: Option<String>,
+    /// The document continued past the requested bound; `document` is its prefix.
+    pub document_truncated: bool,
+}
+
+/// What the accessibility read found on the focused element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserTextMode {
+    /// The focused element exposes a text pattern; values are in [`BrowserText`].
+    Text,
+    /// No element is focused, or the focused element exposes no text pattern.
+    NoPattern,
+    /// The focused element belongs to another process; nothing was read.
+    OtherProcess,
+    /// The focused element is a password field; nothing was read.
+    Password,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

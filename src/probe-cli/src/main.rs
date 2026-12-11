@@ -2116,7 +2116,7 @@ fn web_gate_windows(target: BrowserTarget, runs: usize, wait_seconds: u64) -> Ex
     };
     // The driver reads only apps on Tweakie's allowlist. This diagnostic asks for one app for
     // its own process, the same way the user would allow the browser it is measuring.
-    driver.set_allowed_apps(vec![id]);
+    driver.set_allowed_apps(vec![id.clone()]);
     // Bind the tree reads to this process instance, as the product's foreground tree read does:
     // a reused pid and window handle after the browser exits must not read another process.
     let expected_started_at = match driver.process_identity(pid) {
@@ -2245,6 +2245,82 @@ fn web_gate_windows(target: BrowserTarget, runs: usize, wait_seconds: u64) -> Ex
         println!("web gate: no bounded tree read succeeded ({tree_errors} errors)");
     }
 
+    // The shipped adapter (#562), on the same captured browser: the gate proves the product path
+    // and not only the probe. The read is bound to this process instance and window, as a capture
+    // would be. Only modes, counts and timings are printed; never text or the URL.
+    let context = ReaderContext {
+        app: Some(ReaderApp {
+            id: Some(id.clone()),
+            name: Some(name.to_owned()),
+            pid: Some(pid),
+            window_title: focused.window_title.clone(),
+        }),
+        url: None,
+        document_path: None,
+        selection: None,
+        platform: driver::Platform::Windows,
+        live: Some(protocols::api::LiveHandle {
+            app_id: Some(id),
+            pid,
+            window: focused.window,
+            process_started_at: expected_started_at,
+        }),
+    };
+    let product = protocols::api::BrowserContentReader::new(Arc::clone(&driver));
+    let started = Instant::now();
+    let selection_read = product.read(
+        &context,
+        Some(protocols::api::BrowserTarget::Selection),
+        None,
+        None,
+        None,
+        &Cancel::default(),
+    );
+    let selection_ms = started.elapsed();
+    let started = Instant::now();
+    let page_read = product.read(
+        &context,
+        Some(protocols::api::BrowserTarget::Page),
+        None,
+        None,
+        None,
+        &Cancel::default(),
+    );
+    let page_ms = started.elapsed();
+    println!(
+        "web gate: product read: selection {} ({:.1} ms); page {} ({:.1} ms)",
+        browser_read_summary(&selection_read),
+        millis(selection_ms),
+        browser_read_summary(&page_read),
+        millis(page_ms)
+    );
+    // Continue the page once through the cursor it handed out, so the gate proves paging as well
+    // as the first slice. The second slice is not counted as a fresh page read.
+    if let Ok(protocols::api::BrowserContentRead::Slice(slice)) = &page_read
+        && let Some(next) = slice.next
+    {
+        let cursor = protocols::api::browser_cursor(slice.target, next);
+        let started = Instant::now();
+        let continued = product.read(
+            &context,
+            None,
+            None,
+            Some(&cursor),
+            None,
+            &Cancel::default(),
+        );
+        println!(
+            "web gate: product page cursor: {} ({:.1} ms)",
+            browser_read_summary(&continued),
+            millis(started.elapsed())
+        );
+    }
+    let workspace_claimed = matches!(
+        protocols::api::BrowserWorkspaceReader::new().read(&context),
+        protocols::api::BrowserWorkspaceRead::Workspace(_)
+    );
+    println!("web gate: product workspace: claimed={workspace_claimed}");
+
     let (conclusion, readable) = web_conclusion(
         pattern_present,
         pattern_selected_chars,
@@ -2253,10 +2329,42 @@ fn web_gate_windows(target: BrowserTarget, runs: usize, wait_seconds: u64) -> Ex
         shared_selected_chars,
     );
     println!("web gate: conclusion: {conclusion}");
+    // When the probe can read document text, the shipped adapter must read it too: otherwise the
+    // gate would pass on a channel the product path cannot use.
+    let product_page_ok = matches!(page_read, Ok(protocols::api::BrowserContentRead::Slice(_)));
+    if readable && max_document_chars > 0 && !product_page_ok {
+        println!(
+            "web gate: the probe read document text but the product adapter did not; this run \
+             does not prove the product read"
+        );
+        return ExitCode::FAILURE;
+    }
     if readable {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+/// A count-only description of one product read: no text, URL, title or path.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+fn browser_read_summary(read: &Result<protocols::api::BrowserContentRead, Issue>) -> String {
+    use protocols::api::BrowserContentRead;
+    match read {
+        Ok(BrowserContentRead::Slice(slice)) => format!(
+            "slice {} of {} chars ({}-{}), redacted={}, truncated={}, continues={}",
+            slice.text.chars().count(),
+            slice.total_chars,
+            slice.chunk_start,
+            slice.chunk_end,
+            slice.redacted,
+            slice.truncated,
+            slice.next.is_some()
+        ),
+        Ok(BrowserContentRead::Empty) => "empty".into(),
+        Ok(BrowserContentRead::NotBrowser) => "not browser".into(),
+        Err(issue) => format!("{:?}: {}", issue.kind, issue.message),
     }
 }
 
@@ -3504,6 +3612,39 @@ mod tests {
         assert!(pause.starts_with("pause") && !ok, "{pause}");
         let (none, ok) = web_conclusion(false, 0, 0, 0, 0);
         assert!(none.starts_with("pause") && !ok, "{none}");
+    }
+
+    #[test]
+    fn the_product_read_summary_carries_counts_only() {
+        use protocols::api::{
+            BrowserContentRead, BrowserContentSlice, BrowserDocument, BrowserTarget,
+        };
+        let slice = BrowserContentSlice {
+            document: BrowserDocument {
+                id: "web:abc".into(),
+                label: Some("Notes".into()),
+            },
+            target: BrowserTarget::Page,
+            total_chars: 4_096,
+            chunk_start: 0,
+            chunk_end: 1_500,
+            text: "secret page text".into(),
+            redacted: true,
+            fingerprint: "f".repeat(40),
+            hash: "sha1:abc".into(),
+            truncated: false,
+            next: Some(1_500),
+        };
+        let summary = browser_read_summary(&Ok(BrowserContentRead::Slice(Box::new(slice))));
+        assert!(summary.contains("16 of 4096 chars"), "{summary}");
+        assert!(summary.contains("redacted=true") && summary.contains("continues=true"));
+        assert!(!summary.contains("secret"), "{summary}");
+        assert!(!summary.contains("Notes"), "{summary}");
+        let refused = browser_read_summary(&Err(Issue::new(
+            IssueKind::Unsupported,
+            "the focused element is a password field; nothing was read",
+        )));
+        assert!(refused.contains("Unsupported") && refused.contains("password"));
     }
 
     #[cfg(windows)]

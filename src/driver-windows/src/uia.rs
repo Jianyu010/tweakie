@@ -20,10 +20,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use driver::{
-    CaretField, CaretRequest, DriverError, ExpandedState, NodeAction, NodeActionKind,
-    NodeActionResult, NodeId, NodeObservation, NodeRef, NodeState, PopupTree, PopupTreeRequest,
-    Rect, Result, ScrollDirection, TextCaret, ToggleState, UiNode, UiRole, UiTreeRequest,
-    snapshot_name_matches,
+    BrowserText, BrowserTextMode, BrowserTextRequest, CaretField, CaretRequest, DriverError,
+    ExpandedState, NodeAction, NodeActionKind, NodeActionResult, NodeId, NodeObservation, NodeRef,
+    NodeState, PopupTree, PopupTreeRequest, Rect, Result, ScrollDirection, TextCaret, ToggleState,
+    UiNode, UiRole, UiTreeRequest, snapshot_name_matches,
 };
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Com::{
@@ -69,6 +69,7 @@ use crate::browser::{self, Candidate};
 const START_TIMEOUT: Duration = Duration::from_secs(3);
 const SELECTED_TEXT_TIMEOUT: Duration = Duration::from_secs(5);
 const CARET_TIMEOUT: Duration = Duration::from_secs(4);
+const BROWSER_TEXT_TIMEOUT: Duration = Duration::from_secs(6);
 const BROWSER_URL_TIMEOUT: Duration = Duration::from_secs(10);
 const UI_TREE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Naming the element under a click must not hold the input worker for long.
@@ -108,6 +109,9 @@ const MAX_VALUE_CHARS: usize = 8192;
 /// A selection is sent to the model, so cap it like the URL value instead of forwarding a whole
 /// document from Ctrl+A. The budget is bytes, not characters.
 const MAX_SELECTED_BYTES: usize = 16 * 1024;
+
+/// The most document characters one browser text read returns; the adapter pages within it.
+const MAX_BROWSER_DOCUMENT_CHARS: usize = 65_536;
 /// Stop looking at Edit controls once the candidate set is this large; address bars rank among the
 /// first controls in the window anyway.
 const MAX_CANDIDATES: usize = 16;
@@ -166,6 +170,12 @@ enum Request {
         /// The window the policy check resolved; the focused element must still sit inside it.
         window: isize,
         reply: Sender<Result<Option<TextCaret>>>,
+    },
+    BrowserText {
+        request: BrowserTextRequest,
+        /// The window the policy check resolved; the focused element must still sit inside it.
+        window: isize,
+        reply: Sender<Result<Option<BrowserText>>>,
     },
     ElementAt {
         point: POINT,
@@ -252,6 +262,24 @@ impl Uia {
             },
             CARET_TIMEOUT,
             "text_caret",
+        )
+    }
+
+    /// The focused document's selection and bounded document text, through the accessibility text
+    /// pattern. Nothing is focused, typed, scrolled or copied (#562).
+    pub(crate) fn browser_text(
+        &self,
+        request: BrowserTextRequest,
+        window: isize,
+    ) -> Result<Option<BrowserText>> {
+        self.request(
+            |reply| Request::BrowserText {
+                request,
+                window,
+                reply,
+            },
+            BROWSER_TEXT_TIMEOUT,
+            "browser_text",
         )
     }
 
@@ -536,6 +564,17 @@ fn serve(automation: &IUIAutomation, request: Request) {
                 .unwrap_or_else(|_| Err(os("text_caret", "UI Automation panicked".into())));
             let _ = reply.send(result);
         }
+        Request::BrowserText {
+            request,
+            window,
+            reply,
+        } => {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                browser_text(automation, &request, window)
+            }))
+            .unwrap_or_else(|_| Err(os("browser_text", "UI Automation panicked".into())));
+            let _ = reply.send(result);
+        }
         Request::ElementAt {
             point,
             pid,
@@ -722,6 +761,105 @@ fn text_selection(pattern: &IUIAutomationTextPattern) -> Result<Option<String>> 
         }
     }
     Ok(join_selection(&parts))
+}
+
+/// The focused browser document's selection and bounded document text. The focused element must
+/// belong to the captured process, or sit inside the captured window when its process is a helper
+/// (WebView2/CEF); a password field is refused before any pattern is touched. Only reads run.
+fn browser_text(
+    automation: &IUIAutomation,
+    request: &BrowserTextRequest,
+    window: isize,
+) -> Result<Option<BrowserText>> {
+    // SAFETY: reads the focused element from a live client; no state is changed.
+    let focused = match unsafe { automation.GetFocusedElement() } {
+        Ok(focused) => focused,
+        Err(error)
+            if error.code().0 as u32
+                == windows::Win32::UI::Accessibility::UIA_E_ELEMENTNOTAVAILABLE =>
+        {
+            return Ok(Some(BrowserText {
+                mode: BrowserTextMode::NoPattern,
+                selection: None,
+                document: None,
+                document_truncated: false,
+            }));
+        }
+        Err(error) => {
+            return Err(os(
+                "browser_text",
+                format!("GetFocusedElement failed: {error}"),
+            ));
+        }
+    };
+    if !belongs_to(&focused, request.expected_pid) && !inside_window(automation, &focused, window) {
+        return Ok(Some(BrowserText {
+            mode: BrowserTextMode::OtherProcess,
+            selection: None,
+            document: None,
+            document_truncated: false,
+        }));
+    }
+    if is_password(&focused) {
+        return Ok(Some(BrowserText {
+            mode: BrowserTextMode::Password,
+            selection: None,
+            document: None,
+            document_truncated: false,
+        }));
+    }
+    let max_chars = (request.max_chars as usize).clamp(1, MAX_BROWSER_DOCUMENT_CHARS);
+    // SAFETY: pattern lookups on a live element. A provider may expose only one of the two.
+    if let Ok(pattern) =
+        unsafe { focused.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
+    {
+        return Ok(Some(pattern_read(&pattern, max_chars)?));
+    }
+    if let Ok(pattern) =
+        unsafe { focused.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id) }
+    {
+        return Ok(Some(pattern_read(&pattern, max_chars)?));
+    }
+    Ok(Some(BrowserText {
+        mode: BrowserTextMode::NoPattern,
+        selection: None,
+        document: None,
+        document_truncated: false,
+    }))
+}
+
+fn pattern_read(pattern: &IUIAutomationTextPattern, max_chars: usize) -> Result<BrowserText> {
+    let (document, document_truncated) = text_document(pattern, max_chars);
+    Ok(BrowserText {
+        mode: BrowserTextMode::Text,
+        selection: text_selection(pattern)?,
+        document,
+        document_truncated,
+    })
+}
+
+/// The document range's prefix, up to `max_chars`, and whether it continued past that bound. One
+/// extra character is requested so a document that fits exactly is not called truncated.
+fn text_document(pattern: &IUIAutomationTextPattern, max_chars: usize) -> (Option<String>, bool) {
+    // SAFETY: reads a range of a live pattern; focus, scroll and selection are untouched.
+    let Ok(range) = (unsafe { pattern.DocumentRange() }) else {
+        return (None, false);
+    };
+    let ask = max_chars.saturating_add(1).min(i32::MAX as usize - 1) as i32;
+    let Ok(text) = (unsafe { range.GetText(ask) }) else {
+        return (None, false);
+    };
+    let text = text.to_string();
+    let mut out = String::new();
+    let mut truncated = false;
+    for (taken, character) in text.chars().enumerate() {
+        if taken >= max_chars {
+            truncated = true;
+            break;
+        }
+        out.push(character);
+    }
+    (Some(out), truncated)
 }
 
 fn join_selection(parts: &[String]) -> Option<String> {
