@@ -113,8 +113,9 @@ const MAX_SELECTED_BYTES: usize = 16 * 1024;
 /// The most document characters one browser text read returns; the adapter pages within it.
 const MAX_BROWSER_DOCUMENT_CHARS: usize = 65_536;
 
-/// How many document controls one browser window search reads before giving up.
-const MAX_BROWSER_DOCUMENTS: usize = 16;
+/// How many document controls one browser window search inspects before giving up. A Chromium
+/// window exposes one document per open tab, so the active page can sit past the first few.
+const MAX_BROWSER_DOCUMENTS: usize = 64;
 /// Stop looking at Edit controls once the candidate set is this large; address bars rank among the
 /// first controls in the window anyway.
 const MAX_CANDIDATES: usize = 16;
@@ -797,6 +798,13 @@ fn browser_text(
     if root_is_document && let Some(result) = element_text(&root, max_chars) {
         return result.map(Some);
     }
+    // When the captured window holds keyboard focus, the focused document is the page the user is
+    // on, even if its provider reports it off screen while another window covers the browser.
+    if let Some(document) = focused_document(automation, window.0 as isize)
+        && let Some(result) = element_text(&document, max_chars)
+    {
+        return result.map(Some);
+    }
     // SAFETY: opens a property condition and searches the window; nothing is changed.
     let condition = unsafe {
         automation.CreatePropertyCondition(
@@ -817,27 +825,82 @@ fn browser_text(
                 format!("could not search the browser window: {error}"),
             )
         })?;
-    let count = unsafe { documents.Length() }
-        .unwrap_or(0)
-        .min(MAX_BROWSER_DOCUMENTS as i32);
-    // Prefer a document that is on screen; an inactive tab can still be listed. If only an
-    // off-screen document has a text pattern, it is still the captured window's page.
-    for on_screen_only in [true, false] {
-        for index in 0..count {
-            let Ok(element) = (unsafe { documents.GetElement(index) }) else {
-                continue;
-            };
-            let offscreen =
-                unsafe { element.CurrentIsOffscreen() }.is_ok_and(|value| value.as_bool());
-            if on_screen_only && offscreen {
-                continue;
-            }
-            if let Some(result) = element_text(&element, max_chars) {
-                return result.map(Some);
-            }
+    let total = unsafe { documents.Length() }.unwrap_or(0);
+    let count = total.min(MAX_BROWSER_DOCUMENTS as i32);
+    let window_rect = unsafe { root.CurrentBoundingRectangle() }.ok().map(rect);
+    // A window can expose several documents (one per open tab, docked developer tools, a side
+    // panel). Rank the visible ones by how much of the window they cover, so the page wins over a
+    // smaller panel, and never fall back to an off-screen document: an inactive tab's text must
+    // not be returned as the captured page. A single document is read even when its provider calls
+    // it off screen — there is no other page to confuse it with.
+    let mut candidates = Vec::new();
+    for index in 0..count {
+        let Ok(element) = (unsafe { documents.GetElement(index) }) else {
+            continue;
+        };
+        let offscreen = unsafe { element.CurrentIsOffscreen() }.is_ok_and(|value| value.as_bool());
+        if offscreen && total > 1 {
+            continue;
+        }
+        let area = window_rect
+            .and_then(|window_rect| {
+                unsafe { element.CurrentBoundingRectangle() }
+                    .ok()
+                    .map(|bounds| visible_area(rect(bounds), window_rect))
+            })
+            .unwrap_or(0);
+        candidates.push((area, element));
+    }
+    candidates.sort_by_key(|(area, _)| std::cmp::Reverse(*area));
+    for (_, element) in candidates {
+        if let Some(result) = element_text(&element, max_chars) {
+            return result.map(Some);
         }
     }
     Ok(Some(no_text()))
+}
+
+/// The Document that holds keyboard focus inside the captured window, if any. Walking up from the
+/// focused element keeps the address bar, the page's own inputs and another window's focus out of
+/// the answer: only a document ancestor of the focus is returned.
+fn focused_document(automation: &IUIAutomation, window: isize) -> Option<IUIAutomationElement> {
+    // SAFETY: reads the focused element from a live client; no state is changed.
+    let Ok(focused) = (unsafe { automation.GetFocusedElement() }) else {
+        return None;
+    };
+    if !inside_window(automation, &focused, window) {
+        return None;
+    }
+    // SAFETY: a live client; the walker is owned by it.
+    let Ok(walker) = (unsafe { automation.ControlViewWalker() }) else {
+        return None;
+    };
+    let mut current = focused;
+    for _ in 0..MAX_OWNER_WALK {
+        // SAFETY: reads a property of a live element; no state is changed.
+        if unsafe { current.CurrentControlType() }
+            .is_ok_and(|control| control.0 == UIA_DocumentControlTypeId.0)
+        {
+            return Some(current);
+        }
+        // SAFETY: a live element and walker; an unavailable parent is an error, not a crash.
+        match unsafe { walker.GetParentElement(&current) } {
+            Ok(parent) => current = parent,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// The area two rectangles share, zero when they do not overlap.
+fn visible_area(control: browser::Rect, window: browser::Rect) -> i64 {
+    let width = control.right.min(window.right) - control.left.max(window.left);
+    let height = control.bottom.min(window.bottom) - control.top.max(window.top);
+    if width <= 0 || height <= 0 {
+        0
+    } else {
+        i64::from(width) * i64::from(height)
+    }
 }
 
 /// Reads an element through its text pattern, preferring the first and falling back to the second;

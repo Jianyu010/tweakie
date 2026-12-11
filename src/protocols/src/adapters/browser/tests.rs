@@ -259,6 +259,43 @@ fn a_selection_ref_is_refused_after_the_selection_changes() {
 }
 
 #[test]
+fn a_selection_ref_is_refused_when_the_selection_grows_past_the_bound() {
+    let body: String = "s".repeat(MAX_BROWSER_NODE_CHARS);
+    let (reader, backend) = reader(text(Some(&body), "same page"));
+    let first = slice(
+        reader
+            .read(
+                &chrome(),
+                Some(BrowserTarget::Selection),
+                None,
+                None,
+                None,
+                &Cancel::default(),
+            )
+            .unwrap(),
+    );
+    let reference = browser_ref(&first.fingerprint, BrowserTarget::Selection, 0);
+
+    // The same bounded prefix now stands for a longer selection: the truncation flag alone must
+    // invalidate the ref, or the stale one would be read at an unchanged offset.
+    let mut grown = text(Some(&body), "same page");
+    grown.selection_truncated = true;
+    backend.set(grown);
+    let issue = reader
+        .read(
+            &chrome(),
+            Some(BrowserTarget::Selection),
+            Some(&reference),
+            None,
+            None,
+            &Cancel::default(),
+        )
+        .unwrap_err();
+    assert_eq!(issue.kind, IssueKind::Failed);
+    assert!(issue.message.contains("changed"));
+}
+
+#[test]
 fn a_cursor_is_refused_after_the_page_changes() {
     let page_a: String = "a".repeat(4_000);
     let page_b: String = "b".repeat(4_000);

@@ -279,9 +279,10 @@ impl BrowserContentReader {
         let document = text.document.unwrap_or_default();
         let selection = text.selection.unwrap_or_default();
         // A selection ref must detect a changed selection on the same page, so the selection's
-        // own text is the fingerprint; a page ref uses the page's bounded text.
+        // own text is the fingerprint; a page ref uses the page's bounded text. Both cover the
+        // truncation flag, so extending a target past the driver bound still invalidates a ref.
         let fingerprint = match selected {
-            BrowserTarget::Selection => selection_fingerprint(&selection),
+            BrowserTarget::Selection => selection_fingerprint(&selection, text.selection_truncated),
             BrowserTarget::Page => page_fingerprint(&document, text.document_truncated),
         };
         if let Some(expected) = reference_fingerprint
@@ -548,12 +549,14 @@ fn page_fingerprint(document: &str, truncated: bool) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// The selection fingerprint a selection ref carries: the selected text itself, so changing the
-/// selection on the same page invalidates the ref.
-fn selection_fingerprint(selection: &str) -> String {
+/// The selection fingerprint a selection ref carries: the bounded selected text and whether it
+/// continued, so changing the selection on the same page invalidates the ref and extending a
+/// selection past the driver bound cannot keep a stale one valid.
+fn selection_fingerprint(selection: &str, truncated: bool) -> String {
     let mut hasher = Sha1::new();
     hasher.update(b"selection\0");
     hasher.update(selection.as_bytes());
+    hasher.update([u8::from(truncated)]);
     format!("{:x}", hasher.finalize())
 }
 
