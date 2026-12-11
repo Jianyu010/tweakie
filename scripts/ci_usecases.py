@@ -67,6 +67,17 @@ ACT_OUTCOMES = {
 }
 # The outcomes a `confirm` step's receipt may be held to.
 CONFIRM_OUTCOMES = {"verified", "dispatched", "unverified"}
+# The keys `desktop.act` may send (driver::NodeKey). `key` is the same closed set.
+ACT_KEYS = {
+    "enter",
+    "escape",
+    "tab",
+    "backspace",
+    "up",
+    "down",
+    "left",
+    "right",
+}
 # The keys and codes `FixtureControl` accepts (src/usecase/src/tree.rs).
 FIXTURE_KEYS = {
     "alias",
@@ -494,6 +505,7 @@ def check_steps(where: str, c: Case) -> list[str]:
                 "verb",
                 "value",
                 "text",
+                "key",
                 "direction",
                 "name",
                 "role",
@@ -514,6 +526,7 @@ def check_steps(where: str, c: Case) -> list[str]:
                         "snapshot",
                         "value",
                         "text",
+                        "key",
                         "direction",
                         "name",
                         "role",
@@ -596,6 +609,25 @@ def check_steps(where: str, c: Case) -> list[str]:
                 elif "text" in value:
                     out.append(
                         f"{where}: step {i} `act.text` belongs to the `type` and `paste` verbs"
+                    )
+                # `key` is the same closed set the driver maps; a chord or unknown name can
+                # never run, so the load refuses it rather than letting a case fail live.
+                if value["verb"] == "key":
+                    if value.get("key") not in ACT_KEYS:
+                        out.append(
+                            f"{where}: step {i} `act` with verb `key` needs one of "
+                            f"{sorted(ACT_KEYS)}"
+                        )
+                    if any(
+                        k in value
+                        for k in ("value", "text", "direction", "name", "role")
+                    ):
+                        out.append(
+                            f"{where}: step {i} `act` with verb `key` takes only `key`"
+                        )
+                elif "key" in value:
+                    out.append(
+                        f"{where}: step {i} `act.key` belongs to the `key` verb"
                     )
         elif kind == "confirm" and (
             not isinstance(value, str) or value not in CONFIRM_OUTCOMES

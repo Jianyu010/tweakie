@@ -677,6 +677,7 @@ pub fn act_on_node(
         // but the match still names it so the arm stays exhaustive.
         NodeAction::Type(_)
         | NodeAction::Paste(_)
+        | NodeAction::Key(_)
         | NodeAction::Toggle
         | NodeAction::Select
         | NodeAction::Expand

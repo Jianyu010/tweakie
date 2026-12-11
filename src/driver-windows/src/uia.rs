@@ -1489,21 +1489,29 @@ fn node_action(
             acted.result.clipboard = Some(clipboard);
             Ok(acted)
         }
+        NodeAction::Key(key) => {
+            key_into(automation, &element, window, pid, *key)?;
+            Ok(acted_for_observation(element, window))
+        }
     }
 }
 
-/// Prove the node accepts input and focus it, ready for keys. The target is proven editable by
-/// its keyboard focusable state and TextPattern before anything is focused; a read-only or
-/// password node is refused. The foreground is checked before and after the focus: the bound
+/// Prove the node can take input and focus it, ready for keys. Every target must be keyboard
+/// focusable; with `editable`, it must also prove it accepts text, so a read-only or
+/// document-shaped node cannot receive keystrokes that would run shortcuts instead. A key acts
+/// on any focusable control (a button, a list), so it takes the same focus and foreground checks
+/// without the text proof. The foreground is checked before and after the focus: the bound
 /// window must be in front, or Tweakie's own panel must be (the user just confirmed there), in
 /// which case the bound window is restored to the foreground. Any other app in front aborts
-/// without typing, and recent user input in the bound window aborts too, because the user is
-/// working there. Returns the driver's own read of the value immediately before the keys.
-fn focus_for_input(
+/// without input, and recent user input in the bound window aborts too, because the user is
+/// working there. Returns the driver's own read of the value immediately before the keys, which
+/// is `None` when the target is not editable and nothing compares values.
+fn acquire_focus(
     automation: &IUIAutomation,
     element: &IUIAutomationElement,
     window: HWND,
     pid: u32,
+    editable: bool,
 ) -> Result<Option<String>> {
     // SAFETY: property and pattern reads on a live element; no state is changed.
     if !unsafe { element.CurrentIsKeyboardFocusable() }.is_ok_and(|focusable| focusable.as_bool()) {
@@ -1512,48 +1520,58 @@ fn focus_for_input(
             "the node cannot take keyboard focus".into(),
         ));
     }
-    let text_pattern =
-        unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
-            .map_err(|_| {
+    if editable {
+        let text_pattern =
+            unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
+                .map_err(|_| {
                 os(
                     "act_on_node",
-                    "the node does not offer the text pattern".into(),
+                    "the node does not offer the text pattern; nothing was typed".into(),
                 )
             })?;
-    let value_pattern =
-        unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
-            .ok();
-    let writable_value = match &value_pattern {
-        Some(value) => match unsafe { value.CurrentIsReadOnly() } {
-            Ok(read_only) if read_only.as_bool() => {
-                return Err(os("act_on_node", "the node is read-only".into()));
-            }
-            Ok(_) => true,
-            // An unreadable flag proves nothing; fall through to the text range below.
-            Err(_) => false,
-        },
-        None => false,
-    };
-    // Without a proven-writable value pattern, a document-shaped target can expose TextPattern
-    // while accepting no edits: keys sent to it would run page or document shortcuts instead of
-    // entering text. The document range's own read-only attribute is the editability proof, and
-    // an attribute that cannot be read fails closed.
-    if !writable_value {
-        let read_only = unsafe { text_pattern.DocumentRange() }
-            .ok()
-            .and_then(|range| {
-                // SAFETY: an attribute read on a live range; no state is changed.
-                unsafe { range.GetAttributeValue(UIA_IsReadOnlyAttributeId) }.ok()
-            })
-            .and_then(|value| text_attribute_bool(&value));
-        match read_only {
-            Some(false) => {}
-            Some(true) => return Err(os("act_on_node", "the node is read-only".into())),
-            None => {
-                return Err(os(
-                    "act_on_node",
-                    "the node does not prove it accepts text; nothing was typed".into(),
-                ));
+        let value_pattern =
+            unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+                .ok();
+        let writable_value = match &value_pattern {
+            Some(value) => match unsafe { value.CurrentIsReadOnly() } {
+                Ok(read_only) if read_only.as_bool() => {
+                    return Err(os(
+                        "act_on_node",
+                        "the node is read-only; nothing was typed".into(),
+                    ));
+                }
+                Ok(_) => true,
+                // An unreadable flag proves nothing; fall through to the text range below.
+                Err(_) => false,
+            },
+            None => false,
+        };
+        // Without a proven-writable value pattern, a document-shaped target can expose
+        // TextPattern while accepting no edits: keys sent to it would run page or document
+        // shortcuts instead of entering text. The document range's own read-only attribute is
+        // the editability proof, and an attribute that cannot be read fails closed.
+        if !writable_value {
+            let read_only = unsafe { text_pattern.DocumentRange() }
+                .ok()
+                .and_then(|range| {
+                    // SAFETY: an attribute read on a live range; no state is changed.
+                    unsafe { range.GetAttributeValue(UIA_IsReadOnlyAttributeId) }.ok()
+                })
+                .and_then(|value| text_attribute_bool(&value));
+            match read_only {
+                Some(false) => {}
+                Some(true) => {
+                    return Err(os(
+                        "act_on_node",
+                        "the node is read-only; nothing was typed".into(),
+                    ));
+                }
+                None => {
+                    return Err(os(
+                        "act_on_node",
+                        "the node does not prove it accepts text; nothing was typed".into(),
+                    ));
+                }
             }
         }
     }
@@ -1562,7 +1580,7 @@ fn focus_for_input(
             if typing_paused(TypingForeground::Bound, crate::idle::idle_time()) {
                 return Err(os(
                     "act_on_node",
-                    "the user is typing or using the mouse; nothing was typed".into(),
+                    "the user is typing or using the mouse; nothing was sent".into(),
                 ));
             }
         }
@@ -1575,7 +1593,7 @@ fn focus_for_input(
             if foreground_relative(window) != TypingForeground::Bound {
                 return Err(os(
                     "act_on_node",
-                    "the bound window could not be brought to the foreground; nothing was typed"
+                    "the bound window could not be brought to the foreground; nothing was sent"
                         .into(),
                 ));
             }
@@ -1583,7 +1601,7 @@ fn focus_for_input(
         _ => {
             return Err(os(
                 "act_on_node",
-                "the foreground app changed before typing; nothing was typed".into(),
+                "the foreground app changed before the input; nothing was sent".into(),
             ));
         }
     }
@@ -1593,21 +1611,25 @@ fn focus_for_input(
     if foreground_relative(window) != TypingForeground::Bound {
         return Err(os(
             "act_on_node",
-            "the foreground changed while the field was being focused; nothing was typed".into(),
+            "the foreground changed while the node was being focused; nothing was sent".into(),
         ));
     }
     // SAFETY: reads the element's focus property; no state is changed.
     if !unsafe { element.CurrentHasKeyboardFocus() }.is_ok_and(|focused| focused.as_bool()) {
         return Err(os(
             "act_on_node",
-            "the field did not take keyboard focus; nothing was typed".into(),
+            "the node did not take keyboard focus; nothing was sent".into(),
         ));
     }
     // The driver's own before read is what verification compares against: a snapshot omits an
     // empty value, so it cannot tell an empty field from an unreadable one. An unreadable read
-    // stays `None` and leaves the action unverified rather than guessing.
-    let before =
-        try_read_value(element).map(|value| bounded_verbatim(&value, MAX_INPUT_VALUE_CHARS));
+    // stays `None` and leaves the action unverified rather than guessing. Only an editable target
+    // is compared, so a key pays for no value read.
+    let before = if editable {
+        try_read_value(element).map(|value| bounded_verbatim(&value, MAX_INPUT_VALUE_CHARS))
+    } else {
+        None
+    };
     // Read the focus owner last, immediately before the keys go out: keys follow whatever holds
     // keyboard focus, and a document can hand it to a field the node check never saw. Fail
     // closed: the read must succeed, stay in the bound window, and not be a password field.
@@ -1616,7 +1638,7 @@ fn focus_for_input(
         Err(_) => {
             return Err(os(
                 "act_on_node",
-                "the focused field could not be read; nothing was typed".into(),
+                "the focused element could not be read; nothing was sent".into(),
             ));
         }
     };
@@ -1626,7 +1648,7 @@ fn focus_for_input(
     if !belongs_to(&focused, pid) && !inside_window(automation, &focused, window.0 as isize) {
         return Err(os(
             "act_on_node",
-            "keyboard focus left the bound window; nothing was typed".into(),
+            "keyboard focus left the bound window; nothing was sent".into(),
         ));
     }
     // Keys follow focus, so the focused element must still be the node this call focused. A
@@ -1638,20 +1660,20 @@ fn focus_for_input(
     if !focused_is_target {
         return Err(os(
             "act_on_node",
-            "keyboard focus moved to another control; nothing was typed".into(),
+            "keyboard focus moved to another control; nothing was sent".into(),
         ));
     }
     if is_password(&focused) {
         return Err(os(
             "act_on_node",
-            "the focused field is a password field; nothing was typed".into(),
+            "the focused control is a password field; nothing was sent".into(),
         ));
     }
     Ok(before)
 }
 
 /// Focus `element` and type `text` as input. Everything before the keys is proven by
-/// [`focus_for_input`]; the text never appears in an error message.
+/// [`acquire_focus`]; the text never appears in an error message.
 fn type_into(
     automation: &IUIAutomation,
     element: &IUIAutomationElement,
@@ -1659,7 +1681,7 @@ fn type_into(
     pid: u32,
     text: &str,
 ) -> Result<Option<String>> {
-    let before = focus_for_input(automation, element, window, pid)?;
+    let before = acquire_focus(automation, element, window, pid, true)?;
     match crate::send_text::send_text(text) {
         Ok(()) => Ok(before),
         // Input injection was blocked (an elevated or UIPI-restricted foreground): the target
@@ -1671,6 +1693,32 @@ fn type_into(
         Err(crate::send_text::SendError::Partial) => Err(os(
             "act_on_node",
             "the system accepted only part of the text input; some text may have been typed".into(),
+        )),
+    }
+}
+
+/// Focus `element` and send one allowlisted key. Everything before the key is proven by
+/// [`acquire_focus`]; a key acts on any focusable control, so no text proof is taken.
+fn key_into(
+    automation: &IUIAutomation,
+    element: &IUIAutomationElement,
+    window: HWND,
+    pid: u32,
+    key: driver::NodeKey,
+) -> Result<()> {
+    acquire_focus(automation, element, window, pid, false)?;
+    match crate::send_text::send_key(key) {
+        Ok(()) => Ok(()),
+        // Input injection was blocked (an elevated or UIPI-restricted foreground): the target
+        // is reachable but refused, so this is a failure, not an unsupported verb.
+        Err(crate::send_text::SendError::Refused) => Err(os(
+            "act_on_node",
+            "the system refused the synthetic input; the key was not sent".into(),
+        )),
+        Err(crate::send_text::SendError::Partial) => Err(os(
+            "act_on_node",
+            "the system accepted only part of the key input; the key press may be incomplete"
+                .into(),
         )),
     }
 }
@@ -1727,11 +1775,11 @@ fn paste_into(
     // document can hold the pasted text far past the verification window, and this read never
     // leaves the driver. A missing count proves nothing, so the clipboard is left for the target.
     // The wide read runs before the focus checks so that only the cheap clipboard check stands
-    // between those checks and the chord; a read that long after `focus_for_input` would widen
+    // between those checks and the chord; a read that long after `acquire_focus` would widen
     // the window in which focus can move away from the target.
     let seen_before =
         try_read_value_capped(element, PASTE_READ_CHARS).map(|value| value.matches(text).count());
-    let before = match focus_for_input(automation, element, window, pid) {
+    let before = match acquire_focus(automation, element, window, pid, true) {
         Ok(before) => before,
         Err(error) => {
             let note = crate::clipboard::restore(&saved, text);
@@ -2228,9 +2276,9 @@ fn observe_target(
                 })
                 .map(|selected| selected.as_bool());
         }
-        // A scroll has no target state to re-read; presence and focus above are its whole
-        // observation. A scroll-to re-reads the container, not the brought-in node.
-        NodeAction::Scroll(_) | NodeAction::ScrollTo { .. } => {}
+        // A scroll and a key have no target state to re-read; presence and focus above are
+        // their whole observation. A scroll-to re-reads the container, not the brought-in node.
+        NodeAction::Scroll(_) | NodeAction::ScrollTo { .. } | NodeAction::Key(_) => {}
         NodeAction::Expand | NodeAction::Collapse => {
             observation.expanded = read
                 .then(|| {

@@ -29,15 +29,15 @@ use crate::harness::tool_dispatch::ToolDispatchPort;
 pub fn desktop_act_spec() -> AgentToolSpec {
     AgentToolSpec {
         name: DESKTOP_ACT.into(),
-        description: "Act on the window this ask captured, through the quiet accessibility engine. One action per run. Name a verb and a node from the current desktop.snapshot: `invoke` presses it, `set-value` writes a string value, `toggle` flips its check state, `select` selects it, `expand`/`collapse` change a tab or tree node's expansion, `open-menu` presses a node and reads the menu it opens as its own tree, `scroll` moves a container's view one page up, down, left or right, and `scroll-to` brings a named node of a container into view, using the node's scroll-item pattern when it has one and otherwise one page of the container's own scroll; the name is matched as the snapshot prints it. `type` sends a string into a focused field, and `paste` places the same kind of string through the clipboard after saving the user's text-only clipboard and restoring it afterwards; both need the node's `text` capability, focus the node, and run only inline. Every other verb uses an accessibility pattern; none but the input verbs changes focus or writes the clipboard, and none types through the pointer. A focus change is reported only if it was observed. The node must advertise the verb in its snapshot actions, or the scrolling capability for `scroll-to`, `invoke` for `open-menu` or `text` for `type` and `paste`; otherwise the call is refused before anything runs. A scroll, scroll-to or open-menu changes what is addressable: every earlier node reference expires and the result names the one new snapshot id; for open-menu it is the menu's own window, outside the bound window's tree. An action outside the user's grants asks the user to authorize it in the panel; an irreversible or input action asks for the user's confirmation every time. You never choose the engine and never confirm your own action."
+        description: "Act on the window this ask captured, through the quiet accessibility engine. One action per run. Name a verb and a node from the current desktop.snapshot: `invoke` presses it, `set-value` writes a string value, `toggle` flips its check state, `select` selects it, `expand`/`collapse` change a tab or tree node's expansion, `open-menu` presses a node and reads the menu it opens as its own tree, `scroll` moves a container's view one page up, down, left or right, and `scroll-to` brings a named node of a container into view, using the node's scroll-item pattern when it has one and otherwise one page of the container's own scroll; the name is matched as the snapshot prints it. `type` sends a string into a focused field, `paste` places the same kind of string through the clipboard after saving the user's text-only clipboard and restoring it afterwards, and `key` sends one allowlisted key (enter, escape, tab, backspace or an arrow) to the focused node; all three focus the node and run only inline, and `type` and `paste` need the node's `text` capability. Every other verb uses an accessibility pattern; none but the input verbs changes focus or writes the clipboard, and none types through the pointer. A focus change is reported only if it was observed. The node must advertise the verb in its snapshot actions, or the scrolling capability for `scroll-to`, `invoke` for `open-menu` or `text` for `type` and `paste`; a `key` needs no advertised action, only keyboard focus. Otherwise the call is refused before anything runs. A scroll, scroll-to or open-menu changes what is addressable: every earlier node reference expires and the result names the one new snapshot id; for open-menu it is the menu's own window, outside the bound window's tree. An action outside the user's grants asks the user to authorize it in the panel; an irreversible or input action asks for the user's confirmation every time. You never choose the engine and never confirm your own action."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
                 "verb": {
                     "type": "string",
-                    "enum": ["invoke", "set-value", "toggle", "select", "expand", "collapse", "open-menu", "scroll", "scroll-to", "type", "paste"],
-                    "description": "An action the target advertises in its snapshot actions. `type` and `paste` are the input verbs; every other verb acts through the node's accessibility pattern, and none moves the pointer."
+                    "enum": ["invoke", "set-value", "toggle", "select", "expand", "collapse", "open-menu", "scroll", "scroll-to", "type", "paste", "key"],
+                    "description": "An action the target advertises in its snapshot actions. `type`, `paste` and `key` are the input verbs; every other verb acts through the node's accessibility pattern, and none moves the pointer."
                 },
                 "target": {
                     "type": "object",
@@ -56,7 +56,7 @@ pub fn desktop_act_spec() -> AgentToolSpec {
                 },
                 "args": {
                     "type": "object",
-                    "description": "The verb's arguments, e.g. {\"value\": \"...\"} for set-value, {\"text\": \"...\"} for type and paste, {\"direction\": \"down\"} for scroll (up, down, left or right), or {\"name\": \"...\", \"role\": \"...\", \"direction\": \"down\"} for scroll-to, which needs the node's accessible name, an optional role that narrows the match, and the direction its one-page fallback scroll moves."
+                    "description": "The verb's arguments, e.g. {\"value\": \"...\"} for set-value, {\"text\": \"...\"} for type and paste, {\"key\": \"enter\"} for key (enter, escape, tab, backspace, up, down, left or right), {\"direction\": \"down\"} for scroll (up, down, left or right), or {\"name\": \"...\", \"role\": \"...\", \"direction\": \"down\"} for scroll-to, which needs the node's accessible name, an optional role that narrows the match, and the direction its one-page fallback scroll moves."
                 }
             },
             "required": ["verb", "target"]
@@ -694,19 +694,25 @@ impl ToolDispatchPort for ActTools {
             // A scroll-to is the scroll capability aimed at a named node, so the container must
             // advertise the same scrolling the page fallback needs. An open-menu presses the
             // node through its invoke pattern, so the node must advertise invoke. A paste writes
-            // the same text a type does, just through the clipboard, so both need `text`.
+            // the same text a type does, just through the clipboard, so both need `text`. A key
+            // needs no advertised action: any focusable control can receive Enter or Tab, and
+            // the driver proves focusability before it sends.
             let declared_as = match verb {
-                NodeVerb::ScrollTo => NodeVerb::Scroll,
-                NodeVerb::OpenMenu => NodeVerb::Invoke,
-                NodeVerb::Paste => NodeVerb::Type,
-                other => other,
+                NodeVerb::ScrollTo => Some(NodeVerb::Scroll),
+                NodeVerb::OpenMenu => Some(NodeVerb::Invoke),
+                NodeVerb::Paste => Some(NodeVerb::Type),
+                NodeVerb::Key => None,
+                other => Some(other),
             };
-            let declared = node
-                .actions
-                .iter()
-                .filter_map(|kind| kind.verb())
-                .any(|known| known == declared_as);
-            if !declared {
+            let declared = declared_as.is_none_or(|declared_as| {
+                node.actions
+                    .iter()
+                    .filter_map(|kind| kind.verb())
+                    .any(|known| known == declared_as)
+            });
+            if let Some(declared_as) = declared_as
+                && !declared
+            {
                 return self.refused(
                     call,
                     request,
@@ -752,7 +758,7 @@ impl ToolDispatchPort for ActTools {
             );
         }
         let verb = NodeVerb::parse(&request.verb);
-        let input = matches!(verb, Some(NodeVerb::Type | NodeVerb::Paste));
+        let input = matches!(verb, Some(NodeVerb::Type | NodeVerb::Paste | NodeVerb::Key));
         // A platform without input synthesis answers before the confirmation card: offering a
         // card for an action that cannot run would ask the user to authorize nothing.
         if input && !self.gate.driver().supports_input() {
@@ -770,10 +776,30 @@ impl ToolDispatchPort for ActTools {
                 ),
             );
         }
+        // A key is a closed set: a chord or an unknown name can never run, so it is refused
+        // before the card. The message lists the allowed keys and never echoes the argument.
+        if verb == Some(NodeVerb::Key)
+            && request
+                .args
+                .get("key")
+                .and_then(|key| key.as_str())
+                .and_then(driver::NodeKey::parse)
+                .is_none()
+        {
+            return self.refused(
+                call,
+                request,
+                ActMode::Inline,
+                Issue::new(
+                    IssueKind::Failed,
+                    "key needs one of enter, escape, tab, backspace, up, down, left or right",
+                ),
+            );
+        }
         // The text bounds are checked before a card can name them: a missing, empty or oversized
         // argument can never run, so the user is never asked to confirm it. The message carries
         // no part of the text.
-        if input {
+        if matches!(verb, Some(NodeVerb::Type | NodeVerb::Paste)) {
             let name = verb.map(NodeVerb::as_str).unwrap_or("input");
             let text = request.args.get("text").and_then(|text| text.as_str());
             if text.is_none_or(str::is_empty) {
@@ -1051,6 +1077,14 @@ mod tests {
         }
     }
 
+    fn key_request(key: &str) -> ActionRequest {
+        ActionRequest {
+            verb: "key".into(),
+            target: Some(ActionTarget::Node(reference())),
+            args: serde_json::json!({ "key": key }),
+        }
+    }
+
     /// A store that answers with a fixed verdict until a renewal replaces it, recording what the
     /// renewal installed.
     struct Fixed {
@@ -1106,8 +1140,10 @@ mod tests {
         menu_before_seen: Arc<Mutex<Vec<driver::WindowId>>>,
         /// The window each node action was addressed to.
         act_windows: Arc<Mutex<Vec<Option<driver::WindowId>>>>,
-        /// The text each `type` action carried.
+        /// The text each `type` or `paste` action carried.
         typed: Arc<Mutex<Vec<String>>>,
+        /// The key each `key` action carried.
+        keys: Arc<Mutex<Vec<driver::NodeKey>>>,
         /// The result a `type` action returns, when a test needs an observation.
         type_result: Arc<Mutex<Option<driver::NodeActionResult>>>,
         paused: Arc<AtomicBool>,
@@ -1129,6 +1165,7 @@ mod tests {
         menu_before_seen: Arc<Mutex<Vec<driver::WindowId>>>,
         act_windows: Arc<Mutex<Vec<Option<driver::WindowId>>>>,
         typed: Arc<Mutex<Vec<String>>>,
+        keys: Arc<Mutex<Vec<driver::NodeKey>>>,
         type_result: Arc<Mutex<Option<driver::NodeActionResult>>>,
         paused: Arc<AtomicBool>,
         foreground: Arc<AtomicBool>,
@@ -1263,6 +1300,9 @@ mod tests {
                     return Ok(result);
                 }
             }
+            if let driver::NodeAction::Key(key) = &request.action {
+                self.keys.lock().unwrap().push(*key);
+            }
             Ok(driver::NodeActionResult {
                 dispatched: true,
                 observed_value: None,
@@ -1345,6 +1385,7 @@ mod tests {
             menu_before_seen: Arc::new(Mutex::new(Vec::new())),
             act_windows: Arc::new(Mutex::new(Vec::new())),
             typed: Arc::new(Mutex::new(Vec::new())),
+            keys: Arc::new(Mutex::new(Vec::new())),
             type_result: Arc::new(Mutex::new(None)),
             paused: Arc::new(AtomicBool::new(false)),
             foreground: Arc::new(AtomicBool::new(true)),
@@ -1363,6 +1404,7 @@ mod tests {
             menu_before_seen: Arc::clone(&control.menu_before_seen),
             act_windows: Arc::clone(&control.act_windows),
             typed: Arc::clone(&control.typed),
+            keys: Arc::clone(&control.keys),
             type_result: Arc::clone(&control.type_result),
             paused: Arc::clone(&control.paused),
             foreground: Arc::clone(&control.foreground),
@@ -2459,6 +2501,80 @@ mod tests {
             control.typed.lock().unwrap().as_slice(),
             ["hello".to_string()]
         );
+        assert_eq!(control.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_key_outside_the_allowlist_is_refused_before_the_card() {
+        for args in [
+            serde_json::json!({}),
+            serde_json::json!({ "key": "ctrl+a" }),
+            serde_json::json!({ "key": "f1" }),
+            serde_json::json!({ "key": "a" }),
+        ] {
+            let (tools, control, _) = tools_with_state(
+                policy(&["key"], &[]),
+                found_in(text_snapshot(Some(""), false)),
+                Some(binding()),
+            );
+            let mut request = key_request("tab");
+            request.args = args;
+            let result = tools.call(&act_call(request), &Cancel::default());
+            assert_eq!(result.issues[0].kind, IssueKind::Failed);
+            assert!(result.issues[0].message.contains("key"));
+            // The refusal is recorded, but it is not a card and nothing reached the driver.
+            let offer = tools.take_offer().expect("the refusal is recorded");
+            assert!(matches!(
+                offer.report.outcome,
+                ActionOutcome::NotDone(ref issue) if issue.kind == IssueKind::Failed
+            ));
+            assert_eq!(control.calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn a_key_needs_a_confirmation_then_dispatches_after_it() {
+        let (tools, control, _) = tools_with_state(
+            policy(&["key"], &[]),
+            found_in(text_snapshot(Some(""), false)),
+            Some(binding()),
+        );
+
+        let first = tools.call(&act_call(key_request("tab")), &Cancel::default());
+        let summary = first
+            .action
+            .clone()
+            .expect("an act result carries a summary");
+        // Even with a grant, the input verb asks the user every time; nothing ran yet.
+        assert!(summary.needs_confirmation);
+        assert!(!summary.dispatched);
+        assert_eq!(control.calls.load(Ordering::SeqCst), 0);
+
+        let offer = tools.take_offer().expect("the confirmation is offered");
+        assert!(offer.irreversible);
+        let ActionOutcome::NeedsConfirmation(ticket) = &offer.report.outcome else {
+            panic!("the offer must carry a confirmation ticket");
+        };
+        let report =
+            tools
+                .engines()
+                .invoke_confirmed(&offer.request, &offer.app, offer.mode, ticket);
+        // A key has no generic postcondition, so the receipt reports the dispatch without
+        // claiming the application acted on it.
+        assert!(matches!(
+            report.outcome,
+            ActionOutcome::Done {
+                verified: false,
+                ..
+            }
+        ));
+        assert!(report.receipt.dispatched);
+        assert!(!report.receipt.effects.text_changed);
+        assert_eq!(
+            control.keys.lock().unwrap().as_slice(),
+            [driver::NodeKey::Tab]
+        );
+        assert!(control.typed.lock().unwrap().is_empty());
         assert_eq!(control.calls.load(Ordering::SeqCst), 1);
     }
 
