@@ -1709,9 +1709,14 @@ fn paste_into(
                 crate::clipboard::WriteError::Changed => {
                     "the clipboard changed after it was saved; nothing was pasted".into()
                 }
+                crate::clipboard::WriteError::Untouched(message) => {
+                    format!("{message}; nothing was pasted")
+                }
                 crate::clipboard::WriteError::Failed(message) => {
-                    let restored = crate::clipboard::put_back(&saved).is_ok();
-                    format!("{message}; nothing was pasted{}", restore_note(restored))
+                    // Only an empty clipboard or our own text may be replaced now; a copy that
+                    // appeared after the failure is left alone and the message says so.
+                    let note = crate::clipboard::put_back(&saved, text);
+                    format!("{message}; nothing was pasted{}", restore_note(note))
                 }
             },
         ));
@@ -1719,16 +1724,16 @@ fn paste_into(
     let before = match focus_for_input(automation, element, window, pid) {
         Ok(before) => before,
         Err(error) => {
-            let restored = crate::clipboard::restore(&saved, text).is_ok();
+            let note = crate::clipboard::restore(&saved, text);
             return Err(os(
                 "act_on_node",
-                format!("{}{}", error.issue().message, restore_note(restored)),
+                format!("{}{}", error.issue().message, restore_note(note)),
             ));
         }
     };
     let chord = crate::send_text::send_paste_chord();
     if let Err(error) = chord {
-        let restored = crate::clipboard::restore(&saved, text).is_ok();
+        let note = crate::clipboard::restore(&saved, text);
         let message = match error {
             crate::send_text::SendError::Refused => {
                 "the system refused the synthetic input; nothing was pasted"
@@ -1739,15 +1744,17 @@ fn paste_into(
         };
         return Err(os(
             "act_on_node",
-            format!("{message}{}", restore_note(restored)),
+            format!("{message}{}", restore_note(note)),
         ));
     }
     // The target applies WM_PASTE on its own thread. Restoring on a timer could hand a slow
     // target the previous clipboard instead of the requested text, so the clipboard stays until
-    // the target's own value read shows the text. A target that never reports it (a canvas, an
-    // unreadable provider) keeps the clipboard holding the pasted text; that is reported as an
-    // unrestored clipboard rather than risking the wrong content in the field.
-    if !paste_consumed(element, before.as_deref(), text) {
+    // the target's own value read shows the text. The restore decision scans the whole value:
+    // a long field can hold the pasted text beyond the bounded verification window, and the
+    // provider has already materialized it. A missing before count proves nothing, so the
+    // clipboard is left for the target rather than restored on a guess.
+    let seen_before = try_read_value(element).map(|value| value.matches(text).count());
+    if !paste_consumed(element, seen_before, text) {
         return Ok((
             before,
             driver::ClipboardOutcome {
@@ -1769,26 +1776,33 @@ fn paste_into(
 }
 
 /// The clipboard state a refused paste left behind, for the message that reports the refusal.
-fn restore_note(restored: bool) -> &'static str {
-    if restored {
-        "; the clipboard was restored"
-    } else {
-        "; the clipboard could not be restored"
+/// A copy that appeared after the failure was deliberately left alone, which is not a restore
+/// failure and is reported as such.
+fn restore_note(state: std::result::Result<(), crate::clipboard::RestoreError>) -> &'static str {
+    match state {
+        Ok(()) => "; the clipboard was restored",
+        Err(crate::clipboard::RestoreError::Changed) => {
+            "; the clipboard changed and was left alone"
+        }
+        Err(crate::clipboard::RestoreError::Failed) => "; the clipboard could not be restored",
     }
 }
 
 /// Whether the target read the pasted text, judged by the node's own value reporting a new
-/// occurrence of it within the bounded wait. The check is deliberately conservative: an
-/// unchanged or unreadable value does not prove the paste was consumed.
-fn paste_consumed(element: &IUIAutomationElement, before: Option<&str>, text: &str) -> bool {
-    let before = before.unwrap_or_default();
+/// occurrence of it within the bounded wait. Both counts scan the whole value, not the bounded
+/// verification window, so a long field can still show the text it pasted. The check is
+/// deliberately conservative: a missing before count, an unchanged or an unreadable value does
+/// not prove the paste was consumed.
+fn paste_consumed(element: &IUIAutomationElement, seen_before: Option<usize>, text: &str) -> bool {
+    let Some(seen_before) = seen_before else {
+        return false;
+    };
     let deadline = Instant::now() + PASTE_READ_BACK;
     loop {
-        if let Some(after) = try_read_value(element) {
-            let after = bounded_verbatim(&after, MAX_INPUT_VALUE_CHARS);
-            if after.matches(text).count() > before.matches(text).count() {
-                return true;
-            }
+        if let Some(after) = try_read_value(element)
+            && after.matches(text).count() > seen_before
+        {
+            return true;
         }
         if Instant::now() >= deadline {
             return false;

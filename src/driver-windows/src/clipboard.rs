@@ -4,8 +4,9 @@
 //! rich markup a program could lose — is refused before anything is written, so a paste never
 //! destroys content Tweakie could not put back. The write compares the clipboard with the save
 //! and the restore with what this call wrote: if the user or another program changed it in
-//! between, each step refuses rather than overwrite. The saved and pasted text never appears in
-//! an error message.
+//! between, each step refuses rather than overwrite. A failed write puts the saved copy back
+//! only while the clipboard is empty or still holds the written text, so a newer copy is never
+//! overwritten. The saved and pasted text never appears in an error message.
 
 use windows::Win32::Foundation::{HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
@@ -91,12 +92,15 @@ pub(crate) fn save() -> Result<Saved, SaveError> {
     result
 }
 
-/// Why the clipboard write stopped. Neither variant carries any text.
+/// Why the clipboard write stopped. No variant carries any text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WriteError {
     /// The clipboard no longer holds what was saved, so writing would destroy a newer copy.
     Changed,
-    /// The write or its read-back failed after the clipboard may have been emptied.
+    /// The write failed before the clipboard was emptied: the original is still in place.
+    Untouched(String),
+    /// The write or its read-back failed after the clipboard was emptied: the original may have
+    /// to go back.
     Failed(String),
 }
 
@@ -104,12 +108,13 @@ pub(crate) enum WriteError {
 /// saved the original; the comparison closes the gap between that save and this write, so a copy
 /// the user made meanwhile is refused rather than overwritten. The write is read back once.
 pub(crate) fn write(saved: &Saved, text: &str) -> Result<(), WriteError> {
-    open().map_err(WriteError::Failed)?;
+    open().map_err(WriteError::Untouched)?;
     let result = (|| {
         if !still_saved(saved) {
             return Err(WriteError::Changed);
         }
-        replace_with_text(text).map_err(WriteError::Failed)?;
+        empty().map_err(WriteError::Untouched)?;
+        put_text(text).map_err(WriteError::Failed)?;
         // One read-back, no retry: a write that did not take is reported, and the caller can put
         // the original back.
         if ours(read_unicode_text().ok().as_deref(), text) {
@@ -139,14 +144,26 @@ pub(crate) fn restore(saved: &Saved, written: &str) -> Result<(), RestoreError> 
     result
 }
 
-/// Put `saved` back unconditionally, for a write that failed after the clipboard may have been
-/// emptied: there is no "still holds what we wrote" state to check then, and the saved copy is
-/// all that is left. The write is read back once.
-pub(crate) fn put_back(saved: &Saved) -> Result<(), RestoreError> {
+/// Put `saved` back after a write failed once the clipboard was emptied. The restore is only
+/// safe while the clipboard is still empty or still holds `written`: a copy that appeared after
+/// the failure belongs to someone else and is left alone. The write is read back once.
+pub(crate) fn put_back(saved: &Saved, written: &str) -> Result<(), RestoreError> {
     open().map_err(|_| RestoreError::Failed)?;
-    let result = write_back(saved);
+    let result = (|| {
+        if !empty_or_ours(&formats(), read_unicode_text().ok().as_deref(), written) {
+            return Err(RestoreError::Changed);
+        }
+        write_back(saved)
+    })();
     close();
     result
+}
+
+/// Whether the clipboard is empty (our `EmptyClipboard` left nothing) or still holds the text
+/// this call wrote, the only states in which putting the original back cannot destroy a newer
+/// copy.
+fn empty_or_ours(formats: &[u32], current: Option<&str>, written: &str) -> bool {
+    formats.is_empty() || ours(current, written)
 }
 
 /// Whether the open clipboard still holds exactly what `save` captured.
@@ -160,7 +177,10 @@ fn still_saved(saved: &Saved) -> bool {
 /// Write `saved` into the open clipboard and verify it once.
 fn write_back(saved: &Saved) -> Result<(), RestoreError> {
     match saved {
-        Saved::Text(text) => replace_with_text(text).map_err(|_| RestoreError::Failed)?,
+        Saved::Text(text) => {
+            empty().map_err(|_| RestoreError::Failed)?;
+            put_text(text).map_err(|_| RestoreError::Failed)?;
+        }
         Saved::Empty => empty().map_err(|_| RestoreError::Failed)?,
     }
     let restored = match saved {
@@ -236,9 +256,8 @@ fn read_unicode_text() -> Result<String, SaveError> {
     Ok(text)
 }
 
-/// Empty the open clipboard and put `text` in it as `CF_UNICODETEXT`.
-fn replace_with_text(text: &str) -> Result<(), String> {
-    empty()?;
+/// Put `text` in the open, already empty clipboard as `CF_UNICODETEXT`.
+fn put_text(text: &str) -> Result<(), String> {
     let units = utf16_with_nul(text);
     let bytes = units.len() * std::mem::size_of::<u16>();
     // SAFETY: allocates a movable global block for the system to own after SetClipboardData.
@@ -300,6 +319,25 @@ mod tests {
         assert!(ours(Some("typed"), "typed"));
         assert!(!ours(Some("other"), "typed"));
         assert!(!ours(None, "typed"));
+    }
+
+    #[test]
+    fn a_failed_write_puts_the_original_back_only_into_an_empty_or_ours_clipboard() {
+        // Our EmptyClipboard left nothing behind.
+        assert!(empty_or_ours(&[], None, "typed"));
+        // The write landed, so a restore replaces our own text.
+        assert!(empty_or_ours(
+            &[CF_UNICODETEXT.0 as u32],
+            Some("typed"),
+            "typed"
+        ));
+        // Another program replaced the clipboard after the failure: leave it alone.
+        assert!(!empty_or_ours(
+            &[CF_UNICODETEXT.0 as u32],
+            Some("newer"),
+            "typed"
+        ));
+        assert!(!empty_or_ours(&[CF_UNICODETEXT.0 as u32], None, "typed"));
     }
 
     #[test]
