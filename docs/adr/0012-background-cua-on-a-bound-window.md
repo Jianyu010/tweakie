@@ -103,8 +103,8 @@ known misjudgement bounds and prefers refusal.
   app, the verb, the mode and the budget.
 - Background read is a separate capture exception; this record does not open it. Its first cut,
   when a later change opens it, reads only the bound window through the existing binding and
-  evidence trail, without a separate indicator or per-read audit (recorded at acceptance,
-  2026-12-11).
+  evidence trail; that change states how the read is made visible and stoppable (recorded at
+  acceptance, 2026-12-11).
 - The window-listing tool, the conflict-check implementation and batch behavior are separate
   work. This record promises no code or UI.
 - macOS compiles the same interface and reports background as `Unsupported` until a platform
