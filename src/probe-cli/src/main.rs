@@ -1063,13 +1063,19 @@ fn excel_gate(args: Vec<String>) -> ExitCode {
         millis(undo95)
     );
     // Every run must be proven end to end: the replacement read back after the write and the
-    // original read back after the undo. The region fill must be proven the same way when it
-    // ran at all.
+    // original read back after the undo. A green exit also requires the region-fill proof, so a
+    // run whose selection was a single cell is not mistaken for a full pass.
+    if fill_state.is_none() {
+        println!(
+            "excel gate: the region fill case did not run; this run does not prove the \
+             one-undo region fill and is not a full pass"
+        );
+    }
     if applied > 0
         && restored == applied
         && verified == runs
         && !refused
-        && fill_state != Some(false)
+        && fill_state == Some(true)
     {
         ExitCode::SUCCESS
     } else {

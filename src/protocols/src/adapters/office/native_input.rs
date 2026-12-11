@@ -35,12 +35,23 @@ pub(crate) enum InputError {
     Partial,
 }
 
-/// The keys this adapter presses. A cell value is committed with Ctrl+Enter, which enters it
-/// into every selected cell and keeps the selection; Escape abandons an uncommitted entry;
-/// Delete clears a cell's contents.
+/// How far a Ctrl+Enter commit got. The commit key is sent in its own batch after the
+/// modifier, so "not delivered" cannot hide a commit that already landed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommitOutcome {
+    /// Every event was accepted: the entry is committed into the whole selection.
+    Delivered,
+    /// Return's key-down was accepted but its key-up was not, so the commit most likely
+    /// landed; the caller must verify the cell instead of reporting no write.
+    MaybeDelivered,
+    /// No commit event was accepted: the editor still holds an uncommitted entry.
+    NotDelivered,
+}
+
+/// The keys this adapter presses. Escape abandons an uncommitted entry; Delete clears a cell's
+/// contents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CellKey {
-    CtrlEnter,
     Escape,
     Delete,
 }
@@ -63,16 +74,35 @@ pub(crate) fn type_text(text: &str) -> Result<(), InputError> {
     Ok(())
 }
 
+/// Commit the typed entry with Ctrl+Enter, which enters it into every selected cell and keeps
+/// the selection. The events land in order (Ctrl-down, Return-down, Return-up, Ctrl-up), so a
+/// partially accepted batch is read by how many landed: once Return-down is in, the commit
+/// happened even if the rest of the batch was refused.
+pub(crate) fn commit_entry() -> CommitOutcome {
+    const RETURN_DOWN: usize = 2;
+    let inputs = [
+        key_event(VK_CONTROL, false),
+        key_event(VK_RETURN, false),
+        key_event(VK_RETURN, true),
+        key_event(VK_CONTROL, true),
+    ];
+    let sent = send_count(&inputs);
+    if sent == inputs.len() {
+        return CommitOutcome::Delivered;
+    }
+    // A key that is not down ignores its release.
+    release_keys();
+    if sent >= RETURN_DOWN {
+        CommitOutcome::MaybeDelivered
+    } else {
+        CommitOutcome::NotDelivered
+    }
+}
+
 /// Press one of the cell keys above. A batch the system accepted only in part is followed by a
 /// release of every key, so the caller's cleanup key cannot arrive with a modifier still down.
 pub(crate) fn press(key: CellKey) -> Result<(), InputError> {
     let inputs = match key {
-        CellKey::CtrlEnter => vec![
-            key_event(VK_CONTROL, false),
-            key_event(VK_RETURN, false),
-            key_event(VK_RETURN, true),
-            key_event(VK_CONTROL, true),
-        ],
         CellKey::Escape => vec![key_event(VK_ESCAPE, false), key_event(VK_ESCAPE, true)],
         CellKey::Delete => vec![key_event(VK_DELETE, false), key_event(VK_DELETE, true)],
     };
@@ -90,16 +120,20 @@ fn release_keys() {
 }
 
 fn send(inputs: &[INPUT]) -> Result<(), InputError> {
-    // SAFETY: every entry is a fully initialized keyboard event of the size passed.
-    let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
-    if sent as usize != inputs.len() {
-        return Err(if sent == 0 {
-            InputError::Refused
-        } else {
-            InputError::Partial
-        });
+    let sent = send_count(inputs);
+    if sent == inputs.len() {
+        Ok(())
+    } else if sent == 0 {
+        Err(InputError::Refused)
+    } else {
+        Err(InputError::Partial)
     }
-    Ok(())
+}
+
+/// How many of `inputs` the system inserted, in order.
+fn send_count(inputs: &[INPUT]) -> usize {
+    // SAFETY: every entry is a fully initialized keyboard event of the size passed.
+    unsafe { SendInput(inputs, size_of::<INPUT>() as i32) as usize }
 }
 
 /// One keyboard event for a Unicode code unit (`VK_PACKET` with the scan code carrying the

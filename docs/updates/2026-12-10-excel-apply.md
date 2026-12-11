@@ -22,9 +22,11 @@
   (the same rule as a confirmed typed node action), and a minimized window or a focused ribbon or
   formula bar is refused rather than typed into. The foreground is checked again immediately
   before the keys, after the selection work, so a switch to another app in between refuses instead
-  of typing there. A refused or partial key batch releases the keys and is abandoned with Escape,
-  so the cell keeps its text. The user's previous selection is restored after the edit (a
-  following undo may in turn place the selection on the edited cell).
+  of typing there. The commit events are sent in order; a batch the system accepted only in part
+  is completed by releasing the keys, an entry that stopped before the Return key is abandoned
+  with Escape so the cell keeps its text, and one that already passed the Return key is left for
+  the read-back to verify rather than reported as no write. The user's previous selection is
+  restored after the edit (a following undo may in turn place the selection on the edited cell).
 
   A data-validation rule can turn the commit into a modal dialog the adapter cannot predict, so a
   validated cell is refused, and the region fill refuses if any cell of its rectangle has a rule.
@@ -41,7 +43,9 @@
   every cell is read before the permission and again after it and the fill is refused if any
   changed or carries a validation rule, the stored address is selected, one Ctrl+Enter enters the
   value into the whole selection, every cell is read back, and one `Application.Undo` must restore
-  all of them. Region fill is gate evidence, not a tool action the model can ask for.
+  all of them. A green gate exit requires that fill proof, so a run on a single-cell selection
+  reports that the fill case was skipped and does not count as a full pass. Region fill is gate
+  evidence, not a tool action the model can ask for.
 
   The toolbar's apply card now dispatches through one content edit shape to whichever Office
   channel the captured app uses, so Excel applies the same way Word does; an Excel selection is

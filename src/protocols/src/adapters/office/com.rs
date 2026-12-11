@@ -30,7 +30,7 @@ mod binding {
     };
     use windows::core::GUID;
 
-    use super::super::native_input::{self, CellKey, InputError};
+    use super::super::native_input::{self, CellKey, CommitOutcome};
 
     use crate::adapters::dispatch::{self, Object, Session};
     use crate::adapters::live::WritePermit;
@@ -709,28 +709,30 @@ mod binding {
 
     /// Enter `value` into the selected cell(s) as one native edit: Delete for an empty value,
     /// otherwise the text committed with Ctrl+Enter. A formula-like value is typed with the
-    /// literal-text prefix so Excel stores it. Returns only once the whole entry landed; a
+    /// literal-text prefix so Excel stores it. Returns false only when no commit was sent; a
     /// refused or partial entry is abandoned with Escape so the cell keeps its text.
     fn enter_value(value: &str) -> bool {
         if value.is_empty() {
             return native_input::press(CellKey::Delete).is_ok();
         }
         let entry = format!("{}{value}", literal_prefix(value));
-        match native_input::type_text(&entry) {
-            Ok(()) => {}
-            Err(InputError::Refused) => return false,
-            Err(InputError::Partial) => {
-                // A prefix is already in the cell's editor; Escape abandons it uncommitted.
-                let _ = native_input::press(CellKey::Escape);
-                return false;
-            }
-        }
-        if native_input::press(CellKey::CtrlEnter).is_err() {
-            // The text is in the editor but not committed; Escape abandons it.
+        if native_input::type_text(&entry).is_err() {
+            // Even a fully refused batch may follow one that landed, so the editor can hold a
+            // prefix; Escape abandons it uncommitted.
             let _ = native_input::press(CellKey::Escape);
             return false;
         }
-        true
+        match native_input::commit_entry() {
+            // The Return key-down landed, so the value may be committed even though the batch
+            // was not completed; the caller's read-back decides, and Escape is not pressed
+            // because it could cancel or narrow an entry that already committed.
+            CommitOutcome::Delivered | CommitOutcome::MaybeDelivered => true,
+            CommitOutcome::NotDelivered => {
+                // The text is in the editor but not committed; Escape abandons it.
+                let _ = native_input::press(CellKey::Escape);
+                false
+            }
+        }
     }
 
     /// A cell read that tolerates the moment right after a typed commit, while Excel may still
