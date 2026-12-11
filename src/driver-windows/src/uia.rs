@@ -32,7 +32,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Ole::{
     SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
 };
-use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::System::Variant::{VARIANT, VT_BOOL};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, ExpandCollapseState as UiaExpandCollapseState, ExpandCollapseState_Collapsed,
     ExpandCollapseState_Expanded, ExpandCollapseState_LeafNode,
@@ -48,14 +48,15 @@ use windows::Win32::UI::Accessibility::{
     UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
     UIA_DataGridControlTypeId, UIA_DataItemControlTypeId, UIA_DocumentControlTypeId,
     UIA_EditControlTypeId, UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId,
-    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_ListControlTypeId,
-    UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
-    UIA_MenuItemControlTypeId, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId,
-    UIA_ScrollItemPatternId, UIA_ScrollPatternId, UIA_SelectionItemPatternId,
-    UIA_SplitButtonControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
-    UIA_TableControlTypeId, UIA_TextControlTypeId, UIA_TextPattern2Id, UIA_TextPatternId,
-    UIA_TogglePatternId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
-    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId,
+    UIA_IsReadOnlyAttributeId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
+    UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollItemPatternId,
+    UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_SplitButtonControlTypeId,
+    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId,
+    UIA_TextPattern2Id, UIA_TextPatternId, UIA_TogglePatternId, UIA_ToolBarControlTypeId,
+    UIA_ToolTipControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
+    UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, IsWindow,
@@ -1503,19 +1504,45 @@ fn type_into(
             "the node cannot take keyboard focus".into(),
         ));
     }
-    if unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
-        .is_err()
-    {
-        return Err(os(
-            "act_on_node",
-            "the node does not offer the text pattern".into(),
-        ));
-    }
-    if let Ok(value) =
+    let text_pattern =
+        unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
+            .map_err(|_| {
+                os(
+                    "act_on_node",
+                    "the node does not offer the text pattern".into(),
+                )
+            })?;
+    let value_pattern =
         unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+            .ok();
+    if let Some(value) = &value_pattern
         && unsafe { value.CurrentIsReadOnly() }.is_ok_and(|read_only| read_only.as_bool())
     {
         return Err(os("act_on_node", "the node is read-only".into()));
+    }
+    // Without a value pattern there is no read-only flag above, and a document-shaped target can
+    // expose TextPattern while accepting no edits: keys sent to it would run page or document
+    // shortcuts instead of entering text. The document range's own read-only attribute is the
+    // editability proof, and an attribute that cannot be read fails closed. A writable value
+    // pattern already proves the target takes text.
+    if value_pattern.is_none() {
+        let read_only = unsafe { text_pattern.DocumentRange() }
+            .ok()
+            .and_then(|range| {
+                // SAFETY: an attribute read on a live range; no state is changed.
+                unsafe { range.GetAttributeValue(UIA_IsReadOnlyAttributeId) }.ok()
+            })
+            .and_then(|value| text_attribute_bool(&value));
+        match read_only {
+            Some(false) => {}
+            Some(true) => return Err(os("act_on_node", "the node is read-only".into())),
+            None => {
+                return Err(os(
+                    "act_on_node",
+                    "the node does not prove it accepts text; nothing was typed".into(),
+                ));
+            }
+        }
     }
     match foreground_relative(window) {
         TypingForeground::Bound => {
@@ -2960,6 +2987,17 @@ fn password_guard(result: windows::core::Result<BOOL>) -> bool {
         Ok(password) => password.as_bool(),
         Err(_) => true,
     }
+}
+
+/// The boolean a text range attribute holds, or `None` when it is unavailable or not a boolean.
+fn text_attribute_bool(value: &VARIANT) -> Option<bool> {
+    // SAFETY: reads a live variant's tag; no ownership is taken.
+    let inner = unsafe { &value.Anonymous.Anonymous };
+    if inner.vt != VT_BOOL {
+        return None;
+    }
+    // SAFETY: the tag above says the active member is `boolVal`.
+    Some(unsafe { inner.Anonymous.boolVal }.0 != 0)
 }
 
 /// The value cap is a character count; `str::len` would measure UTF-8 bytes and reject long

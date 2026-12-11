@@ -739,14 +739,18 @@ fn shape(file: &CaseFile) -> Result<(), String> {
                         i + 1
                     ));
                 }
-                // A confirmation answers the action the earlier act left waiting.
+                // A confirmation answers the action the nearest earlier act left waiting, and
+                // only an act held to `needs-confirmation` can leave one; a literal refusal act
+                // or one expected to finish never does.
                 Step::Confirm(_)
-                    if !file.steps[..i]
-                        .iter()
-                        .any(|prior| matches!(prior, Step::Act { .. })) =>
+                    if file.steps[..i].iter().rev().find_map(|prior| match prior {
+                        Step::Act { expect, .. } => Some(expect.as_deref()),
+                        _ => None,
+                    }) != Some(Some("needs-confirmation")) =>
                 {
                     return Err(format!(
-                        "step {}: `confirm` needs an earlier `act` that asked for confirmation",
+                        "step {}: `confirm` needs an earlier `act` with `expect = \
+                         \"needs-confirmation\"`",
                         i + 1
                     ));
                 }

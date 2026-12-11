@@ -763,6 +763,37 @@ impl ToolDispatchPort for ActTools {
                 ),
             );
         }
+        // The text bounds are checked before a card can name them: a missing, empty or oversized
+        // argument can never run, so the user is never asked to confirm it. The message carries
+        // no part of the text.
+        if verb == Some(NodeVerb::Type) {
+            let text = request.args.get("text").and_then(|text| text.as_str());
+            if text.is_none_or(str::is_empty) {
+                return self.refused(
+                    call,
+                    request,
+                    ActMode::Inline,
+                    Issue::new(
+                        IssueKind::Failed,
+                        "type needs a non-empty string `text` argument",
+                    ),
+                );
+            }
+            if text.is_some_and(|text| text.chars().count() > driver::MAX_INPUT_TEXT_CHARS) {
+                return self.refused(
+                    call,
+                    request,
+                    ActMode::Inline,
+                    Issue::new(
+                        IssueKind::Failed,
+                        format!(
+                            "type accepts at most {} characters; nothing was typed",
+                            driver::MAX_INPUT_TEXT_CHARS
+                        ),
+                    ),
+                );
+            }
+        }
         // A platform that cannot read a popup is refused before the press: pressing and then
         // reporting Unsupported would leave a menu open that nothing can address.
         if verb == Some(NodeVerb::OpenMenu) && !self.gate.driver().supports_popup_tree() {
@@ -2213,6 +2244,37 @@ mod tests {
             ActionOutcome::NotDone(ref issue) if issue.kind == IssueKind::Unsupported
         ));
         assert_eq!(control.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_type_without_a_bounded_text_is_refused_before_the_card() {
+        let oversized = "x".repeat(driver::MAX_INPUT_TEXT_CHARS + 1);
+        for args in [
+            serde_json::json!({}),
+            serde_json::json!({ "text": "" }),
+            serde_json::json!({ "text": oversized }),
+        ] {
+            let (tools, control, _) = tools_with_state(
+                policy(&["type"], &[]),
+                found_in(text_snapshot(Some(""), false)),
+                Some(binding()),
+            );
+            let mut request = type_request("hello");
+            request.args = args;
+            let result = tools.call(&act_call(request), &Cancel::default());
+            assert_eq!(result.issues[0].kind, IssueKind::Failed);
+            assert!(
+                !result.issues[0].message.contains("xxxx"),
+                "the message carries no text"
+            );
+            // The refusal is recorded but is not a card, and nothing reached the driver.
+            let offer = tools.take_offer().expect("the refusal is recorded");
+            assert!(matches!(
+                offer.report.outcome,
+                ActionOutcome::NotDone(ref issue) if issue.kind == IssueKind::Failed
+            ));
+            assert_eq!(control.calls.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[test]

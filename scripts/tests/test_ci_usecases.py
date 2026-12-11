@@ -492,9 +492,20 @@ def test_a_confirm_needs_an_earlier_act_in_a_live_case(tmp_path):
     assert any("`confirm` needs an earlier `act`" in p for p in found)
 
 
-def test_a_confirm_after_an_act_is_accepted(tmp_path):
-    text = LIVE_CASE + '[[steps]]\nconfirm = "verified"\n'
+def test_a_confirm_after_a_needs_confirmation_act_is_accepted(tmp_path):
+    text = LIVE_CASE.replace(
+        'act = { snapshot = "first", node = "toggle", verb = "toggle", expect_issue = "expired" }',
+        'act = { snapshot = "first", node = "toggle", verb = "toggle", '
+        'expect = "needs-confirmation" }',
+    )
+    text += '[[steps]]\nconfirm = "verified"\n'
     assert problems(live_tree(tmp_path, text)) == []
+
+
+def test_a_confirm_after_a_refusal_act_is_rejected(tmp_path):
+    text = LIVE_CASE + '[[steps]]\nconfirm = "verified"\n'
+    found = problems(live_tree(tmp_path, text))
+    assert any("needs an earlier `act` with" in p for p in found)
 
 
 def test_a_lone_confirm_makes_a_case_live(tmp_path):
