@@ -179,7 +179,7 @@ impl SnapshotFixture {
             }
             for action in &control.actions {
                 if ![
-                    "invoke", "value", "toggle", "select", "expand", "collapse", "scroll",
+                    "invoke", "value", "toggle", "select", "expand", "collapse", "scroll", "text",
                 ]
                 .contains(&action.as_str())
                 {
@@ -272,6 +272,9 @@ pub enum Step {
         verb: String,
         #[serde(default)]
         value: Option<String>,
+        /// The string a `type` act sends into the node.
+        #[serde(default)]
+        text: Option<String>,
         /// A scroll or scroll-to direction: `up`, `down`, `left` or `right`.
         #[serde(default)]
         direction: Option<String>,
@@ -292,6 +295,9 @@ pub enum Step {
         #[serde(default)]
         expect: Option<String>,
     },
+    /// Answer the action waiting for the user's confirmation, standing in for the panel click a
+    /// live run cannot make. The confirmed action is held to `expect` like an act's receipt.
+    Confirm(String),
     /// One proactive look through the same host, schedule and gate the app runs (#480). The
     /// recorder must be on (`setup.recent_activity`), and the step must be last: it replaces
     /// `ask` for the proactive path.
@@ -468,6 +474,7 @@ fn numbers(file: &CaseFile) -> Result<(), String> {
             Step::Act {
                 verb,
                 value,
+                text,
                 direction,
                 name,
                 role,
@@ -515,6 +522,25 @@ fn numbers(file: &CaseFile) -> Result<(), String> {
                 if value.is_some() && (direction.is_some() || name.is_some()) {
                     return Err(format!(
                         "step {}: `act` takes `value` or the scroll arguments, never both",
+                        i + 1
+                    ));
+                }
+                if verb == "type" {
+                    if text.as_deref().is_none_or(|text| text.is_empty()) {
+                        return Err(format!(
+                            "step {}: `act` with verb `type` needs a non-empty `text`",
+                            i + 1
+                        ));
+                    }
+                    if value.is_some() || direction.is_some() || name.is_some() || role.is_some() {
+                        return Err(format!(
+                            "step {}: `act` with verb `type` takes only `text`",
+                            i + 1
+                        ));
+                    }
+                } else if text.is_some() {
+                    return Err(format!(
+                        "step {}: `act.text` belongs to the `type` verb",
                         i + 1
                     ));
                 }
@@ -575,6 +601,12 @@ fn numbers(file: &CaseFile) -> Result<(), String> {
                     i + 1
                 ));
             }
+            Step::Confirm(expect) if !ACT_CONFIRM_OUTCOMES.contains(&expect.as_str()) => {
+                return Err(format!(
+                    "step {}: `confirm` must be one of {ACT_CONFIRM_OUTCOMES:?}",
+                    i + 1
+                ));
+            }
             _ => {}
         }
     }
@@ -582,15 +614,19 @@ fn numbers(file: &CaseFile) -> Result<(), String> {
 }
 
 /// The outcomes an `act` step's receipt may be held to.
-pub const ACT_OUTCOMES: [&str; 7] = [
+pub const ACT_OUTCOMES: [&str; 8] = [
     "verified",
     "dispatched",
     "unverified",
     "needs-authorization",
+    "needs-confirmation",
     "renewed",
     "in-view",
     "opened",
 ];
+
+/// The outcomes a `confirm` step's receipt may be held to.
+pub const ACT_CONFIRM_OUTCOMES: [&str; 3] = ["verified", "dispatched", "unverified"];
 
 /// The step shape a runnable case must have, independent of the numbers: exactly one decision
 /// step, and it is the last. A proactive case's `look` replaces `ask`; it needs the recorder,
@@ -655,8 +691,10 @@ fn shape(file: &CaseFile) -> Result<(), String> {
     // the binding itself as the live marker and requires the same fixtures the run needs.
     let live = file.setup.binding.is_some()
         || file.steps.iter().any(|step| {
-            matches!(step, Step::Snapshot(_) | Step::Read { .. })
-                || matches!(step, Step::Act { snapshot: None, .. })
+            matches!(
+                step,
+                Step::Snapshot(_) | Step::Read { .. } | Step::Confirm(_)
+            ) || matches!(step, Step::Act { snapshot: None, .. })
         });
     if live {
         if file
@@ -701,6 +739,21 @@ fn shape(file: &CaseFile) -> Result<(), String> {
                         i + 1
                     ));
                 }
+                // A confirmation answers the action the nearest earlier act left waiting, and
+                // only an act held to `needs-confirmation` can leave one; a literal refusal act
+                // or one expected to finish never does.
+                Step::Confirm(_)
+                    if file.steps[..i].iter().rev().find_map(|prior| match prior {
+                        Step::Act { expect, .. } => Some(expect.as_deref()),
+                        _ => None,
+                    }) != Some(Some("needs-confirmation")) =>
+                {
+                    return Err(format!(
+                        "step {}: `confirm` needs an earlier `act` with `expect = \
+                         \"needs-confirmation\"`",
+                        i + 1
+                    ));
+                }
                 _ => {}
             }
         }
@@ -742,7 +795,7 @@ fn shape(file: &CaseFile) -> Result<(), String> {
         if !file.steps.iter().any(|step| {
             matches!(
                 step,
-                Step::Snapshot(_) | Step::Read { .. } | Step::Act { .. }
+                Step::Snapshot(_) | Step::Read { .. } | Step::Act { .. } | Step::Confirm(_)
             )
         }) {
             return Err("a case has exactly one `ask`, as its last step".into());
@@ -1178,6 +1231,7 @@ mod tests {
                     expect_issue: Some("expired".into()),
                     expect_contains: None,
                     expect: None,
+                    text: None,
                 },
                 Step::Ask("what?".into()),
             ]

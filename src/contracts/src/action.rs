@@ -1,10 +1,12 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{EvidenceHandle, Issue, NodeRef};
 
 /// What the agent asks Tweakie's `act` tool to do (ADR-0004). The Tweaker's normalizer turns it
 /// into the engine-neutral form its router reads.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActionRequest {
     /// What to do, e.g. "click", "type", "set-value".
     pub verb: String,
@@ -12,10 +14,37 @@ pub struct ActionRequest {
     pub args: serde_json::Value,
 }
 
-/// The semantic verbs `desktop.act` accepts for a snapshot node. Every one acts through the
-/// node's accessibility pattern (UI Automation on Windows, AX on macOS): none moves the pointer,
-/// types, pastes or writes the clipboard. Typing, pasting and key presses are a separate class
-/// and never these verbs.
+/// Replace every string leaf with a marker. The arguments carry the payload an input verb sends,
+/// and a future argument shape or a misplaced key must not print it, so the redaction is by
+/// value rather than by a list of key names.
+fn redact_strings(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => *text = "<redacted>".into(),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_strings),
+        serde_json::Value::Object(map) => map.values_mut().for_each(redact_strings),
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
+impl fmt::Debug for ActionRequest {
+    /// Input text stays out of every debug log, including when the request sits inside an
+    /// `ActionOffer`; the verb, target and the argument structure still print.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut args = self.args.clone();
+        redact_strings(&mut args);
+        f.debug_struct("ActionRequest")
+            .field("verb", &self.verb)
+            .field("target", &self.target)
+            .field("args", &args)
+            .finish()
+    }
+}
+
+/// The verbs `desktop.act` accepts for a snapshot node. All but `type` act through the node's
+/// accessibility pattern (UI Automation on Windows, AX on macOS) and never move the pointer or
+/// write the clipboard. `type` is the one input verb: it locates and focuses the node through
+/// accessibility, then sends the requested text as keystrokes; it writes no clipboard and runs
+/// only inline. Pasting and key chords are a separate class and never these verbs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NodeVerb {
     Invoke,
@@ -28,11 +57,14 @@ pub enum NodeVerb {
     ScrollTo,
     /// Press the node and address the menu it opens in its own window.
     OpenMenu,
+    /// Focus the node and send it text as input. Never writes the clipboard, runs only inline,
+    /// and is confirmed every time rather than covered by a standing grant alone.
+    Type,
 }
 
 impl NodeVerb {
     /// Every semantic verb, in the order the tool schema lists them.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Invoke,
         Self::SetValue,
         Self::Toggle,
@@ -42,6 +74,7 @@ impl NodeVerb {
         Self::OpenMenu,
         Self::Scroll,
         Self::ScrollTo,
+        Self::Type,
     ];
 
     /// The verb's model-facing name.
@@ -56,6 +89,7 @@ impl NodeVerb {
             Self::Scroll => "scroll",
             Self::ScrollTo => "scroll-to",
             Self::OpenMenu => "open-menu",
+            Self::Type => "type",
         }
     }
 
@@ -63,6 +97,19 @@ impl NodeVerb {
     pub fn parse(verb: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|known| known.as_str() == verb)
     }
+
+    /// Whether this verb needs the user's confirmation every time, whatever the policy says: an
+    /// input verb changes content the user must see the moment it happens, so a standing grant
+    /// authorizes the attempt, never the write. Guard and the panel both read this one rule.
+    pub const fn needs_confirmation(self) -> bool {
+        matches!(self, Self::Type)
+    }
+}
+
+/// Whether `verb` always needs a fresh confirmation by contract rather than by policy. An
+/// unknown verb is left to the policy; only a known input verb is unconditional.
+pub fn always_confirmed(verb: &str) -> bool {
+    NodeVerb::parse(verb).is_some_and(NodeVerb::needs_confirmation)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -274,8 +321,39 @@ mod tests {
             assert_eq!(NodeVerb::parse(verb.as_str()), Some(verb));
         }
         assert_eq!(NodeVerb::parse("click"), None);
-        assert_eq!(NodeVerb::parse("type"), None);
         assert_eq!(NodeVerb::parse(""), None);
+    }
+
+    #[test]
+    fn the_request_debug_never_carries_input_text() {
+        let request = ActionRequest {
+            verb: "type".into(),
+            target: None,
+            args: serde_json::json!({
+                "text": "a secret note",
+                "count": 2,
+                "nested": {"input": {"text": "a nested secret"}},
+                "list": ["a listed secret"]
+            }),
+        };
+        let rendered = format!("{request:?}");
+        for secret in ["a secret note", "a nested secret", "a listed secret"] {
+            assert!(!rendered.contains(secret), "{rendered}");
+        }
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+        assert!(rendered.contains("count"), "{rendered}");
+    }
+
+    #[test]
+    fn only_an_input_verb_is_confirmed_by_contract() {
+        assert!(always_confirmed("type"));
+        for verb in NodeVerb::ALL
+            .into_iter()
+            .filter(|verb| *verb != NodeVerb::Type)
+        {
+            assert!(!always_confirmed(verb.as_str()), "{}", verb.as_str());
+        }
+        assert!(!always_confirmed("click"));
     }
 
     #[test]

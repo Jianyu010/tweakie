@@ -27,6 +27,7 @@ mod process;
 mod proxy;
 mod screen;
 mod screenshot;
+mod send_text;
 mod uia;
 mod winevent;
 
@@ -235,6 +236,10 @@ impl OsDriver for WindowsDriver {
     }
 
     fn supports_popup_tree(&self) -> bool {
+        true
+    }
+
+    fn supports_input(&self) -> bool {
         true
     }
 

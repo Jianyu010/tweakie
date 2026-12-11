@@ -2485,7 +2485,7 @@ fn node_actions(args: Vec<String>) -> ExitCode {
     let Some(root) = foreground_tree("node actions gate") else {
         return ExitCode::FAILURE;
     };
-    let mut stats: BTreeMap<String, [usize; 8]> = BTreeMap::new();
+    let mut stats: BTreeMap<String, [usize; 9]> = BTreeMap::new();
     let mut totals = ActionTotals::default();
     count_actions(&root, &mut stats, &mut totals);
     println!(
@@ -2496,12 +2496,9 @@ fn node_actions(args: Vec<String>) -> ExitCode {
         totals.with_actions,
         totals.unaddressable
     );
-    let codes = [
-        "invoke", "value", "toggle", "select", "expand", "collapse", "scroll",
-    ];
     for (role, counts) in &stats {
         let mut line = format!("node actions gate: {role} {} nodes", counts[0]);
-        for (index, code) in codes.iter().enumerate() {
+        for (index, (code, _)) in ACTION_CODES.iter().enumerate() {
             let count = counts[index + 1];
             if count > 0 {
                 line.push_str(&format!(", {code} {count}"));
@@ -2531,7 +2528,7 @@ struct ActionTotals {
 
 fn count_actions(
     node: &UiNode,
-    stats: &mut BTreeMap<String, [usize; 8]>,
+    stats: &mut BTreeMap<String, [usize; 9]>,
     totals: &mut ActionTotals,
 ) {
     totals.nodes += 1;
@@ -2548,7 +2545,7 @@ fn count_actions(
         if !node.actions.is_empty() {
             totals.with_actions += 1;
         }
-        let counts = stats.entry(format!("{:?}", node.role)).or_insert([0; 8]);
+        let counts = stats.entry(format!("{:?}", node.role)).or_insert([0; 9]);
         counts[0] += 1;
         for action in &node.actions {
             counts[action_index(*action) + 1] += 1;
@@ -2561,16 +2558,25 @@ fn count_actions(
     }
 }
 
+/// One ordered table for the action counters: the label a bucket prints and the bucket a kind
+/// counts into cannot drift apart. `counts[0]` is the node count, so a kind's bucket is its
+/// index plus one.
+const ACTION_CODES: [(&str, NodeActionKind); 8] = [
+    ("invoke", NodeActionKind::Invoke),
+    ("value", NodeActionKind::Value),
+    ("toggle", NodeActionKind::Toggle),
+    ("select", NodeActionKind::Select),
+    ("expand", NodeActionKind::Expand),
+    ("collapse", NodeActionKind::Collapse),
+    ("scroll", NodeActionKind::Scroll),
+    ("text", NodeActionKind::Text),
+];
+
 fn action_index(action: NodeActionKind) -> usize {
-    match action {
-        NodeActionKind::Invoke => 0,
-        NodeActionKind::Value => 1,
-        NodeActionKind::Toggle => 2,
-        NodeActionKind::Select => 3,
-        NodeActionKind::Expand => 4,
-        NodeActionKind::Collapse => 5,
-        NodeActionKind::Scroll => 6,
-    }
+    ACTION_CODES
+        .iter()
+        .position(|(_, kind)| *kind == action)
+        .expect("every action kind has a bucket")
 }
 
 /// The live node-state gate: snapshots the window in front and prints, per interactive role,
@@ -3135,6 +3141,13 @@ mod tests {
     }
 
     #[test]
+    fn every_action_counts_into_the_bucket_its_label_prints() {
+        for (index, (_, kind)) in ACTION_CODES.iter().enumerate() {
+            assert_eq!(action_index(*kind), index);
+        }
+    }
+
+    #[test]
     fn a_truncated_proposal_diff_is_not_a_refusal() {
         let truncated = [Issue::new(
             IssueKind::Downgraded,
@@ -3195,7 +3208,7 @@ mod tests {
             totals.misreported, 1,
             "a non-interactive node must not report actions"
         );
-        assert_eq!(stats["Button"], [1, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(stats["Button"], [1, 1, 0, 0, 0, 0, 0, 0, 0]);
     }
 
     #[test]

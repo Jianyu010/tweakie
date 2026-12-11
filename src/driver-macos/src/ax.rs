@@ -600,6 +600,7 @@ pub fn act_on_node(
                 AXError::Success => Ok(NodeActionResult {
                     dispatched: true,
                     observed_value: None,
+                    value_before: None,
                     // State and target observation are Windows-only for now; unknown here.
                     state: NodeState::default(),
                     observation: NodeObservation::default(),
@@ -662,14 +663,18 @@ pub fn act_on_node(
             Ok(NodeActionResult {
                 dispatched: true,
                 observed_value: observed,
+                value_before: None,
                 // State and target observation are Windows-only for now; unknown here.
                 state: NodeState::default(),
                 observation: NodeObservation::default(),
             })
         }
         // The semantic state verbs are not implemented on this platform yet. Reporting
-        // Unsupported keeps the interface identical and lets the ladder fall through.
-        NodeAction::Toggle
+        // Unsupported keeps the interface identical and lets the ladder fall through. The input
+        // verb never reaches this function — the driver refuses it before it walks the tree —
+        // but the match still names it so the arm stays exhaustive.
+        NodeAction::Type(_)
+        | NodeAction::Toggle
         | NodeAction::Select
         | NodeAction::Expand
         | NodeAction::Collapse

@@ -486,6 +486,58 @@ def test_a_live_act_names_an_earlier_snapshot_label(tmp_path):
     assert any("needs an earlier `snapshot` step" in p for p in found)
 
 
+def test_a_confirm_needs_an_earlier_act_in_a_live_case(tmp_path):
+    text = LIVE_CASE.split("[[steps]]")[0] + '[[steps]]\nconfirm = "verified"\n'
+    found = problems(live_tree(tmp_path, text))
+    assert any("`confirm` needs an earlier `act`" in p for p in found)
+
+
+def test_a_confirm_after_a_needs_confirmation_act_is_accepted(tmp_path):
+    text = LIVE_CASE.replace(
+        'act = { snapshot = "first", node = "toggle", verb = "toggle", expect_issue = "expired" }',
+        'act = { snapshot = "first", node = "toggle", verb = "toggle", '
+        'expect = "needs-confirmation" }',
+    )
+    text += '[[steps]]\nconfirm = "verified"\n'
+    assert problems(live_tree(tmp_path, text)) == []
+
+
+def test_a_confirm_after_a_refusal_act_is_rejected(tmp_path):
+    text = LIVE_CASE + '[[steps]]\nconfirm = "verified"\n'
+    found = problems(live_tree(tmp_path, text))
+    assert any("needs an earlier `act` with" in p for p in found)
+
+
+def test_a_confirm_after_a_wait_keeps_the_needs_confirmation_act(tmp_path):
+    text = LIVE_CASE.replace(
+        'act = { snapshot = "first", node = "toggle", verb = "toggle", expect_issue = "expired" }',
+        'act = { snapshot = "first", node = "toggle", verb = "toggle", '
+        'expect = "needs-confirmation" }',
+    )
+    text += '[[steps]]\nwait = 1\n[[steps]]\nconfirm = "verified"\n'
+    assert problems(live_tree(tmp_path, text)) == []
+
+
+def test_a_confirm_after_a_later_refusal_act_is_rejected(tmp_path):
+    text = LIVE_CASE.replace(
+        'act = { snapshot = "first", node = "toggle", verb = "toggle", expect_issue = "expired" }',
+        'act = { snapshot = "first", node = "toggle", verb = "toggle", '
+        'expect = "needs-confirmation" }\n\n[[steps]]\n'
+        'act = { snapshot = "first", node = "toggle", verb = "toggle", '
+        'expect_issue = "expired" }',
+    )
+    text += '[[steps]]\nconfirm = "verified"\n'
+    found = problems(live_tree(tmp_path, text))
+    assert any("needs an earlier `act` with" in p for p in found)
+
+
+def test_a_lone_confirm_makes_a_case_live(tmp_path):
+    text = LIVE_CASE.split("[[steps]]")[0].replace('binding = "powershell.exe"\n', "")
+    text += '[[steps]]\nconfirm = "verified"\n'
+    found = problems(live_tree(tmp_path, text))
+    assert any("a live step needs `setup.binding`" in p for p in found)
+
+
 def test_a_non_live_act_with_an_outcome_is_rejected(tmp_path):
     ask = '[[steps]]\nask = "what is this?"'
     with_act = (
@@ -495,6 +547,27 @@ def test_a_non_live_act_with_an_outcome_is_rejected(tmp_path):
     text = case().replace(ask, with_act, 1)
     found = problems(tree(tmp_path, ("one", text)))
     assert any("`act.expect` needs a live case with `setup.binding`" in p for p in found)
+
+
+def type_live_case(args: str) -> str:
+    """The live case plus a failing type act carrying `args` (empty for none)."""
+    extra = f"{args}, " if args else ""
+    return LIVE_CASE + (
+        '[[steps]]\nact = { snapshot = "first", node = "toggle", verb = "type", '
+        f'{extra}expect_issue = "expired" }}\n'
+    )
+
+
+def test_a_type_act_takes_whitespace_only_text(tmp_path):
+    assert problems(live_tree(tmp_path, type_live_case('text = " "'))) == []
+
+
+def test_a_type_act_needs_a_non_empty_text(tmp_path):
+    missing = type_live_case("")
+    empty = type_live_case('text = ""')
+    for name, text in (("missing", missing), ("empty", empty)):
+        found = problems(live_tree(tmp_path / name, text))
+        assert any("verb `type` needs a non-empty `text`" in p for p in found)
 
 
 def test_a_non_utf8_snapshot_fixture_is_reported_not_crashed(tmp_path):
