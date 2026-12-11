@@ -549,6 +549,27 @@ def test_a_non_live_act_with_an_outcome_is_rejected(tmp_path):
     assert any("`act.expect` needs a live case with `setup.binding`" in p for p in found)
 
 
+def type_live_case(args: str) -> str:
+    """The live case plus a failing type act carrying `args` (empty for none)."""
+    extra = f"{args}, " if args else ""
+    return LIVE_CASE + (
+        '[[steps]]\nact = { snapshot = "first", node = "toggle", verb = "type", '
+        f'{extra}expect_issue = "expired" }}\n'
+    )
+
+
+def test_a_type_act_takes_whitespace_only_text(tmp_path):
+    assert problems(live_tree(tmp_path, type_live_case('text = " "'))) == []
+
+
+def test_a_type_act_needs_a_non_empty_text(tmp_path):
+    missing = type_live_case("")
+    empty = type_live_case('text = ""')
+    for name, text in (("missing", missing), ("empty", empty)):
+        found = problems(live_tree(tmp_path / name, text))
+        assert any("verb `type` needs a non-empty `text`" in p for p in found)
+
+
 def test_a_non_utf8_snapshot_fixture_is_reported_not_crashed(tmp_path):
     root = live_tree(tmp_path)
     controls = root / "demo" / "fixtures" / "controls.toml"

@@ -580,9 +580,11 @@ def check_steps(where: str, c: Case) -> list[str]:
                     )
                 if "role" in value and not value["role"].strip():
                     out.append(f"{where}: step {i} `act.role` must not be blank")
-                # `type` carries its string in `text`; no other verb reads it.
+                # `type` carries its string in `text`; no other verb reads it. Like the loader,
+                # only an empty string is refused: spaces are text a field may legitimately take.
                 if value["verb"] == "type":
-                    if not value.get("text", "").strip():
+                    text = value.get("text")
+                    if not isinstance(text, str) or text == "":
                         out.append(
                             f"{where}: step {i} `act` with verb `type` needs a non-empty `text`"
                         )
