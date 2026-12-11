@@ -8,7 +8,13 @@ use std::time::Instant;
 use common::Cancel;
 use contracts::{Issue, IssueKind};
 
+use crate::adapters::live::WritePermit;
+
 use super::super::content::{ExcelContentBackend, ExcelContentSnapshot, ExcelTarget};
+use super::super::excel_edit::{
+    ExcelEdit, ExcelEditBackend, ExcelEditOutcome, ExcelFillRoundTrip, ExcelRegionFill,
+    ExcelRoundTrip,
+};
 use super::super::{OfficeApp, OfficeBackend, OfficeSnapshot};
 
 pub(crate) struct ComBackend;
@@ -27,6 +33,47 @@ impl ExcelContentBackend for ComBackend {
              AppleScript/accessibility adapter",
         ))
     }
+}
+
+impl ExcelEditBackend for ComBackend {
+    fn apply(
+        &self,
+        _: ExcelEdit,
+        _: Option<Instant>,
+        _: &Cancel,
+        _: WritePermit,
+    ) -> Result<ExcelEditOutcome, Issue> {
+        Err(edit_unsupported())
+    }
+
+    fn apply_and_undo(
+        &self,
+        _: ExcelEdit,
+        _: Option<Instant>,
+        _: &Cancel,
+        _: WritePermit,
+    ) -> Result<ExcelRoundTrip, Issue> {
+        Err(edit_unsupported())
+    }
+
+    fn fill_and_undo(
+        &self,
+        _: ExcelRegionFill,
+        _: Option<Instant>,
+        _: &Cancel,
+        _: WritePermit,
+    ) -> Result<ExcelFillRoundTrip, Issue> {
+        Err(edit_unsupported())
+    }
+}
+
+/// Excel cell edits are typed through COM and native input on Windows only.
+fn edit_unsupported() -> Issue {
+    Issue::new(
+        IssueKind::Unsupported,
+        "Excel cell edits use COM on Windows; macOS needs a separate AppleScript/accessibility \
+         adapter",
+    )
 }
 
 impl OfficeBackend for ComBackend {
