@@ -1,0 +1,42 @@
+id = "live-paste"
+title = "Paste focuses an advertising field, asks its own confirmation, and restores the clipboard"
+tier = "weekly"
+status = "probation"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["any"]
+repeats = 1
+budget_minutes = 2
+notes = """
+Live on the committed WPF fixture app; there is no nightly Windows desktop, so this runs
+when a person selects it on Windows. The clipboard must hold text only (copy a short text
+first): the action saves it, writes the pasted text, pastes, and restores the original, and a
+clipboard holding anything else is refused untouched by design. The field starts empty and
+advertises `text`, so a granted `paste` still asks for confirmation and nothing runs: the
+receipt says needs-confirmation and reports no dispatch. The confirmed action focuses the
+field in the bound window, pastes through the clipboard, and verifies the changed value; an
+unrecovered clipboard is reported as an issue, which fails this step, so a PASS means the
+original came back.
+"""
+
+[setup]
+recent_activity = false
+allow = ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"]
+policy = "../../fixtures/policy-paste.json"
+binding = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+snapshot = "../../fixtures/windows-paste.toml"
+
+[[steps]]
+open = { app = "powershell.exe", file = "../../fixtures/windows-paste.ps1" }
+
+[[steps]]
+wait = 2.0
+
+[[steps]]
+snapshot = "controls"
+
+[[steps]]
+act = { node = "field", verb = "paste", text = "pasted", expect = "needs-confirmation" }
+
+[[steps]]
+confirm = "verified"

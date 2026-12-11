@@ -1,0 +1,8 @@
+# The stable identities of windows-paste.ps1 (a WPF window with one text field). The field
+# advertises both writes: the value one and the input one (`text`), which is what a `paste` needs.
+
+[[control]]
+alias = "field"
+role = "Edit"
+name = "Fixture paste field"
+actions = ["value", "text"]

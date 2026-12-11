@@ -272,7 +272,7 @@ pub enum Step {
         verb: String,
         #[serde(default)]
         value: Option<String>,
-        /// The string a `type` act sends into the node.
+        /// The string a `type` or `paste` act sends into the node.
         #[serde(default)]
         text: Option<String>,
         /// A scroll or scroll-to direction: `up`, `down`, `left` or `right`.
@@ -525,22 +525,22 @@ fn numbers(file: &CaseFile) -> Result<(), String> {
                         i + 1
                     ));
                 }
-                if verb == "type" {
+                if matches!(verb.as_str(), "type" | "paste") {
                     if text.as_deref().is_none_or(|text| text.is_empty()) {
                         return Err(format!(
-                            "step {}: `act` with verb `type` needs a non-empty `text`",
+                            "step {}: `act` with verb `{verb}` needs a non-empty `text`",
                             i + 1
                         ));
                     }
                     if value.is_some() || direction.is_some() || name.is_some() || role.is_some() {
                         return Err(format!(
-                            "step {}: `act` with verb `type` takes only `text`",
+                            "step {}: `act` with verb `{verb}` takes only `text`",
                             i + 1
                         ));
                     }
                 } else if text.is_some() {
                     return Err(format!(
-                        "step {}: `act.text` belongs to the `type` verb",
+                        "step {}: `act.text` belongs to the `type` and `paste` verbs",
                         i + 1
                     ));
                 }

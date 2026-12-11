@@ -455,8 +455,11 @@ impl OsDriver for MacDriver {
     fn act_on_node(&self, request: &NodeActionRequest) -> Result<NodeActionResult> {
         // Input synthesis is Windows-only for now; the interface stays and answers Unsupported
         // before any accessibility check or focus change.
-        if matches!(request.action, driver::NodeAction::Type(_)) {
-            return Err(DriverError::unsupported("type", Platform::MacOs));
+        if matches!(
+            request.action,
+            driver::NodeAction::Type(_) | driver::NodeAction::Paste(_)
+        ) {
+            return Err(DriverError::unsupported("input", Platform::MacOs));
         }
         autoreleasepool(|_| {
             if !ax::trusted() {

@@ -580,20 +580,23 @@ def check_steps(where: str, c: Case) -> list[str]:
                     )
                 if "role" in value and not value["role"].strip():
                     out.append(f"{where}: step {i} `act.role` must not be blank")
-                # `type` carries its string in `text`; no other verb reads it. Like the loader,
-                # only an empty string is refused: spaces are text a field may legitimately take.
-                if value["verb"] == "type":
+                # The input verbs carry their string in `text`; no other verb reads it. Like the
+                # loader, only an empty string is refused: spaces are text a field may take.
+                if value["verb"] in ("type", "paste"):
+                    verb = value["verb"]
                     text = value.get("text")
                     if not isinstance(text, str) or text == "":
                         out.append(
-                            f"{where}: step {i} `act` with verb `type` needs a non-empty `text`"
+                            f"{where}: step {i} `act` with verb `{verb}` needs a non-empty `text`"
                         )
                     if any(k in value for k in ("value", "direction", "name", "role")):
                         out.append(
-                            f"{where}: step {i} `act` with verb `type` takes only `text`"
+                            f"{where}: step {i} `act` with verb `{verb}` takes only `text`"
                         )
                 elif "text" in value:
-                    out.append(f"{where}: step {i} `act.text` belongs to the `type` verb")
+                    out.append(
+                        f"{where}: step {i} `act.text` belongs to the `type` and `paste` verbs"
+                    )
         elif kind == "confirm" and (
             not isinstance(value, str) or value not in CONFIRM_OUTCOMES
         ):

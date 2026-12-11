@@ -562,6 +562,15 @@ def test_a_type_act_takes_whitespace_only_text(tmp_path):
     assert problems(live_tree(tmp_path, type_live_case('text = " "'))) == []
 
 
+def test_a_paste_act_needs_its_text(tmp_path):
+    text = LIVE_CASE + (
+        '[[steps]]\nact = { snapshot = "first", node = "toggle", verb = "paste", '
+        'expect_issue = "expired" }\n'
+    )
+    found = problems(live_tree(tmp_path, text))
+    assert any("verb `paste` needs a non-empty `text`" in p for p in found)
+
+
 def test_a_type_act_needs_a_non_empty_text(tmp_path):
     missing = type_live_case("")
     empty = type_live_case('text = ""')

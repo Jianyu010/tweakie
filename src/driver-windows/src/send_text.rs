@@ -9,11 +9,14 @@ use std::mem::size_of;
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY,
+    KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_CONTROL,
 };
 
 /// Code units per `SendInput` call: each becomes a key-down and a key-up event.
 const BATCH: usize = 64;
+
+/// 'V' is the virtual-key code the paste shortcut uses.
+const V: u16 = 0x56;
 
 /// Why input injection stopped. Neither variant carries the text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +54,58 @@ pub(crate) fn send_text(text: &str) -> Result<(), SendError> {
     Ok(())
 }
 
+/// Press Ctrl+V into whatever holds the keyboard focus. The caller has written the text to the
+/// clipboard and established that the focus is the node it focused. A partial insertion releases
+/// both keys before reporting, so a chord cut in half cannot leave Control held down.
+pub(crate) fn send_paste_chord() -> Result<(), SendError> {
+    let inputs = paste_events();
+    // SAFETY: every entry is a fully initialized keyboard event of the size passed.
+    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    if sent as usize != inputs.len() {
+        if sent != 0 {
+            // SendInput inserts a prefix; an up for a key that did go down frees it, and an up
+            // for one that did not is harmless.
+            let releases = [key_event(V, true), key_event(VK_CONTROL.0, true)];
+            // SAFETY: every entry is a fully initialized keyboard event of the size passed.
+            let _ = unsafe { SendInput(&releases, size_of::<INPUT>() as i32) };
+            return Err(SendError::Partial);
+        }
+        return Err(SendError::Refused);
+    }
+    Ok(())
+}
+
+/// The chord in one `SendInput` call: Ctrl down, V down, V up, Ctrl up. One call keeps another
+/// program from interleaving its own key events between the halves.
+fn paste_events() -> [INPUT; 4] {
+    [
+        key_event(VK_CONTROL.0, false),
+        key_event(V, false),
+        key_event(V, true),
+        key_event(VK_CONTROL.0, true),
+    ]
+}
+
+/// One key event for a virtual-key code.
+fn key_event(vk: u16, up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: 0,
+                dwFlags: if up {
+                    KEYBD_EVENT_FLAGS(KEYEVENTF_KEYUP.0)
+                } else {
+                    KEYBD_EVENT_FLAGS(0)
+                },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
 /// One keyboard event for a Unicode code unit (`VK_PACKET` with the scan code carrying the
 /// character).
 fn event(scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
@@ -86,6 +141,26 @@ mod tests {
         assert_eq!(down.dwFlags.0 & KEYEVENTF_UNICODE.0, KEYEVENTF_UNICODE.0);
         assert_eq!(down.dwFlags.0 & KEYEVENTF_KEYUP.0, 0);
         assert_ne!(up.dwFlags.0 & KEYEVENTF_KEYUP.0, 0);
+    }
+
+    #[test]
+    fn the_paste_chord_holds_ctrl_around_v() {
+        let events = paste_events();
+        // SAFETY: every event was built by `key_event`, so the keyboard union member is active.
+        let keys: Vec<_> = events
+            .iter()
+            .map(|input| unsafe { input.Anonymous.ki })
+            .collect();
+        assert_eq!(
+            keys.iter().map(|key| key.wVk.0).collect::<Vec<_>>(),
+            vec![VK_CONTROL.0, 0x56, 0x56, VK_CONTROL.0]
+        );
+        assert_eq!(
+            keys.iter()
+                .map(|key| key.dwFlags.0 & KEYEVENTF_KEYUP.0 != 0)
+                .collect::<Vec<_>>(),
+            vec![false, false, true, true]
+        );
     }
 
     #[test]
