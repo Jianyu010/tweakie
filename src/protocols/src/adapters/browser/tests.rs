@@ -33,6 +33,7 @@ fn text(selection: Option<&str>, document: &str) -> BrowserText {
     BrowserText {
         mode: BrowserTextMode::Text,
         selection: selection.map(str::to_owned),
+        selection_truncated: false,
         document: Some(document.to_owned()),
         document_truncated: false,
     }
@@ -254,11 +255,42 @@ fn a_slice_past_the_platform_bound_is_marked_truncated() {
 }
 
 #[test]
+fn a_selection_past_the_platform_bound_is_marked_truncated() {
+    let body: String = (0..MAX_BROWSER_DOCUMENT_CHARS).map(|_| 's').collect();
+    let mut truncated = text(Some(&body), "page");
+    truncated.selection_truncated = true;
+    let (reader, _) = reader(truncated);
+    let mut position = 0u32;
+    let last = loop {
+        let cursor = (position > 0).then(|| browser_cursor(BrowserTarget::Selection, position));
+        let slice = slice(
+            reader
+                .read(
+                    &chrome(),
+                    Some(BrowserTarget::Selection),
+                    None,
+                    cursor.as_deref(),
+                    None,
+                    &Cancel::default(),
+                )
+                .unwrap(),
+        );
+        match slice.next {
+            Some(next) => position = next,
+            None => break slice,
+        }
+    };
+    assert!(last.truncated);
+    assert!(last.text.ends_with("[truncated at 65536 characters]"));
+}
+
+#[test]
 fn an_absent_text_pattern_is_unsupported() {
     let (reader, backend) = reader(text(None, "body"));
     backend.set(BrowserText {
         mode: BrowserTextMode::NoPattern,
         selection: None,
+        selection_truncated: false,
         document: None,
         document_truncated: false,
     });
@@ -278,6 +310,7 @@ fn a_password_field_and_another_process_are_refused() {
         backend.set(BrowserText {
             mode,
             selection: None,
+            selection_truncated: false,
             document: None,
             document_truncated: false,
         });

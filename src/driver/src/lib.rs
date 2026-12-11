@@ -1026,6 +1026,8 @@ pub struct BrowserText {
     pub mode: BrowserTextMode,
     /// The current selection, when the focused document has one.
     pub selection: Option<String>,
+    /// The selection continued past the requested bound; `selection` is its prefix.
+    pub selection_truncated: bool,
     /// Up to the requested characters of the document from its start.
     pub document: Option<String>,
     /// The document continued past the requested bound; `document` is its prefix.

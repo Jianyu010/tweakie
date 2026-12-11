@@ -328,8 +328,11 @@ impl BrowserContentReader {
         let end = (start as usize + MAX_BROWSER_NODE_CHARS).min(characters.len());
         let mut raw: String = characters[start as usize..end].iter().collect();
         let continues = end < characters.len();
-        let at_platform_bound =
-            !continues && selected == BrowserTarget::Page && text.document_truncated;
+        let at_platform_bound = !continues
+            && match selected {
+                BrowserTarget::Selection => text.selection_truncated,
+                BrowserTarget::Page => text.document_truncated,
+            };
         let truncated = at_platform_bound;
         if truncated {
             raw.push_str(&format!(

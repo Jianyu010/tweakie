@@ -781,6 +781,7 @@ fn browser_text(
             return Ok(Some(BrowserText {
                 mode: BrowserTextMode::NoPattern,
                 selection: None,
+                selection_truncated: false,
                 document: None,
                 document_truncated: false,
             }));
@@ -796,6 +797,7 @@ fn browser_text(
         return Ok(Some(BrowserText {
             mode: BrowserTextMode::OtherProcess,
             selection: None,
+            selection_truncated: false,
             document: None,
             document_truncated: false,
         }));
@@ -804,6 +806,7 @@ fn browser_text(
         return Ok(Some(BrowserText {
             mode: BrowserTextMode::Password,
             selection: None,
+            selection_truncated: false,
             document: None,
             document_truncated: false,
         }));
@@ -823,19 +826,76 @@ fn browser_text(
     Ok(Some(BrowserText {
         mode: BrowserTextMode::NoPattern,
         selection: None,
+        selection_truncated: false,
         document: None,
         document_truncated: false,
     }))
 }
 
 fn pattern_read(pattern: &IUIAutomationTextPattern, max_chars: usize) -> Result<BrowserText> {
+    let (selection, selection_truncated) = text_selection_bounded(pattern, max_chars);
     let (document, document_truncated) = text_document(pattern, max_chars);
     Ok(BrowserText {
         mode: BrowserTextMode::Text,
-        selection: text_selection(pattern)?,
+        selection,
+        selection_truncated,
         document,
         document_truncated,
     })
+}
+
+/// The selected ranges joined up to `max_chars` characters, and whether the selection continued
+/// past that bound. One extra character is requested per range so a selection that fits exactly
+/// is not called truncated. The ranges are trimmed and joined with newlines, as the shared
+/// selection read does, but bounded by characters for the content reader rather than by the
+/// shared read's byte budget.
+fn text_selection_bounded(
+    pattern: &IUIAutomationTextPattern,
+    max_chars: usize,
+) -> (Option<String>, bool) {
+    // SAFETY: reads the selection from a live pattern; no copy or focus is triggered.
+    let Ok(ranges) = (unsafe { pattern.GetSelection() }) else {
+        return (None, false);
+    };
+    let Ok(count) = (unsafe { ranges.Length() }) else {
+        return (None, false);
+    };
+    let ask = max_chars.saturating_add(1).min(i32::MAX as usize - 1) as i32;
+    let mut text = String::new();
+    let mut taken = 0usize;
+    let mut truncated = false;
+    for index in 0..count {
+        let Ok(range) = (unsafe { ranges.GetElement(index) }) else {
+            continue;
+        };
+        let Ok(value) = (unsafe { range.GetText(ask) }) else {
+            continue;
+        };
+        let part = value.to_string();
+        if part.trim().is_empty() {
+            continue;
+        }
+        if !text.is_empty() {
+            if taken >= max_chars {
+                truncated = true;
+                break;
+            }
+            text.push('\n');
+            taken += 1;
+        }
+        for character in part.chars() {
+            if taken >= max_chars {
+                truncated = true;
+                break;
+            }
+            text.push(character);
+            taken += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+    ((!text.trim().is_empty()).then_some(text), truncated)
 }
 
 /// The document range's prefix, up to `max_chars`, and whether it continued past that bound. One
