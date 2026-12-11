@@ -504,13 +504,13 @@ def test_a_background_read_names_an_earlier_label_and_a_boolean_choice(tmp_path)
     found = problems(live_tree(tmp_path / "bad", malformed))
     assert any("optional boolean `background`" in p for p in found)
 
-    # The detectors treat the new key like `snapshot`: background-only steps mark the case
-    # live, and they count as a check when the case names no expectation.
-    background_only = LIVE_CASE.replace('snapshot = "first"', 'snapshot_background = "first"')
-    background_only = background_only.replace(step, 'snapshot_background = "behind"')
-    found = problems(live_tree(tmp_path / "check", background_only))
-    assert not any("needs `expect`, `judge` or a `look` step" in p for p in found), found
-    assert not any("exactly one `ask`" in p for p in found), found
+    # The detectors treat the new key like `snapshot`: a background-only step marks the case
+    # live and counts as a check, so no `act` or expectation is needed. Replace only the
+    # standalone step, then remove the act block entirely.
+    background_only = LIVE_CASE.replace(
+        '[[steps]]\nsnapshot = "first"', '[[steps]]\nsnapshot_background = "first"'
+    ).replace(f"[[steps]]\n{step}\n", "")
+    assert problems(live_tree(tmp_path / "check", background_only)) == []
     unbound = background_only.replace('binding = "powershell.exe"\n', "")
     found = problems(live_tree(tmp_path / "unbound", unbound))
     assert any("a live step needs `setup.binding`" in p for p in found), found
