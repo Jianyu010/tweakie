@@ -81,6 +81,7 @@ pub fn desktop_act_spec() -> AgentToolSpec {
                     "description": "How the action runs relative to the user's foreground: `inline` (the default) acts in the bound window while the app stays in front. `background` is not open yet; until it is, a background call is refused before anything runs. One mode covers a whole batch."
                 }
             },
+            "additionalProperties": false,
             "anyOf": [
                 { "required": ["verb", "target"] },
                 { "required": ["steps"] }

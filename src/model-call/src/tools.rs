@@ -240,6 +240,12 @@ fn parse_act(input: &Value) -> TweakieTool {
     let Some(object) = input.as_object() else {
         return unknown();
     };
+    // A caller that puts a choice under another spelling would have it dropped silently, and an
+    // action would run inline instead. Only the declared keys are read; anything else is refused.
+    const CALL_KEYS: [&str; 5] = ["verb", "target", "args", "steps", "mode"];
+    if object.keys().any(|key| !CALL_KEYS.contains(&key.as_str())) {
+        return unknown();
+    }
     // The mode is the model's explicit choice; an omitted mode is inline and an unknown value
     // is refused, never inferred from focus, verb or history (ADR-0012).
     let mode = match object.get("mode") {
@@ -267,6 +273,15 @@ fn parse_act(input: &Value) -> TweakieTool {
         }
         let mut requests = Vec::with_capacity(steps.len());
         for step in steps {
+            // One mode covers the batch. A step that names its own mode — or any key outside
+            // the declared step shape — is refused rather than dropped and run inline.
+            const STEP_KEYS: [&str; 3] = ["verb", "target", "args"];
+            if step
+                .as_object()
+                .is_some_and(|step| step.keys().any(|key| !STEP_KEYS.contains(&key.as_str())))
+            {
+                return unknown();
+            }
             match parse_act_step(step) {
                 Some(request) => requests.push(request),
                 None => return unknown(),
@@ -722,6 +737,36 @@ mod tests {
             matches!(&batch, TweakieTool::Unknown { .. }),
             "a batch with an unknown mode parsed to {batch:?}"
         );
+    }
+
+    #[test]
+    fn a_mode_outside_its_declared_place_is_refused_not_dropped() {
+        let target = serde_json::json!({ "node": { "snapshot": "s-1", "node": "n-1" } });
+        for input in [
+            // A step cannot choose its own mode; the batch has one.
+            serde_json::json!({
+                "steps": [
+                    { "verb": "invoke", "target": target, "mode": "background" },
+                    { "verb": "toggle", "target": target },
+                ],
+            }),
+            // A misspelt call-level key would otherwise be dropped and run inline.
+            serde_json::json!({ "verb": "invoke", "target": target, "Mode": "background" }),
+            // Any other key outside the declared shape is refused the same way.
+            serde_json::json!({ "verb": "invoke", "target": target, "quietly": true }),
+            serde_json::json!({
+                "steps": [
+                    { "verb": "invoke", "target": target, "why": "background" },
+                    { "verb": "toggle", "target": target },
+                ],
+            }),
+        ] {
+            let tool = parse_tool("desktop.act", &input);
+            assert!(
+                matches!(&tool, TweakieTool::Unknown { name, .. } if name == "desktop.act"),
+                "{input} parsed to {tool:?}"
+            );
+        }
     }
 
     #[test]
