@@ -25,7 +25,7 @@ use driver::{
 use engines::api::{Engines, QuietNodeEngine, quiet_rung};
 use guard::api::{AuditLog, Guard, PolicyStore};
 
-use crate::tree::{Case, FixtureControl, FixtureState, SnapshotFixture};
+use crate::tree::{BatchStep, Case, FixtureControl, FixtureState, SnapshotFixture};
 
 /// The most lines a recovered read may return: the "re-read there" line and the node's own
 /// bounded detail. A whole tree would be many more.
@@ -186,7 +186,7 @@ impl Live {
     /// One bounded read through a reference from an earlier snapshot label. `expect` is
     /// `recovered`, or the issue kind a refusal must carry.
     pub fn read(&self, snapshot: &str, node: &str, expect: &str) -> Result<(), String> {
-        let reference = self.reference(snapshot, node)?;
+        let reference = self.reference(Some(snapshot), node)?;
         let call = ToolCall {
             id: ToolCallId("live-read".into()),
             tool: TweakieTool::DesktopRead { reference },
@@ -244,28 +244,7 @@ impl Live {
         expect_contains: Option<&str>,
         expect: Option<&str>,
     ) -> Result<(), String> {
-        let reference = match snapshot {
-            Some(label) => self.reference(label, node)?,
-            None => {
-                let current = self
-                    .store
-                    .current()
-                    .ok_or("an act without a snapshot label needs a current snapshot")?;
-                let node_id = match self
-                    .nodes
-                    .get(current.id.0.as_str())
-                    .and_then(|aliases| aliases.get(node))
-                {
-                    Some(id) => id.clone(),
-                    // The current tree may be one a recovering read produced.
-                    None => resolve_identity(&current.root, &self.fixture, node)?,
-                };
-                NodeRef {
-                    snapshot: current.id.clone(),
-                    node: node_id,
-                }
-            }
-        };
+        let reference = self.reference(snapshot, node)?;
         let stale = reference.clone();
         let mut args = serde_json::Map::new();
         if let Some(value) = value {
@@ -419,19 +398,186 @@ impl Live {
         Ok(())
     }
 
-    /// Answer the action a prior `act` left waiting for the user's confirmation, standing in for
-    /// the panel click a live run cannot make. The confirmed action runs through the same
-    /// registry and Guard path the panel's click takes, with the same renewal applied, and is
-    /// held to `expect` (`verified`, `dispatched` or `unverified`).
+    /// One `desktop.act` batch through the same dispatcher and Guard. Nothing runs before the
+    /// one confirmation card, so a successful preview reports `needs-confirmation`; a refusal
+    /// carries the issue instead.
+    pub fn batch(
+        &self,
+        snapshot: Option<&str>,
+        steps: &[BatchStep],
+        expect_issue: Option<&str>,
+        expect_contains: Option<&str>,
+        expect: Option<&str>,
+    ) -> Result<(), String> {
+        let mut requests = Vec::with_capacity(steps.len());
+        for step in steps {
+            let mut args = serde_json::Map::new();
+            if let Some(value) = &step.value {
+                args.insert("value".into(), value.as_str().into());
+            }
+            if let Some(direction) = &step.direction {
+                args.insert("direction".into(), direction.as_str().into());
+            }
+            if let Some(name) = &step.name {
+                args.insert("name".into(), name.as_str().into());
+            }
+            if let Some(role) = &step.role {
+                args.insert("role".into(), role.as_str().into());
+            }
+            requests.push(ActionRequest {
+                verb: step.verb.clone(),
+                target: Some(ActionTarget::Node(self.reference(snapshot, &step.node)?)),
+                args: serde_json::Value::Object(args),
+            });
+        }
+        let call = ToolCall {
+            id: ToolCallId("live-act-batch".into()),
+            tool: TweakieTool::DesktopActBatch { steps: requests },
+        };
+        let result = self.act.call(&call, &Cancel::default());
+        if let Some(expect_issue) = expect_issue {
+            let dispatched = result
+                .action
+                .as_ref()
+                .is_some_and(|summary| summary.dispatched);
+            if dispatched {
+                return Err("the batch was dispatched; it must be refused".into());
+            }
+            let issue = only_issue(&result.issues, expect_issue)?;
+            if kind_name(issue.kind) != expect_issue {
+                return Err(format!(
+                    "the batch was refused as `{}`, not `{expect_issue}`",
+                    kind_name(issue.kind)
+                ));
+            }
+            if let Some(needle) = expect_contains
+                && !issue.message.contains(needle)
+            {
+                return Err(format!(
+                    "the refusal does not name `{needle}`: {}",
+                    issue.message
+                ));
+            }
+            return Ok(());
+        }
+        let Some(expect) = expect else {
+            return Err("the batch step has no expected outcome".into());
+        };
+        let summary = result
+            .action
+            .as_ref()
+            .ok_or("the batch returned no summary")?;
+        let issues: Vec<&str> = result
+            .issues
+            .iter()
+            .filter(|issue| issue.kind != IssueKind::Downgraded)
+            .map(|issue| kind_name(issue.kind))
+            .collect();
+        if !issues.is_empty() {
+            return Err(format!("the batch returned issues {issues:?}"));
+        }
+        let met = match expect {
+            // The preview waits for the panel: nothing ran, and every step is still unrun.
+            "needs-confirmation" => {
+                summary.needs_confirmation
+                    && !summary.dispatched
+                    && summary.remaining == steps.len() as u32
+            }
+            "needs-authorization" => summary.needs_authorization && !summary.dispatched,
+            other => return Err(format!("unknown batch outcome `{other}`")),
+        };
+        if !met {
+            return Err(format!(
+                "the batch did not meet `{expect}` (dispatched {}, needs confirmation {}, needs \
+                 authorization {})",
+                summary.dispatched, summary.needs_confirmation, summary.needs_authorization
+            ));
+        }
+        Ok(())
+    }
+
+    /// Answer the action a prior `act` or `batch` left waiting for the user's confirmation,
+    /// standing in for the panel click a live run cannot make. The confirmed action runs through
+    /// the same registry and Guard path the panel's click takes, with the same renewal applied,
+    /// and is held to `expect` (`verified`, `dispatched` or `unverified`; a batch also accepts
+    /// `stopped:<n>`, the number of steps a stop left unrun).
     pub fn confirm(&self, expect: &str) -> Result<(), String> {
         let offer = self
             .act
             .take_offer()
             .ok_or("no action waits for confirmation")?;
+        let renewal = self.act.action_renewal();
+        if !offer.steps.is_empty() {
+            let ActionOutcome::NeedsConfirmation(ticket) = &offer.report.outcome else {
+                return Err("the waiting batch does not need confirmation".into());
+            };
+            let last = offer.steps.last().ok_or("the waiting batch has no steps")?;
+            let menu_before = renewal.menu_baseline(last).map_err(|issue| issue.message)?;
+            let mut batch = self.act.engines().invoke_batch_confirmed(
+                &offer.steps,
+                &offer.app,
+                offer.mode,
+                ticket,
+            );
+            if let Some(report) = batch.reports.get_mut(offer.steps.len() - 1) {
+                renewal.renew_report(last, report, &menu_before);
+            }
+            let summary = ActionSummary::of_batch(&offer.steps, &batch);
+            if let Some(rest) = expect.strip_prefix("stopped:") {
+                let wanted: u32 = rest
+                    .parse()
+                    .map_err(|_| format!("`{expect}` needs a remaining count"))?;
+                if !matches!(batch.outcome, ActionOutcome::NotDone(_)) {
+                    return Err("the confirmed batch did not stop".into());
+                }
+                if summary.remaining != wanted {
+                    return Err(format!(
+                        "the stopped batch left {} steps unrun, not {wanted}",
+                        summary.remaining
+                    ));
+                }
+                return Ok(());
+            }
+            let met = match expect {
+                "verified" => {
+                    batch.reports.len() == offer.steps.len()
+                        && summary.verified
+                        && summary.remaining == 0
+                }
+                "dispatched" => summary.dispatched,
+                "unverified" => summary.dispatched && !summary.verified,
+                other => return Err(format!("unknown confirm outcome `{other}`")),
+            };
+            if !met {
+                let steps: Vec<String> = summary
+                    .steps
+                    .iter()
+                    .enumerate()
+                    .map(|(index, step)| {
+                        let status = if step.done && step.verified {
+                            "verified"
+                        } else if step.done {
+                            "unverified"
+                        } else {
+                            "not run"
+                        };
+                        format!("{}: {}", index + 1, status)
+                    })
+                    .collect();
+                return Err(format!(
+                    "the confirmed batch did not meet `{expect}` (dispatched {}, verified {}, \
+                     remaining {}; steps {})",
+                    summary.dispatched,
+                    summary.verified,
+                    summary.remaining,
+                    steps.join(", ")
+                ));
+            }
+            return Ok(());
+        }
         let ActionOutcome::NeedsConfirmation(ticket) = &offer.report.outcome else {
             return Err("the waiting action does not need confirmation".into());
         };
-        let renewal = self.act.action_renewal();
         let menu_before = renewal
             .menu_baseline(&offer.request)
             .map_err(|issue| issue.message)?;
@@ -497,7 +643,26 @@ impl Live {
 
     /// A reference into the tree a labelled snapshot read. The node must be a fixture alias
     /// resolved in that tree; a literal id belongs to the non-live refusal path only.
-    fn reference(&self, snapshot: &str, node: &str) -> Result<NodeRef, String> {
+    fn reference(&self, snapshot: Option<&str>, node: &str) -> Result<NodeRef, String> {
+        let Some(snapshot) = snapshot else {
+            let current = self
+                .store
+                .current()
+                .ok_or("an act without a snapshot label needs a current snapshot")?;
+            let node_id = match self
+                .nodes
+                .get(current.id.0.as_str())
+                .and_then(|aliases| aliases.get(node))
+            {
+                Some(id) => id.clone(),
+                // The current tree may be one a recovering read produced.
+                None => resolve_identity(&current.root, &self.fixture, node)?,
+            };
+            return Ok(NodeRef {
+                snapshot: current.id.clone(),
+                node: node_id,
+            });
+        };
         let id = self
             .labels
             .get(snapshot)

@@ -84,6 +84,16 @@ pub(crate) fn tool_input(tool: &TweakieTool) -> Value {
             "target": request.target,
             "args": request.args,
         }),
+        TweakieTool::DesktopActBatch { steps } => serde_json::json!({
+            "steps": steps
+                .iter()
+                .map(|request| serde_json::json!({
+                    "verb": request.verb,
+                    "target": request.target,
+                    "args": request.args,
+                }))
+                .collect::<Vec<_>>(),
+        }),
         // Unknown arguments are echoed as they arrived, but a provider's `tool_use` input must be
         // a JSON object: malformed or non-object text is echoed as `{}` rather than `null`, and
         // the matching `<tool_notes>` explains why the call did not run (#431 review F2).
@@ -228,31 +238,55 @@ fn parse_act(input: &Value) -> TweakieTool {
     let Some(object) = input.as_object() else {
         return unknown();
     };
-    let Some(verb) = object
-        .get("verb")
-        .and_then(Value::as_str)
-        .filter(|verb| !verb.trim().is_empty())
-    else {
-        return unknown();
-    };
-    let Some(target) = object.get("target") else {
-        return unknown();
-    };
-    let Ok(target) = serde_json::from_value::<contracts::ActionTarget>(target.clone()) else {
-        return unknown();
-    };
+    if let Some(steps) = object.get("steps") {
+        // A batch names its steps and nothing else: a call that sends both shapes is ambiguous,
+        // so it is refused rather than guessing which one the model meant.
+        if ["verb", "target", "args"]
+            .iter()
+            .any(|key| object.contains_key(*key))
+        {
+            return unknown();
+        }
+        let Some(steps) = steps.as_array() else {
+            return unknown();
+        };
+        if steps.len() < 2 || steps.len() > contracts::MAX_ACTIONS_PER_RUN as usize {
+            return unknown();
+        }
+        let mut requests = Vec::with_capacity(steps.len());
+        for step in steps {
+            match parse_act_step(step) {
+                Some(request) => requests.push(request),
+                None => return unknown(),
+            }
+        }
+        return TweakieTool::DesktopActBatch { steps: requests };
+    }
+    match parse_act_step(input) {
+        Some(request) => TweakieTool::DesktopAct { request },
+        None => unknown(),
+    }
+}
+
+/// One action's arguments: a non-blank verb, one target and an optional object of arguments.
+fn parse_act_step(input: &Value) -> Option<contracts::ActionRequest> {
+    let object = input.as_object()?;
+    let verb = object
+        .get("verb")?
+        .as_str()
+        .filter(|verb| !verb.trim().is_empty())?;
+    let target =
+        serde_json::from_value::<contracts::ActionTarget>(object.get("target")?.clone()).ok()?;
     let args = match object.get("args") {
         None => serde_json::json!({}),
         Some(value) if value.is_object() => value.clone(),
-        Some(_) => return unknown(),
+        Some(_) => return None,
     };
-    TweakieTool::DesktopAct {
-        request: contracts::ActionRequest {
-            verb: verb.to_owned(),
-            target: Some(target),
-            args,
-        },
-    }
+    Some(contracts::ActionRequest {
+        verb: verb.to_owned(),
+        target: Some(target),
+        args,
+    })
 }
 
 #[cfg(test)]

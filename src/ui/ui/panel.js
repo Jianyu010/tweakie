@@ -27,7 +27,8 @@ const { listen } = TAURI.event;
  *   | { state: "notDone", kind: string, message: string }
  *   | { state: "dismissed" }} ActionOutcome
  * @typedef {{ perSession: number, perHour: number }} GrantBudget
- * @typedef {{ app: string, verb: string, target: string, mode: string,
+ * @typedef {{ verb: string, target: string }} ActionStep
+ * @typedef {{ app: string, verb: string, target: string, steps?: ActionStep[], mode: string,
  *   ticket: string | null, needsAuthorization: boolean, irreversible: boolean,
  *   grantBudget: GrantBudget | null, outcome: ActionOutcome | null }} ActionView
  * @typedef {{ context: ContextSummary, notes: string[], turns: Turn[], pending: string | null,
@@ -695,6 +696,7 @@ function verbLabel(/** @type {string} */ verb) {
   if (verb === "invoke") return t("panel.action.verb-invoke", "Press");
   if (verb === "set-value") return t("panel.action.verb-set-value", "Set value");
   if (verb === "content.edit") return t("panel.action.verb-content-edit", "Edit document");
+  if (verb === "batch") return t("panel.action.verb-batch", "Batch");
   return verb;
 }
 
@@ -706,12 +708,21 @@ function updateAction() {
   const action = showingHistory ? null : (state?.action ?? null);
   actionCard.hidden = action == null;
   if (!action) return;
-  actionTitle.textContent = tf(
-    t("panel.action.title", "{verb} in {app}"),
-    { verb: verbLabel(action.verb), app: appLabel(action.app) },
-  );
-  actionDetail.textContent = action.target;
-  actionDetail.hidden = action.target === "";
+  const steps = action.steps ?? [];
+  actionTitle.textContent = steps.length > 0
+    ? tf(
+        t("panel.action.batch-title", "Batch of {count} actions in {app}"),
+        { count: steps.length, app: appLabel(action.app) },
+      )
+    : tf(
+        t("panel.action.title", "{verb} in {app}"),
+        { verb: verbLabel(action.verb), app: appLabel(action.app) },
+      );
+  // A batch previews every step on the same card; one action shows its structural target.
+  actionDetail.textContent = steps.length > 0
+    ? steps.map((step) => `${verbLabel(step.verb)} — ${step.target}`).join("\n")
+    : action.target;
+  actionDetail.hidden = actionDetail.textContent === "";
   const pendingTicket = action.ticket != null;
   // A first write with no grant asks for permission instead of a ticket.
   const pendingAuth = action.needsAuthorization === true && action.outcome == null;

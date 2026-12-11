@@ -138,6 +138,9 @@ pub enum TweakieTool {
     /// Act on the captured window through the quiet accessibility engine, behind Guard (P6).
     /// The model names a verb and a target; it never names an engine or confirms its own action.
     DesktopAct { request: ActionRequest },
+    /// A bounded batch of semantic actions under one confirmation card. Every step runs through
+    /// the same Guard and audit path a single action does; the first failure stops the rest.
+    DesktopActBatch { steps: Vec<ActionRequest> },
     /// A call this run does not offer (or whose arguments did not parse). It is never executed:
     /// the dispatcher answers it with an error result the model can correct, and the original
     /// name and raw arguments are echoed back unchanged (#431).
@@ -154,7 +157,7 @@ impl TweakieTool {
             Self::ContentEdit { .. } => CONTENT_EDIT,
             Self::DesktopSnapshot { .. } => DESKTOP_SNAPSHOT,
             Self::DesktopRead { .. } => DESKTOP_READ,
-            Self::DesktopAct { .. } => DESKTOP_ACT,
+            Self::DesktopAct { .. } | Self::DesktopActBatch { .. } => DESKTOP_ACT,
             Self::Unknown { name, .. } => name,
         }
     }

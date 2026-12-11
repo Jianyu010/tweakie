@@ -34,7 +34,7 @@ pub const ACTION_NOTICE: &str = "The run's one write is spent or waiting for the
 /// share the run's one-write budget (#502); reads, proposals and drafts do not.
 fn is_write_tool(tool: &TweakieTool) -> bool {
     match tool {
-        TweakieTool::DesktopAct { .. } => true,
+        TweakieTool::DesktopAct { .. } | TweakieTool::DesktopActBatch { .. } => true,
         TweakieTool::ContentEdit { request } => request.mode == EditMode::Apply,
         _ => false,
     }
@@ -47,9 +47,11 @@ fn is_write_tool(tool: &TweakieTool) -> bool {
 /// if something had been written.
 fn write_completed(tool: &TweakieTool, result: &ToolResult) -> bool {
     match tool {
-        TweakieTool::DesktopAct { .. } => result.action.as_ref().is_some_and(|summary| {
-            summary.dispatched || summary.needs_confirmation || summary.needs_authorization
-        }),
+        TweakieTool::DesktopAct { .. } | TweakieTool::DesktopActBatch { .. } => {
+            result.action.as_ref().is_some_and(|summary| {
+                summary.dispatched || summary.needs_confirmation || summary.needs_authorization
+            })
+        }
         // Applied edits carry evidence; one waiting for the panel is marked in the summary.
         TweakieTool::ContentEdit { .. } => {
             result
@@ -1020,6 +1022,8 @@ mod tests {
                 needs_confirmation: false,
                 needs_authorization: false,
                 snapshot: None,
+                steps: Vec::new(),
+                remaining: 0,
             }),
         }
     }
@@ -1137,6 +1141,8 @@ mod tests {
             needs_confirmation: false,
             needs_authorization: true,
             snapshot: None,
+            steps: Vec::new(),
+            remaining: 0,
         });
         result
     }

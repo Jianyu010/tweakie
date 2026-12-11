@@ -1,0 +1,26 @@
+{
+  "grants": [
+    {
+      "app": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      "verbs": [
+        "invoke",
+        "set-value",
+        "toggle",
+        "select",
+        "expand",
+        "collapse",
+        "open-menu",
+        "scroll",
+        "scroll-to"
+      ],
+      "mode": "inline"
+    }
+  ],
+  "budget": {
+    "per_session": 2,
+    "per_hour": 20
+  },
+  "irreversible": [],
+  "stopped": false,
+  "max_actions_per_run": 5
+}

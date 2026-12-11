@@ -855,6 +855,8 @@ impl ContentTools {
                     needs_confirmation: false,
                     needs_authorization: true,
                     snapshot: None,
+                    steps: Vec::new(),
+                    remaining: 0,
                 });
                 result
             }

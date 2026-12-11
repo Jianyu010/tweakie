@@ -150,6 +150,8 @@ Family `cua-act` · floor `weekly` · status `active` · guards #466
 | [`e-stop`](cua-act/cases/e-stop/case.toml) |  | The e-stop refuses every later act and is audited; resume is explicit | weekly | documented | windows, macos | no |
 | [`expand-collapse-tree`](cua-act/cases/expand-collapse-tree/case.toml) |  | A tree node expands and collapses through its expand/collapse pattern | weekly | documented | windows | no |
 | [`live-act-after-recovery`](cua-act/cases/live-act-after-recovery/case.toml) |  | An act after a recovering read acts on the recovered tree | weekly | probation | windows | no |
+| [`live-batch`](cua-act/cases/live-batch/case.toml) |  | Three actions run in order under one confirmation card and each verifies | weekly | probation | windows | no |
+| [`live-batch-budget`](cua-act/cases/live-batch-budget/case.toml) |  | A batch stops at the step whose budget is spent and says how many were left unrun | weekly | probation | windows | no |
 | [`live-e-stop`](cua-act/cases/live-e-stop/case.toml) |  | The e-stop refuses a granted act and the refusal names the stop | weekly | probation | windows | no |
 | [`live-expand-collapse-tree`](cua-act/cases/live-expand-collapse-tree/case.toml) |  | A tree node collapses and expands through its expand/collapse pattern | weekly | probation | windows | no |
 | [`live-key`](cua-act/cases/live-key/case.toml) |  | An allowlisted key reaches the focused field after its own confirmation | weekly | probation | windows | no |

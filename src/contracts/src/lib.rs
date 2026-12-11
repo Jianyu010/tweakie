@@ -22,9 +22,9 @@ mod trace;
 mod usage;
 
 pub use action::{
-    ActMode, ActionBudget, ActionEffects, ActionGrant, ActionObservation, ActionOutcome,
-    ActionPolicy, ActionReceipt, ActionReport, ActionRequest, ActionSummary, ActionTarget,
-    ConfirmTicket, NodeVerb, always_confirmed,
+    ActMode, ActionBatchReport, ActionBudget, ActionEffects, ActionGrant, ActionObservation,
+    ActionOutcome, ActionPolicy, ActionReceipt, ActionReport, ActionRequest, ActionStepSummary,
+    ActionSummary, ActionTarget, ConfirmTicket, MAX_ACTIONS_PER_RUN, NodeVerb, always_confirmed,
 };
 pub use attention::{
     AttentionClip, AttentionEvent, AttentionEventKind, AttentionReport, AttentionTail, CursorCrop,

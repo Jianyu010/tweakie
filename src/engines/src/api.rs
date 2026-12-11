@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use contracts::{
-    ActMode, ActionEffects, ActionObservation, ActionOutcome, ActionReceipt, ActionReport,
-    ActionRequest, ActionTarget, ConfirmTicket, Issue, IssueKind, NodeVerb, TraceEvent,
+    ActMode, ActionBatchReport, ActionEffects, ActionObservation, ActionOutcome, ActionReceipt,
+    ActionReport, ActionRequest, ActionTarget, ConfirmTicket, Issue, IssueKind, NodeVerb,
+    TraceEvent,
 };
 use driver::{
     ExpandedState, NodeAction, NodeActionRequest, NodeResolution, NodeState, OsDriver,
@@ -477,6 +478,173 @@ impl Engines {
         }
     }
 
+    /// The effective per-run action limit from the active policy, capped by the contract.
+    pub fn actions_per_run(&self) -> u32 {
+        self.guard.policy().actions_per_run()
+    }
+
+    /// The model-facing batch invoke. Guard checks every step and asks for the batch's one
+    /// confirmation; nothing runs until the panel confirms the preview. A failed step ends the
+    /// call with the steps after it unrun and counted in `remaining`.
+    pub fn invoke_batch(
+        &self,
+        requests: &[ActionRequest],
+        app: &str,
+        mode: ActMode,
+    ) -> ActionBatchReport {
+        match self.guard.check(Subject::Batch {
+            requests,
+            app,
+            mode,
+        }) {
+            Ok(GuardVerdict::Allow) => self.run_batch(requests, app, mode),
+            Ok(GuardVerdict::NeedsConfirmation(ticket)) => {
+                batch_waiting(ActionOutcome::NeedsConfirmation(ticket), requests)
+            }
+            Ok(GuardVerdict::NeedsAuthorization) => {
+                batch_waiting(ActionOutcome::NeedsAuthorization, requests)
+            }
+            Err(issue) => ActionBatchReport {
+                outcome: ActionOutcome::NotDone(issue),
+                reports: Vec::new(),
+                remaining: requests.len() as u32,
+            },
+        }
+    }
+
+    /// The UI-only batch retry after the user confirmed the card. The batch ticket is consumed
+    /// once; each executed step spends its own budget.
+    pub fn invoke_batch_confirmed(
+        &self,
+        requests: &[ActionRequest],
+        app: &str,
+        mode: ActMode,
+        ticket: &ConfirmTicket,
+    ) -> ActionBatchReport {
+        match self.guard.check_confirmed(
+            Subject::Batch {
+                requests,
+                app,
+                mode,
+            },
+            ticket,
+        ) {
+            Ok(GuardVerdict::Allow) => self.run_batch(requests, app, mode),
+            Ok(_) => ActionBatchReport {
+                outcome: ActionOutcome::NotDone(Issue::new(
+                    IssueKind::Failed,
+                    "a confirmed batch cannot itself need confirmation",
+                )),
+                reports: Vec::new(),
+                remaining: requests.len() as u32,
+            },
+            Err(issue) => ActionBatchReport {
+                outcome: ActionOutcome::NotDone(issue),
+                reports: Vec::new(),
+                remaining: requests.len() as u32,
+            },
+        }
+    }
+
+    /// The UI-only path behind the batch's authorization card: one click grants every verb the
+    /// preview names, then runs the batch; a conversation-scoped click also consumes the batch's
+    /// confirmation, so the user never sees a second card for the same preview.
+    pub fn invoke_batch_authorized(
+        &self,
+        requests: &[ActionRequest],
+        app: &str,
+        mode: ActMode,
+        scope: AuthorizationScope,
+    ) -> ActionBatchReport {
+        self.invoke_batch_authorized_in(requests, app, mode, scope, self.guard.session_generation())
+    }
+
+    /// [`Self::invoke_batch_authorized`] for a card offered in conversation `generation`.
+    pub fn invoke_batch_authorized_in(
+        &self,
+        requests: &[ActionRequest],
+        app: &str,
+        mode: ActMode,
+        scope: AuthorizationScope,
+        generation: u64,
+    ) -> ActionBatchReport {
+        let verbs: Vec<String> = requests
+            .iter()
+            .map(|request| request.verb.clone())
+            .collect();
+        match self
+            .guard
+            .authorize_verbs_in(app, &verbs, mode, scope, generation)
+        {
+            Ok(_grant) => {
+                let batch = self.invoke_batch(requests, app, mode);
+                match &batch.outcome {
+                    ActionOutcome::NeedsConfirmation(ticket)
+                        if scope == AuthorizationScope::Session =>
+                    {
+                        self.invoke_batch_confirmed(requests, app, mode, ticket)
+                    }
+                    _ => batch,
+                }
+            }
+            Err(issue) => ActionBatchReport {
+                outcome: ActionOutcome::NotDone(issue),
+                reports: Vec::new(),
+                remaining: requests.len() as u32,
+            },
+        }
+    }
+
+    /// Runs a confirmed batch. Each step spends its budget, writes its own will-run and result
+    /// audit lines, and is dispatched through the same ladder a single action uses. The first
+    /// step that is refused or not done stops the batch.
+    fn run_batch(&self, requests: &[ActionRequest], app: &str, mode: ActMode) -> ActionBatchReport {
+        let mut reports: Vec<ActionReport> = Vec::with_capacity(requests.len());
+        for (index, request) in requests.iter().enumerate() {
+            // Spend the step's share before dispatch; a revoke or an exhausted budget after the
+            // card was confirmed stops the batch here instead of spending through it.
+            if let Err(issue) = self.guard.spend_batch_step(request, app, mode) {
+                return batch_stopped(reports, index, requests.len(), index, issue);
+            }
+            if let Err(issue) = self.guard.preflight(&audit_event(request, app, mode, None)) {
+                return batch_stopped(reports, index, requests.len(), index, issue);
+            }
+            let mut report = self.dispatch(request, mode);
+            if let Err(issue) = self
+                .guard
+                .record(&audit_event(request, app, mode, Some(&report)))
+            {
+                report.receipt.issues.push(Issue::new(
+                    IssueKind::Downgraded,
+                    format!(
+                        "the action ran, but its result audit line could not be written: {}",
+                        issue.message
+                    ),
+                ));
+            }
+            let done = matches!(report.outcome, ActionOutcome::Done { .. });
+            let failure = match &report.outcome {
+                ActionOutcome::NotDone(issue) => Some(issue.clone()),
+                _ => None,
+            };
+            reports.push(report);
+            if !done {
+                let issue = failure
+                    .unwrap_or_else(|| Issue::new(IssueKind::Failed, "the step did not complete"));
+                return batch_stopped(reports, index, requests.len(), index + 1, issue);
+            }
+        }
+        let verified = reports.iter().all(|report| report.receipt.verified);
+        ActionBatchReport {
+            outcome: ActionOutcome::Done {
+                rung: "batch".into(),
+                verified,
+            },
+            reports,
+            remaining: 0,
+        }
+    }
+
     /// Records the runtime's post-action verdict when an action is verified after [`Self::invoke`]
     /// returned, as a scroll-to is by the renewed snapshot. The result line keeps what the engine
     /// observed at dispatch; this line states the final verification, so the log and the summary
@@ -670,6 +838,35 @@ fn not_done(request: &ActionRequest, mode: ActMode, issue: Issue) -> ActionRepor
     ActionReport {
         outcome: ActionOutcome::NotDone(issue),
         receipt: receipt(request, mode, ""),
+    }
+}
+
+/// A batch that waits for the panel with none of its steps run.
+fn batch_waiting(outcome: ActionOutcome, requests: &[ActionRequest]) -> ActionBatchReport {
+    ActionBatchReport {
+        outcome,
+        reports: Vec::new(),
+        remaining: requests.len() as u32,
+    }
+}
+
+/// A batch that stopped at `index`; `unrun_from` is the first step that never ran, so a step
+/// refused before dispatch counts itself as remaining and a dispatched step does not. The issue
+/// names the failed step so the receipt does not need to.
+fn batch_stopped(
+    reports: Vec<ActionReport>,
+    index: usize,
+    total: usize,
+    unrun_from: usize,
+    issue: Issue,
+) -> ActionBatchReport {
+    ActionBatchReport {
+        outcome: ActionOutcome::NotDone(Issue::new(
+            issue.kind,
+            format!("step {} of {total}: {}", index + 1, issue.message),
+        )),
+        reports,
+        remaining: (total - unrun_from) as u32,
     }
 }
 
@@ -2139,6 +2336,7 @@ mod tests {
             },
             irreversible: irreversible.iter().map(|verb| (*verb).into()).collect(),
             stopped: false,
+            max_actions_per_run: 1,
         }
     }
 
