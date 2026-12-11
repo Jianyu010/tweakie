@@ -1438,6 +1438,7 @@ mod tests {
                     })),
                     args: serde_json::json!({ "item": "a secret page body" }),
                 },
+                mode: contracts::ActMode::Inline,
             },
         };
         let result = ToolResult {

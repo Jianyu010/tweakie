@@ -314,6 +314,7 @@ mod tests {
                 target,
                 args: serde_json::json!({}),
             },
+            mode: contracts::ActMode::Inline,
         };
         // A missing target is the act handler's answer, not "not one Tweakie offers".
         let result = call(&host(), act(None));

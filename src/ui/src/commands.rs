@@ -1027,7 +1027,7 @@ pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
         // The card may have waited on screen while the user was elsewhere: the app, process,
         // window and capture policy must still allow the action, or the click is answered
         // without spending the ticket.
-        let outcome = match pending.gate.check() {
+        let outcome = match pending.gate.check(pending.offer.mode) {
             Err(issue) => ActionOutcomeView::NotDone {
                 kind: issue_kind(&issue),
                 message: issue.message,
@@ -1187,7 +1187,7 @@ fn run_authorized_action(
 ) {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<App>();
-        if let Err(issue) = pending.gate.check() {
+        if let Err(issue) = pending.gate.check(pending.offer.mode) {
             let mut action = lock(&state.action);
             if action.epoch != epoch {
                 return;
@@ -5133,6 +5133,7 @@ mod tests {
                     target: None,
                     args: serde_json::json!({}),
                 },
+                mode: contracts::ActMode::Inline,
             },
         };
         assert!(ToolCatalog.allow(&act, Budget::default()).is_ok());

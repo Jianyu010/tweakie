@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::Tier;
 use crate::{
-    ActionRequest, ActionSummary, ContentEditRequest, ContentRef, ContentTarget, ContextBundle,
-    Issue, NodeRef, WorkspaceId,
+    ActMode, ActionRequest, ActionSummary, ContentEditRequest, ContentRef, ContentTarget,
+    ContextBundle, Issue, NodeRef, WorkspaceId,
 };
 
 /// What a hunt tool declares about itself: MCP-shaped (name, description, input schema), the tier
@@ -136,11 +136,19 @@ pub enum TweakieTool {
     /// expired, ambiguous or missing reference is a note, never a positional guess.
     DesktopRead { reference: NodeRef },
     /// Act on the captured window through the quiet accessibility engine, behind Guard (P6).
-    /// The model names a verb and a target; it never names an engine or confirms its own action.
-    DesktopAct { request: ActionRequest },
+    /// The model names a verb, a target and explicitly the mode; it never names an engine or
+    /// confirms its own action.
+    DesktopAct {
+        request: ActionRequest,
+        mode: ActMode,
+    },
     /// A bounded batch of semantic actions under one confirmation card. Every step runs through
     /// the same Guard and audit path a single action does; the first failure stops the rest.
-    DesktopActBatch { steps: Vec<ActionRequest> },
+    /// One mode covers the whole batch.
+    DesktopActBatch {
+        steps: Vec<ActionRequest>,
+        mode: ActMode,
+    },
     /// A call this run does not offer (or whose arguments did not parse). It is never executed:
     /// the dispatcher answers it with an error result the model can correct, and the original
     /// name and raw arguments are echoed back unchanged (#431).
@@ -257,6 +265,7 @@ mod tests {
                 target: None,
                 args: serde_json::json!({}),
             },
+            mode: crate::ActMode::Inline,
         };
         assert_eq!(act.name(), DESKTOP_ACT);
         // An unparsed call keeps the provider's own name so the result can echo it.
