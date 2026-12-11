@@ -76,6 +76,14 @@ pub enum Subject<'a> {
         app: &'a str,
         mode: ActMode,
     },
+    /// A bounded batch about to run under one confirmation. Every step must be covered by the
+    /// same app's grant; the batch issues one ticket for the steps as a whole, and each executed
+    /// step spends its own budget.
+    Batch {
+        requests: &'a [ActionRequest],
+        app: &'a str,
+        mode: ActMode,
+    },
 }
 
 /// The local policy Guard reads, and the writes it needs: the e-stop, standing grants, and their
@@ -253,24 +261,40 @@ impl Guard {
         scope: AuthorizationScope,
         generation: u64,
     ) -> Result<ActionGrant, Issue> {
+        self.authorize_verbs_in(app, &[verb.to_owned()], mode, scope, generation)
+    }
+
+    /// [`Self::authorize_in`] for a batch: one click grants every verb the batch uses, so the
+    /// previewed steps need no second authorization card.
+    pub fn authorize_verbs_in(
+        &self,
+        app: &str,
+        verbs: &[String],
+        mode: ActMode,
+        scope: AuthorizationScope,
+        generation: u64,
+    ) -> Result<ActionGrant, Issue> {
         if app.trim().is_empty() {
             return Err(Issue::new(
                 IssueKind::PermissionDenied,
                 "the action names no app to authorize",
             ));
         }
-        if verb.trim().is_empty() {
+        if verbs.is_empty() || verbs.iter().any(|verb| verb.trim().is_empty()) {
             return Err(Issue::new(
                 IssueKind::PermissionDenied,
                 "the action names no verb to authorize",
             ));
         }
+        let mut seen = std::collections::HashSet::new();
+        let mut verbs = verbs.to_vec();
+        verbs.retain(|verb| seen.insert(verb.clone()));
         self.refuse_unavailable()?;
         let policy = self.policy.policy();
         self.refuse_while_stopped(&policy)?;
         let grant = ActionGrant {
             app: app.to_owned(),
-            verbs: vec![verb.to_owned()],
+            verbs: verbs.clone(),
             mode: Some(mode),
             budget: Some(DEFAULT_AUTHORIZATION_BUDGET),
         };
@@ -291,8 +315,13 @@ impl Guard {
                     "the conversation changed before the authorization was answered",
                 ));
             }
+            let named = verbs
+                .iter()
+                .map(|verb| format!("`{verb}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
             self.audit_event(&format!(
-                "the user authorized `{verb}` for `{app}` in {} mode ({}, {} per conversation / {} per hour)",
+                "the user authorized {named} for `{app}` in {} mode ({}, {} per conversation / {} per hour)",
                 grants::mode_name(mode),
                 scope.name(),
                 DEFAULT_AUTHORIZATION_BUDGET.per_session,
@@ -306,12 +335,17 @@ impl Guard {
                 return Err(issue);
             }
             book.tickets.clear_pending();
-            book.usage
-                .reset_grant_session(&GrantKey::of(app, verb, mode));
+            for verb in &verbs {
+                book.usage
+                    .reset_grant_session(&GrantKey::of(app, verb, mode));
+            }
             if scope == AuthorizationScope::Session {
                 book.session_grants.retain(|existing| {
                     !(existing.app == app
-                        && existing.verbs.iter().any(|candidate| candidate == verb)
+                        && existing
+                            .verbs
+                            .iter()
+                            .any(|candidate| verbs.iter().any(|verb| verb == candidate))
                         && grants::granted_mode(existing) == mode)
                 });
                 book.session_grants.push(grant.clone());
@@ -530,6 +564,14 @@ impl Guard {
         now: SystemTime,
         ticket_now: Instant,
     ) -> Result<GuardVerdict, Issue> {
+        if let Subject::Batch {
+            requests,
+            app,
+            mode,
+        } = subject
+        {
+            return self.check_batch_at_instant(requests, app, mode, now, ticket_now);
+        }
         self.refuse_unavailable()?;
         let (request, app, mode) = action_parts(subject)?;
         // An input verb types only in the foreground. Refuse another mode before any grant or
@@ -591,6 +633,55 @@ impl Guard {
         self.check_confirmed_at_instant(subject, ticket, now, Instant::now())
     }
 
+    /// A batch's first verdict. Every step must be granted; nothing is spent until the user
+    /// confirms. A batch always asks for one confirmation, even when every step is granted and
+    /// reversible, because the card is where the user sees the steps as one run.
+    fn check_batch_at_instant(
+        &self,
+        requests: &[ActionRequest],
+        app: &str,
+        mode: ActMode,
+        now: SystemTime,
+        ticket_now: Instant,
+    ) -> Result<GuardVerdict, Issue> {
+        self.refuse_unavailable()?;
+        check_batch_steps(requests)?;
+        let mut book = self.book();
+        let policy = self.policy.policy();
+        if self.stop.load(Ordering::SeqCst) || policy.stopped {
+            return Err(stopped_issue());
+        }
+        check_batch_cap(requests, &policy)?;
+        let step_grants: Vec<Option<(ActionBudget, Option<GrantKey>)>> = requests
+            .iter()
+            .map(|request| step_grant(&policy, &book.session_grants, app, request, mode))
+            .collect::<Result<_, _>>()?;
+        if step_grants.iter().any(Option::is_none) {
+            // An ungranted step is the authorization card; the user's click grants every step's
+            // verb, then this check runs again under the new grant.
+            return Ok(GuardVerdict::NeedsAuthorization);
+        }
+        book.usage.begin_hour(now);
+        for (index, (budget, grant)) in step_grants.into_iter().flatten().enumerate() {
+            if let Err(issue) = book.usage.check(&budget, grant.as_ref()) {
+                return Err(step_issue(index, requests.len(), issue));
+            }
+        }
+        let verbs: Vec<String> = requests
+            .iter()
+            .map(|request| request.verb.clone())
+            .collect();
+        book.tickets.prune(ticket_now);
+        let ticket = book.tickets.issue_verbs(
+            crate::confirm::ticket_fingerprint_batch(app, mode, requests),
+            app,
+            mode,
+            &verbs,
+            ticket_now,
+        );
+        Ok(GuardVerdict::NeedsConfirmation(ticket))
+    }
+
     fn check_confirmed_at_instant(
         &self,
         subject: Subject<'_>,
@@ -598,6 +689,14 @@ impl Guard {
         now: SystemTime,
         ticket_now: Instant,
     ) -> Result<GuardVerdict, Issue> {
+        if let Subject::Batch {
+            requests,
+            app,
+            mode,
+        } = subject
+        {
+            return self.check_confirmed_batch(requests, app, mode, ticket, now, ticket_now);
+        }
         self.refuse_unavailable()?;
         let (request, app, mode) = action_parts(subject)?;
         // A ticket for an input verb can only have been issued for the foreground; enforcing it
@@ -637,6 +736,79 @@ impl Guard {
             .consume(ticket, &ticket_fingerprint(app, mode, request), ticket_now)?;
         book.usage.spend(grant.as_ref());
         Ok(GuardVerdict::Allow)
+    }
+
+    /// The retry behind the batch's one card. Every step's grant, every step's budget and the
+    /// batch ticket must still agree. Nothing is spent here: each executed step spends its own
+    /// share, so a batch that stops early leaves the remaining steps unspent.
+    fn check_confirmed_batch(
+        &self,
+        requests: &[ActionRequest],
+        app: &str,
+        mode: ActMode,
+        ticket: &ConfirmTicket,
+        now: SystemTime,
+        ticket_now: Instant,
+    ) -> Result<GuardVerdict, Issue> {
+        self.refuse_unavailable()?;
+        check_batch_steps(requests)?;
+        let mut book = self.book();
+        let policy = self.policy.policy();
+        if self.stop.load(Ordering::SeqCst) || policy.stopped {
+            return Err(stopped_issue());
+        }
+        check_batch_cap(requests, &policy)?;
+        let step_grants: Vec<Option<(ActionBudget, Option<GrantKey>)>> = requests
+            .iter()
+            .map(|request| step_grant(&policy, &book.session_grants, app, request, mode))
+            .collect::<Result<_, _>>()?;
+        if step_grants.iter().any(Option::is_none) {
+            return Err(Issue::new(
+                IssueKind::PermissionDenied,
+                "the grant covering this action was withdrawn",
+            ));
+        }
+        book.usage.begin_hour(now);
+        for (index, (budget, grant)) in step_grants.into_iter().flatten().enumerate() {
+            if let Err(issue) = book.usage.check(&budget, grant.as_ref()) {
+                return Err(step_issue(index, requests.len(), issue));
+            }
+        }
+        book.tickets.prune(ticket_now);
+        book.tickets.consume(
+            ticket,
+            &crate::confirm::ticket_fingerprint_batch(app, mode, requests),
+            ticket_now,
+        )?;
+        Ok(GuardVerdict::Allow)
+    }
+
+    /// Spends one executed step of a confirmed batch. The grant and the budget are re-read under
+    /// the book lock, so a revoke or an exhausted budget after the card was confirmed refuses
+    /// this step instead of being spent through.
+    pub fn spend_batch_step(
+        &self,
+        request: &ActionRequest,
+        app: &str,
+        mode: ActMode,
+    ) -> Result<(), Issue> {
+        self.refuse_unavailable()?;
+        let mut book = self.book();
+        let policy = self.policy.policy();
+        if self.stop.load(Ordering::SeqCst) || policy.stopped {
+            return Err(stopped_issue());
+        }
+        let Some((budget, grant)) = step_grant(&policy, &book.session_grants, app, request, mode)?
+        else {
+            return Err(Issue::new(
+                IssueKind::PermissionDenied,
+                "the grant covering this action was withdrawn",
+            ));
+        };
+        book.usage.begin_hour(SystemTime::now());
+        book.usage.check(&budget, grant.as_ref())?;
+        book.usage.spend(grant.as_ref());
+        Ok(())
     }
 
     fn refuse_while_stopped(&self, policy: &ActionPolicy) -> Result<(), Issue> {
@@ -704,11 +876,93 @@ fn covering<'a>(
 fn action_parts(subject: Subject<'_>) -> Result<(&ActionRequest, &str, ActMode), Issue> {
     match subject {
         Subject::Action { request, app, mode } => Ok((request, app, mode)),
+        Subject::Batch { .. } => Err(Issue::new(
+            IssueKind::Unsupported,
+            "a batch is checked by its own path, not as one action",
+        )),
         Subject::Tool(_) => Err(Issue::new(
             IssueKind::Unsupported,
             "guard does not gate tool manifests yet; P6 checks actions",
         )),
     }
+}
+
+/// A batch's structural rules Guard enforces itself: non-empty, within the contract ceiling,
+/// and semantic verbs only. Input verbs need the foreground and the user's idle state, so they
+/// stay one action per call.
+fn check_batch_steps(requests: &[ActionRequest]) -> Result<(), Issue> {
+    if requests.is_empty() {
+        return Err(Issue::new(
+            IssueKind::Unsupported,
+            "a batch needs at least one action",
+        ));
+    }
+    if requests.len() > contracts::MAX_ACTIONS_PER_RUN as usize {
+        return Err(Issue::new(
+            IssueKind::Unsupported,
+            format!(
+                "a batch carries at most {} actions",
+                contracts::MAX_ACTIONS_PER_RUN
+            ),
+        ));
+    }
+    if let Some(request) = requests
+        .iter()
+        .find(|request| contracts::always_confirmed(&request.verb))
+    {
+        return Err(Issue::new(
+            IssueKind::Unsupported,
+            format!(
+                "`{}` cannot run in a batch; input verbs run one call at a time",
+                request.verb
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The active policy's per-run limit, re-read at the gate. A batch offered under a higher cap
+/// (or dispatched straight through the registry) cannot outlive a lowering of it.
+fn check_batch_cap(requests: &[ActionRequest], policy: &ActionPolicy) -> Result<(), Issue> {
+    let cap = policy.actions_per_run();
+    if requests.len() as u32 > cap {
+        return Err(Issue::new(
+            IssueKind::PermissionDenied,
+            format!(
+                "the action policy allows at most {cap} action(s) per run; the batch of {} was \
+                 not run",
+                requests.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// One step's effective budget and grant counter, or `None` when no grant covers it. The values
+/// are owned, so the caller can spend from the same book without holding the grant borrow.
+fn step_grant(
+    policy: &ActionPolicy,
+    session: &[ActionGrant],
+    app: &str,
+    request: &ActionRequest,
+    mode: ActMode,
+) -> Result<Option<(ActionBudget, Option<GrantKey>)>, Issue> {
+    match covering(policy, session, app, &request.verb, mode)? {
+        grants::Lookup::Granted(grant) => Ok(Some((
+            grant.budget.unwrap_or(policy.budget),
+            grant.budget.map(|_| GrantKey::of(app, &request.verb, mode)),
+        ))),
+        grants::Lookup::Missing => Ok(None),
+    }
+}
+
+/// Names the step a batch-wide refusal belongs to, so the receipt and the model can tell which
+/// step stopped the run without exposing its arguments.
+fn step_issue(index: usize, total: usize, issue: Issue) -> Issue {
+    Issue::new(
+        issue.kind,
+        format!("step {} of {total}: {}", index + 1, issue.message),
+    )
 }
 
 #[cfg(test)]
@@ -846,6 +1100,7 @@ mod tests {
             budget,
             irreversible: vec!["delete".into()],
             stopped: false,
+            max_actions_per_run: 1,
         }
     }
 

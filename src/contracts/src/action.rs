@@ -4,6 +4,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{EvidenceHandle, Issue, NodeRef};
 
+/// The most actions one batch may carry. The policy may lower it (`max_actions_per_run`) and
+/// defaults to one, but no policy can raise it past this ceiling.
+pub const MAX_ACTIONS_PER_RUN: u32 = 5;
+
+/// The default per-run action limit: one action, as before batches existed.
+const DEFAULT_ACTIONS_PER_RUN: u32 = 1;
+
 /// What the agent asks Tweakie's `act` tool to do (ADR-0004). The Tweaker's normalizer turns it
 /// into the engine-neutral form its router reads.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -116,6 +123,13 @@ impl NodeVerb {
     pub const fn needs_confirmation(self) -> bool {
         matches!(self, Self::Type | Self::Paste | Self::Key)
     }
+
+    /// Whether this verb may appear in a batch. The input verbs focus the target and depend on
+    /// the keyboard layout and the user's idle state, so they stay one action per call; every
+    /// semantic verb acts through the node's own pattern and may be batched.
+    pub const fn batchable(self) -> bool {
+        !self.needs_confirmation()
+    }
 }
 
 /// Whether `verb` always needs a fresh confirmation by contract rather than by policy. An
@@ -186,8 +200,8 @@ pub struct ActionBudget {
 
 /// The local action policy Guard reads (P6). It is a projection of the existing primitives (the
 /// capture allowlist's stable ids, budgets, confirmation and the e-stop), not a new configuration
-/// language. The default grants nothing.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// language. The default grants nothing and allows one action per run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ActionPolicy {
     pub grants: Vec<ActionGrant>,
@@ -199,6 +213,31 @@ pub struct ActionPolicy {
     /// so a restart cannot clear the stop.
     #[serde(default)]
     pub stopped: bool,
+    /// The most actions one batch may run. `1` (the default) refuses every batch, so batching is
+    /// opt-in through policy. A larger value is capped at [`MAX_ACTIONS_PER_RUN`].
+    #[serde(default)]
+    pub max_actions_per_run: u32,
+}
+
+impl Default for ActionPolicy {
+    fn default() -> Self {
+        Self {
+            grants: Vec::new(),
+            budget: ActionBudget::default(),
+            irreversible: Vec::new(),
+            stopped: false,
+            max_actions_per_run: DEFAULT_ACTIONS_PER_RUN,
+        }
+    }
+}
+
+impl ActionPolicy {
+    /// The effective per-run limit. A policy file that omits the field, or a hand-built value,
+    /// cannot remove the ceiling: the result is always at least one and at most
+    /// [`MAX_ACTIONS_PER_RUN`].
+    pub fn actions_per_run(&self) -> u32 {
+        self.max_actions_per_run.clamp(1, MAX_ACTIONS_PER_RUN)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -279,9 +318,38 @@ pub struct ActionReport {
     pub receipt: ActionReceipt,
 }
 
+/// One batch's outcome plus every executed step's report. The UI shows the card and the failed
+/// step; the model gets the ticket-free [`ActionSummary`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionBatchReport {
+    pub outcome: ActionOutcome,
+    /// One report per step that ran, in order. A step after the failing one has no report.
+    pub reports: Vec<ActionReport>,
+    /// Steps that did not run after the batch stopped at its first failure.
+    pub remaining: u32,
+}
+
+/// The model-facing view of one batch step. Like [`ActionSummary`] it never carries the target or
+/// the arguments; `issue` is the action's own message, which never holds input text either.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActionStepSummary {
+    pub verb: String,
+    /// The step ran to a completed action.
+    #[serde(default)]
+    pub done: bool,
+    pub dispatched: bool,
+    pub verified: bool,
+    #[serde(default)]
+    pub effects: ActionEffects,
+    /// Present when the step did not complete; the batch stopped after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<Issue>,
+}
+
 /// The model-facing view of one action: what ran, through which rung, and whether its effect was
 /// observed. It never carries the target, the arguments or the confirmation ticket; a pending
-/// confirmation is reduced to [`Self::needs_confirmation`].
+/// confirmation is reduced to [`Self::needs_confirmation`]. A batch uses the same shape with one
+/// [`ActionStepSummary`] per step and `remaining` naming the steps a failure left unrun.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActionSummary {
     pub verb: String,
@@ -303,6 +371,17 @@ pub struct ActionSummary {
     /// what is addressable unchanged or a renewal that failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<crate::SnapshotId>,
+    /// A batch's steps, in order. Empty for a single action.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<ActionStepSummary>,
+    /// Steps the batch did not run because it stopped at its first failure. Zero for a single
+    /// action and for a batch that ran every step.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub remaining: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 impl ActionSummary {
@@ -319,6 +398,61 @@ impl ActionSummary {
             needs_confirmation: matches!(report.outcome, ActionOutcome::NeedsConfirmation(_)),
             needs_authorization: matches!(report.outcome, ActionOutcome::NeedsAuthorization),
             snapshot: None,
+            steps: Vec::new(),
+            remaining: 0,
+        }
+    }
+
+    /// The summary of `batch` for `requests`. A step without a report did not run; its issue is
+    /// the failure that stopped the batch. The batch is verified only when every step ran and
+    /// verified.
+    pub fn of_batch(requests: &[ActionRequest], batch: &ActionBatchReport) -> Self {
+        let steps: Vec<ActionStepSummary> = requests
+            .iter()
+            .enumerate()
+            .map(|(index, request)| match batch.reports.get(index) {
+                Some(report) => ActionStepSummary {
+                    verb: request.verb.clone(),
+                    done: matches!(report.outcome, ActionOutcome::Done { .. }),
+                    dispatched: report.receipt.dispatched,
+                    verified: report.receipt.verified,
+                    effects: report.receipt.effects,
+                    issue: match &report.outcome {
+                        ActionOutcome::NotDone(issue) => Some(issue.clone()),
+                        _ => None,
+                    },
+                },
+                None => ActionStepSummary {
+                    verb: request.verb.clone(),
+                    done: false,
+                    dispatched: false,
+                    verified: false,
+                    effects: ActionEffects::default(),
+                    issue: None,
+                },
+            })
+            .collect();
+        let mut effects = ActionEffects::default();
+        for step in &steps {
+            effects.focus_changed |= step.effects.focus_changed;
+            effects.cursor_moved |= step.effects.cursor_moved;
+            effects.clipboard_changed |= step.effects.clipboard_changed;
+            effects.windows_changed |= step.effects.windows_changed;
+            effects.text_changed |= step.effects.text_changed;
+        }
+        Self {
+            verb: "batch".into(),
+            rung: None,
+            dispatched: steps.iter().any(|step| step.dispatched),
+            verified: batch.remaining == 0
+                && !steps.is_empty()
+                && steps.iter().all(|step| step.done && step.verified),
+            effects,
+            needs_confirmation: matches!(batch.outcome, ActionOutcome::NeedsConfirmation(_)),
+            needs_authorization: matches!(batch.outcome, ActionOutcome::NeedsAuthorization),
+            snapshot: None,
+            steps,
+            remaining: batch.remaining,
         }
     }
 }
@@ -395,6 +529,7 @@ mod tests {
             },
             irreversible: vec!["delete".into()],
             stopped: false,
+            max_actions_per_run: 1,
         };
         let json = serde_json::to_string(&policy).unwrap();
         assert!(!json.contains("\"mode\""), "{json}");

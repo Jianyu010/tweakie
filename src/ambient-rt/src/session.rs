@@ -146,6 +146,9 @@ pub struct ActionView {
     pub verb: String,
     /// A structural summary, e.g. `snapshot s-1, node uia-rt:1.2`; never node text.
     pub target: String,
+    /// A batch's steps in preview order; empty for one action.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<ActionStepView>,
     pub mode: String,
     /// Present while the action waits for the user's yes; the UI hands it back to `confirm`.
     pub ticket: Option<String>,
@@ -162,6 +165,14 @@ pub struct ActionView {
     /// the session choice remains.
     pub always_refused: bool,
     pub outcome: Option<ActionOutcomeView>,
+}
+
+/// One step of the batch preview: the verb and its structural target, never arguments or text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionStepView {
+    pub verb: String,
+    pub target: String,
 }
 
 /// The bounds an authorization carries, in the card's display.

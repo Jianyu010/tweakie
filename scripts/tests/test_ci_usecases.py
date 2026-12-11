@@ -502,10 +502,82 @@ def test_a_confirm_after_a_needs_confirmation_act_is_accepted(tmp_path):
     assert problems(live_tree(tmp_path, text)) == []
 
 
+def test_a_batch_preview_and_its_confirm_are_accepted(tmp_path):
+    text = LIVE_CASE.replace(
+        'act = { snapshot = "first", node = "toggle", verb = "toggle", expect_issue = "expired" }',
+        'batch = { snapshot = "first", steps = [\n'
+        '  { node = "toggle", verb = "toggle" },\n'
+        '  { node = "toggle", verb = "select" },\n'
+        '], expect = "needs-confirmation" }',
+    )
+    text += '[[steps]]\nconfirm = "stopped:1"\n'
+    assert problems(live_tree(tmp_path, text)) == []
+
+
+def test_a_batch_rejects_an_input_verb_and_a_non_last_renewal(tmp_path):
+    def with_batch(entries: str) -> str:
+        return LIVE_CASE.replace(
+            'act = { snapshot = "first", node = "toggle", verb = "toggle", '
+            'expect_issue = "expired" }',
+            f'batch = {{ snapshot = "first", steps = [\n{entries}], '
+            f'expect = "needs-confirmation" }}',
+        )
+
+    input_verb = with_batch(
+        '  { node = "toggle", verb = "type" },\n'
+        '  { node = "toggle", verb = "toggle" },\n'
+    )
+    found = problems(live_tree(tmp_path / "input", input_verb))
+    assert any("batch entry 1 `verb` must be one of" in p for p in found)
+    renewal = with_batch(
+        '  { node = "toggle", verb = "scroll", direction = "down" },\n'
+        '  { node = "toggle", verb = "toggle" },\n'
+    )
+    found = problems(live_tree(tmp_path / "renewal", renewal))
+    assert any("batch entry 1 must be last" in p for p in found)
+    diagonal = with_batch(
+        '  { node = "toggle", verb = "scroll", direction = "diagonal" },\n'
+        '  { node = "toggle", verb = "toggle" },\n'
+    )
+    found = problems(live_tree(tmp_path / "diagonal", diagonal))
+    assert any("`direction` must be up, down, left or right" in p for p in found)
+    one = with_batch('  { node = "toggle", verb = "toggle" },\n')
+    found = problems(live_tree(tmp_path / "one", one))
+    assert any("`batch` needs 2 to 5 `steps`" in p for p in found)
+
+
+def test_a_batch_associates_value_with_set_value(tmp_path):
+    def with_batch(entries: str) -> str:
+        return LIVE_CASE.replace(
+            'act = { snapshot = "first", node = "toggle", verb = "toggle", '
+            'expect_issue = "expired" }',
+            f'batch = {{ snapshot = "first", steps = [\n{entries}], '
+            f'expect = "needs-confirmation" }}',
+        )
+
+    stray = with_batch(
+        '  { node = "toggle", verb = "toggle", value = "x" },\n'
+        '  { node = "toggle", verb = "select" },\n'
+    )
+    found = problems(live_tree(tmp_path / "stray", stray))
+    assert any("`value` belongs to the `set-value` verb" in p for p in found)
+    missing = with_batch(
+        '  { node = "toggle", verb = "toggle" },\n'
+        '  { node = "toggle", verb = "set-value" },\n'
+    )
+    found = problems(live_tree(tmp_path / "missing", missing))
+    assert any("needs a `value`" in p for p in found)
+    ok = with_batch(
+        '  { node = "toggle", verb = "set-value", value = "x" },\n'
+        '  { node = "toggle", verb = "toggle" },\n'
+    )
+    assert problems(live_tree(tmp_path / "ok", ok)) == []
+
+
 def test_a_confirm_after_a_refusal_act_is_rejected(tmp_path):
     text = LIVE_CASE + '[[steps]]\nconfirm = "verified"\n'
     found = problems(live_tree(tmp_path, text))
-    assert any("needs an earlier `act` with" in p for p in found)
+    assert any("needs an earlier `act` or `batch` with" in p for p in found)
 
 
 def test_a_confirm_after_a_wait_keeps_the_needs_confirmation_act(tmp_path):
@@ -528,7 +600,7 @@ def test_a_confirm_after_a_later_refusal_act_is_rejected(tmp_path):
     )
     text += '[[steps]]\nconfirm = "verified"\n'
     found = problems(live_tree(tmp_path, text))
-    assert any("needs an earlier `act` with" in p for p in found)
+    assert any("needs an earlier `act` or `batch` with" in p for p in found)
 
 
 def test_a_lone_confirm_makes_a_case_live(tmp_path):

@@ -4,23 +4,24 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
-    ActionOffer, ActionOutcomeView, ActionView, AgentRun, AgentSessionPort, BubbleOutcome, Cancel,
-    CancelReason, CardKind, CardOutcome, Consent, ContentApplied, ContentApply,
-    ContentApplyEffects, ContentApplyRequest, ContentOffer, ContentRead, ContentReadPort,
-    ContentReadRequest, ContentReadResult, ContentWritePort, ContextEngine, GrantBudgetView,
-    HuntInput, Lane, LookObservation, LoopOp, ModelMode, ModelRouter, PanelState, RunLimits,
-    RunState, RunStep, Session, ToolDispatchPort, ToolHost, ToolPolicyPort, UsageTotals,
+    ActionOffer, ActionOutcomeView, ActionStepView, ActionView, AgentRun, AgentSessionPort,
+    BubbleOutcome, Cancel, CancelReason, CardKind, CardOutcome, Consent, ContentApplied,
+    ContentApply, ContentApplyEffects, ContentApplyRequest, ContentOffer, ContentRead,
+    ContentReadPort, ContentReadRequest, ContentReadResult, ContentWritePort, ContextEngine,
+    GrantBudgetView, HuntInput, Lane, LookObservation, LoopOp, ModelMode, ModelRouter, PanelState,
+    RunLimits, RunState, RunStep, Session, ToolDispatchPort, ToolHost, ToolPolicyPort, UsageTotals,
     WorkspaceRead, WorkspaceReadPort, encode_loop, encode_timeline, fallback, hour_start, hunt,
     tool_specs,
 };
 use contracts::{
-    ActMode, ActionOutcome, ActionPolicy, ActionReport, ActionRequest, ActionTarget, Budget,
-    ConfirmTicket, ContentAction, ContentNode, ContentRef, ContentSource, ContextBundle,
-    DocumentId, EvidenceContent, ImageConsent, Issue, IssueKind, NodeVerb, TargetAnchor,
-    TargetHash, TargetModel, TargetVersion, ToolCall, ToolName, ToolResult, UsageMode,
-    UsageOutcome, UsageTrigger, WorkspaceId,
+    ActMode, ActionBatchReport, ActionOutcome, ActionPolicy, ActionReport, ActionRequest,
+    ActionTarget, Budget, ConfirmTicket, ContentAction, ContentNode, ContentRef, ContentSource,
+    ContextBundle, DocumentId, EvidenceContent, ImageConsent, Issue, IssueKind, NodeVerb,
+    TargetAnchor, TargetHash, TargetModel, TargetVersion, ToolCall, ToolName, ToolResult,
+    UsageMode, UsageOutcome, UsageTrigger, WorkspaceId,
 };
 use driver::{Permission, PermissionState};
+use engines::api::Engines;
 use guard::api::{AuthorizationScope, DEFAULT_AUTHORIZATION_BUDGET, Guard, GuardVerdict, Subject};
 use media_manager::api::EvidenceCachePort;
 use model_call::api::{
@@ -787,17 +788,55 @@ fn action_mode(mode: ActMode) -> String {
 /// The engine writes its result audit line at dispatch, before the runtime verifies a scroll-to
 /// against the renewed snapshot; record the final verdict as its own line. A failed append is
 /// only a log gap: the action already ran and its result line exists.
-fn record_verified_renewal(pending: &PendingAction, report: &ActionReport) {
+fn record_verified_renewal(
+    engines: &Engines,
+    app: &str,
+    mode: ActMode,
+    request: &ActionRequest,
+    report: &ActionReport,
+) {
     let renewed = matches!(
-        NodeVerb::parse(&pending.offer.request.verb),
+        NodeVerb::parse(&request.verb),
         Some(NodeVerb::ScrollTo | NodeVerb::OpenMenu)
     );
     if renewed && report.receipt.verified {
-        let _ = pending.engines.record_verification(
-            &pending.offer.request,
-            &pending.offer.app,
-            pending.offer.mode,
-        );
+        let _ = engines.record_verification(request, app, mode);
+    }
+}
+
+/// Renews the store after a confirmed or authorized batch when its last step ran and renewed the
+/// tree. Only a last scroll, scroll-to or open-menu can move it, and a stopped batch has no
+/// report for that step.
+fn renew_batch_last(
+    pending: &PendingAction,
+    batch: &mut ActionBatchReport,
+    menu_before: &[driver::WindowId],
+) {
+    let Some(last_request) = pending.offer.steps.last() else {
+        return;
+    };
+    let Some(last_report) = batch.reports.get_mut(pending.offer.steps.len() - 1) else {
+        return;
+    };
+    pending
+        .renewal
+        .renew_report(last_request, last_report, menu_before);
+    record_verified_renewal(
+        &pending.engines,
+        &pending.offer.app,
+        pending.offer.mode,
+        last_request,
+        last_report,
+    );
+    refresh_batch_verified(batch);
+}
+
+/// Re-derives the batch's verdict from its reports after a renewal. The run computed it before
+/// the panel renewed the store, so a last-step receipt that verified only then would otherwise
+/// show the card as unverified.
+fn refresh_batch_verified(batch: &mut ActionBatchReport) {
+    if let ActionOutcome::Done { verified, .. } = &mut batch.outcome {
+        *verified = batch.reports.iter().all(|report| report.receipt.verified);
     }
 }
 
@@ -805,8 +844,25 @@ fn record_verified_renewal(pending: &PendingAction, report: &ActionReport) {
 pub(crate) fn action_view_of(offer: &ActionOffer) -> ActionView {
     ActionView {
         app: offer.app.clone(),
-        verb: offer.request.verb.clone(),
-        target: target_summary(&offer.request.target),
+        verb: if offer.steps.is_empty() {
+            offer.request.verb.clone()
+        } else {
+            "batch".into()
+        },
+        // A batch's preview is its steps; the first step's target would repeat one of them.
+        target: if offer.steps.is_empty() {
+            target_summary(&offer.request.target)
+        } else {
+            String::new()
+        },
+        steps: offer
+            .steps
+            .iter()
+            .map(|step| ActionStepView {
+                verb: step.verb.clone(),
+                target: target_summary(&step.target),
+            })
+            .collect(),
         mode: action_mode(offer.mode),
         ticket: match &offer.report.outcome {
             ActionOutcome::NeedsConfirmation(ticket) => Some(ticket.0.clone()),
@@ -847,6 +903,7 @@ fn content_view(offer: &ContentOffer) -> ActionView {
             "{} · {}",
             offer.request.reference.0, offer.request.expected_version.target_anchor.0
         ),
+        steps: Vec::new(),
         mode: "inline".into(),
         ticket: None,
         needs_authorization: true,
@@ -886,6 +943,24 @@ fn action_outcome_view(report: &ActionReport) -> ActionOutcomeView {
         ActionOutcome::Done { rung, verified } => ActionOutcomeView::Done {
             rung: rung.clone(),
             dispatched: report.receipt.dispatched,
+            verified: *verified,
+        },
+        ActionOutcome::NeedsConfirmation(_) => ActionOutcomeView::NeedsConfirmation,
+        ActionOutcome::NeedsAuthorization => ActionOutcomeView::NeedsAuthorization,
+        ActionOutcome::NotDone(issue) => ActionOutcomeView::NotDone {
+            kind: issue_kind(issue),
+            message: issue.message.clone(),
+        },
+    }
+}
+
+/// The card of a batch that ended. A stopped batch is a `not done` whose message names the step
+/// that failed; the steps it left unrun are in the model's summary, not repeated on the card.
+fn batch_outcome_view(batch: &ActionBatchReport) -> ActionOutcomeView {
+    match &batch.outcome {
+        ActionOutcome::Done { rung, verified } => ActionOutcomeView::Done {
+            rung: rung.clone(),
+            dispatched: batch.reports.iter().any(|report| report.receipt.dispatched),
             verified: *verified,
         },
         ActionOutcome::NeedsConfirmation(_) => ActionOutcomeView::NeedsConfirmation,
@@ -957,6 +1032,26 @@ pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
                 kind: issue_kind(&issue),
                 message: issue.message,
             },
+            Ok(()) if !pending.offer.steps.is_empty() => {
+                // The ticket covers the whole preview. Each step that runs spends its own
+                // budget; the first failure stops the batch and leaves the rest unrun.
+                let mut menu_before = None;
+                let mut sample_last = |index: usize, request: &ActionRequest| {
+                    if index + 1 == pending.offer.steps.len() {
+                        menu_before = Some(pending.renewal.menu_baseline(request)?);
+                    }
+                    Ok(())
+                };
+                let mut batch = pending.engines.invoke_batch_confirmed_with(
+                    &pending.offer.steps,
+                    &pending.offer.app,
+                    pending.offer.mode,
+                    &ConfirmTicket(ticket),
+                    &mut sample_last,
+                );
+                renew_batch_last(&pending, &mut batch, menu_before.as_deref().unwrap_or(&[]));
+                batch_outcome_view(&batch)
+            }
             Ok(()) => match pending.renewal.menu_baseline(&pending.offer.request) {
                 // Without the baseline an older popup could be read as the menu the press
                 // opened, so the press is refused instead of risking that.
@@ -971,12 +1066,18 @@ pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
                         pending.offer.mode,
                         &ConfirmTicket(ticket),
                     );
-                    // A scroll confirmed here moves the tree under every reference; renew the
-                    // store the model's references came from, as the inline path does.
+                    // A scroll confirmed here moves the tree under every reference; renew
+                    // the store the model's references came from, as the inline path does.
                     pending
                         .renewal
                         .renew_report(&pending.offer.request, &mut report, &menu_before);
-                    record_verified_renewal(&pending, &report);
+                    record_verified_renewal(
+                        &pending.engines,
+                        &pending.offer.app,
+                        pending.offer.mode,
+                        &pending.offer.request,
+                        &report,
+                    );
                     action_outcome_view(&report)
                 }
             },
@@ -1025,7 +1126,15 @@ pub fn authorize_action(app: AppHandle, state: State<'_, App>, scope: String) {
                 // card's Confirm consumes its single-use ticket through `confirm_action`; a
                 // direct call must not turn that ticket into a standing grant and run the
                 // irreversible action.
-                let irreversible_now = pending.engines.is_irreversible(&pending.offer.request.verb);
+                let irreversible_now = if pending.offer.steps.is_empty() {
+                    pending.engines.is_irreversible(&pending.offer.request.verb)
+                } else {
+                    pending
+                        .offer
+                        .steps
+                        .iter()
+                        .any(|step| pending.engines.is_irreversible(&step.verb))
+                };
                 if !may_authorize(&pending.offer, irreversible_now, scope) {
                     // A click-time irreversible verb cannot be granted for always. The restored
                     // card says so and disables that choice instead of redrawing it silently;
@@ -1078,63 +1187,92 @@ fn run_authorized_action(
 ) {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<App>();
-        // Sampled before the press, so an older popup cannot be read as the menu it opened.
-        let menu_before = match pending.renewal.menu_baseline(&pending.offer.request) {
-            Ok(before) => before,
-            Err(issue) => {
-                let mut action = lock(&state.action);
-                if action.epoch != epoch {
-                    return;
-                }
-                action.pending = None;
-                action.last = Some(ActionView {
-                    outcome: Some(ActionOutcomeView::NotDone {
-                        kind: issue_kind(&issue),
-                        message: issue.message,
-                    }),
-                    ticket: None,
-                    needs_authorization: false,
-                    ..action_view_of(&pending.offer)
-                });
-                drop(action);
-                emit_panel(&app);
+        if let Err(issue) = pending.gate.check() {
+            let mut action = lock(&state.action);
+            if action.epoch != epoch {
                 return;
             }
-        };
-        let mut report = match pending.gate.check() {
-            Err(issue) => {
-                let mut action = lock(&state.action);
-                if action.epoch != epoch {
+            action.pending = None;
+            action.last = Some(ActionView {
+                outcome: Some(ActionOutcomeView::NotDone {
+                    kind: issue_kind(&issue),
+                    message: issue.message,
+                }),
+                ticket: None,
+                needs_authorization: false,
+                ..action_view_of(&pending.offer)
+            });
+            drop(action);
+            emit_panel(&app);
+            return;
+        }
+        // One click grants every verb the card names and runs it. A batch stops at its first
+        // failure; the card shows that step's issue.
+        let outcome = if pending.offer.steps.is_empty() {
+            // Sampled before the press, so an older popup cannot be read as the menu it opened.
+            let menu_before = match pending.renewal.menu_baseline(&pending.offer.request) {
+                Ok(before) => before,
+                Err(issue) => {
+                    let mut action = lock(&state.action);
+                    if action.epoch != epoch {
+                        return;
+                    }
+                    action.pending = None;
+                    action.last = Some(ActionView {
+                        outcome: Some(ActionOutcomeView::NotDone {
+                            kind: issue_kind(&issue),
+                            message: issue.message,
+                        }),
+                        ticket: None,
+                        needs_authorization: false,
+                        ..action_view_of(&pending.offer)
+                    });
+                    drop(action);
+                    emit_panel(&app);
                     return;
                 }
-                action.pending = None;
-                action.last = Some(ActionView {
-                    outcome: Some(ActionOutcomeView::NotDone {
-                        kind: issue_kind(&issue),
-                        message: issue.message,
-                    }),
-                    ticket: None,
-                    needs_authorization: false,
-                    ..action_view_of(&pending.offer)
-                });
-                drop(action);
-                emit_panel(&app);
-                return;
-            }
-            Ok(()) => pending.engines.invoke_authorized_in(
+            };
+            let mut report = pending.engines.invoke_authorized_in(
                 &pending.offer.request,
                 &pending.offer.app,
                 pending.offer.mode,
                 scope,
                 pending.generation,
-            ),
+            );
+            // A scroll authorized here moves the tree under every reference; renew the store
+            // the model's references came from, as the inline path does.
+            pending
+                .renewal
+                .renew_report(&pending.offer.request, &mut report, &menu_before);
+            record_verified_renewal(
+                &pending.engines,
+                &pending.offer.app,
+                pending.offer.mode,
+                &pending.offer.request,
+                &report,
+            );
+            action_outcome_view(&report)
+        } else {
+            // The last step's baseline is sampled after the earlier steps ran, so a popup they
+            // opened cannot be read as the menu the last open-menu press opened.
+            let mut menu_before = None;
+            let mut sample_last = |index: usize, request: &ActionRequest| {
+                if index + 1 == pending.offer.steps.len() {
+                    menu_before = Some(pending.renewal.menu_baseline(request)?);
+                }
+                Ok(())
+            };
+            let mut batch = pending.engines.invoke_batch_authorized_in_with(
+                &pending.offer.steps,
+                &pending.offer.app,
+                pending.offer.mode,
+                scope,
+                pending.generation,
+                &mut sample_last,
+            );
+            renew_batch_last(&pending, &mut batch, menu_before.as_deref().unwrap_or(&[]));
+            batch_outcome_view(&batch)
         };
-        // A scroll authorized here moves the tree under every reference; renew the store the
-        // model's references came from, as the inline path does.
-        pending
-            .renewal
-            .renew_report(&pending.offer.request, &mut report, &menu_before);
-        record_verified_renewal(&pending, &report);
         // Compare and write under the same lock the clear uses, so an outcome finishing as the
         // card is dropped cannot draw itself into the conversation after it.
         let mut action = lock(&state.action);
@@ -1143,7 +1281,7 @@ fn run_authorized_action(
         }
         action.pending = None;
         action.last = Some(ActionView {
-            outcome: Some(action_outcome_view(&report)),
+            outcome: Some(outcome),
             ticket: None,
             needs_authorization: false,
             ..action_view_of(&pending.offer)
@@ -2573,19 +2711,35 @@ fn revoke_covers(
         && revoked_verbs.iter().any(|revoked| revoked == verb)
 }
 
+/// The verbs an action card stands for: every step's verb for a batch, the one request's verb
+/// otherwise. `offer.request` is the first step for a batch, so it may repeat.
+fn card_verbs(offer: &ActionOffer) -> impl Iterator<Item = &String> {
+    offer
+        .steps
+        .iter()
+        .map(|step| &step.verb)
+        .chain(std::iter::once(&offer.request.verb))
+}
+
 /// Whether the panel's pending card is the offer that revoking `app` + `verbs` + `mode`
 /// withdraws. A content card stands for the inline `content.edit` grant its click would make, so
 /// revoking that grant leaves the card no authorization to offer.
 fn card_withdrawn(pending: &PendingCard, app: &str, verbs: &[String], mode: ActMode) -> bool {
     match pending {
-        PendingCard::Action(pending) => revoke_covers(
-            &pending.offer.app,
-            pending.offer.mode,
-            &pending.offer.request.verb,
-            app,
-            verbs,
-            mode,
-        ),
+        PendingCard::Action(pending) => {
+            // Guard cancels the batch ticket when any covered verb is revoked, so the card must
+            // withdraw for any step's verb, not only the first.
+            card_verbs(&pending.offer).any(|verb| {
+                revoke_covers(
+                    &pending.offer.app,
+                    pending.offer.mode,
+                    verb,
+                    app,
+                    verbs,
+                    mode,
+                )
+            })
+        }
         PendingCard::Content(pending) => revoke_covers(
             &pending.offer.app,
             ActMode::Inline,
@@ -4709,7 +4863,128 @@ mod tests {
                 },
             },
             irreversible,
+            steps: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_batch_card_previews_its_steps_and_shows_a_stopped_outcome() {
+        let node = |id: &str| {
+            contracts::ActionTarget::Node(contracts::NodeRef {
+                snapshot: contracts::SnapshotId("s-1".into()),
+                node: contracts::NodeId(id.into()),
+            })
+        };
+        let mut card = offer(ActionOutcome::NeedsAuthorization, false);
+        card.steps = vec![
+            contracts::ActionRequest {
+                verb: "toggle".into(),
+                target: Some(node("n-1")),
+                args: serde_json::json!({}),
+            },
+            contracts::ActionRequest {
+                verb: "select".into(),
+                target: Some(node("n-2")),
+                args: serde_json::json!({}),
+            },
+        ];
+        card.request = card.steps[0].clone();
+        let view = action_view_of(&card);
+        assert_eq!(view.verb, "batch");
+        // The preview is the steps, not the first step's target repeated.
+        assert_eq!(view.target, "");
+        assert_eq!(view.steps.len(), 2);
+        assert_eq!(view.steps[0].verb, "toggle");
+        assert!(view.needs_authorization);
+        let stopped = ActionBatchReport {
+            outcome: ActionOutcome::NotDone(contracts::Issue::new(
+                contracts::IssueKind::OverBudget,
+                "step 2 of 2: the session's action budget is spent",
+            )),
+            reports: Vec::new(),
+            remaining: 1,
+        };
+        assert!(matches!(
+            batch_outcome_view(&stopped),
+            ActionOutcomeView::NotDone { .. }
+        ));
+    }
+
+    #[test]
+    fn a_batch_verdict_recomputes_after_the_last_step_renews() {
+        let report = |verified: bool| contracts::ActionReport {
+            outcome: ActionOutcome::Done {
+                rung: "r".into(),
+                verified,
+            },
+            receipt: contracts::ActionReceipt {
+                rung: "r".into(),
+                mode: ActMode::Inline,
+                target: None,
+                dispatched: true,
+                verified,
+                observation: contracts::ActionObservation::default(),
+                effects: contracts::ActionEffects::default(),
+                issues: Vec::new(),
+            },
+        };
+        // The run computed "unverified" before the panel renewed the last scroll step; the
+        // renewal's verified receipt must flip the card.
+        let mut batch = ActionBatchReport {
+            outcome: ActionOutcome::Done {
+                rung: "batch".into(),
+                verified: false,
+            },
+            reports: vec![report(true), report(true)],
+            remaining: 0,
+        };
+        refresh_batch_verified(&mut batch);
+        assert!(matches!(
+            batch.outcome,
+            ActionOutcome::Done { verified: true, .. }
+        ));
+        let mut mixed = ActionBatchReport {
+            outcome: ActionOutcome::Done {
+                rung: "batch".into(),
+                verified: true,
+            },
+            reports: vec![report(true), report(false)],
+            remaining: 0,
+        };
+        refresh_batch_verified(&mut mixed);
+        assert!(matches!(
+            mixed.outcome,
+            ActionOutcome::Done {
+                verified: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_batch_card_covers_every_step_verb_for_a_revoke() {
+        let mut card = offer(ActionOutcome::NeedsAuthorization, false);
+        card.steps = vec![
+            contracts::ActionRequest {
+                verb: "toggle".into(),
+                target: None,
+                args: serde_json::json!({}),
+            },
+            contracts::ActionRequest {
+                verb: "select".into(),
+                target: None,
+                args: serde_json::json!({}),
+            },
+        ];
+        card.request = card.steps[0].clone();
+        // A revoke of a later step's verb cancels the batch ticket, so the card must consult
+        // every step's verb, not only the first.
+        let verbs: Vec<&String> = card_verbs(&card).collect();
+        assert!(verbs.iter().any(|verb| *verb == "select"));
+        assert!(verbs.iter().any(|verb| *verb == "toggle"));
+        let single = offer(ActionOutcome::NeedsAuthorization, false);
+        let single_verbs: Vec<String> = card_verbs(&single).cloned().collect();
+        assert_eq!(single_verbs, ["delete"]);
     }
 
     #[test]

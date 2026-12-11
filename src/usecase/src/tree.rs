@@ -238,6 +238,23 @@ impl FixtureControl {
     }
 }
 
+/// One step of a live `batch`: the node to act on and the verb, with the same optional
+/// arguments a single act carries. The whole list is previewed on one card.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchStep {
+    pub node: String,
+    pub verb: String,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub direction: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+}
+
 /// One step; exactly one key each (spec §5.1).
 #[allow(clippy::large_enum_variant)] // a descriptor built once per step; boxing would churn every loader arm
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -300,8 +317,23 @@ pub enum Step {
         #[serde(default)]
         expect: Option<String>,
     },
+    /// One `desktop.act` batch: every step names a node and a verb, the tool asks for the user's
+    /// one confirmation card, and `expect` names what the summary shows before any click.
+    Batch {
+        #[serde(default)]
+        snapshot: Option<String>,
+        steps: Vec<BatchStep>,
+        #[serde(default)]
+        expect_issue: Option<String>,
+        #[serde(default)]
+        expect_contains: Option<String>,
+        #[serde(default)]
+        expect: Option<String>,
+    },
     /// Answer the action waiting for the user's confirmation, standing in for the panel click a
     /// live run cannot make. The confirmed action is held to `expect` like an act's receipt.
+    /// A batch's confirmation is `verified`, `dispatched` or `stopped:<n>`, where `n` is the
+    /// number of steps a stop left unrun.
     Confirm(String),
     /// One proactive look through the same host, schedule and gate the app runs (#480). The
     /// recorder must be on (`setup.recent_activity`), and the step must be last: it replaces
@@ -394,7 +426,7 @@ impl Case {
         self.file.steps.iter().any(|step| {
             matches!(
                 step,
-                Step::Snapshot(_) | Step::Read { .. } | Step::Act { .. }
+                Step::Snapshot(_) | Step::Read { .. } | Step::Act { .. } | Step::Batch { .. }
             )
         })
     }
@@ -632,11 +664,127 @@ fn numbers(file: &CaseFile) -> Result<(), String> {
                     i + 1
                 ));
             }
-            Step::Confirm(expect) if !ACT_CONFIRM_OUTCOMES.contains(&expect.as_str()) => {
+            Step::Confirm(expect) if !confirm_outcome(expect) => {
                 return Err(format!(
-                    "step {}: `confirm` must be one of {ACT_CONFIRM_OUTCOMES:?}",
+                    "step {}: `confirm` must be one of {ACT_CONFIRM_OUTCOMES:?} or `stopped:<n>`",
                     i + 1
                 ));
+            }
+            // Mirror scripts/ci_usecases.py for the batch shape it already checks, so a case run
+            // straight from the tree fails at load rather than after a fixture app is opened.
+            Step::Batch {
+                steps,
+                expect_issue,
+                expect,
+                expect_contains,
+                ..
+            } => {
+                if expect_contains.is_some() && expect_issue.is_none() {
+                    return Err(format!(
+                        "step {}: `batch.expect_contains` needs an `expect_issue` refusal",
+                        i + 1
+                    ));
+                }
+                if expect_issue.is_none() && expect.is_none() {
+                    return Err(format!(
+                        "step {}: `batch` needs `expect` or `expect_issue`",
+                        i + 1
+                    ));
+                }
+                if expect_issue.is_some() && expect.is_some() {
+                    return Err(format!(
+                        "step {}: `batch` takes `expect` or `expect_issue`, never both",
+                        i + 1
+                    ));
+                }
+                if let Some(kind) = expect_issue
+                    && serde_json::from_value::<contracts::IssueKind>(serde_json::Value::String(
+                        kind.clone(),
+                    ))
+                    .is_err()
+                {
+                    return Err(format!(
+                        "step {}: `batch.expect_issue` is not an issue kind",
+                        i + 1
+                    ));
+                }
+                if let Some(outcome) = expect
+                    && !BATCH_OUTCOMES.contains(&outcome.as_str())
+                {
+                    return Err(format!(
+                        "step {}: `batch.expect` must be one of {BATCH_OUTCOMES:?}",
+                        i + 1
+                    ));
+                }
+                for (j, step) in steps.iter().enumerate() {
+                    let at = format!("step {} batch entry {}", i + 1, j + 1);
+                    let Some(verb) = contracts::NodeVerb::parse(&step.verb) else {
+                        return Err(format!("{at}: `verb` `{}` is not a known verb", step.verb));
+                    };
+                    if !verb.batchable() {
+                        return Err(format!(
+                            "{at}: `verb` `{}` runs one action per call and cannot batch",
+                            step.verb
+                        ));
+                    }
+                    let scrolls = matches!(
+                        verb,
+                        contracts::NodeVerb::Scroll | contracts::NodeVerb::ScrollTo
+                    );
+                    if let Some(direction) = &step.direction
+                        && !["up", "down", "left", "right"].contains(&direction.as_str())
+                    {
+                        return Err(format!("{at}: `direction` must be up, down, left or right"));
+                    }
+                    if scrolls && step.direction.is_none() {
+                        return Err(format!("{at}: `verb` `{}` needs a `direction`", step.verb));
+                    }
+                    if !scrolls && step.direction.is_some() {
+                        return Err(format!(
+                            "{at}: `direction` belongs to the `scroll` and `scroll-to` verbs"
+                        ));
+                    }
+                    if verb == contracts::NodeVerb::ScrollTo
+                        && step
+                            .name
+                            .as_deref()
+                            .is_none_or(|name| name.trim().is_empty())
+                    {
+                        return Err(format!("{at}: `verb` `scroll-to` needs a non-blank `name`"));
+                    }
+                    if verb != contracts::NodeVerb::ScrollTo
+                        && (step.name.is_some() || step.role.is_some())
+                    {
+                        return Err(format!(
+                            "{at}: `name` and `role` belong to the `scroll-to` verb"
+                        ));
+                    }
+                    if step
+                        .role
+                        .as_deref()
+                        .is_some_and(|role| role.trim().is_empty())
+                    {
+                        return Err(format!("{at}: `role` must not be blank"));
+                    }
+                    if verb == contracts::NodeVerb::SetValue && step.value.is_none() {
+                        return Err(format!("{at}: `verb` `set-value` needs a `value`"));
+                    }
+                    if verb != contracts::NodeVerb::SetValue && step.value.is_some() {
+                        return Err(format!("{at}: `value` belongs to the `set-value` verb"));
+                    }
+                    if matches!(
+                        verb,
+                        contracts::NodeVerb::Scroll
+                            | contracts::NodeVerb::ScrollTo
+                            | contracts::NodeVerb::OpenMenu
+                    ) && j + 1 != steps.len()
+                    {
+                        return Err(format!(
+                            "{at} must be last: a scroll, scroll-to or open-menu changes the \
+                             tree later references name"
+                        ));
+                    }
+                }
             }
             _ => {}
         }
@@ -658,6 +806,18 @@ pub const ACT_OUTCOMES: [&str; 8] = [
 
 /// The outcomes a `confirm` step's receipt may be held to.
 pub const ACT_CONFIRM_OUTCOMES: [&str; 3] = ["verified", "dispatched", "unverified"];
+
+/// The outcomes a `batch` step's summary may be held to before any click.
+pub const BATCH_OUTCOMES: [&str; 2] = ["needs-confirmation", "needs-authorization"];
+
+/// A batch's confirmation may also be held to `stopped:<n>`, the steps a stop left unrun.
+fn confirm_outcome(expect: &str) -> bool {
+    ACT_CONFIRM_OUTCOMES.contains(&expect)
+        || expect
+            .strip_prefix("stopped:")
+            .and_then(|rest| rest.parse::<u32>().ok())
+            .is_some_and(|remaining| remaining > 0)
+}
 
 /// The step shape a runnable case must have, independent of the numbers: exactly one decision
 /// step, and it is the last. A proactive case's `look` replaces `ask`; it needs the recorder,
@@ -717,6 +877,26 @@ fn shape(file: &CaseFile) -> Result<(), String> {
                 i + 1
             ));
         }
+        if let Step::Batch { steps, .. } = step {
+            // Guard refuses a batch outside this range and parses each step's target, so a case
+            // that cannot be built fails at load instead of mid-run.
+            if !(2..=contracts::MAX_ACTIONS_PER_RUN as usize).contains(&steps.len()) {
+                return Err(format!(
+                    "step {}: `batch.steps` needs 2 to {} entries",
+                    i + 1,
+                    contracts::MAX_ACTIONS_PER_RUN
+                ));
+            }
+            if steps
+                .iter()
+                .any(|step| step.node.trim().is_empty() || step.verb.trim().is_empty())
+            {
+                return Err(format!(
+                    "step {}: every `batch.steps` entry needs a `node` and a `verb`",
+                    i + 1
+                ));
+            }
+        }
     }
     // The run routes every act of a binding case through the live ladder, so the loader treats
     // the binding itself as the live marker and requires the same fixtures the run needs.
@@ -724,7 +904,7 @@ fn shape(file: &CaseFile) -> Result<(), String> {
         || file.steps.iter().any(|step| {
             matches!(
                 step,
-                Step::Snapshot(_) | Step::Read { .. } | Step::Confirm(_)
+                Step::Snapshot(_) | Step::Read { .. } | Step::Confirm(_) | Step::Batch { .. }
             ) || matches!(step, Step::Act { snapshot: None, .. })
         });
     if live {
@@ -770,17 +950,33 @@ fn shape(file: &CaseFile) -> Result<(), String> {
                         i + 1
                     ));
                 }
-                // A confirmation answers the action the nearest earlier act left waiting, and
-                // only an act held to `needs-confirmation` can leave one; a literal refusal act
-                // or one expected to finish never does.
+                Step::Batch {
+                    snapshot: Some(label),
+                    ..
+                } if !earlier.contains(label.as_str()) => {
+                    return Err(format!(
+                        "step {}: `batch.snapshot` `{label}` is not an earlier `snapshot` label",
+                        i + 1
+                    ));
+                }
+                Step::Batch { snapshot: None, .. } if earlier.is_empty() => {
+                    return Err(format!(
+                        "step {}: a batch without `snapshot` needs an earlier `snapshot` step",
+                        i + 1
+                    ));
+                }
+                // A confirmation answers the action the nearest earlier act or batch left
+                // waiting, and only one held to `needs-confirmation` can leave one.
                 Step::Confirm(_)
                     if file.steps[..i].iter().rev().find_map(|prior| match prior {
-                        Step::Act { expect, .. } => Some(expect.as_deref()),
+                        Step::Act { expect, .. } | Step::Batch { expect, .. } => {
+                            Some(expect.as_deref())
+                        }
                         _ => None,
                     }) != Some(Some("needs-confirmation")) =>
                 {
                     return Err(format!(
-                        "step {}: `confirm` needs an earlier `act` with `expect = \
+                        "step {}: `confirm` needs an earlier `act` or `batch` with `expect = \
                          \"needs-confirmation\"`",
                         i + 1
                     ));
@@ -1234,6 +1430,87 @@ mod tests {
         let mut huge = with("");
         huge.budget_minutes = 1e18;
         assert!(numbers(&huge).is_err());
+    }
+
+    fn batch_case(entries: &str, extra: &str) -> CaseFile {
+        toml::from_str(&format!(
+            r#"
+            id = "x"
+            title = "x"
+            tier = "weekly"
+            status = "probation"
+            differs_by = "state"
+            platforms = ["windows"]
+            backends = ["any"]
+            budget_minutes = 1
+            [setup]
+            [[steps]]
+            batch = {{ steps = [{entries}], {extra} }}
+            "#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_batch_rejects_an_input_verb_and_a_non_last_renewal() {
+        let error = numbers(&batch_case(
+            r#"{ node = "a", verb = "type" }, { node = "b", verb = "toggle" }"#,
+            r#"expect = "needs-confirmation""#,
+        ))
+        .unwrap_err();
+        assert!(error.contains("cannot batch"), "{error}");
+        let error = numbers(&batch_case(
+            r#"{ node = "a", verb = "scroll", direction = "down" }, { node = "b", verb = "toggle" }"#,
+            r#"expect = "needs-confirmation""#,
+        ))
+        .unwrap_err();
+        assert!(error.contains("must be last"), "{error}");
+        assert!(
+            numbers(&batch_case(
+                r#"{ node = "a", verb = "toggle" }, { node = "b", verb = "scroll", direction = "up" }"#,
+                r#"expect = "needs-confirmation""#,
+            ))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_batch_rejects_a_bad_direction_and_an_unknown_expect() {
+        let error = numbers(&batch_case(
+            r#"{ node = "a", verb = "scroll", direction = "diagonal" }, { node = "b", verb = "toggle" }"#,
+            r#"expect = "needs-confirmation""#,
+        ))
+        .unwrap_err();
+        assert!(error.contains("up, down, left or right"), "{error}");
+        let error = numbers(&batch_case(
+            r#"{ node = "a", verb = "toggle" }, { node = "b", verb = "select" }"#,
+            r#"expect = "done""#,
+        ))
+        .unwrap_err();
+        assert!(error.contains("batch.expect"), "{error}");
+    }
+
+    #[test]
+    fn a_batch_rejects_a_value_on_the_wrong_verb_and_a_set_value_without_one() {
+        let error = numbers(&batch_case(
+            r#"{ node = "a", verb = "toggle", value = "x" }, { node = "b", verb = "select" }"#,
+            r#"expect = "needs-confirmation""#,
+        ))
+        .unwrap_err();
+        assert!(error.contains("belongs to the `set-value` verb"), "{error}");
+        let error = numbers(&batch_case(
+            r#"{ node = "a", verb = "toggle" }, { node = "b", verb = "set-value" }"#,
+            r#"expect = "needs-confirmation""#,
+        ))
+        .unwrap_err();
+        assert!(error.contains("needs a `value`"), "{error}");
+        assert!(
+            numbers(&batch_case(
+                r#"{ node = "a", verb = "set-value", value = "x" }, { node = "b", verb = "toggle" }"#,
+                r#"expect = "needs-confirmation""#,
+            ))
+            .is_ok()
+        );
     }
 
     #[test]

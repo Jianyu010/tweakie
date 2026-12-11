@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use contracts::{
-    ActMode, ActionEffects, ActionObservation, ActionOutcome, ActionReceipt, ActionReport,
-    ActionRequest, ActionTarget, ConfirmTicket, Issue, IssueKind, NodeVerb, TraceEvent,
+    ActMode, ActionBatchReport, ActionEffects, ActionObservation, ActionOutcome, ActionReceipt,
+    ActionReport, ActionRequest, ActionTarget, ConfirmTicket, Issue, IssueKind, NodeVerb,
+    TraceEvent,
 };
 use driver::{
     ExpandedState, NodeAction, NodeActionRequest, NodeResolution, NodeState, OsDriver,
@@ -270,6 +271,14 @@ impl QuietNodeEngine {
     }
 }
 
+/// Checks the verb's required arguments without a snapshot or a dispatch. The runtime uses it
+/// before it offers a batch card, so a step that could never run refuses the whole preview; the
+/// engine applies the same rules when it dispatches. Issues name the argument in the engine's
+/// own words and never carry its value.
+pub fn check_action_args(request: &ActionRequest) -> Result<(), Issue> {
+    QuietNodeEngine::node_action(request).map(|_| ())
+}
+
 impl ActionEngine for QuietNodeEngine {
     fn name(&self) -> &str {
         self.rung
@@ -477,6 +486,222 @@ impl Engines {
         }
     }
 
+    /// The effective per-run action limit from the active policy, capped by the contract.
+    pub fn actions_per_run(&self) -> u32 {
+        self.guard.policy().actions_per_run()
+    }
+
+    /// The model-facing batch invoke. Guard checks every step and asks for the batch's one
+    /// confirmation; nothing runs until the panel confirms the preview. A failed step ends the
+    /// call with the steps after it unrun and counted in `remaining`.
+    pub fn invoke_batch(
+        &self,
+        requests: &[ActionRequest],
+        app: &str,
+        mode: ActMode,
+    ) -> ActionBatchReport {
+        match self.guard.check(Subject::Batch {
+            requests,
+            app,
+            mode,
+        }) {
+            Ok(GuardVerdict::Allow) => self.run_batch(requests, app, mode, &mut |_, _| Ok(())),
+            Ok(GuardVerdict::NeedsConfirmation(ticket)) => {
+                batch_waiting(ActionOutcome::NeedsConfirmation(ticket), requests)
+            }
+            Ok(GuardVerdict::NeedsAuthorization) => {
+                batch_waiting(ActionOutcome::NeedsAuthorization, requests)
+            }
+            Err(issue) => ActionBatchReport {
+                outcome: ActionOutcome::NotDone(issue),
+                reports: Vec::new(),
+                remaining: requests.len() as u32,
+            },
+        }
+    }
+
+    /// The UI-only batch retry after the user confirmed the card. The batch ticket is consumed
+    /// once; each executed step spends its own budget.
+    pub fn invoke_batch_confirmed(
+        &self,
+        requests: &[ActionRequest],
+        app: &str,
+        mode: ActMode,
+        ticket: &ConfirmTicket,
+    ) -> ActionBatchReport {
+        self.invoke_batch_confirmed_with(requests, app, mode, ticket, &mut |_, _| Ok(()))
+    }
+
+    /// [`Self::invoke_batch_confirmed`] with a hook that runs immediately before each step. The
+    /// panel samples the popup baseline through it, so an earlier step that opens a popup is
+    /// already visible when the last step's open-menu baseline is taken. A hook failure stops the
+    /// batch at that step before any of its budget is spent.
+    pub fn invoke_batch_confirmed_with(
+        &self,
+        requests: &[ActionRequest],
+        app: &str,
+        mode: ActMode,
+        ticket: &ConfirmTicket,
+        before_step: &mut dyn FnMut(usize, &ActionRequest) -> Result<(), Issue>,
+    ) -> ActionBatchReport {
+        match self.guard.check_confirmed(
+            Subject::Batch {
+                requests,
+                app,
+                mode,
+            },
+            ticket,
+        ) {
+            Ok(GuardVerdict::Allow) => self.run_batch(requests, app, mode, before_step),
+            Ok(_) => ActionBatchReport {
+                outcome: ActionOutcome::NotDone(Issue::new(
+                    IssueKind::Failed,
+                    "a confirmed batch cannot itself need confirmation",
+                )),
+                reports: Vec::new(),
+                remaining: requests.len() as u32,
+            },
+            Err(issue) => ActionBatchReport {
+                outcome: ActionOutcome::NotDone(issue),
+                reports: Vec::new(),
+                remaining: requests.len() as u32,
+            },
+        }
+    }
+
+    /// The UI-only path behind the batch's authorization card: one click grants every verb the
+    /// preview names, then runs the batch. The click also consumes the batch's confirmation in
+    /// the same call: the preview the user answered is the run's confirmation, so no scope leaves
+    /// a card that cannot run. A standing grant still never confirms a later batch by itself.
+    pub fn invoke_batch_authorized(
+        &self,
+        requests: &[ActionRequest],
+        app: &str,
+        mode: ActMode,
+        scope: AuthorizationScope,
+    ) -> ActionBatchReport {
+        self.invoke_batch_authorized_in(requests, app, mode, scope, self.guard.session_generation())
+    }
+
+    /// [`Self::invoke_batch_authorized`] for a card offered in conversation `generation`.
+    pub fn invoke_batch_authorized_in(
+        &self,
+        requests: &[ActionRequest],
+        app: &str,
+        mode: ActMode,
+        scope: AuthorizationScope,
+        generation: u64,
+    ) -> ActionBatchReport {
+        self.invoke_batch_authorized_in_with(requests, app, mode, scope, generation, &mut |_, _| {
+            Ok(())
+        })
+    }
+
+    /// [`Self::invoke_batch_authorized_in`] with the per-step hook of
+    /// [`Self::invoke_batch_confirmed_with`].
+    pub fn invoke_batch_authorized_in_with(
+        &self,
+        requests: &[ActionRequest],
+        app: &str,
+        mode: ActMode,
+        scope: AuthorizationScope,
+        generation: u64,
+        before_step: &mut dyn FnMut(usize, &ActionRequest) -> Result<(), Issue>,
+    ) -> ActionBatchReport {
+        let verbs: Vec<String> = requests
+            .iter()
+            .map(|request| request.verb.clone())
+            .collect();
+        match self
+            .guard
+            .authorize_verbs_in(app, &verbs, mode, scope, generation)
+        {
+            Ok(_grant) => {
+                let batch = self.invoke_batch(requests, app, mode);
+                match &batch.outcome {
+                    // Either scope's click is the whole decision for the preview it answered;
+                    // leaving the ticket for a second card would strand an "always" click. A
+                    // standing grant still never confirms an irreversible step on its own.
+                    ActionOutcome::NeedsConfirmation(ticket)
+                        if scope == AuthorizationScope::Session
+                            || !requests
+                                .iter()
+                                .any(|request| self.is_irreversible(&request.verb)) =>
+                    {
+                        self.invoke_batch_confirmed_with(requests, app, mode, ticket, before_step)
+                    }
+                    _ => batch,
+                }
+            }
+            Err(issue) => ActionBatchReport {
+                outcome: ActionOutcome::NotDone(issue),
+                reports: Vec::new(),
+                remaining: requests.len() as u32,
+            },
+        }
+    }
+
+    /// Runs a confirmed batch. Each step spends its budget, writes its own will-run and result
+    /// audit lines, and is dispatched through the same ladder a single action uses. The first
+    /// step that is refused or not done stops the batch.
+    fn run_batch(
+        &self,
+        requests: &[ActionRequest],
+        app: &str,
+        mode: ActMode,
+        before_step: &mut dyn FnMut(usize, &ActionRequest) -> Result<(), Issue>,
+    ) -> ActionBatchReport {
+        let mut reports: Vec<ActionReport> = Vec::with_capacity(requests.len());
+        for (index, request) in requests.iter().enumerate() {
+            // The hook runs first: a refused sample stops the step before any of its budget is
+            // spent, and it sees the state the earlier steps left.
+            if let Err(issue) = before_step(index, request) {
+                return batch_stopped(reports, index, requests.len(), index, issue);
+            }
+            // Spend the step's share before dispatch; a revoke or an exhausted budget after the
+            // card was confirmed stops the batch here instead of spending through it.
+            if let Err(issue) = self.guard.spend_batch_step(request, app, mode) {
+                return batch_stopped(reports, index, requests.len(), index, issue);
+            }
+            if let Err(issue) = self.guard.preflight(&audit_event(request, app, mode, None)) {
+                return batch_stopped(reports, index, requests.len(), index, issue);
+            }
+            let mut report = self.dispatch(request, mode);
+            if let Err(issue) = self
+                .guard
+                .record(&audit_event(request, app, mode, Some(&report)))
+            {
+                report.receipt.issues.push(Issue::new(
+                    IssueKind::Downgraded,
+                    format!(
+                        "the action ran, but its result audit line could not be written: {}",
+                        issue.message
+                    ),
+                ));
+            }
+            let done = matches!(report.outcome, ActionOutcome::Done { .. });
+            let failure = match &report.outcome {
+                ActionOutcome::NotDone(issue) => Some(issue.clone()),
+                _ => None,
+            };
+            reports.push(report);
+            if !done {
+                let issue = failure
+                    .unwrap_or_else(|| Issue::new(IssueKind::Failed, "the step did not complete"));
+                return batch_stopped(reports, index, requests.len(), index + 1, issue);
+            }
+        }
+        let verified = reports.iter().all(|report| report.receipt.verified);
+        ActionBatchReport {
+            outcome: ActionOutcome::Done {
+                rung: "batch".into(),
+                verified,
+            },
+            reports,
+            remaining: 0,
+        }
+    }
+
     /// Records the runtime's post-action verdict when an action is verified after [`Self::invoke`]
     /// returned, as a scroll-to is by the renewed snapshot. The result line keeps what the engine
     /// observed at dispatch; this line states the final verification, so the log and the summary
@@ -670,6 +895,35 @@ fn not_done(request: &ActionRequest, mode: ActMode, issue: Issue) -> ActionRepor
     ActionReport {
         outcome: ActionOutcome::NotDone(issue),
         receipt: receipt(request, mode, ""),
+    }
+}
+
+/// A batch that waits for the panel with none of its steps run.
+fn batch_waiting(outcome: ActionOutcome, requests: &[ActionRequest]) -> ActionBatchReport {
+    ActionBatchReport {
+        outcome,
+        reports: Vec::new(),
+        remaining: requests.len() as u32,
+    }
+}
+
+/// A batch that stopped at `index`; `unrun_from` is the first step that never ran, so a step
+/// refused before dispatch counts itself as remaining and a dispatched step does not. The issue
+/// names the failed step so the receipt does not need to.
+fn batch_stopped(
+    reports: Vec<ActionReport>,
+    index: usize,
+    total: usize,
+    unrun_from: usize,
+    issue: Issue,
+) -> ActionBatchReport {
+    ActionBatchReport {
+        outcome: ActionOutcome::NotDone(Issue::new(
+            issue.kind,
+            format!("step {} of {total}: {}", index + 1, issue.message),
+        )),
+        reports,
+        remaining: (total - unrun_from) as u32,
     }
 }
 
@@ -2139,6 +2393,7 @@ mod tests {
             },
             irreversible: irreversible.iter().map(|verb| (*verb).into()).collect(),
             stopped: false,
+            max_actions_per_run: 1,
         }
     }
 
@@ -2325,6 +2580,213 @@ mod tests {
             report.outcome
         );
         assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn an_always_batch_authorization_runs_the_batch_it_previewed() {
+        // An "always" click answers the same preview as a conversation click; a batch always
+        // needs confirmation, so the click must consume that ticket or the card can never run.
+        let engine = Arc::new(Counting::done());
+        let (engines, _) = guarded(
+            contracts::ActionPolicy {
+                budget: contracts::ActionBudget {
+                    per_session: 10,
+                    per_hour: 10,
+                },
+                max_actions_per_run: contracts::MAX_ACTIONS_PER_RUN,
+                ..contracts::ActionPolicy::default()
+            },
+            vec![Box::new(Shared(Arc::clone(&engine)))],
+        );
+        let requests = [
+            request("toggle", serde_json::json!({}), None),
+            request("select", serde_json::json!({}), None),
+        ];
+        let batch = engines.invoke_batch_authorized(
+            &requests,
+            "com.apple.TextEdit",
+            ActMode::Inline,
+            AuthorizationScope::Always,
+        );
+        assert!(
+            matches!(batch.outcome, ActionOutcome::Done { .. }),
+            "{:?}",
+            batch.outcome
+        );
+        assert_eq!(batch.reports.len(), 2);
+        assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // The standing grant covers the next batch's verbs, but every batch still asks.
+        let second = engines.invoke_batch(&requests, "com.apple.TextEdit", ActMode::Inline);
+        assert!(
+            matches!(second.outcome, ActionOutcome::NeedsConfirmation(_)),
+            "{:?}",
+            second.outcome
+        );
+        assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn an_always_batch_authorization_never_confirms_an_irreversible_step() {
+        // The merged click is a conversation decision. A standing grant must not confirm a step
+        // the policy marks irreversible, even when the click answered its authorization card.
+        let engine = Arc::new(Counting::done());
+        let (engines, _) = guarded(
+            contracts::ActionPolicy {
+                budget: contracts::ActionBudget {
+                    per_session: 10,
+                    per_hour: 10,
+                },
+                irreversible: vec!["select".into()],
+                max_actions_per_run: contracts::MAX_ACTIONS_PER_RUN,
+                ..contracts::ActionPolicy::default()
+            },
+            vec![Box::new(Shared(Arc::clone(&engine)))],
+        );
+        let requests = [
+            request("toggle", serde_json::json!({}), None),
+            request("select", serde_json::json!({}), None),
+        ];
+        let batch = engines.invoke_batch_authorized(
+            &requests,
+            "com.apple.TextEdit",
+            ActMode::Inline,
+            AuthorizationScope::Always,
+        );
+        assert!(
+            matches!(batch.outcome, ActionOutcome::NeedsConfirmation(_)),
+            "{:?}",
+            batch.outcome
+        );
+        assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn the_gate_refuses_a_batch_over_the_current_policy_cap() {
+        // The tool checks the cap before offering, but a direct caller or a card offered under
+        // a higher cap must meet the gate's own re-read: the limit is policy, not a UI rule.
+        let engine = Arc::new(Counting::done());
+        let (engines, _) = guarded(
+            contracts::ActionPolicy {
+                budget: contracts::ActionBudget {
+                    per_session: 10,
+                    per_hour: 10,
+                },
+                ..policy(&["toggle", "select"], &[])
+            },
+            vec![Box::new(Shared(Arc::clone(&engine)))],
+        );
+        let requests = [
+            request("toggle", serde_json::json!({}), None),
+            request("select", serde_json::json!({}), None),
+        ];
+        let batch = engines.invoke_batch(&requests, "com.apple.TextEdit", ActMode::Inline);
+        let ActionOutcome::NotDone(issue) = batch.outcome else {
+            panic!("a batch over the cap must be refused: {batch:?}");
+        };
+        assert_eq!(issue.kind, IssueKind::PermissionDenied);
+        assert!(issue.message.contains("at most 1"), "{}", issue.message);
+        assert_eq!(batch.remaining, 2);
+        assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_batch_samples_each_step_after_the_earlier_ones_ran() {
+        // The panel samples the popup baseline through this hook. It has to run immediately
+        // before the step it belongs to: for a last open-menu, the popup an earlier step opened
+        // must already be visible in the baseline, or it would be read as the menu that opened.
+        let engine = Arc::new(Counting::done());
+        let (engines, _) = guarded(
+            contracts::ActionPolicy {
+                budget: contracts::ActionBudget {
+                    per_session: 10,
+                    per_hour: 10,
+                },
+                max_actions_per_run: contracts::MAX_ACTIONS_PER_RUN,
+                ..policy(&["toggle", "select"], &[])
+            },
+            vec![Box::new(Shared(Arc::clone(&engine)))],
+        );
+        let requests = [
+            request("toggle", serde_json::json!({}), None),
+            request("select", serde_json::json!({}), None),
+        ];
+        let waiting = engines.invoke_batch(&requests, "com.apple.TextEdit", ActMode::Inline);
+        let ActionOutcome::NeedsConfirmation(ticket) = waiting.outcome else {
+            panic!("a batch must ask before it runs: {:?}", waiting.outcome);
+        };
+        let calls = Arc::clone(&engine);
+        let mut seen = Vec::new();
+        let mut before = |index: usize, request: &ActionRequest| {
+            seen.push((
+                index,
+                request.verb.clone(),
+                calls.calls.load(std::sync::atomic::Ordering::SeqCst),
+            ));
+            Ok(())
+        };
+        let batch = engines.invoke_batch_confirmed_with(
+            &requests,
+            "com.apple.TextEdit",
+            ActMode::Inline,
+            &ticket,
+            &mut before,
+        );
+        assert!(
+            matches!(batch.outcome, ActionOutcome::Done { .. }),
+            "{:?}",
+            batch.outcome
+        );
+        assert_eq!(
+            seen,
+            vec![(0, "toggle".to_string(), 0), (1, "select".to_string(), 1)]
+        );
+    }
+
+    #[test]
+    fn a_batch_hook_refusal_stops_the_step_before_it_runs() {
+        // A baseline that cannot be sampled refuses that step only: the earlier reports stay,
+        // the refused step keeps its budget, and the card names it.
+        let engine = Arc::new(Counting::done());
+        let (engines, _) = guarded(
+            contracts::ActionPolicy {
+                budget: contracts::ActionBudget {
+                    per_session: 10,
+                    per_hour: 10,
+                },
+                max_actions_per_run: contracts::MAX_ACTIONS_PER_RUN,
+                ..policy(&["toggle", "select"], &[])
+            },
+            vec![Box::new(Shared(Arc::clone(&engine)))],
+        );
+        let requests = [
+            request("toggle", serde_json::json!({}), None),
+            request("select", serde_json::json!({}), None),
+        ];
+        let waiting = engines.invoke_batch(&requests, "com.apple.TextEdit", ActMode::Inline);
+        let ActionOutcome::NeedsConfirmation(ticket) = waiting.outcome else {
+            panic!("a batch must ask before it runs: {:?}", waiting.outcome);
+        };
+        let mut before = |index: usize, _: &ActionRequest| {
+            if index == 1 {
+                Err(Issue::new(IssueKind::Expired, "no popup baseline"))
+            } else {
+                Ok(())
+            }
+        };
+        let batch = engines.invoke_batch_confirmed_with(
+            &requests,
+            "com.apple.TextEdit",
+            ActMode::Inline,
+            &ticket,
+            &mut before,
+        );
+        let ActionOutcome::NotDone(issue) = batch.outcome else {
+            panic!("a refused step stops the batch: {:?}", batch);
+        };
+        assert!(issue.message.contains("step 2 of 2"), "{}", issue.message);
+        assert_eq!(batch.reports.len(), 1);
+        assert_eq!(batch.remaining, 1);
+        assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

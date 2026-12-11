@@ -309,6 +309,9 @@ fn is_error(result: &ToolResult) -> bool {
 /// ran and was verified, what the user is being asked for, and which cheap effects it had; it
 /// never names the target or args.
 fn action_text(action: &ActionSummary) -> String {
+    if !action.steps.is_empty() {
+        return batch_text(action);
+    }
     let mut line = if action.needs_authorization {
         format!(
             "action {}: needs the user's authorization; nothing ran",
@@ -329,22 +332,7 @@ fn action_text(action: &ActionSummary) -> String {
     } else {
         format!("action {}: did not run", action.verb)
     };
-    let effects: Vec<&str> = [
-        ("focus", action.effects.focus_changed),
-        ("cursor", action.effects.cursor_moved),
-        ("clipboard", action.effects.clipboard_changed),
-        ("windows", action.effects.windows_changed),
-        ("text", action.effects.text_changed),
-    ]
-    .into_iter()
-    .filter(|(_, changed)| *changed)
-    .map(|(name, _)| name)
-    .collect();
-    if effects.is_empty() {
-        line.push_str("; no focus, cursor, clipboard, window or text change");
-    } else {
-        line.push_str(&format!("; changed: {}", effects.join(", ")));
-    }
+    line.push_str(&effects_text(action.effects));
     if let Some(snapshot) = &action.snapshot {
         line.push_str(&format!(
             "; the window was re-read as snapshot {} and earlier node references expired",
@@ -352,6 +340,65 @@ fn action_text(action: &ActionSummary) -> String {
         ));
     }
     line
+}
+
+/// A batch's line: the card state or how far the steps got, then each step by verb and status.
+/// A step's issue never carries its arguments, so the line is safe to hand back to the model.
+fn batch_text(action: &ActionSummary) -> String {
+    let total = action.steps.len();
+    let mut line = if action.needs_authorization {
+        format!("action batch of {total}: needs the user's authorization; nothing ran")
+    } else if action.needs_confirmation {
+        format!("action batch of {total}: needs the user's confirmation; nothing ran")
+    } else {
+        let done = action.steps.iter().filter(|step| step.done).count();
+        // A batch refused before its first dispatch has no per-step issue at all, so the step
+        // issues alone cannot tell "nothing ran" from "every step ran".
+        if action.remaining == 0 && done == total {
+            format!("action batch of {total}: all steps done")
+        } else if done == 0 && action.remaining as usize >= total {
+            format!("action batch of {total}: no step ran; the batch stopped before its first step")
+        } else {
+            format!(
+                "action batch of {total}: {done} done, {} not run; the batch stopped at its first failure",
+                action.remaining
+            )
+        }
+    };
+    for (index, step) in action.steps.iter().enumerate() {
+        let status = if step.done {
+            format!(
+                "done, verified: {}",
+                if step.verified { "yes" } else { "no" }
+            )
+        } else if let Some(issue) = &step.issue {
+            format!("not done: {}", issue.message)
+        } else {
+            "not run".into()
+        };
+        line.push_str(&format!("; step {} `{}`: {status}", index + 1, step.verb));
+    }
+    line.push_str(&effects_text(action.effects));
+    line
+}
+
+fn effects_text(effects: contracts::ActionEffects) -> String {
+    let changed: Vec<&str> = [
+        ("focus", effects.focus_changed),
+        ("cursor", effects.cursor_moved),
+        ("clipboard", effects.clipboard_changed),
+        ("windows", effects.windows_changed),
+        ("text", effects.text_changed),
+    ]
+    .into_iter()
+    .filter(|(_, changed)| *changed)
+    .map(|(name, _)| name)
+    .collect();
+    if changed.is_empty() {
+        "; no focus, cursor, clipboard, window or text change".into()
+    } else {
+        format!("; changed: {}", changed.join(", "))
+    }
 }
 
 /// Every image, each after a text block naming it, in the bundle's order.
@@ -1407,6 +1454,8 @@ mod tests {
                 needs_confirmation: true,
                 needs_authorization: false,
                 snapshot: None,
+                steps: Vec::new(),
+                remaining: 0,
             }),
         };
         let provider = AnthropicProvider::new("k");
@@ -1443,9 +1492,39 @@ mod tests {
             needs_confirmation: false,
             needs_authorization: true,
             snapshot: None,
+            steps: Vec::new(),
+            remaining: 0,
         });
         assert!(text.contains("needs the user's authorization"), "{text}");
         assert!(text.contains("nothing ran"), "{text}");
+    }
+
+    #[test]
+    fn a_batch_refused_before_its_first_step_does_not_read_as_done() {
+        // A refusal before any dispatch leaves no per-step report: every step is not-done with
+        // no issue, which is indistinguishable from success unless the text checks `remaining`.
+        let step = || contracts::ActionStepSummary {
+            verb: "toggle".into(),
+            done: false,
+            dispatched: false,
+            verified: false,
+            effects: contracts::ActionEffects::default(),
+            issue: None,
+        };
+        let text = action_text(&ActionSummary {
+            verb: "batch".into(),
+            rung: None,
+            dispatched: false,
+            verified: false,
+            effects: contracts::ActionEffects::default(),
+            needs_confirmation: false,
+            needs_authorization: false,
+            snapshot: None,
+            steps: vec![step(), step()],
+            remaining: 2,
+        });
+        assert!(text.contains("no step ran"), "{text}");
+        assert!(!text.contains("all steps done"), "{text}");
     }
 
     #[test]

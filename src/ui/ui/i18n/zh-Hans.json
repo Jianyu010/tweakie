@@ -292,6 +292,8 @@
   "panel.action.verb-invoke": "按一下",
   "panel.action.verb-set-value": "设置值",
   "panel.action.verb-content-edit": "编辑文档",
+  "panel.action.verb-batch": "批量",
+  "panel.action.batch-title": "{app}：{count} 个动作",
   "panel.action.done-verified": "已通过 {rung} 完成——已观察到更改。",
   "panel.action.done-unverified": "已通过 {rung} 完成——已发送，但未观察到更改。",
   "panel.action.not-done": "未执行（{kind}）：{message}",

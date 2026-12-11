@@ -662,6 +662,23 @@ fn steps(
                     .map_err(|reason| format!("step {}: {reason}", i + 1))?;
                 }
             }
+            Step::Batch {
+                snapshot,
+                steps,
+                expect_issue,
+                expect_contains,
+                expect,
+            } => {
+                live_tools(&mut live, case, driver, host, workdir)?
+                    .batch(
+                        snapshot.as_deref(),
+                        steps,
+                        expect_issue.as_deref(),
+                        expect_contains.as_deref(),
+                        expect.as_deref(),
+                    )
+                    .map_err(|reason| format!("step {}: {reason}", i + 1))?;
+            }
             Step::Confirm(expect) => {
                 if case.file.setup.binding.is_none() {
                     return Err(format!(

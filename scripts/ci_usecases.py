@@ -53,7 +53,7 @@ EVAL_FAMILIES = {"context-quality"}
 PLATFORMS = {"macos", "windows"}
 BACKENDS = {"any", "claude-code", "anthropic-api", "openai-compatible"}
 DIFFERS_BY = {"wording", "state", "route"}
-STEPS = {"open", "front", "wait", "act", "confirm", "look", "ask", "snapshot", "read"}
+STEPS = {"open", "front", "wait", "act", "batch", "confirm", "look", "ask", "snapshot", "read"}
 # The outcomes a live act step's receipt may be held to (#520).
 ACT_OUTCOMES = {
     "verified",
@@ -65,8 +65,24 @@ ACT_OUTCOMES = {
     "in-view",
     "opened",
 }
-# The outcomes a `confirm` step's receipt may be held to.
+# The outcomes a `confirm` step's receipt may be held to. A batch also takes `stopped:<n>`, the
+# number of steps a stop left unrun.
 CONFIRM_OUTCOMES = {"verified", "dispatched", "unverified"}
+STOPPED_CONFIRM = re.compile(r"^stopped:[1-9][0-9]*$")
+# The outcomes a `batch` step's summary may be held to before any click.
+BATCH_OUTCOMES = {"needs-confirmation", "needs-authorization"}
+# The verbs a batch may carry: the same semantic set `NodeVerb::batchable` allows.
+BATCH_VERBS = {
+    "invoke",
+    "set-value",
+    "toggle",
+    "select",
+    "expand",
+    "collapse",
+    "open-menu",
+    "scroll",
+    "scroll-to",
+}
 # The keys `desktop.act` may send (driver::NodeKey). `key` is the same closed set.
 ACT_KEYS = {
     "enter",
@@ -443,7 +459,7 @@ def check_case(c: Case) -> list[str]:
     has_look = any("look" in step for step in steps)
     has_ask = any("ask" in step for step in steps)
     checks = any(
-        isinstance(step, dict) and any(k in step for k in ("snapshot", "read", "act", "confirm"))
+        isinstance(step, dict) and any(k in step for k in ("snapshot", "read", "act", "batch", "confirm"))
         for step in steps
     )
     if c.runnable and not expect and not d.get("judge") and not has_look and not checks:
@@ -629,11 +645,129 @@ def check_steps(where: str, c: Case) -> list[str]:
                     out.append(
                         f"{where}: step {i} `act.key` belongs to the `key` verb"
                     )
+        elif kind == "batch":
+            allowed = {"snapshot", "steps", "expect_issue", "expect_contains", "expect"}
+            if (
+                not isinstance(value, dict)
+                or set(value) - allowed
+                or not isinstance(value.get("steps"), list)
+                or not 2 <= len(value["steps"]) <= 5
+                or (
+                    "snapshot" in value
+                    and not (isinstance(value["snapshot"], str) and value["snapshot"].strip())
+                )
+                or any(
+                    not isinstance(value[k], str)
+                    for k in ("expect_issue", "expect_contains", "expect")
+                    if k in value
+                )
+                or ("expect" not in value and "expect_issue" not in value)
+                or ("expect" in value and "expect_issue" in value)
+                or ("expect_contains" in value and "expect_issue" not in value)
+            ):
+                out.append(
+                    f"{where}: step {i} `batch` needs 2 to 5 `steps`, each with `node` and "
+                    f"`verb`, an optional `snapshot`, and exactly one of `expect` or "
+                    f"`expect_issue`"
+                )
+            else:
+                if "expect_issue" in value and value["expect_issue"] not in ISSUE_KINDS:
+                    out.append(
+                        f"{where}: step {i} `batch.expect_issue` must be one of "
+                        f"{sorted(ISSUE_KINDS)}"
+                    )
+                if "expect" in value and value["expect"] not in BATCH_OUTCOMES:
+                    out.append(
+                        f"{where}: step {i} `batch.expect` must be one of "
+                        f"{sorted(BATCH_OUTCOMES)}"
+                    )
+                entries = value["steps"]
+                for j, entry in enumerate(entries, 1):
+                    entry_allowed = {"node", "verb", "value", "direction", "name", "role"}
+                    if (
+                        not isinstance(entry, dict)
+                        or set(entry) - entry_allowed
+                        or not all(
+                            isinstance(entry.get(k), str) and entry.get(k).strip()
+                            for k in ("node", "verb")
+                        )
+                        or any(
+                            not isinstance(entry[k], str)
+                            for k in ("value", "direction", "name", "role")
+                            if k in entry
+                        )
+                    ):
+                        out.append(
+                            f"{where}: step {i} batch entry {j} needs `node` and `verb`, and "
+                            f"only the scroll arguments beside them"
+                        )
+                        continue
+                    # Guard accepts only the semantic verbs in a batch, and a step that changes
+                    # the tree must be last: the load catches both before a live attempt.
+                    if entry["verb"] not in BATCH_VERBS:
+                        out.append(
+                            f"{where}: step {i} batch entry {j} `verb` must be one of "
+                            f"{sorted(BATCH_VERBS)}"
+                        )
+                    scrolls = entry["verb"] in {"scroll", "scroll-to"}
+                    if (
+                        "direction" in entry
+                        and entry["direction"] not in {"up", "down", "left", "right"}
+                    ):
+                        out.append(
+                            f"{where}: step {i} batch entry {j} `direction` must be up, down, "
+                            f"left or right"
+                        )
+                    if scrolls and "direction" not in entry:
+                        out.append(
+                            f"{where}: step {i} batch entry {j} with verb "
+                            f"`{entry['verb']}` needs a `direction`"
+                        )
+                    elif not scrolls and "direction" in entry:
+                        out.append(
+                            f"{where}: step {i} batch entry {j} `direction` belongs to the "
+                            f"`scroll` and `scroll-to` verbs"
+                        )
+                    if entry["verb"] == "scroll-to" and not entry.get("name", "").strip():
+                        out.append(
+                            f"{where}: step {i} batch entry {j} with verb `scroll-to` needs a "
+                            f"non-blank `name`"
+                        )
+                    elif entry["verb"] != "scroll-to" and (
+                        "name" in entry or "role" in entry
+                    ):
+                        out.append(
+                            f"{where}: step {i} batch entry {j} `name` and `role` belong to the "
+                            f"`scroll-to` verb"
+                        )
+                    if "role" in entry and not entry["role"].strip():
+                        out.append(
+                            f"{where}: step {i} batch entry {j} `role` must not be blank"
+                        )
+                    if entry["verb"] == "set-value" and "value" not in entry:
+                        out.append(
+                            f"{where}: step {i} batch entry {j} with verb `set-value` needs a "
+                            f"`value`"
+                        )
+                    elif entry["verb"] != "set-value" and "value" in entry:
+                        out.append(
+                            f"{where}: step {i} batch entry {j} `value` belongs to the "
+                            f"`set-value` verb"
+                        )
+                    if entry["verb"] in {"scroll", "scroll-to", "open-menu"} and j != len(
+                        entries
+                    ):
+                        out.append(
+                            f"{where}: step {i} batch entry {j} must be last: a scroll, "
+                            f"scroll-to or open-menu changes the tree later references name"
+                        )
         elif kind == "confirm" and (
-            not isinstance(value, str) or value not in CONFIRM_OUTCOMES
+            not isinstance(value, str)
+            or (value not in CONFIRM_OUTCOMES and not STOPPED_CONFIRM.match(value))
         ):
             out.append(
-                f"{where}: step {i} `confirm` must be one of {sorted(CONFIRM_OUTCOMES)}"
+                f"{where}: step {i} `confirm` must be one of {sorted(CONFIRM_OUTCOMES)} or "
+                f"`stopped:<n>`"
             )
         elif kind == "snapshot" and (not isinstance(value, str) or not value.strip()):
             out.append(f"{where}: step {i} `snapshot` takes a label")
@@ -688,7 +822,7 @@ def check_steps(where: str, c: Case) -> list[str]:
     asks = [i for i, s in enumerate(steps) if "ask" in s]
     looks = [i for i, s in enumerate(steps) if "look" in s]
     checks = [
-        i for i, s in enumerate(steps) if any(k in s for k in ("snapshot", "read", "act", "confirm"))
+        i for i, s in enumerate(steps) if any(k in s for k in ("snapshot", "read", "act", "batch", "confirm"))
     ]
     if looks:
         if asks:
@@ -759,6 +893,14 @@ def check_policy_shape(where: str, name: str, data: dict) -> list[str]:
         )
     if "stopped" in data and not isinstance(data["stopped"], bool):
         out.append(f"{where}: `setup.policy` fixture `{name}` `stopped` must be true or false")
+    limit = data.get("max_actions_per_run")
+    if limit is not None and (
+        not isinstance(limit, int) or isinstance(limit, bool) or not 0 <= limit <= 5
+    ):
+        out.append(
+            f"{where}: `setup.policy` fixture `{name}` `max_actions_per_run` must be an "
+            f"integer in 0..=5"
+        )
     return out
 
 
@@ -774,6 +916,7 @@ def check_live_inputs(where: str, c: Case, setup: dict) -> list[str]:
         and (
             "snapshot" in step
             or "read" in step
+            or "batch" in step
             or "confirm" in step
             or ("act" in step and isinstance(step["act"], dict) and "snapshot" not in step["act"])
         )
@@ -799,12 +942,26 @@ def check_live_inputs(where: str, c: Case, setup: dict) -> list[str]:
             # that act and the confirm (a wait, a snapshot) do not clear it; only an act does.
             if "confirm" in step and not acted:
                 out.append(
-                    f"{where}: step {i} `confirm` needs an earlier `act` with "
+                    f"{where}: step {i} `confirm` needs an earlier `act` or `batch` with "
                     f"`expect = \"needs-confirmation\"`"
                 )
             act = step.get("act")
             if isinstance(act, dict):
                 acted = act.get("expect") == "needs-confirmation"
+            batch = step.get("batch")
+            if isinstance(batch, dict):
+                acted = batch.get("expect") == "needs-confirmation"
+                if isinstance(batch.get("snapshot"), str):
+                    if batch["snapshot"] not in labels:
+                        out.append(
+                            f"{where}: step {i} `batch.snapshot` `{batch['snapshot']}` is not "
+                            f"an earlier `snapshot` label"
+                        )
+                elif not labels:
+                    out.append(
+                        f"{where}: step {i} a batch without `snapshot` needs an earlier "
+                        f"`snapshot` step"
+                    )
             if isinstance(act, dict) and isinstance(act.get("snapshot"), str):
                 if act["snapshot"] not in labels:
                     out.append(
@@ -830,6 +987,11 @@ def check_live_inputs(where: str, c: Case, setup: dict) -> list[str]:
             if isinstance(act, dict) and "expect" in act:
                 out.append(
                     f"{where}: step {i} `act.expect` needs a live case with `setup.binding`"
+                )
+            batch = step.get("batch") if isinstance(step, dict) else None
+            if isinstance(batch, dict) and "expect" in batch:
+                out.append(
+                    f"{where}: step {i} `batch.expect` needs a live case with `setup.binding`"
                 )
     policy = setup.get("policy")
     if isinstance(policy, str) and policy.strip():

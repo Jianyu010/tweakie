@@ -17,5 +17,7 @@ All synthetic (docs/specs/2026-10-23-use-cases.md §9).
 | `windows-type.toml` | the field's role, name and advertised actions | written for this suite |
 | `policy-granted.json` | a policy fixture that grants every semantic verb to the fixture app within budget | written for this suite |
 | `policy-type.json` | the granted policy with the input verb added | written for this suite |
+| `policy-batch.json` | the granted policy with up to five actions allowed per run | written for this suite |
+| `policy-batch-budget.json` | the same grant with a two-action session budget and five per run | written for this suite |
 | `policy-stopped.json` | the same grant with the e-stop set | written for this suite |
 | `policy-empty.json` | the default-deny policy | written for this suite |

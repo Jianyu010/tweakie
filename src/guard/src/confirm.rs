@@ -22,13 +22,39 @@ pub(crate) fn ticket_fingerprint(app: &str, mode: ActMode, request: &ActionReque
     .to_string()
 }
 
+/// The same canonical binding for a batch: every step in order, so a ticket for one batch can
+/// never confirm another, and reordering the steps makes a different batch.
+pub(crate) fn ticket_fingerprint_batch(
+    app: &str,
+    mode: ActMode,
+    requests: &[ActionRequest],
+) -> String {
+    let steps: Vec<_> = requests
+        .iter()
+        .map(|request| {
+            serde_json::json!({
+                "verb": request.verb,
+                "target": request.target,
+                "args": request.args,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "app": app,
+        "mode": mode,
+        "steps": steps,
+    })
+    .to_string()
+}
+
 #[derive(Debug)]
 struct Pending {
     fingerprint: String,
     /// The grant the ticket was issued under, so a revoke can cancel exactly its confirmations.
     app: String,
     mode: ActMode,
-    verb: String,
+    /// The verbs this ticket covers: one for an action, several for a batch.
+    verbs: Vec<String>,
     expires_at: Instant,
 }
 
@@ -62,7 +88,9 @@ impl TicketBook {
         self.pending.retain(|_, pending| {
             !(pending.app == app
                 && pending.mode == mode
-                && verbs.iter().any(|verb| verb == &pending.verb))
+                && verbs
+                    .iter()
+                    .any(|verb| pending.verbs.iter().any(|covered| covered == verb)))
         });
     }
 
@@ -82,6 +110,19 @@ impl TicketBook {
         verb: &str,
         now: Instant,
     ) -> ConfirmTicket {
+        self.issue_verbs(fingerprint, app, mode, &[verb.to_owned()], now)
+    }
+
+    /// [`Self::issue`] for a batch: the ticket covers every step's verb, so revoking any of them
+    /// cancels the batch confirmation.
+    pub(crate) fn issue_verbs(
+        &mut self,
+        fingerprint: String,
+        app: &str,
+        mode: ActMode,
+        verbs: &[String],
+        now: Instant,
+    ) -> ConfirmTicket {
         if let Some((ticket, _)) = self
             .pending
             .iter()
@@ -96,7 +137,7 @@ impl TicketBook {
                 fingerprint,
                 app: app.to_owned(),
                 mode,
-                verb: verb.to_owned(),
+                verbs: verbs.to_vec(),
                 expires_at: now + TICKET_TTL,
             },
         );

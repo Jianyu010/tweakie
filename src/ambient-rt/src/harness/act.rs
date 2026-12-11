@@ -11,15 +11,15 @@ use std::time::SystemTime;
 
 use common::Cancel;
 use contracts::{
-    ActMode, ActionEffects, ActionOutcome, ActionReceipt, ActionReport, ActionRequest,
-    ActionSummary, ActionTarget, ContextBundle, DESKTOP_ACT, EvidenceHandle, Issue, IssueKind,
-    NodeId, NodeVerb, SideEffect, SnapshotId, ToolCall, ToolResult, TweakieTool,
+    ActMode, ActionBatchReport, ActionEffects, ActionOutcome, ActionReceipt, ActionReport,
+    ActionRequest, ActionSummary, ActionTarget, ContextBundle, DESKTOP_ACT, EvidenceHandle, Issue,
+    IssueKind, NodeId, NodeVerb, SideEffect, SnapshotId, ToolCall, ToolResult, TweakieTool,
 };
 use driver::{
     NodeResolution, PopupTreeRequest, PopupWindowRequest, SnapshotPublisher, UiSnapshot,
     UiTreeRequest, snapshot_name_matches,
 };
-use engines::api::Engines;
+use engines::api::{Engines, check_action_args};
 use model_call::api::AgentToolSpec;
 
 use crate::harness::desktop::{ActionGate, any_truncated, evidence, next_snapshot_id};
@@ -29,7 +29,7 @@ use crate::harness::tool_dispatch::ToolDispatchPort;
 pub fn desktop_act_spec() -> AgentToolSpec {
     AgentToolSpec {
         name: DESKTOP_ACT.into(),
-        description: "Act on the window this ask captured, through the quiet accessibility engine. One action per run. Name a verb and a node from the current desktop.snapshot: `invoke` presses it, `set-value` writes a string value, `toggle` flips its check state, `select` selects it, `expand`/`collapse` change a tab or tree node's expansion, `open-menu` presses a node and reads the menu it opens as its own tree, `scroll` moves a container's view one page up, down, left or right, and `scroll-to` brings a named node of a container into view, using the node's scroll-item pattern when it has one and otherwise one page of the container's own scroll; the name is matched as the snapshot prints it. `type` sends a string into a focused field, `paste` places the same kind of string through the clipboard after saving the user's text-only clipboard and restoring it afterwards, and `key` sends one allowlisted key (enter, escape, tab, backspace or an arrow) to the focused node; all three focus the node and run only inline, and `type` and `paste` need the node's `text` capability. Every other verb uses an accessibility pattern; none but the input verbs changes focus or writes the clipboard, and none types through the pointer. A focus change is reported only if it was observed. The node must advertise the verb in its snapshot actions, or the scrolling capability for `scroll-to`, `invoke` for `open-menu` or `text` for `type` and `paste`; a `key` needs no advertised action, only keyboard focus. Otherwise the call is refused before anything runs. A scroll, scroll-to or open-menu changes what is addressable: every earlier node reference expires and the result names the one new snapshot id; for open-menu it is the menu's own window, outside the bound window's tree. An action outside the user's grants asks the user to authorize it in the panel; an irreversible or input action asks for the user's confirmation every time. You never choose the engine and never confirm your own action."
+        description: "Act on the window this ask captured, through the quiet accessibility engine. One action per call, or a short batch in `steps` when the action policy allows more than one action per run. Name a verb and a node from the current desktop.snapshot: `invoke` presses it, `set-value` writes a string value, `toggle` flips its check state, `select` selects it, `expand`/`collapse` change a tab or tree node's expansion, `open-menu` presses a node and reads the menu it opens as its own tree, `scroll` moves a container's view one page up, down, left or right, and `scroll-to` brings a named node of a container into view, using the node's scroll-item pattern when it has one and otherwise one page of the container's own scroll; the name is matched as the snapshot prints it. `type` sends a string into a focused field, `paste` places the same kind of string through the clipboard after saving the user's text-only clipboard and restoring it afterwards, and `key` sends one allowlisted key (enter, escape, tab, backspace or an arrow) to the focused node; all three focus the node and run only inline, and `type` and `paste` need the node's `text` capability. Every other verb uses an accessibility pattern; none but the input verbs changes focus or writes the clipboard, and none types through the pointer. A focus change is reported only if it was observed. The node must advertise the verb in its snapshot actions, or the scrolling capability for `scroll-to`, `invoke` for `open-menu` or `text` for `type` and `paste`; a `key` needs no advertised action, only keyboard focus. Otherwise the call is refused before anything runs. A scroll, scroll-to or open-menu changes what is addressable: every earlier node reference expires and the result names the one new snapshot id; for open-menu it is the menu's own window, outside the bound window's tree. An action outside the user's grants asks the user to authorize it in the panel; an irreversible or input action asks for the user's confirmation every time. A batch names its actions in `steps` and the user sees the whole preview on one card, never one card per action; it runs only semantic verbs, its `scroll`, `scroll-to` or `open-menu` step must be last, and the first step that cannot run stops it — the steps after it do not run and the result gives their count. You never choose the engine and never confirm your own action."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
@@ -57,9 +57,28 @@ pub fn desktop_act_spec() -> AgentToolSpec {
                 "args": {
                     "type": "object",
                     "description": "The verb's arguments, e.g. {\"value\": \"...\"} for set-value, {\"text\": \"...\"} for type and paste, {\"key\": \"enter\"} for key (enter, escape, tab, backspace, up, down, left or right), {\"direction\": \"down\"} for scroll (up, down, left or right), or {\"name\": \"...\", \"role\": \"...\", \"direction\": \"down\"} for scroll-to, which needs the node's accessible name, an optional role that narrows the match, and the direction its one-page fallback scroll moves."
+                },
+                "steps": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": 5,
+                    "description": "A batch of 2 to 5 actions run in order under one confirmation card. Do not also give `verb`, `target` or `args`. Only semantic verbs; a `scroll`, `scroll-to` or `open-menu` step must be last, and the first step that cannot run stops the batch.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "verb": { "type": "string" },
+                            "target": { "type": "object" },
+                            "args": { "type": "object" }
+                        },
+                        "required": ["verb", "target"],
+                        "additionalProperties": false
+                    }
                 }
             },
-            "required": ["verb", "target"]
+            "anyOf": [
+                { "required": ["verb", "target"] },
+                { "required": ["steps"] }
+            ]
         }),
         side_effect: SideEffect::Mutates,
     }
@@ -77,6 +96,9 @@ pub struct ActionOffer {
     /// Whether the policy always confirms this verb. The panel shows one merged card instead of
     /// asking for authorization and then a confirmation.
     pub irreversible: bool,
+    /// A batch's steps, in preview order. Empty for a single action; a non-empty list is what
+    /// the panel's confirm and authorize clicks hand back to the runtime as a batch.
+    pub steps: Vec<ActionRequest>,
 }
 
 /// `act` over one run's engine ladder and snapshot.
@@ -528,6 +550,7 @@ impl ActTools {
                 mode,
                 report: report.clone(),
                 irreversible: self.engines.is_irreversible(&request.verb),
+                steps: Vec::new(),
             });
         }
         let mut issues = match &report.outcome {
@@ -580,6 +603,243 @@ impl ActTools {
         )
     }
 
+    /// A model batch: every step is resolved and checked before the one card is offered, so a
+    /// step that could never run refuses the whole call instead of confirming a partial preview.
+    fn call_batch(&self, call: &ToolCall, steps: &[ActionRequest], cancel: &Cancel) -> ToolResult {
+        if !(2..=contracts::MAX_ACTIONS_PER_RUN as usize).contains(&steps.len()) {
+            return ToolResult::failed(
+                call.id.clone(),
+                Issue::new(
+                    IssueKind::Unsupported,
+                    format!(
+                        "a batch runs 2 to {} actions; a single action uses its own call",
+                        contracts::MAX_ACTIONS_PER_RUN
+                    ),
+                ),
+            );
+        }
+        if cancel.is_cancelled() {
+            return self.refused_batch(call, steps, cancelled_issue());
+        }
+        // Batching is opt-in through the policy; the default limit of one refuses every batch
+        // before a step is resolved, so one card can never cover more than the policy allows.
+        let cap = self.engines.actions_per_run();
+        if steps.len() as u32 > cap {
+            return self.refused_batch(
+                call,
+                steps,
+                Issue::new(
+                    IssueKind::PermissionDenied,
+                    format!(
+                        "the action policy allows at most {cap} action(s) per run; the batch of \
+                         {} was not run",
+                        steps.len()
+                    ),
+                ),
+            );
+        }
+        let total = steps.len();
+        for (index, request) in steps.iter().enumerate() {
+            let Some(ActionTarget::Node(reference)) = &request.target else {
+                return self.refused_batch(
+                    call,
+                    steps,
+                    step_issue(
+                        index,
+                        total,
+                        Issue::new(
+                            IssueKind::Unsupported,
+                            "each step needs a node target from the current desktop.snapshot",
+                        ),
+                    ),
+                );
+            };
+            let resolved = match self.snapshots.resolve(reference) {
+                NodeResolution::Found { snapshot, node } => (snapshot, node),
+                NodeResolution::Expired(expiry) => {
+                    return self.refused_batch(
+                        call,
+                        steps,
+                        step_issue(
+                            index,
+                            total,
+                            Issue::new(
+                                IssueKind::Expired,
+                                format!("the node reference expired: {expiry:?}"),
+                            ),
+                        ),
+                    );
+                }
+                NodeResolution::Ambiguous => {
+                    return self.refused_batch(
+                        call,
+                        steps,
+                        step_issue(
+                            index,
+                            total,
+                            Issue::new(
+                                IssueKind::Ambiguous,
+                                "the reference does not name one stable node, so it was not \
+                                 mapped by position",
+                            ),
+                        ),
+                    );
+                }
+            };
+            let Some(verb) = NodeVerb::parse(&request.verb) else {
+                return self.refused_batch(
+                    call,
+                    steps,
+                    step_issue(
+                        index,
+                        total,
+                        Issue::new(
+                            IssueKind::Unsupported,
+                            format!("`{}` is not a verb this tool can run", request.verb),
+                        ),
+                    ),
+                );
+            };
+            if !verb.batchable() {
+                return self.refused_batch(
+                    call,
+                    steps,
+                    step_issue(
+                        index,
+                        total,
+                        Issue::new(
+                            IssueKind::Unsupported,
+                            format!(
+                                "`{}` cannot run in a batch; input verbs run one call at a time",
+                                verb.as_str()
+                            ),
+                        ),
+                    ),
+                );
+            }
+            if matches!(
+                verb,
+                NodeVerb::Scroll | NodeVerb::ScrollTo | NodeVerb::OpenMenu
+            ) && index + 1 != total
+            {
+                return self.refused_batch(
+                    call,
+                    steps,
+                    step_issue(
+                        index,
+                        total,
+                        Issue::new(
+                            IssueKind::Unsupported,
+                            "a scroll, scroll-to or open-menu changes the tree every later \
+                             reference names, so it must be the batch's last step",
+                        ),
+                    ),
+                );
+            }
+            // The same argument rules the engine applies at dispatch: a step missing its
+            // direction, name or value refuses the preview instead of failing after the card.
+            if let Err(issue) = check_action_args(request) {
+                return self.refused_batch(call, steps, step_issue(index, total, issue));
+            }
+            if let Err(issue) = advertised(verb, &resolved.0, &resolved.1) {
+                return self.refused_batch(call, steps, step_issue(index, total, issue));
+            }
+        }
+        // The checks a single action shares: a platform that cannot read a popup, the same
+        // capture gates, the same stable app id, and a stop that landed during the work above.
+        if steps
+            .iter()
+            .any(|request| NodeVerb::parse(&request.verb) == Some(NodeVerb::OpenMenu))
+            && !self.gate.driver().supports_popup_tree()
+        {
+            return self.refused_batch(
+                call,
+                steps,
+                Issue::new(
+                    IssueKind::Unsupported,
+                    "this platform cannot read the menu window an action opens, so open-menu was \
+                     not run",
+                ),
+            );
+        }
+        if let Err(issue) = self.gate.check() {
+            return self.refused_batch(call, steps, issue);
+        }
+        let Some(app) = self.gate.app_id().map(str::to_owned) else {
+            return self.refused_batch(
+                call,
+                steps,
+                Issue::new(
+                    IssueKind::PermissionDenied,
+                    "this conversation captured no app to act in",
+                ),
+            );
+        };
+        if cancel.is_cancelled() {
+            return self.refused_batch(call, steps, cancelled_issue());
+        }
+        // Refuse the card early when a last open-menu step's popup list cannot be sampled at
+        // all. The press happens after the card, so the panel samples again just before it.
+        if let Err(issue) = self.action_renewal().menu_baseline(&steps[total - 1]) {
+            return self.refused_batch(call, steps, issue);
+        }
+        // Guard asks for the batch's one confirmation; nothing runs until the panel confirms the
+        // preview. The panel's own click renews the store afterwards, as it does for one action.
+        let batch = self.engines.invoke_batch(steps, &app, ActMode::Inline);
+        self.batch_result(call, steps, batch)
+    }
+
+    /// The model-facing result of a batch and the one panel card it leaves.
+    fn batch_result(
+        &self,
+        call: &ToolCall,
+        steps: &[ActionRequest],
+        batch: ActionBatchReport,
+    ) -> ToolResult {
+        let summary = ActionSummary::of_batch(steps, &batch);
+        if let Some(app) = self.gate.app_id().map(str::to_owned) {
+            *self.offer.lock().unwrap_or_else(|error| error.into_inner()) = Some(ActionOffer {
+                request: steps[0].clone(),
+                app,
+                mode: ActMode::Inline,
+                report: batch_offer_report(steps, &batch),
+                irreversible: steps
+                    .iter()
+                    .any(|request| self.engines.is_irreversible(&request.verb)),
+                steps: steps.to_vec(),
+            });
+        }
+        let mut issues: Vec<Issue> = match &batch.outcome {
+            ActionOutcome::NotDone(issue) => vec![issue.clone()],
+            _ => Vec::new(),
+        };
+        issues.extend(
+            batch
+                .reports
+                .iter()
+                .flat_map(|report| report.receipt.issues.iter().cloned()),
+        );
+        ToolResult {
+            id: call.id.clone(),
+            bundle: ContextBundle::default(),
+            issues,
+            cached: false,
+            action: Some(summary),
+        }
+    }
+
+    fn refused_batch(&self, call: &ToolCall, steps: &[ActionRequest], issue: Issue) -> ToolResult {
+        self.batch_result(
+            call,
+            steps,
+            ActionBatchReport {
+                outcome: ActionOutcome::NotDone(issue),
+                reports: Vec::new(),
+                remaining: steps.len() as u32,
+            },
+        )
+    }
+
     /// The store and gates a renewal needs, for the panel's confirmed and authorized clicks,
     /// which dispatch through the registry directly.
     pub fn action_renewal(&self) -> ActionRenewal {
@@ -623,16 +883,101 @@ fn has_menu_role(root: &driver::UiNode) -> bool {
         || root.children.iter().any(has_menu_role)
 }
 
+/// Whether the target's recorded actions prove it supports `verb`. An empty set means unknown or
+/// unprobed (another platform, a non-interactive role or a cut walk), so it falls through to the
+/// driver's own pattern check instead of being read as "unsupported".
+fn advertised(verb: NodeVerb, snapshot: &UiSnapshot, id: &NodeId) -> Result<(), Issue> {
+    let Some(node) = snapshot.node(id) else {
+        return Ok(());
+    };
+    if node.actions.is_empty() {
+        return Ok(());
+    }
+    // A scroll-to is the scroll capability aimed at a named node, so the container must
+    // advertise the same scrolling the page fallback needs. An open-menu presses the node
+    // through its invoke pattern, so the node must advertise invoke. A paste writes the same
+    // text a type does, just through the clipboard, so both need `text`. A key needs no
+    // advertised action: any focusable control can receive Enter or Tab, and the driver proves
+    // focusability before it sends.
+    let declared_as = match verb {
+        NodeVerb::ScrollTo => Some(NodeVerb::Scroll),
+        NodeVerb::OpenMenu => Some(NodeVerb::Invoke),
+        NodeVerb::Paste => Some(NodeVerb::Type),
+        NodeVerb::Key => None,
+        other => Some(other),
+    };
+    let Some(declared_as) = declared_as else {
+        return Ok(());
+    };
+    if node
+        .actions
+        .iter()
+        .filter_map(|kind| kind.verb())
+        .any(|known| known == declared_as)
+    {
+        return Ok(());
+    }
+    Err(Issue::new(
+        IssueKind::Unsupported,
+        format!(
+            "the node does not advertise `{}`, so nothing was run",
+            declared_as.as_str()
+        ),
+    ))
+}
+
+fn cancelled_issue() -> Issue {
+    Issue::new(
+        IssueKind::Cancelled,
+        "the run was cancelled before the act ran",
+    )
+}
+
+/// A batch step's failure, named by its position so the model can tell which action stopped it.
+fn step_issue(index: usize, total: usize, issue: Issue) -> Issue {
+    Issue::new(
+        issue.kind,
+        format!("step {} of {total}: {}", index + 1, issue.message),
+    )
+}
+
+/// The single report the panel card reads for a batch. The batch's own outcome decides the card
+/// (a ticket or an authorization); the receipt is the first step's when it ran, otherwise the
+/// same empty receipt a refused single action carries.
+fn batch_offer_report(steps: &[ActionRequest], batch: &ActionBatchReport) -> ActionReport {
+    let receipt = match batch.reports.first() {
+        Some(report) => report.receipt.clone(),
+        None => ActionReceipt {
+            rung: String::new(),
+            mode: ActMode::Inline,
+            target: steps[0].target.clone(),
+            dispatched: false,
+            verified: false,
+            observation: contracts::ActionObservation::default(),
+            effects: ActionEffects::default(),
+            issues: Vec::new(),
+        },
+    };
+    ActionReport {
+        outcome: batch.outcome.clone(),
+        receipt,
+    }
+}
+
 impl ToolDispatchPort for ActTools {
     fn call(&self, call: &ToolCall, cancel: &Cancel) -> ToolResult {
-        let TweakieTool::DesktopAct { request } = &call.tool else {
-            return ToolResult::failed(
-                call.id.clone(),
-                Issue::new(
-                    IssueKind::Unsupported,
-                    "the desktop.act dispatcher runs only desktop.act",
-                ),
-            );
+        let request = match &call.tool {
+            TweakieTool::DesktopAct { request } => request,
+            TweakieTool::DesktopActBatch { steps } => return self.call_batch(call, steps, cancel),
+            _ => {
+                return ToolResult::failed(
+                    call.id.clone(),
+                    Issue::new(
+                        IssueKind::Unsupported,
+                        "the desktop.act dispatcher runs only desktop.act",
+                    ),
+                );
+            }
         };
         if cancel.is_cancelled() {
             return self.refused(
@@ -684,48 +1029,11 @@ impl ToolDispatchPort for ActTools {
         };
         // A completed probe that recorded the node's actions proves which verbs it supports. A
         // verb missing from that set is refused here, before Guard or the driver: it is never
-        // tried in the hope a pattern exists. An empty set means unknown or unprobed (another
-        // platform, a non-interactive role or a cut walk), so it falls through to the driver's
-        // own pattern check instead of being read as "unsupported".
+        // tried in the hope a pattern exists.
         if let Some(verb) = contracts::NodeVerb::parse(&request.verb)
-            && let Some(node) = resolved.0.node(&resolved.1)
-            && !node.actions.is_empty()
+            && let Err(issue) = advertised(verb, &resolved.0, &resolved.1)
         {
-            // A scroll-to is the scroll capability aimed at a named node, so the container must
-            // advertise the same scrolling the page fallback needs. An open-menu presses the
-            // node through its invoke pattern, so the node must advertise invoke. A paste writes
-            // the same text a type does, just through the clipboard, so both need `text`. A key
-            // needs no advertised action: any focusable control can receive Enter or Tab, and
-            // the driver proves focusability before it sends.
-            let declared_as = match verb {
-                NodeVerb::ScrollTo => Some(NodeVerb::Scroll),
-                NodeVerb::OpenMenu => Some(NodeVerb::Invoke),
-                NodeVerb::Paste => Some(NodeVerb::Type),
-                NodeVerb::Key => None,
-                other => Some(other),
-            };
-            let declared = declared_as.is_none_or(|declared_as| {
-                node.actions
-                    .iter()
-                    .filter_map(|kind| kind.verb())
-                    .any(|known| known == declared_as)
-            });
-            if let Some(declared_as) = declared_as
-                && !declared
-            {
-                return self.refused(
-                    call,
-                    request,
-                    ActMode::Inline,
-                    Issue::new(
-                        IssueKind::Unsupported,
-                        format!(
-                            "the node does not advertise `{}`, so nothing was run",
-                            declared_as.as_str()
-                        ),
-                    ),
-                );
-            }
+            return self.refused(call, request, ActMode::Inline, issue);
         }
         // A write runs only where a read would: the same allowlist, pause, process and window
         // checks, and the same foreground rule. A revoked allowance or a locked screen refuses
@@ -971,6 +1279,7 @@ mod tests {
             },
             irreversible: irreversible.iter().map(|verb| (*verb).into()).collect(),
             stopped: false,
+            max_actions_per_run: 1,
         }
     }
 
@@ -1451,6 +1760,133 @@ mod tests {
         let offer = tools.take_offer().expect("the panel records the action");
         assert!(matches!(offer.report.outcome, ActionOutcome::Done { .. }));
         assert_eq!(offer.app, "com.apple.TextEdit");
+    }
+
+    fn batch_policy(verbs: &[&str], max_actions_per_run: u32) -> ActionPolicy {
+        ActionPolicy {
+            max_actions_per_run,
+            ..policy(verbs, &[])
+        }
+    }
+
+    fn batch_call(steps: Vec<ActionRequest>) -> ToolCall {
+        ToolCall {
+            id: ToolCallId("call-batch".into()),
+            tool: TweakieTool::DesktopActBatch { steps },
+        }
+    }
+
+    #[test]
+    fn a_batch_offers_one_card_and_runs_nothing_before_it() {
+        let (tools, control) = tools(batch_policy(&["invoke", "toggle"], 3), found());
+        let result = tools.call(
+            &batch_call(vec![node_request("invoke"), node_request("toggle")]),
+            &Cancel::default(),
+        );
+        assert_eq!(control.calls.load(Ordering::SeqCst), 0);
+        assert!(result.issues.is_empty());
+        let summary = result.action.expect("a batch result carries a summary");
+        assert!(summary.needs_confirmation);
+        assert!(!summary.dispatched);
+        assert_eq!(summary.steps.len(), 2);
+        // Nothing ran, so both steps are still unrun.
+        assert_eq!(summary.remaining, 2);
+        let offer = tools.take_offer().expect("the batch is offered");
+        assert_eq!(offer.steps.len(), 2);
+        assert!(matches!(
+            offer.report.outcome,
+            ActionOutcome::NeedsConfirmation(_)
+        ));
+    }
+
+    #[test]
+    fn a_batch_over_the_policy_limit_is_refused_before_any_step_runs() {
+        // The default policy allows one action per run, so any batch is refused as a whole.
+        let (tools, control) = tools(policy(&["invoke", "toggle"], &[]), found());
+        let result = tools.call(
+            &batch_call(vec![node_request("invoke"), node_request("toggle")]),
+            &Cancel::default(),
+        );
+        assert_eq!(control.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(result.issues[0].kind, IssueKind::PermissionDenied);
+        assert!(result.issues[0].message.contains("at most 1 action(s)"));
+        let summary = result.action.expect("a refused batch still has a summary");
+        assert_eq!(summary.remaining, 2);
+        // The panel still shows what was asked for.
+        let offer = tools.take_offer().expect("the refused batch is visible");
+        assert_eq!(offer.steps.len(), 2);
+    }
+
+    #[test]
+    fn a_batch_refuses_an_input_step_and_a_renewal_that_is_not_last() {
+        let (tools, control) = tools(batch_policy(&["invoke", "type", "scroll"], 4), found());
+        let input = tools.call(
+            &batch_call(vec![node_request("invoke"), node_request("type")]),
+            &Cancel::default(),
+        );
+        assert_eq!(input.issues[0].kind, IssueKind::Unsupported);
+        assert!(input.issues[0].message.contains("input verbs"));
+        let renewal = tools.call(
+            &batch_call(vec![node_request("scroll"), node_request("invoke")]),
+            &Cancel::default(),
+        );
+        assert_eq!(renewal.issues[0].kind, IssueKind::Unsupported);
+        assert!(renewal.issues[0].message.contains("last step"));
+        assert_eq!(control.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_batch_with_a_step_that_cannot_resolve_names_that_step() {
+        let resolution = NodeResolution::Expired(Expiry::AnotherSnapshot);
+        let (tools, control) = tools(batch_policy(&["invoke"], 3), resolution);
+        let result = tools.call(
+            &batch_call(vec![node_request("invoke"), node_request("invoke")]),
+            &Cancel::default(),
+        );
+        assert_eq!(control.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(result.issues[0].kind, IssueKind::Expired);
+        assert!(result.issues[0].message.starts_with("step 1 of 2:"));
+    }
+
+    #[test]
+    fn a_batch_refuses_a_step_missing_its_arguments_before_the_card() {
+        // The engine would refuse these at dispatch; the preview must fail before the user is
+        // asked to confirm a run that cannot complete.
+        let (scroll_tools, control) = tools(batch_policy(&["toggle", "scroll"], 3), found());
+        let result = scroll_tools.call(
+            &batch_call(vec![node_request("toggle"), node_request("scroll")]),
+            &Cancel::default(),
+        );
+        assert_eq!(control.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(result.issues[0].kind, IssueKind::Failed);
+        assert!(
+            result.issues[0].message.starts_with("step 2 of 2:"),
+            "{}",
+            result.issues[0].message
+        );
+        assert!(
+            result.issues[0].message.contains("direction"),
+            "{}",
+            result.issues[0].message
+        );
+
+        let (value_tools, control) = tools(batch_policy(&["toggle", "set-value"], 3), found());
+        let result = value_tools.call(
+            &batch_call(vec![node_request("toggle"), node_request("set-value")]),
+            &Cancel::default(),
+        );
+        assert_eq!(control.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(result.issues[0].kind, IssueKind::Failed);
+        assert!(
+            result.issues[0].message.starts_with("step 2 of 2:"),
+            "{}",
+            result.issues[0].message
+        );
+        assert!(
+            result.issues[0].message.contains("value"),
+            "{}",
+            result.issues[0].message
+        );
     }
 
     #[test]
