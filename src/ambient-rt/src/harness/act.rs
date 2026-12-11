@@ -801,6 +801,19 @@ impl ToolDispatchPort for ActTools {
                     ),
                 );
             }
+            // The clipboard text is NUL-terminated and a NUL key has no keystroke, so such an
+            // argument can never run; refuse it before the card like an oversized one.
+            if text.is_some_and(|text| text.contains('\0')) {
+                return self.refused(
+                    call,
+                    request,
+                    ActMode::Inline,
+                    Issue::new(
+                        IssueKind::Failed,
+                        format!("{name} refuses a NUL character in `text`; nothing was sent"),
+                    ),
+                );
+            }
         }
         // A platform that cannot read a popup is refused before the press: pressing and then
         // reporting Unsupported would leave a menu open that nothing can address.
@@ -2272,6 +2285,7 @@ mod tests {
             serde_json::json!({}),
             serde_json::json!({ "text": "" }),
             serde_json::json!({ "text": oversized }),
+            serde_json::json!({ "text": "a\0b" }),
         ] {
             let (tools, control, _) = tools_with_state(
                 policy(&["type"], &[]),
@@ -2362,6 +2376,7 @@ mod tests {
             serde_json::json!({}),
             serde_json::json!({ "text": "" }),
             serde_json::json!({ "text": oversized }),
+            serde_json::json!({ "text": "a\0b" }),
         ] {
             let (tools, control, _) = tools_with_state(
                 policy(&["paste"], &[]),

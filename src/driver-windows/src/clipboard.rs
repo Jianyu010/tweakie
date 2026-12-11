@@ -108,6 +108,13 @@ pub(crate) enum WriteError {
 /// saved the original; the comparison closes the gap between that save and this write, so a copy
 /// the user made meanwhile is refused rather than overwritten. The write is read back once.
 pub(crate) fn write(saved: &Saved, text: &str) -> Result<(), WriteError> {
+    // The clipboard text format is NUL-terminated, so a NUL inside the text cannot be written or
+    // read back faithfully. Refuse before the clipboard is touched rather than lose the original.
+    if text.contains('\0') {
+        return Err(WriteError::Untouched(
+            "the text contains a NUL character, which the clipboard cannot hold".into(),
+        ));
+    }
     open().map_err(WriteError::Untouched)?;
     let result = (|| {
         if !still_saved(saved) {
@@ -164,6 +171,16 @@ pub(crate) fn put_back(saved: &Saved, written: &str) -> Result<(), RestoreError>
 /// copy.
 fn empty_or_ours(formats: &[u32], current: Option<&str>, written: &str) -> bool {
     formats.is_empty() || ours(current, written)
+}
+
+/// Whether the clipboard still holds exactly `written`, checked immediately before the paste
+/// chord: a copy made after the write would be pasted in place of the text. `None` means the
+/// clipboard could not be opened or read, so the check reached no answer.
+pub(crate) fn holds(written: &str) -> Option<bool> {
+    open().ok()?;
+    let held = ours(read_unicode_text().ok().as_deref(), written);
+    close();
+    Some(held)
 }
 
 /// Whether the open clipboard still holds exactly what `save` captured.
@@ -302,6 +319,15 @@ fn utf16_with_nul(text: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_nul_in_the_text_is_refused_before_the_clipboard_is_opened() {
+        // The check runs before `open`, so this test needs no live clipboard.
+        assert!(matches!(
+            write(&Saved::Empty, "a\0b"),
+            Err(WriteError::Untouched(_))
+        ));
+    }
 
     #[test]
     fn only_text_formats_are_replaced() {

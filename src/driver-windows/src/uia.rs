@@ -1731,6 +1731,36 @@ fn paste_into(
             ));
         }
     };
+    // Count the text's occurrences before the chord goes out: after the chord a fast target may
+    // already have pasted, which would make the before-count include the new text and hide the
+    // paste. The count reads a wide text window (not the model-facing value cap); a long
+    // document can hold the pasted text far past the verification window, and this read never
+    // leaves the driver. A missing count proves nothing, so the clipboard is left for the target.
+    let seen_before =
+        try_read_value_capped(element, PASTE_READ_CHARS).map(|value| value.matches(text).count());
+    // Last check before the keys: if a copy replaced the written text after the write, Ctrl+V
+    // would paste that copy instead. Leave the newer copy alone; it is not ours to restore over.
+    match crate::clipboard::holds(text) {
+        Some(true) => {}
+        Some(false) => {
+            return Err(os(
+                "act_on_node",
+                "the clipboard changed after the text was written; nothing was pasted".into(),
+            ));
+        }
+        None => {
+            // The check reached no answer; try to give the original back, since the written text
+            // may still be there.
+            let note = crate::clipboard::restore(&saved, text);
+            return Err(os(
+                "act_on_node",
+                format!(
+                    "the clipboard could not be checked before the paste; nothing was pasted{}",
+                    restore_note(note)
+                ),
+            ));
+        }
+    }
     let chord = crate::send_text::send_paste_chord();
     if let Err(error) = chord {
         let note = crate::clipboard::restore(&saved, text);
@@ -1749,11 +1779,8 @@ fn paste_into(
     }
     // The target applies WM_PASTE on its own thread. Restoring on a timer could hand a slow
     // target the previous clipboard instead of the requested text, so the clipboard stays until
-    // the target's own value read shows the text. The restore decision scans the whole value:
-    // a long field can hold the pasted text beyond the bounded verification window, and the
-    // provider has already materialized it. A missing before count proves nothing, so the
-    // clipboard is left for the target rather than restored on a guess.
-    let seen_before = try_read_value(element).map(|value| value.matches(text).count());
+    // the target's own value read shows the text. A target that never reports it keeps the
+    // clipboard holding the pasted text rather than risking the wrong content in the field.
     if !paste_consumed(element, seen_before, text) {
         return Ok((
             before,
@@ -1789,17 +1816,17 @@ fn restore_note(state: std::result::Result<(), crate::clipboard::RestoreError>) 
 }
 
 /// Whether the target read the pasted text, judged by the node's own value reporting a new
-/// occurrence of it within the bounded wait. Both counts scan the whole value, not the bounded
-/// verification window, so a long field can still show the text it pasted. The check is
-/// deliberately conservative: a missing before count, an unchanged or an unreadable value does
-/// not prove the paste was consumed.
+/// occurrence of it within the bounded wait. Both counts read the same wide text window, so a
+/// long document can still show the text it pasted. The check is deliberately conservative: a
+/// missing before count, an unchanged or an unreadable value does not prove the paste was
+/// consumed.
 fn paste_consumed(element: &IUIAutomationElement, seen_before: Option<usize>, text: &str) -> bool {
     let Some(seen_before) = seen_before else {
         return false;
     };
     let deadline = Instant::now() + PASTE_READ_BACK;
     loop {
-        if let Some(after) = try_read_value(element)
+        if let Some(after) = try_read_value_capped(element, PASTE_READ_CHARS)
             && after.matches(text).count() > seen_before
         {
             return true;
@@ -1873,8 +1900,15 @@ const TYPE_SETTLE: Duration = Duration::from_millis(25);
 /// restore waits for the target's own value read to show the result.
 const PASTE_READ_BACK: Duration = Duration::from_millis(500);
 
-/// How often that wait re-reads the target's value.
-const PASTE_POLL: Duration = Duration::from_millis(25);
+/// How often that wait re-reads the target's value. A wide read can copy a whole document, so
+/// the poll is slower than the type settle; a paste is detected within one interval.
+const PASTE_POLL: Duration = Duration::from_millis(50);
+
+/// Characters the paste consumption check reads through the text pattern. It is far larger than
+/// the model-facing value cap because this text never leaves the driver and a document can hold
+/// the pasted text past the verification window. Beyond this window the paste is unproven and
+/// the clipboard stays with the target, which is the safe direction.
+const PASTE_READ_CHARS: usize = 1_048_576;
 
 /// Whether recent input in the bound window pauses typing. An unreadable idle time is no signal,
 /// like the content write's guard; the panel case is exempt because its click is the go-ahead.
@@ -3065,6 +3099,13 @@ fn read_value(element: &IUIAutomationElement) -> String {
 /// The value through ValuePattern, or the document text through TextPattern. `None` only when
 /// neither pattern answers, so an empty field is `Some("")` rather than unknown.
 fn try_read_value(element: &IUIAutomationElement) -> Option<String> {
+    try_read_value_capped(element, MAX_VALUE_CHARS)
+}
+
+/// [`try_read_value`] with the TextPattern fallback capped at `chars`. The paste consumption
+/// check passes a larger cap: a document can hold the pasted text far past the model-facing
+/// value window, and this read never reaches the model.
+fn try_read_value_capped(element: &IUIAutomationElement, chars: usize) -> Option<String> {
     // SAFETY: reads the Edit's value; the address bar exposes it through ValuePattern.
     if let Ok(pattern) =
         unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
@@ -3076,7 +3117,7 @@ fn try_read_value(element: &IUIAutomationElement) -> Option<String> {
     if let Ok(pattern) =
         unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
         && let Ok(range) = unsafe { pattern.DocumentRange() }
-        && let Ok(text) = unsafe { range.GetText(MAX_VALUE_CHARS as i32) }
+        && let Ok(text) = unsafe { range.GetText(i32::try_from(chars).unwrap_or(i32::MAX)) }
     {
         return Some(text.to_string());
     }

@@ -157,6 +157,13 @@ impl QuietNodeEngine {
                 ),
             ));
         }
+        // Neither a NUL keystroke nor a NUL-terminated clipboard text can carry U+0000.
+        if text.contains('\0') {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                format!("{} refuses a NUL character in `text`", verb.as_str()),
+            ));
+        }
         Ok(text.to_string())
     }
 
