@@ -79,6 +79,7 @@ Family `ask-modes` · floor `nightly` · status `active` · guards #425
 |---|---|---|---|---|---|---|
 | [`agent-loop-tool`](ask-modes/cases/agent-loop-tool/case.toml) |  | Step by step runs several rounds and uses a Tweakie tool | weekly | documented | macos, windows | no |
 | [`bounded-content-read`](ask-modes/cases/bounded-content-read/case.toml) |  | An ask reads a bounded slice of the open document and pages by cursor | weekly | documented | windows | no |
+| [`browser-page-read`](ask-modes/cases/browser-page-read/case.toml) |  | An ask reads a bounded slice of the captured browser page and pages by cursor | weekly | documented | windows | no |
 | [`capability-disabled`](ask-modes/cases/capability-disabled/case.toml) |  | A backend that cannot run Tweakie's tools disables step by step with a reason | weekly | documented | macos, windows | no |
 | [`content-edit-insert-after`](ask-modes/cases/content-edit-insert-after/case.toml) |  | An ask inserts text after the selected paragraph without guessing at the caret | weekly | documented | windows | no |
 | [`content-edit-propose`](ask-modes/cases/content-edit-propose/case.toml) |  | An ask proposes a document edit and shows a bounded diff without changing the document | weekly | documented | windows | no |

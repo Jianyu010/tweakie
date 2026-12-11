@@ -177,6 +177,7 @@ pub enum ContentSource {
     Com,
     Dom,
     Ax,
+    Uia,
     Input,
 }
 
@@ -187,6 +188,7 @@ impl ContentSource {
             Self::Com => "com",
             Self::Dom => "dom",
             Self::Ax => "ax",
+            Self::Uia => "uia",
             Self::Input => "input",
         }
     }
@@ -627,6 +629,7 @@ mod tests {
             ContentSource::Com,
             ContentSource::Dom,
             ContentSource::Ax,
+            ContentSource::Uia,
             ContentSource::Input,
         ] {
             assert_eq!(

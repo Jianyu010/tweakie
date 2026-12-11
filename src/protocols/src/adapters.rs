@@ -4,6 +4,7 @@
 //! An adapter implements `readers::position::DocumentPositionProvider` and never imports the
 //! document-family reader that consumes it.
 
+pub(crate) mod browser;
 pub(crate) mod dispatch;
 pub(crate) mod live;
 pub(crate) mod notepad;
