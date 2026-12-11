@@ -710,6 +710,14 @@ def check_steps(where: str, c: Case) -> list[str]:
                             f"{sorted(BATCH_VERBS)}"
                         )
                     scrolls = entry["verb"] in {"scroll", "scroll-to"}
+                    if (
+                        "direction" in entry
+                        and entry["direction"] not in {"up", "down", "left", "right"}
+                    ):
+                        out.append(
+                            f"{where}: step {i} batch entry {j} `direction` must be up, down, "
+                            f"left or right"
+                        )
                     if scrolls and "direction" not in entry:
                         out.append(
                             f"{where}: step {i} batch entry {j} with verb "

@@ -535,6 +535,12 @@ def test_a_batch_rejects_an_input_verb_and_a_non_last_renewal(tmp_path):
     )
     found = problems(live_tree(tmp_path / "renewal", renewal))
     assert any("batch entry 1 must be last" in p for p in found)
+    diagonal = with_batch(
+        '  { node = "toggle", verb = "scroll", direction = "diagonal" },\n'
+        '  { node = "toggle", verb = "toggle" },\n'
+    )
+    found = problems(live_tree(tmp_path / "diagonal", diagonal))
+    assert any("`direction` must be up, down, left or right" in p for p in found)
     one = with_batch('  { node = "toggle", verb = "toggle" },\n')
     found = problems(live_tree(tmp_path / "one", one))
     assert any("`batch` needs 2 to 5 `steps`" in p for p in found)

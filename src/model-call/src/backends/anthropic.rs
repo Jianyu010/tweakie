@@ -352,13 +352,17 @@ fn batch_text(action: &ActionSummary) -> String {
         format!("action batch of {total}: needs the user's confirmation; nothing ran")
     } else {
         let done = action.steps.iter().filter(|step| step.done).count();
-        if action.steps.iter().any(|step| step.issue.is_some()) {
+        // A batch refused before its first dispatch has no per-step issue at all, so the step
+        // issues alone cannot tell "nothing ran" from "every step ran".
+        if action.remaining == 0 && done == total {
+            format!("action batch of {total}: all steps done")
+        } else if done == 0 && action.remaining as usize >= total {
+            format!("action batch of {total}: no step ran; the batch stopped before its first step")
+        } else {
             format!(
                 "action batch of {total}: {done} done, {} not run; the batch stopped at its first failure",
                 action.remaining
             )
-        } else {
-            format!("action batch of {total}: all steps done")
         }
     };
     for (index, step) in action.steps.iter().enumerate() {
@@ -1493,6 +1497,34 @@ mod tests {
         });
         assert!(text.contains("needs the user's authorization"), "{text}");
         assert!(text.contains("nothing ran"), "{text}");
+    }
+
+    #[test]
+    fn a_batch_refused_before_its_first_step_does_not_read_as_done() {
+        // A refusal before any dispatch leaves no per-step report: every step is not-done with
+        // no issue, which is indistinguishable from success unless the text checks `remaining`.
+        let step = || contracts::ActionStepSummary {
+            verb: "toggle".into(),
+            done: false,
+            dispatched: false,
+            verified: false,
+            effects: contracts::ActionEffects::default(),
+            issue: None,
+        };
+        let text = action_text(&ActionSummary {
+            verb: "batch".into(),
+            rung: None,
+            dispatched: false,
+            verified: false,
+            effects: contracts::ActionEffects::default(),
+            needs_confirmation: false,
+            needs_authorization: false,
+            snapshot: None,
+            steps: vec![step(), step()],
+            remaining: 2,
+        });
+        assert!(text.contains("no step ran"), "{text}");
+        assert!(!text.contains("all steps done"), "{text}");
     }
 
     #[test]

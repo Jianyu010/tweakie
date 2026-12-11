@@ -740,6 +740,16 @@ fn renew_batch_last(
         last_request,
         last_report,
     );
+    refresh_batch_verified(batch);
+}
+
+/// Re-derives the batch's verdict from its reports after a renewal. The run computed it before
+/// the panel renewed the store, so a last-step receipt that verified only then would otherwise
+/// show the card as unverified.
+fn refresh_batch_verified(batch: &mut ActionBatchReport) {
+    if let ActionOutcome::Done { verified, .. } = &mut batch.outcome {
+        *verified = batch.reports.iter().all(|report| report.receipt.verified);
+    }
 }
 
 /// The request whose verb decides the card's menu baseline and renewal: a batch's last step, the
@@ -2594,19 +2604,35 @@ fn revoke_covers(
         && revoked_verbs.iter().any(|revoked| revoked == verb)
 }
 
+/// The verbs an action card stands for: every step's verb for a batch, the one request's verb
+/// otherwise. `offer.request` is the first step for a batch, so it may repeat.
+fn card_verbs(offer: &ActionOffer) -> impl Iterator<Item = &String> {
+    offer
+        .steps
+        .iter()
+        .map(|step| &step.verb)
+        .chain(std::iter::once(&offer.request.verb))
+}
+
 /// Whether the panel's pending card is the offer that revoking `app` + `verbs` + `mode`
 /// withdraws. A content card stands for the inline `content.edit` grant its click would make, so
 /// revoking that grant leaves the card no authorization to offer.
 fn card_withdrawn(pending: &PendingCard, app: &str, verbs: &[String], mode: ActMode) -> bool {
     match pending {
-        PendingCard::Action(pending) => revoke_covers(
-            &pending.offer.app,
-            pending.offer.mode,
-            &pending.offer.request.verb,
-            app,
-            verbs,
-            mode,
-        ),
+        PendingCard::Action(pending) => {
+            // Guard cancels the batch ticket when any covered verb is revoked, so the card must
+            // withdraw for any step's verb, not only the first.
+            card_verbs(&pending.offer).any(|verb| {
+                revoke_covers(
+                    &pending.offer.app,
+                    pending.offer.mode,
+                    verb,
+                    app,
+                    verbs,
+                    mode,
+                )
+            })
+        }
         PendingCard::Content(pending) => revoke_covers(
             &pending.offer.app,
             ActMode::Inline,
@@ -4775,6 +4801,83 @@ mod tests {
             batch_outcome_view(&stopped),
             ActionOutcomeView::NotDone { .. }
         ));
+    }
+
+    #[test]
+    fn a_batch_verdict_recomputes_after_the_last_step_renews() {
+        let report = |verified: bool| contracts::ActionReport {
+            outcome: ActionOutcome::Done {
+                rung: "r".into(),
+                verified,
+            },
+            receipt: contracts::ActionReceipt {
+                rung: "r".into(),
+                mode: ActMode::Inline,
+                target: None,
+                dispatched: true,
+                verified,
+                observation: contracts::ActionObservation::default(),
+                effects: contracts::ActionEffects::default(),
+                issues: Vec::new(),
+            },
+        };
+        // The run computed "unverified" before the panel renewed the last scroll step; the
+        // renewal's verified receipt must flip the card.
+        let mut batch = ActionBatchReport {
+            outcome: ActionOutcome::Done {
+                rung: "batch".into(),
+                verified: false,
+            },
+            reports: vec![report(true), report(true)],
+            remaining: 0,
+        };
+        refresh_batch_verified(&mut batch);
+        assert!(matches!(
+            batch.outcome,
+            ActionOutcome::Done { verified: true, .. }
+        ));
+        let mut mixed = ActionBatchReport {
+            outcome: ActionOutcome::Done {
+                rung: "batch".into(),
+                verified: true,
+            },
+            reports: vec![report(true), report(false)],
+            remaining: 0,
+        };
+        refresh_batch_verified(&mut mixed);
+        assert!(matches!(
+            mixed.outcome,
+            ActionOutcome::Done {
+                verified: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_batch_card_covers_every_step_verb_for_a_revoke() {
+        let mut card = offer(ActionOutcome::NeedsAuthorization, false);
+        card.steps = vec![
+            contracts::ActionRequest {
+                verb: "toggle".into(),
+                target: None,
+                args: serde_json::json!({}),
+            },
+            contracts::ActionRequest {
+                verb: "select".into(),
+                target: None,
+                args: serde_json::json!({}),
+            },
+        ];
+        card.request = card.steps[0].clone();
+        // A revoke of a later step's verb cancels the batch ticket, so the card must consult
+        // every step's verb, not only the first.
+        let verbs: Vec<&String> = card_verbs(&card).collect();
+        assert!(verbs.iter().any(|verb| *verb == "select"));
+        assert!(verbs.iter().any(|verb| *verb == "toggle"));
+        let single = offer(ActionOutcome::NeedsAuthorization, false);
+        let single_verbs: Vec<String> = card_verbs(&single).cloned().collect();
+        assert_eq!(single_verbs, ["delete"]);
     }
 
     #[test]

@@ -547,8 +547,9 @@ impl Engines {
     }
 
     /// The UI-only path behind the batch's authorization card: one click grants every verb the
-    /// preview names, then runs the batch; a conversation-scoped click also consumes the batch's
-    /// confirmation, so the user never sees a second card for the same preview.
+    /// preview names, then runs the batch. The click also consumes the batch's confirmation in
+    /// the same call: the preview the user answered is the run's confirmation, so no scope leaves
+    /// a card that cannot run. A standing grant still never confirms a later batch by itself.
     pub fn invoke_batch_authorized(
         &self,
         requests: &[ActionRequest],
@@ -579,8 +580,14 @@ impl Engines {
             Ok(_grant) => {
                 let batch = self.invoke_batch(requests, app, mode);
                 match &batch.outcome {
+                    // Either scope's click is the whole decision for the preview it answered;
+                    // leaving the ticket for a second card would strand an "always" click. A
+                    // standing grant still never confirms an irreversible step on its own.
                     ActionOutcome::NeedsConfirmation(ticket)
-                        if scope == AuthorizationScope::Session =>
+                        if scope == AuthorizationScope::Session
+                            || !requests
+                                .iter()
+                                .any(|request| self.is_irreversible(&request.verb)) =>
                     {
                         self.invoke_batch_confirmed(requests, app, mode, ticket)
                     }
@@ -2521,6 +2528,84 @@ mod tests {
             matches!(report.outcome, ActionOutcome::NeedsConfirmation(_)),
             "{:?}",
             report.outcome
+        );
+        assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn an_always_batch_authorization_runs_the_batch_it_previewed() {
+        // An "always" click answers the same preview as a conversation click; a batch always
+        // needs confirmation, so the click must consume that ticket or the card can never run.
+        let engine = Arc::new(Counting::done());
+        let (engines, _) = guarded(
+            contracts::ActionPolicy {
+                budget: contracts::ActionBudget {
+                    per_session: 10,
+                    per_hour: 10,
+                },
+                max_actions_per_run: contracts::MAX_ACTIONS_PER_RUN,
+                ..contracts::ActionPolicy::default()
+            },
+            vec![Box::new(Shared(Arc::clone(&engine)))],
+        );
+        let requests = [
+            request("toggle", serde_json::json!({}), None),
+            request("select", serde_json::json!({}), None),
+        ];
+        let batch = engines.invoke_batch_authorized(
+            &requests,
+            "com.apple.TextEdit",
+            ActMode::Inline,
+            AuthorizationScope::Always,
+        );
+        assert!(
+            matches!(batch.outcome, ActionOutcome::Done { .. }),
+            "{:?}",
+            batch.outcome
+        );
+        assert_eq!(batch.reports.len(), 2);
+        assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // The standing grant covers the next batch's verbs, but every batch still asks.
+        let second = engines.invoke_batch(&requests, "com.apple.TextEdit", ActMode::Inline);
+        assert!(
+            matches!(second.outcome, ActionOutcome::NeedsConfirmation(_)),
+            "{:?}",
+            second.outcome
+        );
+        assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn an_always_batch_authorization_never_confirms_an_irreversible_step() {
+        // The merged click is a conversation decision. A standing grant must not confirm a step
+        // the policy marks irreversible, even when the click answered its authorization card.
+        let engine = Arc::new(Counting::done());
+        let (engines, _) = guarded(
+            contracts::ActionPolicy {
+                budget: contracts::ActionBudget {
+                    per_session: 10,
+                    per_hour: 10,
+                },
+                irreversible: vec!["select".into()],
+                max_actions_per_run: contracts::MAX_ACTIONS_PER_RUN,
+                ..contracts::ActionPolicy::default()
+            },
+            vec![Box::new(Shared(Arc::clone(&engine)))],
+        );
+        let requests = [
+            request("toggle", serde_json::json!({}), None),
+            request("select", serde_json::json!({}), None),
+        ];
+        let batch = engines.invoke_batch_authorized(
+            &requests,
+            "com.apple.TextEdit",
+            ActMode::Inline,
+            AuthorizationScope::Always,
+        );
+        assert!(
+            matches!(batch.outcome, ActionOutcome::NeedsConfirmation(_)),
+            "{:?}",
+            batch.outcome
         );
         assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
