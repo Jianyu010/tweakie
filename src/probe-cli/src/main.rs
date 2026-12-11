@@ -2299,7 +2299,7 @@ fn web_gate_windows(target: BrowserTarget, runs: usize, wait_seconds: u64) -> Ex
     if let Ok(protocols::api::BrowserContentRead::Slice(slice)) = &page_read
         && let Some(next) = slice.next
     {
-        let cursor = protocols::api::browser_cursor(slice.target, next);
+        let cursor = protocols::api::browser_cursor(&slice.fingerprint, slice.target, next);
         let started = Instant::now();
         let continued = product.read(
             &context,

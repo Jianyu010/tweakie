@@ -18,7 +18,7 @@ use contracts::{
     ContentAction, ContentKind, ContentSource, DocumentId, Issue, IssueKind, WorkspaceId,
     WorkspaceInfo,
 };
-use driver::{BrowserText, BrowserTextMode, BrowserTextRequest, OsDriver};
+use driver::{BrowserText, BrowserTextMode, BrowserTextRequest, OsDriver, Platform};
 use sha1::{Digest, Sha1};
 
 use super::live::run_bounded;
@@ -182,6 +182,7 @@ impl BrowserContentReader {
         let mut from = None;
         let mut reference_fingerprint = None;
         let mut reference_start = None;
+        let mut cursor_fingerprint = None;
         let mut cursor_position = None;
         if let Some(reference) = reference {
             let (fingerprint, parsed, start) = parse_browser_ref(reference).ok_or_else(|| {
@@ -208,12 +209,13 @@ impl BrowserContentReader {
             from = Some(start);
         }
         if let Some(cursor) = cursor {
-            let (parsed, position) = parse_browser_cursor(cursor).ok_or_else(|| {
-                Issue::new(
-                    IssueKind::Failed,
-                    "the cursor was not one content.read returned; read again without it",
-                )
-            })?;
+            let (fingerprint, parsed, position) =
+                parse_browser_cursor(cursor).ok_or_else(|| {
+                    Issue::new(
+                        IssueKind::Failed,
+                        "the cursor was not one content.read returned; read again without it",
+                    )
+                })?;
             if target.is_some_and(|target| target != parsed) {
                 return Err(Issue::new(
                     IssueKind::Failed,
@@ -226,6 +228,7 @@ impl BrowserContentReader {
                     "the cursor continues a different target than the ref names",
                 ));
             }
+            cursor_fingerprint = Some(fingerprint);
             cursor_position = Some(position);
             selected = parsed;
             from = Some(position);
@@ -256,15 +259,14 @@ impl BrowserContentReader {
         )?;
         let Some(text) = text else {
             return Err(unsupported(
-                "the captured browser window is not in front and has no live window to read; \
-                 nothing was read",
+                "the captured browser window is not available to read; nothing was read",
             ));
         };
         match text.mode {
             BrowserTextMode::Text => {}
             BrowserTextMode::NoPattern => {
                 return Err(unsupported(
-                    "the focused element exposes no accessibility text; focus the page and read \
+                    "the captured window exposes no readable page text; open a page and read \
                      again",
                 ));
             }
@@ -289,12 +291,20 @@ impl BrowserContentReader {
                 "the page changed since that ref was read; read again without a ref",
             ));
         }
+        if let Some(expected) = cursor_fingerprint
+            && expected != fingerprint
+        {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                "the cursor's page changed since that read; read again without it",
+            ));
+        }
         if let Some(position) = cursor_position
             && !self.was_issued(&fingerprint, selected, position)
         {
             return Err(Issue::new(
                 IssueKind::Failed,
-                "the cursor's page changed since that read; read again without it",
+                "the cursor's position was not one content.read returned; read again without it",
             ));
         }
         if reference_start.is_some() && reference_start != Some(from.unwrap_or_default()) {
@@ -411,7 +421,9 @@ impl BrowserWorkspaceReader {
     }
 
     pub fn read(&self, context: &ReaderContext) -> BrowserWorkspaceRead {
-        if browser_name(context).is_none() {
+        // Only the Windows driver reads browser text; another platform must not advertise a
+        // readable workspace whose reads the driver refuses.
+        if context.platform != Platform::Windows || browser_name(context).is_none() {
             return BrowserWorkspaceRead::NotBrowser;
         }
         let Some(document_id) = browser_document_id(context) else {
@@ -439,9 +451,10 @@ pub fn browser_ref(fingerprint: &str, target: BrowserTarget, start: u32) -> Stri
     format!("web:{fingerprint}:{}:{start}", target.as_str())
 }
 
-/// The cursor that continues a target after one slice.
-pub fn browser_cursor(target: BrowserTarget, next: u32) -> String {
-    format!("{}:{next}", target.as_str())
+/// The cursor that continues a target after one slice: the page fingerprint at issue time, the
+/// target and the next position, so a cursor from another page is refused rather than applied.
+pub fn browser_cursor(fingerprint: &str, target: BrowserTarget, next: u32) -> String {
+    format!("{fingerprint}:{}:{next}", target.as_str())
 }
 
 fn parse_browser_ref(reference: &str) -> Option<(String, BrowserTarget, u32)> {
@@ -458,11 +471,15 @@ fn parse_browser_ref(reference: &str) -> Option<(String, BrowserTarget, u32)> {
     Some((fingerprint, target, start))
 }
 
-fn parse_browser_cursor(cursor: &str) -> Option<(BrowserTarget, u32)> {
-    let mut parts = cursor.splitn(2, ':');
+fn parse_browser_cursor(cursor: &str) -> Option<(String, BrowserTarget, u32)> {
+    let mut parts = cursor.splitn(3, ':');
+    let fingerprint = parts.next()?.to_owned();
+    if fingerprint.len() != 40 || !fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
     let target = BrowserTarget::parse(parts.next()?)?;
     let position = parts.next()?.parse().ok()?;
-    Some((target, position))
+    Some((fingerprint, target, position))
 }
 
 /// The browser channel the captured app names, or `None`.

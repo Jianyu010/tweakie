@@ -293,11 +293,11 @@ impl OsDriver for WindowsDriver {
         self.uia.text_caret(*request, window.0 as isize)
     }
 
-    // UI Automation TextPattern on the browser's focused document: the selection and a bounded
-    // document prefix. The captured window and creation stamp let the read continue while
-    // Tweakie's panel is frontmost (#418); the worker then accepts only an element of the captured
-    // process or one that chains to the captured window, and refuses a password field before any
-    // text is read (#562). No focus, selection, scroll or clipboard change.
+    // UI Automation TextPattern on the captured browser window's document: the selection and a
+    // bounded document prefix. The captured window and creation stamp let the read continue while
+    // Tweakie's panel is frontmost (#418); the worker finds the document inside that window
+    // instead of reading global keyboard focus, so the panel's own control or the address bar is
+    // never returned as the page (#562). No focus, selection, scroll or clipboard change.
     fn browser_text(&self, request: &BrowserTextRequest) -> Result<Option<BrowserText>> {
         let Some(window) = process::foreground_checked_window(
             &self.policy,

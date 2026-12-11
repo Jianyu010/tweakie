@@ -212,9 +212,9 @@ impl ContentReadPort for LiveWorkspace {
                 cancel,
             ) {
                 Ok(protocols::api::BrowserContentRead::Slice(slice)) => {
-                    let cursor = slice
-                        .next
-                        .map(|next| protocols::api::browser_cursor(slice.target, next));
+                    let cursor = slice.next.map(|next| {
+                        protocols::api::browser_cursor(&slice.fingerprint, slice.target, next)
+                    });
                     let redacted = slice.redacted;
                     ContentRead::Nodes(ContentReadResult {
                         nodes: vec![browser_content_node(*slice)],

@@ -54,6 +54,7 @@ fn chrome() -> ReaderContext {
             window: Some(driver::WindowId(9)),
             process_started_at: Some(7),
         }),
+        platform: Platform::Windows,
         ..ReaderContext::default()
     }
 }
@@ -72,6 +73,7 @@ fn edge() -> ReaderContext {
             window: None,
             process_started_at: None,
         }),
+        platform: Platform::Windows,
         ..ReaderContext::default()
     }
 }
@@ -159,7 +161,7 @@ fn a_page_read_pages_by_cursor_and_refuses_unissued_positions() {
     assert_eq!(first.next, Some(MAX_BROWSER_NODE_CHARS as u32));
     assert_eq!(first.text, &body[..MAX_BROWSER_NODE_CHARS]);
 
-    let cursor = browser_cursor(BrowserTarget::Page, first.next.unwrap());
+    let cursor = browser_cursor(&first.fingerprint, BrowserTarget::Page, first.next.unwrap());
     let second = slice(
         reader
             .read(
@@ -175,7 +177,7 @@ fn a_page_read_pages_by_cursor_and_refuses_unissued_positions() {
     assert_eq!(second.chunk_start as usize, MAX_BROWSER_NODE_CHARS);
     assert_eq!(second.chunk_end as usize, MAX_BROWSER_NODE_CHARS * 2);
 
-    let unissued = browser_cursor(BrowserTarget::Page, 1);
+    let unissued = browser_cursor(&page_fingerprint(&body, false), BrowserTarget::Page, 1);
     let issue = reader
         .read(
             &chrome(),
@@ -225,14 +227,65 @@ fn a_ref_is_refused_after_the_page_changes() {
 }
 
 #[test]
+fn a_cursor_is_refused_after_the_page_changes() {
+    let page_a: String = "a".repeat(4_000);
+    let page_b: String = "b".repeat(4_000);
+    let (reader, backend) = reader(text(None, &page_a));
+    let first = slice(
+        reader
+            .read(
+                &chrome(),
+                Some(BrowserTarget::Page),
+                None,
+                None,
+                None,
+                &Cancel::default(),
+            )
+            .unwrap(),
+    );
+    let cursor = browser_cursor(&first.fingerprint, BrowserTarget::Page, first.next.unwrap());
+
+    // Read the new page fresh, which also issues the same offset on it; the cursor from the old
+    // page must still be refused instead of returning the new page at that offset.
+    backend.set(text(None, &page_b));
+    let fresh = slice(
+        reader
+            .read(
+                &chrome(),
+                Some(BrowserTarget::Page),
+                None,
+                None,
+                None,
+                &Cancel::default(),
+            )
+            .unwrap(),
+    );
+    assert_ne!(fresh.fingerprint, first.fingerprint);
+    let issue = reader
+        .read(
+            &chrome(),
+            Some(BrowserTarget::Page),
+            None,
+            Some(&cursor),
+            None,
+            &Cancel::default(),
+        )
+        .unwrap_err();
+    assert_eq!(issue.kind, IssueKind::Failed);
+    assert!(issue.message.contains("cursor's page changed"));
+}
+
+#[test]
 fn a_slice_past_the_platform_bound_is_marked_truncated() {
     let body: String = (0..MAX_BROWSER_DOCUMENT_CHARS).map(|_| 'x').collect();
     let mut truncated = text(None, &body);
     truncated.document_truncated = true;
     let (reader, _) = reader(truncated);
     let mut position = 0u32;
+    let mut fingerprint = String::new();
     let last = loop {
-        let cursor = (position > 0).then(|| browser_cursor(BrowserTarget::Page, position));
+        let cursor =
+            (position > 0).then(|| browser_cursor(&fingerprint, BrowserTarget::Page, position));
         let slice = slice(
             reader
                 .read(
@@ -245,6 +298,7 @@ fn a_slice_past_the_platform_bound_is_marked_truncated() {
                 )
                 .unwrap(),
         );
+        fingerprint = slice.fingerprint.clone();
         match slice.next {
             Some(next) => position = next,
             None => break slice,
@@ -261,8 +315,10 @@ fn a_selection_past_the_platform_bound_is_marked_truncated() {
     truncated.selection_truncated = true;
     let (reader, _) = reader(truncated);
     let mut position = 0u32;
+    let mut fingerprint = String::new();
     let last = loop {
-        let cursor = (position > 0).then(|| browser_cursor(BrowserTarget::Selection, position));
+        let cursor = (position > 0)
+            .then(|| browser_cursor(&fingerprint, BrowserTarget::Selection, position));
         let slice = slice(
             reader
                 .read(
@@ -275,6 +331,7 @@ fn a_selection_past_the_platform_bound_is_marked_truncated() {
                 )
                 .unwrap(),
         );
+        fingerprint = slice.fingerprint.clone();
         match slice.next {
             Some(next) => position = next,
             None => break slice,
@@ -367,6 +424,16 @@ fn the_workspace_answer_carries_an_identity_and_a_sanitized_location() {
     assert_eq!(
         workspace.location.as_deref(),
         Some("https://docs.example.com")
+    );
+}
+
+#[test]
+fn a_non_windows_platform_does_not_claim_a_browser_workspace() {
+    let mut context = chrome();
+    context.platform = Platform::MacOs;
+    assert_eq!(
+        BrowserWorkspaceReader::new().read(&context),
+        BrowserWorkspaceRead::NotBrowser
     );
 }
 

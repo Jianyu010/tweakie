@@ -1039,7 +1039,7 @@ pub struct BrowserText {
 pub enum BrowserTextMode {
     /// The focused element exposes a text pattern; values are in [`BrowserText`].
     Text,
-    /// No element is focused, or the focused element exposes no text pattern.
+    /// The captured window exposes no document with a text pattern.
     NoPattern,
     /// The focused element belongs to another process; nothing was read.
     OtherProcess,
