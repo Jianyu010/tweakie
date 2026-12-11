@@ -297,7 +297,8 @@ impl OsDriver for WindowsDriver {
     // bounded document prefix. The captured window and creation stamp let the read continue while
     // Tweakie's panel is frontmost (#418); the worker finds the document inside that window
     // instead of reading global keyboard focus, so the panel's own control or the address bar is
-    // never returned as the page (#562). No focus, selection, scroll or clipboard change.
+    // never returned as the page, and a password field focused in that window refuses the read
+    // (#562). No focus, selection, scroll or clipboard change.
     fn browser_text(&self, request: &BrowserTextRequest) -> Result<Option<BrowserText>> {
         let Some(window) = process::foreground_checked_window(
             &self.policy,

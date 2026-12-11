@@ -769,14 +769,18 @@ fn text_selection(pattern: &IUIAutomationTextPattern) -> Result<Option<String>> 
 /// The captured browser window's document: its selection and bounded document text. The document
 /// is found inside the captured window rather than from the system-wide focused element, so the
 /// read still returns the page while Tweakie's own panel holds focus and so an address bar or a
-/// page input is never returned as the page. Only reads run; focus, scroll and selection are
-/// untouched.
+/// page input is never returned as the page. A password field with keyboard focus inside the
+/// captured window refuses the read, as before: nothing is returned from that window. Only reads
+/// run; focus, scroll and selection are untouched.
 fn browser_text(
     automation: &IUIAutomation,
     request: &BrowserTextRequest,
     window: isize,
 ) -> Result<Option<BrowserText>> {
     let max_chars = (request.max_chars as usize).clamp(1, MAX_BROWSER_DOCUMENT_CHARS);
+    if focused_password(automation, request.expected_pid, window) {
+        return Ok(Some(password_text()));
+    }
     let window = HWND(window as *mut core::ffi::c_void);
     // SAFETY: opens the captured window's element from a live client; no state is changed.
     let root = unsafe { automation.ElementFromHandle(window) }.map_err(|error| {
@@ -862,6 +866,28 @@ fn no_text() -> BrowserText {
         document: None,
         document_truncated: false,
     }
+}
+
+fn password_text() -> BrowserText {
+    BrowserText {
+        mode: BrowserTextMode::Password,
+        selection: None,
+        selection_truncated: false,
+        document: None,
+        document_truncated: false,
+    }
+}
+
+/// Whether the keyboard focus is a password field inside the captured window. Focus elsewhere (the
+/// panel, another app) does not refuse the read; an unreadable focused element only loses this
+/// check, never fabricates a password.
+fn focused_password(automation: &IUIAutomation, pid: u32, window: isize) -> bool {
+    // SAFETY: reads the focused element from a live client; no state is changed.
+    let Ok(focused) = (unsafe { automation.GetFocusedElement() }) else {
+        return false;
+    };
+    (belongs_to(&focused, pid) || inside_window(automation, &focused, window))
+        && is_password(&focused)
 }
 
 fn pattern_read(pattern: &IUIAutomationTextPattern, max_chars: usize) -> Result<BrowserText> {

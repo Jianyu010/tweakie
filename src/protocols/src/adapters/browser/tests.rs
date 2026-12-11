@@ -222,8 +222,40 @@ fn a_ref_is_refused_after_the_page_changes() {
         )
         .unwrap_err();
     assert_eq!(issue.kind, IssueKind::Failed);
-    assert!(issue.message.contains("page changed"));
+    assert!(issue.message.contains("changed"));
     assert_eq!(first.chunk_start, 0);
+}
+
+#[test]
+fn a_selection_ref_is_refused_after_the_selection_changes() {
+    let (reader, backend) = reader(text(Some("first selection"), "same page"));
+    let first = slice(
+        reader
+            .read(
+                &chrome(),
+                Some(BrowserTarget::Selection),
+                None,
+                None,
+                None,
+                &Cancel::default(),
+            )
+            .unwrap(),
+    );
+    let reference = browser_ref(&first.fingerprint, BrowserTarget::Selection, 0);
+
+    backend.set(text(Some("second selection"), "same page"));
+    let issue = reader
+        .read(
+            &chrome(),
+            Some(BrowserTarget::Selection),
+            Some(&reference),
+            None,
+            None,
+            &Cancel::default(),
+        )
+        .unwrap_err();
+    assert_eq!(issue.kind, IssueKind::Failed);
+    assert!(issue.message.contains("changed"));
 }
 
 #[test]
@@ -272,7 +304,7 @@ fn a_cursor_is_refused_after_the_page_changes() {
         )
         .unwrap_err();
     assert_eq!(issue.kind, IssueKind::Failed);
-    assert!(issue.message.contains("cursor's page changed"));
+    assert!(issue.message.contains("cursor's target changed"));
 }
 
 #[test]
@@ -358,25 +390,20 @@ fn an_absent_text_pattern_is_unsupported() {
 }
 
 #[test]
-fn a_password_field_and_another_process_are_refused() {
-    for (mode, expected) in [
-        (BrowserTextMode::Password, "password"),
-        (BrowserTextMode::OtherProcess, "another process"),
-    ] {
-        let (reader, backend) = reader(text(None, "body"));
-        backend.set(BrowserText {
-            mode,
-            selection: None,
-            selection_truncated: false,
-            document: None,
-            document_truncated: false,
-        });
-        let issue = reader
-            .read(&chrome(), None, None, None, None, &Cancel::default())
-            .unwrap_err();
-        assert_eq!(issue.kind, IssueKind::Unsupported);
-        assert!(issue.message.contains(expected));
-    }
+fn a_password_field_is_refused() {
+    let (reader, backend) = reader(text(None, "body"));
+    backend.set(BrowserText {
+        mode: BrowserTextMode::Password,
+        selection: None,
+        selection_truncated: false,
+        document: None,
+        document_truncated: false,
+    });
+    let issue = reader
+        .read(&chrome(), None, None, None, None, &Cancel::default())
+        .unwrap_err();
+    assert_eq!(issue.kind, IssueKind::Unsupported);
+    assert!(issue.message.contains("password"));
 }
 
 #[test]

@@ -111,11 +111,11 @@ pub trait OsDriver: Send + Sync {
     /// URL of the active tab when `app` is a supported browser, else `None`.
     fn browser_url(&self, app: &FocusedApp) -> Result<Option<String>>;
 
-    /// A bounded accessibility read of a browser's focused document: the current selection and
-    /// up to `max_chars` of the document text, never the page's DOM. The request names the
+    /// A bounded accessibility read of a captured browser window's document: the current selection
+    /// and up to `max_chars` of the document text, never the page's DOM. The request names the
     /// process and, when known, the captured window and creation stamp, so a focus change while
-    /// the read runs cannot return another app's text. `Ok(None)` means no bound process or no
-    /// window to read; the mode on a result says why a browser element could not be read.
+    /// the read runs cannot return another app's text. `Ok(None)` means no window to read; the
+    /// mode on a result says why the window's document could not be read.
     fn browser_text(&self, _request: &BrowserTextRequest) -> Result<Option<BrowserText>> {
         Err(DriverError::unsupported("browser_text", self.platform()))
     }
@@ -1041,9 +1041,7 @@ pub enum BrowserTextMode {
     Text,
     /// The captured window exposes no document with a text pattern.
     NoPattern,
-    /// The focused element belongs to another process; nothing was read.
-    OtherProcess,
-    /// The focused element is a password field; nothing was read.
+    /// A password field has keyboard focus inside the captured window; nothing was read.
     Password,
 }
 

@@ -1,6 +1,6 @@
 //! A bounded browser content read through UI Automation text patterns (#562).
 //!
-//! Chrome and Edge expose the focused document as a text pattern, as the web probe established, so
+//! Chrome and Edge expose the page document as a text pattern, as the web probe established, so
 //! a captured browser's selection or page text can be read without the DOM, DevTools, an
 //! extension, a screenshot or OCR. The read is bound to the captured process and window, bounded
 //! in characters and pages, redacted with the shared sensitive-pattern rule, and versioned with
@@ -270,25 +270,26 @@ impl BrowserContentReader {
                      again",
                 ));
             }
-            BrowserTextMode::OtherProcess => {
-                return Err(unsupported(
-                    "the focused element belongs to another process; nothing was read",
-                ));
-            }
             BrowserTextMode::Password => {
                 return Err(unsupported(
-                    "the focused element is a password field; nothing was read",
+                    "a password field has focus in the captured window; nothing was read",
                 ));
             }
         }
         let document = text.document.unwrap_or_default();
-        let fingerprint = page_fingerprint(&document, text.document_truncated);
+        let selection = text.selection.unwrap_or_default();
+        // A selection ref must detect a changed selection on the same page, so the selection's
+        // own text is the fingerprint; a page ref uses the page's bounded text.
+        let fingerprint = match selected {
+            BrowserTarget::Selection => selection_fingerprint(&selection),
+            BrowserTarget::Page => page_fingerprint(&document, text.document_truncated),
+        };
         if let Some(expected) = reference_fingerprint
             && expected != fingerprint
         {
             return Err(Issue::new(
                 IssueKind::Failed,
-                "the page changed since that ref was read; read again without a ref",
+                "the target changed since that ref was read; read again without a ref",
             ));
         }
         if let Some(expected) = cursor_fingerprint
@@ -296,7 +297,7 @@ impl BrowserContentReader {
         {
             return Err(Issue::new(
                 IssueKind::Failed,
-                "the cursor's page changed since that read; read again without it",
+                "the cursor's target changed since that read; read again without it",
             ));
         }
         if let Some(position) = cursor_position
@@ -314,7 +315,7 @@ impl BrowserContentReader {
             ));
         }
         let raw_target = match selected {
-            BrowserTarget::Selection => text.selection.unwrap_or_default(),
+            BrowserTarget::Selection => selection,
             BrowserTarget::Page => document.clone(),
         };
         if raw_target.trim().is_empty() {
@@ -544,6 +545,15 @@ fn page_fingerprint(document: &str, truncated: bool) -> String {
     let mut hasher = Sha1::new();
     hasher.update(document.as_bytes());
     hasher.update([u8::from(truncated)]);
+    format!("{:x}", hasher.finalize())
+}
+
+/// The selection fingerprint a selection ref carries: the selected text itself, so changing the
+/// selection on the same page invalidates the ref.
+fn selection_fingerprint(selection: &str) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(b"selection\0");
+    hasher.update(selection.as_bytes());
     format!("{:x}", hasher.finalize())
 }
 
