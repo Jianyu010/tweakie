@@ -14,8 +14,8 @@ use driver::{
 };
 use guard::api::{AuthorizationScope, Guard, GuardVerdict, Subject};
 
-/// The most characters one `type` sends. Input is injected one keystroke per unit, so a bound
-/// keeps a mangled request from holding the desktop for an unbounded interval; it is the
+/// The most characters one input verb sends. Input is injected one keystroke per unit, so a
+/// bound keeps a mangled request from holding the desktop for an unbounded interval; it is the
 /// driver's read window, so a request this engine accepts can be verified.
 const MAX_TYPE_TEXT_CHARS: usize = driver::MAX_INPUT_TEXT_CHARS;
 
@@ -29,12 +29,12 @@ pub trait ActionEngine: Send + Sync {
 /// The quiet accessibility rung (P6): acts on a node of the current snapshot through the OS
 /// accessibility patterns (UI Automation on Windows, AX on macOS). A verb it does not handle stays
 /// `Unsupported` so the ladder can fall through; otherwise it resolves the reference, so an expired
-/// or ambiguous one is refused instead of mapped by position. The rung never moves the pointer or
-/// writes the clipboard; `type` is the one verb that changes focus and sends text, and it runs
-/// only inline. Verification is the verb's postcondition over the target-only observation the
-/// driver returned: a `set-value` needs the re-read value below the cap, a `type` an unchanged
-/// pair of reads disproves and a changed pair verifies only when it contains the typed text, and
-/// `invoke` has no generic postcondition and is never verified.
+/// or ambiguous one is refused instead of mapped by position. The rung never moves the pointer;
+/// `type` and `paste` are the input verbs that change focus and send text, run only inline, and
+/// both go through their own confirmation. Verification is the verb's postcondition over the
+/// target-only observation the driver returned: a `set-value` needs the re-read value below the
+/// cap, an input verb's unchanged pair of reads disproves and a changed pair verifies only when it
+/// contains the requested text, and `invoke` has no generic postcondition and is never verified.
 pub struct QuietNodeEngine {
     driver: Arc<dyn OsDriver>,
     snapshots: Arc<dyn SnapshotResolver>,
@@ -108,7 +108,7 @@ impl QuietNodeEngine {
             // of the typed string proves the text landed, and an equal pair disproves a change
             // only when both reads are complete, because a read at the cap may stop before the
             // typed text.
-            NodeVerb::Type => {
+            NodeVerb::Type | NodeVerb::Paste => {
                 let typed = request.args.get("text").and_then(|text| text.as_str())?;
                 let before = before_value?;
                 let after = observed_value?;
@@ -132,6 +132,32 @@ impl QuietNodeEngine {
                 }
             }
         }
+    }
+
+    /// The bounded string an input verb sends, or the note refusing it. No part of the text
+    /// enters a message or an issue.
+    fn input_text(verb: NodeVerb, request: &ActionRequest) -> Result<String, Issue> {
+        let text = request
+            .args
+            .get("text")
+            .and_then(|text| text.as_str())
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| {
+                Issue::new(
+                    IssueKind::Failed,
+                    format!("{} needs a non-empty string `text` argument", verb.as_str()),
+                )
+            })?;
+        if text.chars().count() > MAX_TYPE_TEXT_CHARS {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                format!(
+                    "{} accepts at most {MAX_TYPE_TEXT_CHARS} characters; nothing was sent",
+                    verb.as_str()
+                ),
+            ));
+        }
+        Ok(text.to_string())
     }
 
     /// The action a verb names, or the note saying this rung does not handle it.
@@ -173,30 +199,8 @@ impl QuietNodeEngine {
                         "scroll needs a `direction` of up, down, left or right",
                     )
                 }),
-            NodeVerb::Type => {
-                let text = request
-                    .args
-                    .get("text")
-                    .and_then(|text| text.as_str())
-                    .filter(|text| !text.is_empty());
-                let Some(text) = text else {
-                    return Err(Issue::new(
-                        IssueKind::Failed,
-                        "type needs a non-empty string `text` argument",
-                    ));
-                };
-                if text.chars().count() > MAX_TYPE_TEXT_CHARS {
-                    // No part of the text enters the message.
-                    return Err(Issue::new(
-                        IssueKind::Failed,
-                        format!(
-                            "type accepts at most {MAX_TYPE_TEXT_CHARS} characters; nothing was \
-                             typed"
-                        ),
-                    ));
-                }
-                Ok(NodeAction::Type(text.to_string()))
-            }
+            NodeVerb::Type => Self::input_text(NodeVerb::Type, request).map(NodeAction::Type),
+            NodeVerb::Paste => Self::input_text(NodeVerb::Paste, request).map(NodeAction::Paste),
             NodeVerb::ScrollTo => {
                 let name = request
                     .args
@@ -272,10 +276,14 @@ impl ActionEngine for QuietNodeEngine {
         };
         // Typing reaches the real keyboard focus, which only exists in the user's foreground
         // window; a background write would have no focused element to land in.
-        if NodeVerb::parse(&request.verb) == Some(NodeVerb::Type) && mode != ActMode::Inline {
+        if matches!(
+            NodeVerb::parse(&request.verb),
+            Some(NodeVerb::Type | NodeVerb::Paste)
+        ) && mode != ActMode::Inline
+        {
             return not_done(Issue::new(
                 IssueKind::Unsupported,
-                "type runs only inline, in the foreground window",
+                "input verbs run only inline, in the foreground window",
             ));
         }
         // Decide whether this rung handles the verb before touching the snapshot: an unhandled
@@ -349,10 +357,26 @@ impl ActionEngine for QuietNodeEngine {
                 }
                 // Only a text write proves the text changed; a state verb must not claim it just
                 // because its postcondition held.
-                if verified && matches!(&action, NodeAction::SetValue(_) | NodeAction::Type(_)) {
+                if verified
+                    && matches!(
+                        &action,
+                        NodeAction::SetValue(_) | NodeAction::Type(_) | NodeAction::Paste(_)
+                    )
+                {
                     effects.text_changed = true;
                 }
                 let mut issues = Vec::new();
+                if let Some(clipboard) = &result.clipboard {
+                    effects.clipboard_changed = clipboard.changed;
+                    // The paste completed, but the user's clipboard did not come back. Naming it
+                    // as an issue keeps the receipt honest without undoing the action.
+                    if clipboard.restored == Some(false) {
+                        issues.push(Issue::new(
+                            IssueKind::Failed,
+                            "the clipboard could not be restored to its previous content",
+                        ));
+                    }
+                }
                 if let (NodeAction::SetValue(value), Some(observed)) =
                     (&action, &result.observed_value)
                     && !verified
@@ -725,6 +749,7 @@ mod tests {
                         focused: Some(false),
                         ..driver::NodeObservation::default()
                     },
+                    clipboard: None,
                 }),
             }
         }
@@ -743,6 +768,7 @@ mod tests {
                         focused: Some(false),
                         ..driver::NodeObservation::default()
                     },
+                    clipboard: None,
                 }),
             }
         }
@@ -987,6 +1013,7 @@ mod tests {
                 focused: Some(focused),
                 ..driver::NodeObservation::default()
             },
+            clipboard: None,
         }
     }
 
@@ -1050,6 +1077,113 @@ mod tests {
             "uia",
         );
         let report = engine.invoke(&request, ActMode::Background);
+        assert!(matches!(
+            &report.outcome,
+            ActionOutcome::NotDone(issue) if issue.kind == IssueKind::Unsupported
+        ));
+        assert!(driver.calls.lock().unwrap().is_empty());
+    }
+
+    fn paste_result(before: &str, observed: &str, restored: Option<bool>) -> NodeActionResult {
+        let mut result = type_result(before, observed, true);
+        result.clipboard = Some(driver::ClipboardOutcome {
+            changed: true,
+            restored,
+        });
+        result
+    }
+
+    #[test]
+    fn a_paste_reports_the_clipboard_and_verifies_the_changed_value() {
+        let driver = Arc::new(FakeDriver::with(paste_result("", "hello", Some(true))));
+        let engine = QuietNodeEngine::new(
+            driver.clone(),
+            Arc::new(FakeSnapshots(text_found(Some(""), false))),
+            "uia",
+        );
+        let report = engine.invoke(
+            &request(
+                "paste",
+                serde_json::json!({ "text": "hello" }),
+                Some(ActionTarget::Node(reference())),
+            ),
+            ActMode::Inline,
+        );
+        assert_eq!(
+            report.outcome,
+            ActionOutcome::Done {
+                rung: "uia".into(),
+                verified: true
+            }
+        );
+        assert!(report.receipt.effects.clipboard_changed);
+        assert!(report.receipt.effects.text_changed);
+        assert!(report.receipt.issues.is_empty());
+        assert_eq!(
+            driver.calls.lock().unwrap()[0].action,
+            NodeAction::Paste("hello".into())
+        );
+    }
+
+    #[test]
+    fn a_paste_that_could_not_restore_says_so_on_a_completed_action() {
+        // The text landed, so the outcome stays Done; the unrecovered clipboard is a named issue
+        // rather than a silent success.
+        let engine = QuietNodeEngine::new(
+            Arc::new(FakeDriver::with(paste_result("", "hello", Some(false)))),
+            Arc::new(FakeSnapshots(text_found(Some(""), false))),
+            "uia",
+        );
+        let report = engine.invoke(
+            &request(
+                "paste",
+                serde_json::json!({ "text": "hello" }),
+                Some(ActionTarget::Node(reference())),
+            ),
+            ActMode::Inline,
+        );
+        assert!(matches!(
+            report.outcome,
+            ActionOutcome::Done { verified: true, .. }
+        ));
+        assert!(report.receipt.effects.clipboard_changed);
+        assert!(report.receipt.issues.iter().any(|issue| {
+            issue.kind == IssueKind::Failed && issue.message.contains("clipboard")
+        }));
+        for issue in &report.receipt.issues {
+            assert!(!issue.message.contains("hello"));
+        }
+    }
+
+    #[test]
+    fn a_paste_needs_its_text_and_runs_only_inline() {
+        let driver = Arc::new(FakeDriver::ok(None));
+        let engine = QuietNodeEngine::new(
+            driver.clone(),
+            Arc::new(FakeSnapshots(text_found(Some(""), false))),
+            "uia",
+        );
+        let report = engine.invoke(
+            &request(
+                "paste",
+                serde_json::json!({}),
+                Some(ActionTarget::Node(reference())),
+            ),
+            ActMode::Inline,
+        );
+        assert!(matches!(
+            &report.outcome,
+            ActionOutcome::NotDone(issue)
+                if issue.kind == IssueKind::Failed && issue.message.contains("paste needs")
+        ));
+        let report = engine.invoke(
+            &request(
+                "paste",
+                serde_json::json!({ "text": "hello" }),
+                Some(ActionTarget::Node(reference())),
+            ),
+            ActMode::Background,
+        );
         assert!(matches!(
             &report.outcome,
             ActionOutcome::NotDone(issue) if issue.kind == IssueKind::Unsupported
@@ -1443,6 +1577,7 @@ mod tests {
                 toggled: Some(ToggleState::Off),
                 ..driver::NodeObservation::default()
             },
+            clipboard: None,
         }));
         let engine = QuietNodeEngine::new(
             driver.clone(),
@@ -1493,6 +1628,7 @@ mod tests {
                 toggled: Some(ToggleState::Off),
                 ..driver::NodeObservation::default()
             },
+            clipboard: None,
         }));
         let mut checkbox = node(driver::UiRole::CheckBox);
         checkbox.id = Some(NodeId("uia-rt:1.2".into()));

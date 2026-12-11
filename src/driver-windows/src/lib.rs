@@ -16,6 +16,7 @@
 #![cfg(windows)]
 
 mod browser;
+mod clipboard;
 mod credential;
 mod focus;
 mod geometry;

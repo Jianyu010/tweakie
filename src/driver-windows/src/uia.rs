@@ -1307,6 +1307,7 @@ fn node_action(
                     value_before: None,
                     state: NodeState::default(),
                     observation: NodeObservation::default(),
+                    clipboard: None,
                 },
                 element,
                 window,
@@ -1345,6 +1346,7 @@ fn node_action(
                     value_before: None,
                     state: NodeState::default(),
                     observation: NodeObservation::default(),
+                    clipboard: None,
                 },
                 element,
                 window,
@@ -1480,22 +1482,28 @@ fn node_action(
             acted.result.value_before = value_before;
             Ok(acted)
         }
+        NodeAction::Paste(text) => {
+            let (value_before, clipboard) = paste_into(automation, &element, window, pid, text)?;
+            let mut acted = acted_for_observation(element, window);
+            acted.result.value_before = value_before;
+            acted.result.clipboard = Some(clipboard);
+            Ok(acted)
+        }
     }
 }
 
-/// Focus `element` and type `text` as input. The target is proven editable by its keyboard
-/// focusable state and TextPattern before anything is focused; a read-only or password node is
-/// refused by the caller. The foreground is checked before and after the focus: the bound window
-/// must be in front, or Tweakie's own panel must be (the user just confirmed there), in which
-/// case the bound window is restored to the foreground. Any other app in front aborts without
-/// typing, and recent user input in the bound window aborts too, because the user is working
-/// there. The text never appears in an error message.
-fn type_into(
+/// Prove the node accepts input and focus it, ready for keys. The target is proven editable by
+/// its keyboard focusable state and TextPattern before anything is focused; a read-only or
+/// password node is refused. The foreground is checked before and after the focus: the bound
+/// window must be in front, or Tweakie's own panel must be (the user just confirmed there), in
+/// which case the bound window is restored to the foreground. Any other app in front aborts
+/// without typing, and recent user input in the bound window aborts too, because the user is
+/// working there. Returns the driver's own read of the value immediately before the keys.
+fn focus_for_input(
     automation: &IUIAutomation,
     element: &IUIAutomationElement,
     window: HWND,
     pid: u32,
-    text: &str,
 ) -> Result<Option<String>> {
     // SAFETY: property and pattern reads on a live element; no state is changed.
     if !unsafe { element.CurrentIsKeyboardFocusable() }.is_ok_and(|focusable| focusable.as_bool()) {
@@ -1639,6 +1647,19 @@ fn type_into(
             "the focused field is a password field; nothing was typed".into(),
         ));
     }
+    Ok(before)
+}
+
+/// Focus `element` and type `text` as input. Everything before the keys is proven by
+/// [`focus_for_input`]; the text never appears in an error message.
+fn type_into(
+    automation: &IUIAutomation,
+    element: &IUIAutomationElement,
+    window: HWND,
+    pid: u32,
+    text: &str,
+) -> Result<Option<String>> {
+    let before = focus_for_input(automation, element, window, pid)?;
     match crate::send_text::send_text(text) {
         Ok(()) => Ok(before),
         // Input injection was blocked (an elevated or UIPI-restricted foreground): the target
@@ -1652,6 +1673,62 @@ fn type_into(
             "the system accepted only part of the text input; some text may have been typed".into(),
         )),
     }
+}
+
+/// Focus `element` and paste `text`. The clipboard is saved before anything is focused — a
+/// clipboard holding more than text is refused untouched — the text is written and the paste
+/// chord is sent to the node [`focus_for_input`] proved. A bounded drain lets the target read the
+/// clipboard before the original goes back; a target slower than that reads the restored
+/// clipboard and the receipt stays unverified instead of claiming the text landed. The restore
+/// is compared and read back, so a clipboard another program changed is reported, never
+/// overwritten. Returns the before value and what the clipboard saw.
+fn paste_into(
+    automation: &IUIAutomation,
+    element: &IUIAutomationElement,
+    window: HWND,
+    pid: u32,
+    text: &str,
+) -> Result<(Option<String>, driver::ClipboardOutcome)> {
+    let saved = crate::clipboard::save().map_err(|error| match error {
+        crate::clipboard::SaveError::NotText => os(
+            "act_on_node",
+            "the clipboard holds something other than text; nothing was pasted".into(),
+        ),
+        crate::clipboard::SaveError::Unavailable(message) => {
+            os("act_on_node", format!("{message}; nothing was pasted"))
+        }
+    })?;
+    let before = focus_for_input(automation, element, window, pid)?;
+    if let Err(message) = crate::clipboard::write(text) {
+        return Err(os("act_on_node", format!("{message}; nothing was pasted")));
+    }
+    let chord = crate::send_text::send_paste_chord();
+    // The target applies WM_PASTE after the key event is queued; the clipboard must keep the
+    // text until then, so the restore waits out the drain even when the chord failed.
+    std::thread::sleep(PASTE_DRAIN);
+    let restore = crate::clipboard::restore(&saved, text);
+    if let Err(error) = chord {
+        let mut message = match error {
+            crate::send_text::SendError::Refused => {
+                "the system refused the synthetic input; nothing was pasted".to_string()
+            }
+            crate::send_text::SendError::Partial => {
+                "the system accepted only part of the paste input; the text may be incomplete"
+                    .to_string()
+            }
+        };
+        if restore.is_err() {
+            message.push_str("; the clipboard could not be restored");
+        }
+        return Err(os("act_on_node", message));
+    }
+    Ok((
+        before,
+        driver::ClipboardOutcome {
+            changed: true,
+            restored: Some(restore.is_ok()),
+        },
+    ))
 }
 
 /// What the foreground window is, relative to the window a type is bound to.
@@ -1709,6 +1786,10 @@ const TYPE_IDLE_GUARD: Duration = Duration::from_millis(500);
 /// How long the observation waits before reading a type's value back, so a target that has not
 /// processed the queued keys yet is not misreported as unchanged.
 const TYPE_SETTLE: Duration = Duration::from_millis(25);
+
+/// How long a paste waits before the clipboard is restored: the target applies the pending paste
+/// on its own thread, and restoring any earlier would hand it the original text instead.
+const PASTE_DRAIN: Duration = Duration::from_millis(150);
 
 /// Whether recent input in the bound window pauses typing. An unreadable idle time is no signal,
 /// like the content write's guard; the panel case is exempt because its click is the go-ahead.
@@ -1903,6 +1984,7 @@ fn acted_for_observation(element: IUIAutomationElement, window: HWND) -> Acted {
             value_before: None,
             state: NodeState::default(),
             observation: NodeObservation::default(),
+            clipboard: None,
         },
         element,
         window,
@@ -1971,7 +2053,7 @@ fn observe_target(
                 })
                 .map(|value| bounded_verbatim(&value.to_string(), MAX_ACTION_VALUE_CHARS));
         }
-        NodeAction::Type(_) => {
+        NodeAction::Type(_) | NodeAction::Paste(_) => {
             // A short settle lets a busy target drain the queued keystrokes before the provider
             // answers; the read uses the same value-then-text fallback as the before read, so
             // a TextPattern-only editor can still verify. A spent budget skips the wait so the

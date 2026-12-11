@@ -1211,9 +1211,14 @@ pub enum NodeAction {
         role: Option<String>,
         direction: ScrollDirection,
     },
-    /// Focus the node and send `text` as input. The one action that changes focus and types; it
-    /// never writes the clipboard, and its payload is kept out of every `Debug` rendering.
+    /// Focus the node and send `text` as keystroke input. Changes focus and types; it never
+    /// writes the clipboard, and its payload is kept out of every `Debug` rendering.
     Type(String),
+    /// Focus the node and paste `text`. The driver saves the user's text clipboard first — a
+    /// clipboard holding anything else is refused untouched — writes the text, sends the paste
+    /// chord, and restores the saved clipboard. The payload is kept out of every `Debug`
+    /// rendering.
+    Paste(String),
 }
 
 impl fmt::Debug for NodeAction {
@@ -1238,6 +1243,7 @@ impl fmt::Debug for NodeAction {
                 direction.as_str()
             ),
             Self::Type(_) => f.write_str("Type(<redacted>)"),
+            Self::Paste(_) => f.write_str("Paste(<redacted>)"),
         }
     }
 }
@@ -1388,6 +1394,20 @@ pub struct NodeActionResult {
     pub state: NodeState,
     /// Whether the target and its window were still there, and whether it held focus.
     pub observation: NodeObservation,
+    /// What a `paste` did to the user's clipboard. `None` for every other verb, and when the
+    /// action stopped before it touched the clipboard.
+    pub clipboard: Option<ClipboardOutcome>,
+}
+
+/// A clipboard write's outcome, so the caller can report the effect and an unrecovered original
+/// without guessing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipboardOutcome {
+    /// The clipboard was replaced with the requested text for the paste.
+    pub changed: bool,
+    /// The saved clipboard content was written back. `Some(false)` means the restore failed and
+    /// the clipboard is not what it was before the action.
+    pub restored: Option<bool>,
 }
 
 /// The most characters a driver reads back after a `set-value`. The observation is verbatim up

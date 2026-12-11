@@ -604,6 +604,7 @@ pub fn act_on_node(
                     // State and target observation are Windows-only for now; unknown here.
                     state: NodeState::default(),
                     observation: NodeObservation::default(),
+                    clipboard: None,
                 }),
                 AXError::APIDisabled => {
                     Err(DriverError::PermissionDenied(Permission::Accessibility))
@@ -667,6 +668,7 @@ pub fn act_on_node(
                 // State and target observation are Windows-only for now; unknown here.
                 state: NodeState::default(),
                 observation: NodeObservation::default(),
+                clipboard: None,
             })
         }
         // The semantic state verbs are not implemented on this platform yet. Reporting
@@ -674,6 +676,7 @@ pub fn act_on_node(
         // verb never reaches this function — the driver refuses it before it walks the tree —
         // but the match still names it so the arm stays exhaustive.
         NodeAction::Type(_)
+        | NodeAction::Paste(_)
         | NodeAction::Toggle
         | NodeAction::Select
         | NodeAction::Expand
