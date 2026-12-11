@@ -73,8 +73,15 @@ pub fn desktop_act_spec() -> AgentToolSpec {
                         "required": ["verb", "target"],
                         "additionalProperties": false
                     }
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["inline", "background"],
+                    "default": "inline",
+                    "description": "How the action runs relative to the user's foreground: `inline` (the default) acts in the bound window while the app stays in front. `background` is not open yet; until it is, a background call is refused before anything runs. One mode covers a whole batch."
                 }
             },
+            "additionalProperties": false,
             "anyOf": [
                 { "required": ["verb", "target"] },
                 { "required": ["steps"] }
@@ -146,8 +153,9 @@ impl ActionRenewal {
         self.snapshots.expire();
         // The action passed the gate before it ran, but this read happens after it; re-run the
         // same capture gates `desktop.read`'s refresh does, so an allowance revoked, a pause
-        // turned on or a window changed during the action is not read around.
-        self.gate.check()?;
+        // turned on or a window changed during the action is not read around. A renewal is a
+        // bound-window read of an inline action until background read opens.
+        self.gate.check(ActMode::Inline)?;
         let Some(binding) = self.gate.binding() else {
             return Err(Issue::new(
                 IssueKind::PermissionDenied,
@@ -208,7 +216,7 @@ impl ActionRenewal {
         if NodeVerb::parse(&request.verb) != Some(NodeVerb::OpenMenu) {
             return Ok(Vec::new());
         }
-        self.gate.check()?;
+        self.gate.check(ActMode::Inline)?;
         let Some(binding) = self.gate.binding() else {
             return Err(Issue::new(
                 IssueKind::PermissionDenied,
@@ -235,7 +243,7 @@ impl ActionRenewal {
     /// without one is refused instead of replacing the bound window. `before` are the popup
     /// windows that were already visible before the press.
     fn renew_menu(&self, before: &[driver::WindowId]) -> Result<Renewed, Issue> {
-        self.gate.check()?;
+        self.gate.check(ActMode::Inline)?;
         let Some(binding) = self.gate.binding() else {
             return Err(Issue::new(
                 IssueKind::PermissionDenied,
@@ -605,7 +613,13 @@ impl ActTools {
 
     /// A model batch: every step is resolved and checked before the one card is offered, so a
     /// step that could never run refuses the whole call instead of confirming a partial preview.
-    fn call_batch(&self, call: &ToolCall, steps: &[ActionRequest], cancel: &Cancel) -> ToolResult {
+    fn call_batch(
+        &self,
+        call: &ToolCall,
+        steps: &[ActionRequest],
+        mode: ActMode,
+        cancel: &Cancel,
+    ) -> ToolResult {
         if !(2..=contracts::MAX_ACTIONS_PER_RUN as usize).contains(&steps.len()) {
             return ToolResult::failed(
                 call.id.clone(),
@@ -619,7 +633,7 @@ impl ActTools {
             );
         }
         if cancel.is_cancelled() {
-            return self.refused_batch(call, steps, cancelled_issue());
+            return self.refused_batch(call, steps, mode, cancelled_issue());
         }
         // Batching is opt-in through the policy; the default limit of one refuses every batch
         // before a step is resolved, so one card can never cover more than the policy allows.
@@ -628,6 +642,7 @@ impl ActTools {
             return self.refused_batch(
                 call,
                 steps,
+                mode,
                 Issue::new(
                     IssueKind::PermissionDenied,
                     format!(
@@ -644,6 +659,7 @@ impl ActTools {
                 return self.refused_batch(
                     call,
                     steps,
+                    mode,
                     step_issue(
                         index,
                         total,
@@ -660,6 +676,7 @@ impl ActTools {
                     return self.refused_batch(
                         call,
                         steps,
+                        mode,
                         step_issue(
                             index,
                             total,
@@ -674,6 +691,7 @@ impl ActTools {
                     return self.refused_batch(
                         call,
                         steps,
+                        mode,
                         step_issue(
                             index,
                             total,
@@ -690,6 +708,7 @@ impl ActTools {
                 return self.refused_batch(
                     call,
                     steps,
+                    mode,
                     step_issue(
                         index,
                         total,
@@ -704,6 +723,7 @@ impl ActTools {
                 return self.refused_batch(
                     call,
                     steps,
+                    mode,
                     step_issue(
                         index,
                         total,
@@ -725,6 +745,7 @@ impl ActTools {
                 return self.refused_batch(
                     call,
                     steps,
+                    mode,
                     step_issue(
                         index,
                         total,
@@ -739,10 +760,10 @@ impl ActTools {
             // The same argument rules the engine applies at dispatch: a step missing its
             // direction, name or value refuses the preview instead of failing after the card.
             if let Err(issue) = check_action_args(request) {
-                return self.refused_batch(call, steps, step_issue(index, total, issue));
+                return self.refused_batch(call, steps, mode, step_issue(index, total, issue));
             }
             if let Err(issue) = advertised(verb, &resolved.0, &resolved.1) {
-                return self.refused_batch(call, steps, step_issue(index, total, issue));
+                return self.refused_batch(call, steps, mode, step_issue(index, total, issue));
             }
         }
         // The checks a single action shares: a platform that cannot read a popup, the same
@@ -755,6 +776,7 @@ impl ActTools {
             return self.refused_batch(
                 call,
                 steps,
+                mode,
                 Issue::new(
                     IssueKind::Unsupported,
                     "this platform cannot read the menu window an action opens, so open-menu was \
@@ -762,13 +784,14 @@ impl ActTools {
                 ),
             );
         }
-        if let Err(issue) = self.gate.check() {
-            return self.refused_batch(call, steps, issue);
+        if let Err(issue) = self.gate.check(mode) {
+            return self.refused_batch(call, steps, mode, issue);
         }
         let Some(app) = self.gate.app_id().map(str::to_owned) else {
             return self.refused_batch(
                 call,
                 steps,
+                mode,
                 Issue::new(
                     IssueKind::PermissionDenied,
                     "this conversation captured no app to act in",
@@ -776,17 +799,17 @@ impl ActTools {
             );
         };
         if cancel.is_cancelled() {
-            return self.refused_batch(call, steps, cancelled_issue());
+            return self.refused_batch(call, steps, mode, cancelled_issue());
         }
         // Refuse the card early when a last open-menu step's popup list cannot be sampled at
         // all. The press happens after the card, so the panel samples again just before it.
         if let Err(issue) = self.action_renewal().menu_baseline(&steps[total - 1]) {
-            return self.refused_batch(call, steps, issue);
+            return self.refused_batch(call, steps, mode, issue);
         }
         // Guard asks for the batch's one confirmation; nothing runs until the panel confirms the
         // preview. The panel's own click renews the store afterwards, as it does for one action.
-        let batch = self.engines.invoke_batch(steps, &app, ActMode::Inline);
-        self.batch_result(call, steps, batch)
+        let batch = self.engines.invoke_batch(steps, &app, mode);
+        self.batch_result(call, steps, mode, batch)
     }
 
     /// The model-facing result of a batch and the one panel card it leaves.
@@ -794,6 +817,7 @@ impl ActTools {
         &self,
         call: &ToolCall,
         steps: &[ActionRequest],
+        mode: ActMode,
         batch: ActionBatchReport,
     ) -> ToolResult {
         let summary = ActionSummary::of_batch(steps, &batch);
@@ -801,8 +825,8 @@ impl ActTools {
             *self.offer.lock().unwrap_or_else(|error| error.into_inner()) = Some(ActionOffer {
                 request: steps[0].clone(),
                 app,
-                mode: ActMode::Inline,
-                report: batch_offer_report(steps, &batch),
+                mode,
+                report: batch_offer_report(steps, mode, &batch),
                 irreversible: steps
                     .iter()
                     .any(|request| self.engines.is_irreversible(&request.verb)),
@@ -828,10 +852,17 @@ impl ActTools {
         }
     }
 
-    fn refused_batch(&self, call: &ToolCall, steps: &[ActionRequest], issue: Issue) -> ToolResult {
+    fn refused_batch(
+        &self,
+        call: &ToolCall,
+        steps: &[ActionRequest],
+        mode: ActMode,
+        issue: Issue,
+    ) -> ToolResult {
         self.batch_result(
             call,
             steps,
+            mode,
             ActionBatchReport {
                 outcome: ActionOutcome::NotDone(issue),
                 reports: Vec::new(),
@@ -859,11 +890,14 @@ impl ActTools {
 
     /// The follow-up audit line for an action a renewal verified. A log gap is a note on a
     /// completed action, never a failure: the action ran and stays verified.
-    fn record_verification(&self, report: &mut ActionReport, request: &ActionRequest, app: &str) {
-        if let Err(issue) = self
-            .engines
-            .record_verification(request, app, ActMode::Inline)
-        {
+    fn record_verification(
+        &self,
+        report: &mut ActionReport,
+        request: &ActionRequest,
+        app: &str,
+        mode: ActMode,
+    ) {
+        if let Err(issue) = self.engines.record_verification(request, app, mode) {
             report.receipt.issues.push(Issue::new(
                 IssueKind::Downgraded,
                 format!(
@@ -944,12 +978,16 @@ fn step_issue(index: usize, total: usize, issue: Issue) -> Issue {
 /// The single report the panel card reads for a batch. The batch's own outcome decides the card
 /// (a ticket or an authorization); the receipt is the first step's when it ran, otherwise the
 /// same empty receipt a refused single action carries.
-fn batch_offer_report(steps: &[ActionRequest], batch: &ActionBatchReport) -> ActionReport {
+fn batch_offer_report(
+    steps: &[ActionRequest],
+    mode: ActMode,
+    batch: &ActionBatchReport,
+) -> ActionReport {
     let receipt = match batch.reports.first() {
         Some(report) => report.receipt.clone(),
         None => ActionReceipt {
             rung: String::new(),
-            mode: ActMode::Inline,
+            mode,
             target: steps[0].target.clone(),
             dispatched: false,
             verified: false,
@@ -966,9 +1004,11 @@ fn batch_offer_report(steps: &[ActionRequest], batch: &ActionBatchReport) -> Act
 
 impl ToolDispatchPort for ActTools {
     fn call(&self, call: &ToolCall, cancel: &Cancel) -> ToolResult {
-        let request = match &call.tool {
-            TweakieTool::DesktopAct { request } => request,
-            TweakieTool::DesktopActBatch { steps } => return self.call_batch(call, steps, cancel),
+        let (request, mode) = match &call.tool {
+            TweakieTool::DesktopAct { request, mode } => (request, *mode),
+            TweakieTool::DesktopActBatch { steps, mode } => {
+                return self.call_batch(call, steps, *mode, cancel);
+            }
             _ => {
                 return ToolResult::failed(
                     call.id.clone(),
@@ -983,7 +1023,7 @@ impl ToolDispatchPort for ActTools {
             return self.refused(
                 call,
                 request,
-                ActMode::Inline,
+                mode,
                 Issue::new(
                     IssueKind::Cancelled,
                     "the run was cancelled before the act ran",
@@ -994,7 +1034,7 @@ impl ToolDispatchPort for ActTools {
             return self.refused(
                 call,
                 request,
-                ActMode::Inline,
+                mode,
                 Issue::new(
                     IssueKind::Unsupported,
                     "act needs a node target from the current desktop.snapshot",
@@ -1007,7 +1047,7 @@ impl ToolDispatchPort for ActTools {
                 return self.refused(
                     call,
                     request,
-                    ActMode::Inline,
+                    mode,
                     Issue::new(
                         IssueKind::Expired,
                         format!("the node reference expired: {expiry:?}"),
@@ -1018,7 +1058,7 @@ impl ToolDispatchPort for ActTools {
                 return self.refused(
                     call,
                     request,
-                    ActMode::Inline,
+                    mode,
                     Issue::new(
                         IssueKind::Ambiguous,
                         "the reference does not name one stable node, so it was not mapped by \
@@ -1033,19 +1073,20 @@ impl ToolDispatchPort for ActTools {
         if let Some(verb) = contracts::NodeVerb::parse(&request.verb)
             && let Err(issue) = advertised(verb, &resolved.0, &resolved.1)
         {
-            return self.refused(call, request, ActMode::Inline, issue);
+            return self.refused(call, request, mode, issue);
         }
         // A write runs only where a read would: the same allowlist, pause, process and window
-        // checks, and the same foreground rule. A revoked allowance or a locked screen refuses
-        // the action before Guard is asked; a missing binding has no app to act in.
-        if let Err(issue) = self.gate.check() {
-            return self.refused(call, request, ActMode::Inline, issue);
+        // checks, and, in inline mode, the same foreground rule. A revoked allowance or a locked
+        // screen refuses the action before Guard is asked; a missing binding has no app to act
+        // in.
+        if let Err(issue) = self.gate.check(mode) {
+            return self.refused(call, request, mode, issue);
         }
         let Some(app) = self.gate.app_id().map(str::to_owned) else {
             return self.refused(
                 call,
                 request,
-                ActMode::Inline,
+                mode,
                 Issue::new(
                     IssueKind::PermissionDenied,
                     "this conversation captured no app to act in",
@@ -1058,7 +1099,7 @@ impl ToolDispatchPort for ActTools {
             return self.refused(
                 call,
                 request,
-                ActMode::Inline,
+                mode,
                 Issue::new(
                     IssueKind::Cancelled,
                     "the run was cancelled before the act ran",
@@ -1074,7 +1115,7 @@ impl ToolDispatchPort for ActTools {
             return self.refused(
                 call,
                 request,
-                ActMode::Inline,
+                mode,
                 Issue::new(
                     IssueKind::Unsupported,
                     format!(
@@ -1097,7 +1138,7 @@ impl ToolDispatchPort for ActTools {
             return self.refused(
                 call,
                 request,
-                ActMode::Inline,
+                mode,
                 Issue::new(
                     IssueKind::Failed,
                     "key needs one of enter, escape, tab, backspace, up, down, left or right",
@@ -1114,7 +1155,7 @@ impl ToolDispatchPort for ActTools {
                 return self.refused(
                     call,
                     request,
-                    ActMode::Inline,
+                    mode,
                     Issue::new(
                         IssueKind::Failed,
                         format!("{name} needs a non-empty string `text` argument"),
@@ -1125,7 +1166,7 @@ impl ToolDispatchPort for ActTools {
                 return self.refused(
                     call,
                     request,
-                    ActMode::Inline,
+                    mode,
                     Issue::new(
                         IssueKind::Failed,
                         format!(
@@ -1141,7 +1182,7 @@ impl ToolDispatchPort for ActTools {
                 return self.refused(
                     call,
                     request,
-                    ActMode::Inline,
+                    mode,
                     Issue::new(
                         IssueKind::Failed,
                         format!("{name} refuses a NUL character in `text`; nothing was sent"),
@@ -1155,7 +1196,7 @@ impl ToolDispatchPort for ActTools {
             return self.refused(
                 call,
                 request,
-                ActMode::Inline,
+                mode,
                 Issue::new(
                     IssueKind::Unsupported,
                     "this platform cannot read the menu window an action opens, so open-menu was \
@@ -1166,11 +1207,11 @@ impl ToolDispatchPort for ActTools {
         // Sampled before the press; the read accepts only a window absent here.
         let menu_before = match self.action_renewal().menu_baseline(request) {
             Ok(before) => before,
-            Err(issue) => return self.refused(call, request, ActMode::Inline, issue),
+            Err(issue) => return self.refused(call, request, mode, issue),
         };
-        // One quiet rung, inline mode: the window the ask captured, never a background window
-        // the user did not show Tweakie.
-        let mut report = self.engines.invoke(request, &app, ActMode::Inline);
+        // One quiet rung in the call's mode: the window the ask captured, never a window the
+        // user did not show Tweakie.
+        let mut report = self.engines.invoke(request, &app, mode);
         // Only a dispatched scroll or scroll-to can move the tree. A failed renewal is a note on
         // a completed action, never a failure: the old references are already expired.
         let scroll_to = verb == Some(NodeVerb::ScrollTo);
@@ -1182,7 +1223,7 @@ impl ToolDispatchPort for ActTools {
                         // The result audit was written at dispatch, before this read; one
                         // follow-up line carries the verdict the renewed snapshot decided.
                         if scroll_to && report.receipt.verified {
-                            self.record_verification(&mut report, request, &app);
+                            self.record_verification(&mut report, request, &app, mode);
                         }
                         Some(renewed)
                     }
@@ -1203,7 +1244,7 @@ impl ToolDispatchPort for ActTools {
                 match self.renew_after_menu(&menu_before) {
                     Ok(renewed) => {
                         mark_menu_verified(&mut report);
-                        self.record_verification(&mut report, request, &app);
+                        self.record_verification(&mut report, request, &app, mode);
                         Some(renewed)
                     }
                     Err(issue) => {
@@ -1222,7 +1263,7 @@ impl ToolDispatchPort for ActTools {
             }
             _ => None,
         };
-        self.report_result(call, request, ActMode::Inline, report, renewed)
+        self.report_result(call, request, mode, report, renewed)
     }
 }
 
@@ -1651,9 +1692,13 @@ mod tests {
     }
 
     fn act_call(request: ActionRequest) -> ToolCall {
+        act_call_with(request, ActMode::Inline)
+    }
+
+    fn act_call_with(request: ActionRequest, mode: ActMode) -> ToolCall {
         ToolCall {
             id: ToolCallId("call-act".into()),
-            tool: TweakieTool::DesktopAct { request },
+            tool: TweakieTool::DesktopAct { request, mode },
         }
     }
 
@@ -1770,9 +1815,13 @@ mod tests {
     }
 
     fn batch_call(steps: Vec<ActionRequest>) -> ToolCall {
+        batch_call_with(steps, ActMode::Inline)
+    }
+
+    fn batch_call_with(steps: Vec<ActionRequest>, mode: ActMode) -> ToolCall {
         ToolCall {
             id: ToolCallId("call-batch".into()),
-            tool: TweakieTool::DesktopActBatch { steps },
+            tool: TweakieTool::DesktopActBatch { steps, mode },
         }
     }
 
@@ -2077,6 +2126,50 @@ mod tests {
         // Nothing was pressed and no popup was read.
         assert_eq!(control.calls.load(Ordering::SeqCst), 0);
         assert_eq!(control.popup_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn background_mode_is_refused_before_any_action_or_card() {
+        let (single, control) = tools(policy(&["invoke"], &[]), found());
+        let result = single.call(
+            &act_call_with(node_request("invoke"), ActMode::Background),
+            &Cancel::default(),
+        );
+        assert_eq!(result.issues[0].kind, IssueKind::Unsupported);
+        assert!(
+            result.issues[0]
+                .message
+                .contains("background mode is not open yet"),
+            "{}",
+            result.issues[0].message
+        );
+        assert_eq!(control.calls.load(Ordering::SeqCst), 0);
+        // The panel still records the refusal, with the mode the call named.
+        let offer = single.take_offer().expect("the refused action is visible");
+        assert_eq!(offer.mode, ActMode::Background);
+        assert!(matches!(offer.report.outcome, ActionOutcome::NotDone(_)));
+
+        // A batch carries the same one mode and is refused the same way, before any step.
+        let (batched, control) = tools(batch_policy(&["invoke", "toggle"], 3), found());
+        let result = batched.call(
+            &batch_call_with(
+                vec![node_request("invoke"), node_request("toggle")],
+                ActMode::Background,
+            ),
+            &Cancel::default(),
+        );
+        assert_eq!(result.issues[0].kind, IssueKind::Unsupported);
+        assert!(
+            result.issues[0]
+                .message
+                .contains("background mode is not open yet"),
+            "{}",
+            result.issues[0].message
+        );
+        assert_eq!(control.calls.load(Ordering::SeqCst), 0);
+        let offer = batched.take_offer().expect("the refused batch is visible");
+        assert_eq!(offer.mode, ActMode::Background);
+        assert!(matches!(offer.report.outcome, ActionOutcome::NotDone(_)));
     }
 
     #[test]

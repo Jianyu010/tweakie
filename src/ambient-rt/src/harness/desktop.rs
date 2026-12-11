@@ -11,9 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use common::Cancel;
 use contracts::{
-    Budget, CaptureMethod, Confidence, ContextBundle, Evidence, EvidenceContent, EvidenceHandle,
-    Issue, IssueKind, NodeId, NodeRef, Provenance, Redaction, RedactionStatus, SideEffect,
-    SnapshotId, SnapshotScope, Tier, ToolCall, ToolResult, Trust, TweakieTool,
+    ActMode, Budget, CaptureMethod, Confidence, ContextBundle, Evidence, EvidenceContent,
+    EvidenceHandle, Issue, IssueKind, NodeId, NodeRef, Provenance, Redaction, RedactionStatus,
+    SideEffect, SnapshotId, SnapshotScope, Tier, ToolCall, ToolResult, Trust, TweakieTool,
 };
 use driver::{
     CapturePolicy, DriverError, Exclusion, NodeResolution, OsDriver, SnapshotResolver,
@@ -503,7 +503,11 @@ impl ActionGate {
         Arc::clone(&self.driver)
     }
 
-    pub fn check(&self) -> Result<(), Issue> {
+    /// The capture gates for one action in `mode`. Inline keeps its foreground rule; background
+    /// skips only that rule and keeps the allowlist, pause, process and window checks. The
+    /// background path stays closed until a separate acceptance change opens it, so a request
+    /// that passed every check is still refused with a note naming the mode.
+    pub fn check(&self, mode: ActMode) -> Result<(), Issue> {
         let Some(binding) = &self.binding else {
             return Err(Issue::new(
                 IssueKind::PermissionDenied,
@@ -517,7 +521,15 @@ impl ActionGate {
             ));
         }
         check_binding(&*self.driver, &self.policy, binding, DESKTOP_ACT)?;
-        check_foreground(&*self.driver, &self.policy, binding, DESKTOP_ACT)
+        match mode {
+            ActMode::Inline => check_foreground(&*self.driver, &self.policy, binding, DESKTOP_ACT),
+            // A background action never changes focus or raises the target. The binding checks
+            // above still ran; this refusal is the one the acceptance change removes.
+            ActMode::Background => Err(Issue::new(
+                IssueKind::Unsupported,
+                "background mode is not open yet; this action runs only inline",
+            )),
+        }
     }
 }
 
@@ -1356,5 +1368,75 @@ mod tests {
         );
         assert_eq!(result.issues[0].kind, IssueKind::Cancelled);
         assert_eq!(fake.reads.load(Ordering::Relaxed), 0);
+    }
+
+    fn gate(fake: &std::sync::Arc<Fake>) -> ActionGate {
+        fake.policy.set(vec![APP.into()]);
+        ActionGate::new(fake.clone(), fake.policy.clone(), Some(binding()))
+    }
+
+    #[test]
+    fn background_mode_skips_only_the_foreground_rule_and_stays_closed() {
+        let fake = std::sync::Arc::new(Fake::new(tree()));
+        let gate = gate(&fake);
+        assert!(gate.check(ActMode::Inline).is_ok());
+
+        // Another app in front refuses an inline action. Background never reads focus, so its
+        // refusal is the mode's own note, not a foreground mismatch.
+        fake.set(|state| {
+            state.foreground_id = Some("other.app".into());
+            state.foreground_pid = 99;
+        });
+        let inline = gate.check(ActMode::Inline).unwrap_err();
+        assert!(
+            !inline.message.contains("background mode"),
+            "inline was refused by the foreground rule, not for its mode: {}",
+            inline.message
+        );
+        let background = gate.check(ActMode::Background).unwrap_err();
+        assert_eq!(background.kind, IssueKind::Unsupported);
+        assert!(
+            background
+                .message
+                .contains("background mode is not open yet"),
+            "{}",
+            background.message
+        );
+    }
+
+    #[test]
+    fn background_mode_still_refuses_a_revoked_allowance_a_pause_or_a_closed_window() {
+        let fake = std::sync::Arc::new(Fake::new(tree()));
+        let gate = gate(&fake);
+
+        fake.policy.set(Vec::new());
+        let revoked = gate.check(ActMode::Background).unwrap_err();
+        assert_eq!(revoked.kind, IssueKind::PermissionDenied);
+        assert!(
+            revoked.message.contains("does not allow"),
+            "{}",
+            revoked.message
+        );
+
+        fake.policy.set(vec![APP.into()]);
+        fake.set(|state| state.paused = true);
+        let paused = gate.check(ActMode::Background).unwrap_err();
+        assert_eq!(paused.kind, IssueKind::PermissionDenied);
+        assert!(paused.message.contains("paused"), "{}", paused.message);
+
+        fake.set(|state| {
+            state.paused = false;
+            state.window_open = false;
+        });
+        let closed = gate.check(ActMode::Background).unwrap_err();
+        assert_eq!(closed.kind, IssueKind::Expired);
+        assert!(closed.message.contains("closed"), "{}", closed.message);
+
+        // A missing binding has no app to act in, in either mode.
+        let unbound = ActionGate::new(fake.clone(), fake.policy.clone(), None);
+        assert_eq!(
+            unbound.check(ActMode::Background).unwrap_err().kind,
+            IssueKind::PermissionDenied
+        );
     }
 }

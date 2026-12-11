@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 use ambient_rt::api::{ActTools, ActionGate, DesktopBinding, DesktopTools, ToolDispatchPort};
 use common::Cancel;
 use contracts::{
-    ActionOutcome, ActionRequest, ActionSummary, ActionTarget, EvidenceContent, Issue, IssueKind,
-    NodeId, NodeRef, SnapshotScope, ToolCall, ToolCallId, ToolResult, TweakieTool,
+    ActMode, ActionOutcome, ActionRequest, ActionSummary, ActionTarget, EvidenceContent, Issue,
+    IssueKind, NodeId, NodeRef, SnapshotScope, ToolCall, ToolCallId, ToolResult, TweakieTool,
 };
 use driver::{
     ExpandedState, NodeResolution, OsDriver, SnapshotPublisher, SnapshotResolver, SnapshotStore,
@@ -272,7 +272,10 @@ impl Live {
         };
         let call = ToolCall {
             id: ToolCallId(format!("live-act-{verb}")),
-            tool: TweakieTool::DesktopAct { request },
+            tool: TweakieTool::DesktopAct {
+                request,
+                mode: ActMode::Inline,
+            },
         };
         let result = self.act.call(&call, &Cancel::default());
         let dispatched = result
@@ -432,7 +435,10 @@ impl Live {
         }
         let call = ToolCall {
             id: ToolCallId("live-act-batch".into()),
-            tool: TweakieTool::DesktopActBatch { steps: requests },
+            tool: TweakieTool::DesktopActBatch {
+                steps: requests,
+                mode: ActMode::Inline,
+            },
         };
         let result = self.act.call(&call, &Cancel::default());
         if let Some(expect_issue) = expect_issue {

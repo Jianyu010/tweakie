@@ -15,8 +15,8 @@ use ambient_rt::api::{
 };
 use common::Cancel;
 use contracts::{
-    ActionRequest, ActionTarget, AttentionClip, Budget, ContextBundle, ContextPacket, Issue,
-    IssueKind, NodeId, NodeRef, SnapshotId, ToolCall, ToolCallId, TweakieTool, Verdict,
+    ActMode, ActionRequest, ActionTarget, AttentionClip, Budget, ContextBundle, ContextPacket,
+    Issue, IssueKind, NodeId, NodeRef, SnapshotId, ToolCall, ToolCallId, TweakieTool, Verdict,
 };
 use driver::{
     Exclusion, OsDriver, PauseReason, SnapshotPublisher, SnapshotResolver, SnapshotStore, WatchId,
@@ -1111,7 +1111,10 @@ fn run_act(
     };
     let call = ToolCall {
         id: ToolCallId("usecase".into()),
-        tool: TweakieTool::DesktopAct { request },
+        tool: TweakieTool::DesktopAct {
+            request,
+            mode: ActMode::Inline,
+        },
     };
     let result = tools.call(&call, &Cancel::default());
     if result

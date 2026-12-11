@@ -166,6 +166,25 @@ pub enum ActMode {
     Background,
 }
 
+impl ActMode {
+    /// The mode's wire name, as the tool argument and the audit line spell it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inline => "inline",
+            Self::Background => "background",
+        }
+    }
+
+    /// The mode a tool argument names. An unknown value is `None`, never a guess.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "inline" => Some(Self::Inline),
+            "background" => Some(Self::Background),
+            _ => None,
+        }
+    }
+}
+
 /// Names an action waiting for the user's yes; the Runtime hands it back to `confirm`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ConfirmTicket(pub String);

@@ -1003,6 +1003,7 @@ mod tests {
                     target: None,
                     args: serde_json::json!({}),
                 },
+                mode: contracts::ActMode::Inline,
             },
         }
     }

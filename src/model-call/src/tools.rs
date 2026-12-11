@@ -5,8 +5,8 @@
 use serde_json::{Map, Value};
 
 use contracts::{
-    ContentEditRequest, ContentRef, ContentTarget, DESKTOP_ACT, EditMode, EditOp, InsertPosition,
-    NodeRef, SnapshotScope, TargetVersion, ToolName, TweakieTool, WorkspaceId,
+    ActMode, ContentEditRequest, ContentRef, ContentTarget, DESKTOP_ACT, EditMode, EditOp,
+    InsertPosition, NodeRef, SnapshotScope, TargetVersion, ToolName, TweakieTool, WorkspaceId,
 };
 
 /// The arguments a provider sees for a call.
@@ -79,12 +79,13 @@ pub(crate) fn tool_input(tool: &TweakieTool) -> Value {
             "snapshot": reference.snapshot.0,
             "node": reference.node.0,
         }),
-        TweakieTool::DesktopAct { request } => serde_json::json!({
+        TweakieTool::DesktopAct { request, mode } => serde_json::json!({
             "verb": request.verb,
             "target": request.target,
             "args": request.args,
+            "mode": mode.as_str(),
         }),
-        TweakieTool::DesktopActBatch { steps } => serde_json::json!({
+        TweakieTool::DesktopActBatch { steps, mode } => serde_json::json!({
             "steps": steps
                 .iter()
                 .map(|request| serde_json::json!({
@@ -93,6 +94,7 @@ pub(crate) fn tool_input(tool: &TweakieTool) -> Value {
                     "args": request.args,
                 }))
                 .collect::<Vec<_>>(),
+            "mode": mode.as_str(),
         }),
         // Unknown arguments are echoed as they arrived, but a provider's `tool_use` input must be
         // a JSON object: malformed or non-object text is echoed as `{}` rather than `null`, and
@@ -238,9 +240,25 @@ fn parse_act(input: &Value) -> TweakieTool {
     let Some(object) = input.as_object() else {
         return unknown();
     };
+    // A caller that puts a choice under another spelling would have it dropped silently, and an
+    // action would run inline instead. Only the declared keys are read; anything else is refused.
+    const CALL_KEYS: [&str; 5] = ["verb", "target", "args", "steps", "mode"];
+    if object.keys().any(|key| !CALL_KEYS.contains(&key.as_str())) {
+        return unknown();
+    }
+    // The mode is the model's explicit choice; an omitted mode is inline and an unknown value
+    // is refused, never inferred from focus, verb or history (ADR-0012).
+    let mode = match object.get("mode") {
+        None => ActMode::Inline,
+        Some(Value::String(mode)) => match ActMode::parse(mode) {
+            Some(mode) => mode,
+            None => return unknown(),
+        },
+        Some(_) => return unknown(),
+    };
     if let Some(steps) = object.get("steps") {
-        // A batch names its steps and nothing else: a call that sends both shapes is ambiguous,
-        // so it is refused rather than guessing which one the model meant.
+        // A batch names its steps and one mode, and nothing else: a call that sends both shapes
+        // is ambiguous, so it is refused rather than guessing which one the model meant.
         if ["verb", "target", "args"]
             .iter()
             .any(|key| object.contains_key(*key))
@@ -255,15 +273,27 @@ fn parse_act(input: &Value) -> TweakieTool {
         }
         let mut requests = Vec::with_capacity(steps.len());
         for step in steps {
+            // One mode covers the batch. A step that names its own mode — or any key outside
+            // the declared step shape — is refused rather than dropped and run inline.
+            const STEP_KEYS: [&str; 3] = ["verb", "target", "args"];
+            if step
+                .as_object()
+                .is_some_and(|step| step.keys().any(|key| !STEP_KEYS.contains(&key.as_str())))
+            {
+                return unknown();
+            }
             match parse_act_step(step) {
                 Some(request) => requests.push(request),
                 None => return unknown(),
             }
         }
-        return TweakieTool::DesktopActBatch { steps: requests };
+        return TweakieTool::DesktopActBatch {
+            steps: requests,
+            mode,
+        };
     }
     match parse_act_step(input) {
-        Some(request) => TweakieTool::DesktopAct { request },
+        Some(request) => TweakieTool::DesktopAct { request, mode },
         None => unknown(),
     }
 }
@@ -592,13 +622,15 @@ mod tests {
         let input = serde_json::json!({
             "verb": "invoke",
             "target": { "node": { "snapshot": "s-1", "node": "uia-rt:1.2" } },
-            "args": {}
+            "args": {},
+            "mode": "inline",
         });
         let tool = parse_tool("desktop.act", &input);
         assert_eq!(tool.name(), "desktop.act");
-        let TweakieTool::DesktopAct { request } = &tool else {
+        let TweakieTool::DesktopAct { request, mode } = &tool else {
             panic!("desktop.act parsed to {tool:?}");
         };
+        assert_eq!(*mode, contracts::ActMode::Inline);
         assert_eq!(request.verb, "invoke");
         assert_eq!(
             request.target,
@@ -624,6 +656,109 @@ mod tests {
                 "verb": "invoke",
                 "target": { "node": { "snapshot": "s-1", "node": "n-1" } },
                 "args": []
+            }),
+        ] {
+            let tool = parse_tool("desktop.act", &input);
+            assert!(
+                matches!(&tool, TweakieTool::Unknown { name, .. } if name == "desktop.act"),
+                "{input} parsed to {tool:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_omitted_mode_is_inline_and_a_named_one_is_kept() {
+        let target = serde_json::json!({ "node": { "snapshot": "s-1", "node": "n-1" } });
+        let inline = parse_tool(
+            "desktop.act",
+            &serde_json::json!({ "verb": "invoke", "target": target }),
+        );
+        assert!(
+            matches!(&inline, TweakieTool::DesktopAct { mode, .. } if *mode == contracts::ActMode::Inline),
+            "{inline:?}"
+        );
+        let background = parse_tool(
+            "desktop.act",
+            &serde_json::json!({ "verb": "invoke", "target": target, "mode": "background" }),
+        );
+        let TweakieTool::DesktopAct { mode, .. } = &background else {
+            panic!("desktop.act parsed to {background:?}");
+        };
+        assert_eq!(*mode, contracts::ActMode::Background);
+        assert_eq!(tool_input(&background)["mode"], "background");
+
+        // One mode covers the whole batch, and it is echoed on the batch call.
+        let batch = parse_tool(
+            "desktop.act",
+            &serde_json::json!({
+                "steps": [
+                    { "verb": "invoke", "target": target },
+                    { "verb": "toggle", "target": target },
+                ],
+                "mode": "background",
+            }),
+        );
+        let TweakieTool::DesktopActBatch { mode, .. } = &batch else {
+            panic!("desktop.act parsed to {batch:?}");
+        };
+        assert_eq!(*mode, contracts::ActMode::Background);
+        assert_eq!(tool_input(&batch)["mode"], "background");
+    }
+
+    #[test]
+    fn an_unknown_or_non_string_mode_is_refused_never_inferred() {
+        let target = serde_json::json!({ "node": { "snapshot": "s-1", "node": "n-1" } });
+        for mode in [
+            serde_json::json!("foreground"),
+            serde_json::json!("Inline"),
+            serde_json::json!(""),
+            serde_json::json!(1),
+            serde_json::json!(null),
+            serde_json::json!(["inline"]),
+        ] {
+            let input = serde_json::json!({ "verb": "invoke", "target": target, "mode": mode });
+            let tool = parse_tool("desktop.act", &input);
+            assert!(
+                matches!(&tool, TweakieTool::Unknown { name, .. } if name == "desktop.act"),
+                "{input} parsed to {tool:?}"
+            );
+        }
+        let batch = parse_tool(
+            "desktop.act",
+            &serde_json::json!({
+                "steps": [
+                    { "verb": "invoke", "target": target },
+                    { "verb": "toggle", "target": target },
+                ],
+                "mode": "quiet",
+            }),
+        );
+        assert!(
+            matches!(&batch, TweakieTool::Unknown { .. }),
+            "a batch with an unknown mode parsed to {batch:?}"
+        );
+    }
+
+    #[test]
+    fn a_mode_outside_its_declared_place_is_refused_not_dropped() {
+        let target = serde_json::json!({ "node": { "snapshot": "s-1", "node": "n-1" } });
+        for input in [
+            // A step cannot choose its own mode; the batch has one.
+            serde_json::json!({
+                "steps": [
+                    { "verb": "invoke", "target": target, "mode": "background" },
+                    { "verb": "toggle", "target": target },
+                ],
+            }),
+            // A misspelt call-level key would otherwise be dropped and run inline.
+            serde_json::json!({ "verb": "invoke", "target": target, "Mode": "background" }),
+            // Any other key outside the declared shape is refused the same way.
+            serde_json::json!({ "verb": "invoke", "target": target, "quietly": true }),
+            serde_json::json!({
+                "steps": [
+                    { "verb": "invoke", "target": target, "why": "background" },
+                    { "verb": "toggle", "target": target },
+                ],
             }),
         ] {
             let tool = parse_tool("desktop.act", &input);
