@@ -94,6 +94,11 @@ Guard::record (L1)
   reported as complete until the post-action sensor verification succeeds.
 - **User confirmation:** Irreversible actions (deletions, sending emails, payments, external
   API calls) must yield a `ConfirmTicket` requiring explicit user approval before execution.
+- **Mode (ADR-0012):** every requested action carries an explicit `inline` (the default) or
+  `background` mode. Guard matches a grant by app, verb and exact mode; a background grant covers
+  nothing inline and vice versa. A background action reads and acts only on the bound window,
+  never changes focus or the pointer, and is refused without a matching grant. Text input, paste
+  and keys remain inline-only.
 
 ---
 
