@@ -255,7 +255,8 @@ pub(crate) fn ui_tree_window(
     // The binding names the app process; its path is the policy key, as in `focused_app`.
     let id = exe_path(pid).map(|path| path.to_string_lossy().into_owned());
     if policy.exclusion_parts(id.as_deref(), Some(pid)) != Exclusion::Allowed {
-        return Err(DriverError::Skipped {
+        // Policy refused: a failure, not the "nothing to do" a skip means (matches `popup_tree`).
+        return Err(DriverError::Os {
             operation: "ui_tree",
             message: "the app is not in the capture allowlist".into(),
         });

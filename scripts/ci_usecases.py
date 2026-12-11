@@ -845,7 +845,12 @@ def check_steps(where: str, c: Case) -> list[str]:
     asks = [i for i, s in enumerate(steps) if "ask" in s]
     looks = [i for i, s in enumerate(steps) if "look" in s]
     checks = [
-        i for i, s in enumerate(steps) if any(k in s for k in ("snapshot", "read", "act", "batch", "confirm"))
+        i
+        for i, s in enumerate(steps)
+        if any(
+            k in s
+            for k in ("snapshot", "snapshot_background", "read", "act", "batch", "confirm")
+        )
     ]
     if looks:
         if asks:

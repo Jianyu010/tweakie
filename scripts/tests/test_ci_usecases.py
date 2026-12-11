@@ -510,6 +510,7 @@ def test_a_background_read_names_an_earlier_label_and_a_boolean_choice(tmp_path)
     background_only = background_only.replace(step, 'snapshot_background = "behind"')
     found = problems(live_tree(tmp_path / "check", background_only))
     assert not any("needs `expect`, `judge` or a `look` step" in p for p in found), found
+    assert not any("exactly one `ask`" in p for p in found), found
     unbound = background_only.replace('binding = "powershell.exe"\n', "")
     found = problems(live_tree(tmp_path / "unbound", unbound))
     assert any("a live step needs `setup.binding`" in p for p in found), found
