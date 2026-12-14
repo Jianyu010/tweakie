@@ -4,3 +4,4 @@
 pub(crate) mod anthropic;
 pub(crate) mod claude_code;
 pub(crate) mod openai;
+pub(crate) mod tool_text;

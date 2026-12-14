@@ -26,6 +26,8 @@ use crate::prompt::TweakiePrompt;
 use crate::stream::{AnswerStream, Sink};
 use crate::tools::{parse_tool, tool_input};
 
+use super::tool_text::{Ready, TOOL_MARKUP_MESSAGE, TextGuard};
+
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 
@@ -308,7 +310,7 @@ fn is_error(result: &ToolResult) -> bool {
 /// The one-line, ticket-free description of an action result. It names the verb, whether it
 /// ran and was verified, what the user is being asked for, and which cheap effects it had; it
 /// never names the target or args.
-fn action_text(action: &ActionSummary) -> String {
+pub(crate) fn action_text(action: &ActionSummary) -> String {
     if !action.steps.is_empty() {
         return batch_text(action);
     }
@@ -436,20 +438,11 @@ impl AgentProvider for AnthropicProvider {
         self.supports_images
     }
 
-    /// The Messages API takes `tools`, returns `tool_use`, and accepts `tool_result` in the next
-    /// user turn; the adapter below parses each call into the typed surface (#431).
-    ///
-    /// A relay can speak the Messages API without translating its model's tools: a non-Claude
-    /// model behind an OpenAI-style relay may write its own tool markup as text (DeepSeek DSML,
-    /// #546). Only the official endpoint and Claude model ids are known to use the protocol, so
-    /// only they advertise the loop; everything else answers single-turn with the reason in the
-    /// mode picker instead of streaming markup as an answer.
+    /// The adapter implements the Messages API tool protocol, so every endpoint it talks to gets
+    /// the loop (#573). Whether the upstream model translates the call is a per-round outcome —
+    /// a native `tool_use` block or a parsed text call — not a property of its model id (#546).
     fn tool_support(&self) -> ToolSupport {
-        if self.is_official() || self.model.to_ascii_lowercase().contains("claude") {
-            ToolSupport::TweakieTools
-        } else {
-            ToolSupport::Unsupported
-        }
+        ToolSupport::TweakieTools
     }
 
     fn ask(&self, request: AskRequest) -> AnswerStream {
@@ -512,7 +505,7 @@ async fn stream(api: ApiRequest, sink: Sink, tools_offered: bool) -> Result<(), 
             }
         }
     }
-    pump.finish(&sink);
+    pump.finish(&sink)?;
     Ok(())
 }
 
@@ -524,20 +517,24 @@ struct MessagePump {
     output_tokens: Option<u64>,
     tools: ToolStream,
     guard: TextGuard,
-    /// Whether this round offered Tweakie's tools. Only then is text-shaped markup an
-    /// unsupported call; a single-turn answer may legitimately quote it (#546 review F3).
+    /// Whether this round offered Tweakie's tools. Only then is text-shaped markup a call; a
+    /// single-turn answer may legitimately quote it (#546 review F3).
     guard_text: bool,
+    /// Whether a native `tool_use` block was answered. Markup beside it is not a second call.
+    native: bool,
 }
 
 impl MessagePump {
     fn on_event(&mut self, event: sse::Event, sink: &Sink) -> Result<(), AgentError> {
         match event {
             sse::Event::Text(text) if !self.guard_text => sink.text(text),
-            sse::Event::Text(text) => match self.guard.push(&text) {
-                Ok(ready) if !ready.is_empty() => sink.text(ready),
-                Ok(_) => {}
-                Err(()) => return Err(AgentError::Protocol(TOOL_MARKUP_MESSAGE.into())),
-            },
+            sse::Event::Text(text) => {
+                if let Ready::Text(ready) = self.guard.push(&text)
+                    && !ready.is_empty()
+                {
+                    sink.text(ready);
+                }
+            }
             sse::Event::ToolStart {
                 index,
                 id,
@@ -546,6 +543,7 @@ impl MessagePump {
             } => {
                 self.flush_text(sink);
                 if let Some(call) = self.tools.on_start(index, id, name, input) {
+                    self.native = true;
                     sink.tool_call(call);
                 }
             }
@@ -555,6 +553,7 @@ impl MessagePump {
             sse::Event::ToolStop { index } => {
                 self.flush_text(sink);
                 if let Some(call) = self.tools.on_stop(index) {
+                    self.native = true;
                     sink.tool_call(call);
                 }
             }
@@ -588,7 +587,7 @@ impl MessagePump {
     /// text once it is waiting on the tool, so a guarded tail flushed later would be lost
     /// (#546 review F1).
     fn flush_text(&mut self, sink: &Sink) {
-        if !self.guard_text {
+        if !self.guard_text || self.guard.is_markup() {
             return;
         }
         let tail = self.guard.finish();
@@ -600,68 +599,28 @@ impl MessagePump {
     /// Text held back only to catch a marker split across deltas is still the answer's tail. A
     /// block whose stop (or the rest of the message) was lost is still a call the model made:
     /// answer it instead of dropping the request silently (#431 review F4).
-    fn finish(&mut self, sink: &Sink) {
+    fn finish(&mut self, sink: &Sink) -> Result<(), AgentError> {
         self.flush_text(sink);
         if let Some(call) = self.tools.finish() {
+            self.native = true;
             sink.tool_call(call);
+        }
+        if self.guard_text && self.guard.is_markup() && !self.native {
+            let Some(calls) = self.guard.calls() else {
+                return Err(AgentError::Protocol(TOOL_MARKUP_MESSAGE.into()));
+            };
+            if calls.is_empty() {
+                return Err(AgentError::Protocol(TOOL_MARKUP_MESSAGE.into()));
+            }
+            for call in calls {
+                sink.tool_call(call);
+            }
         }
         if let (Some(input), Some(output)) = (self.input_tokens, self.output_tokens) {
             sink.usage(input, output);
         }
+        Ok(())
     }
-}
-
-const TOOL_MARKUP_MESSAGE: &str = "The model wrote tool calls as text instead of using the tool protocol. Step-by-step cannot \
-     continue; retry, or choose an agent that supports Tweakie's tools.";
-
-/// Visible text of one stream, held back by a few characters so a tool-call marker split across
-/// deltas is still caught. A model that has no tool protocol of its own (DeepSeek behind an
-/// Anthropic-compatible relay) writes markup like `<｜DSML｜...` as ordinary text; forwarding it
-/// would show and save the markup as the answer (#546).
-#[derive(Default)]
-struct TextGuard {
-    held: String,
-}
-
-impl TextGuard {
-    /// The text that is safe to show now, or `Err` once the stream carries tool-call markup.
-    /// At most [`GUARD_TAIL`] characters stay behind, so no prose is delayed noticeably.
-    fn push(&mut self, text: &str) -> Result<String, ()> {
-        self.held.push_str(text);
-        if carries_tool_markup(&self.held) {
-            return Err(());
-        }
-        let cut = tail_start(&self.held);
-        let ready = self.held[..cut].to_owned();
-        self.held.drain(..cut);
-        Ok(ready)
-    }
-
-    /// The held tail after a clean end of stream.
-    fn finish(&mut self) -> String {
-        std::mem::take(&mut self.held)
-    }
-}
-
-/// Characters kept back across deltas: longer than any marker, so a marker split at any point
-/// is completed in the buffer before it is checked.
-const GUARD_TAIL: usize = 10;
-
-/// Whether the text contains a tool-call markup opener. Both the full-width and ASCII bar
-/// spellings are seen in practice; matching the opener plus `DSML` avoids failing an answer that
-/// merely discusses the format.
-fn carries_tool_markup(text: &str) -> bool {
-    ["<｜DSML", "<｜｜DSML", "<|DSML", "<||DSML"]
-        .iter()
-        .any(|marker| text.contains(marker))
-}
-
-/// The byte index where the last [`GUARD_TAIL`] characters start.
-fn tail_start(text: &str) -> usize {
-    text.char_indices()
-        .rev()
-        .nth(GUARD_TAIL - 1)
-        .map_or(0, |(index, _)| index)
 }
 
 /// One `tool_use` content block being streamed in: the id and name arrive at the block start and
@@ -941,35 +900,60 @@ mod tests {
         assert_eq!(parse(line), Some(Event::Text("Hello".into())));
     }
 
-    /// Drives the guard the way `stream` drives it with text deltas.
-    fn forward(chunks: &[&str]) -> Result<String, ()> {
-        let mut guard = TextGuard::default();
-        let mut out = String::new();
-        for chunk in chunks {
-            out += &guard.push(chunk)?;
+    const DSML_EDIT: &str = concat!(
+        "<｜｜DSML｜｜ calls>\n",
+        "<｜｜DSML｜｜ invoke name=\"content.edit\">\n",
+        "<｜｜DSML｜｜ parameter name=\"ref\" string=\"true\">r-1</｜｜DSML｜｜ parameter>\n",
+        "<｜｜DSML｜｜ parameter name=\"op\" string=\"true\">insert</｜｜DSML｜｜ parameter>\n",
+        "<｜｜DSML｜｜ parameter name=\"position\" string=\"true\">after</｜｜DSML｜｜ parameter>\n",
+        "<｜｜DSML｜｜ parameter name=\"value\" string=\"true\">x</｜｜DSML｜｜ parameter>\n",
+        "<｜｜DSML｜｜ parameter name=\"mode\" string=\"true\">apply</｜｜DSML｜｜ parameter>\n",
+        "</｜｜DSML｜｜ invoke>\n",
+        "</｜｜DSML｜｜ calls>"
+    );
+
+    /// The marker arrives in fragments, as text deltas do; the assembled call is delivered.
+    #[tokio::test]
+    async fn a_text_shaped_call_split_across_deltas_becomes_a_call() {
+        let (sink, mut outputs) = Sink::test_pair();
+        let mut pump = MessagePump {
+            guard_text: true,
+            ..MessagePump::default()
+        };
+        let chunks: Vec<String> = DSML_EDIT.chars().map(|c| c.to_string()).collect();
+        for chunk in &chunks {
+            pump.on_event(Event::Text(chunk.clone()), &sink)
+                .expect("markup is held, not failed");
         }
-        out += &guard.finish();
-        Ok(out)
+        pump.finish(&sink).expect("the call parsed");
+        drop(sink);
+        let mut call = None;
+        while let Ok(item) = outputs.try_recv() {
+            if let AgentOutput::ToolCall(found) = item.expect("no error") {
+                call = Some(found);
+            }
+        }
+        let call = call.expect("the typed call");
+        assert!(matches!(
+            call.tool,
+            contracts::TweakieTool::ContentEdit { .. }
+        ));
+        assert!(call.id.0.starts_with("toolu_text_"));
     }
 
-    #[test]
-    fn prose_is_forwarded_intact_despite_the_guard_tail() {
-        let text = "The paragraph says hello and keeps going.";
-        let chunks: Vec<String> = text.chars().map(|c| c.to_string()).collect();
-        let refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
-        assert_eq!(forward(&refs), Ok(text.to_owned()));
-    }
-
-    #[test]
-    fn a_dsml_tool_call_split_across_deltas_is_refused() {
-        // The marker arrives in fragments, as text deltas do.
-        let result = forward(&["Let me edit. ", "<｜｜", "DSML｜｜", " calls>", "..."]);
-        assert_eq!(result, Err(()));
-    }
-
-    #[test]
-    fn an_answer_that_merely_names_dsml_is_forwarded() {
-        assert!(forward(&["DSML is a text format. "]).is_ok());
+    #[tokio::test]
+    async fn incomplete_markup_stays_a_protocol_error() {
+        let (sink, _outputs) = Sink::test_pair();
+        let mut pump = MessagePump {
+            guard_text: true,
+            ..MessagePump::default()
+        };
+        pump.on_event(
+            Event::Text("Let me edit. <｜｜DSML｜｜ calls> ...".into()),
+            &sink,
+        )
+        .expect("markup is held");
+        assert!(pump.finish(&sink).is_err(), "no call was written");
     }
 
     /// A round that writes a preamble and then calls a tool must deliver the text first: the
@@ -994,7 +978,7 @@ mod tests {
                 let event = parse(line).expect("a parsed event");
                 pump.on_event(event, &sink).expect("no protocol error");
             }
-            pump.finish(&sink);
+            pump.finish(&sink).expect("no protocol error");
             drop(sink);
 
             let mut text = String::new();
@@ -1026,7 +1010,7 @@ mod tests {
         let text = "<｜DSML｜ tool_calls> is how DeepSeek writes a call.";
         pump.on_event(Event::Text(text.into()), &sink)
             .expect("no tools were offered");
-        pump.finish(&sink);
+        pump.finish(&sink).expect("no protocol error");
         drop(sink);
         let mut answer = String::new();
         while let Ok(item) = outputs.try_recv() {
@@ -1039,27 +1023,22 @@ mod tests {
     }
 
     #[test]
-    fn only_proven_tool_protocols_advertise_the_loop() {
-        let official = AnthropicProvider::new("k");
-        assert_eq!(official.tool_support(), ToolSupport::TweakieTools);
-
-        let relay_claude = AnthropicProvider {
-            base_url: "https://relay.example/v1".into(),
-            model: "claude-sonnet-5".into(),
-            ..AnthropicProvider::new("k")
-        };
-        assert_eq!(relay_claude.tool_support(), ToolSupport::TweakieTools);
-
-        let relay_other = AnthropicProvider {
-            base_url: "https://relay.example/v1".into(),
-            model: "DeepSeek-V4.1-Flash-1017".into(),
-            ..AnthropicProvider::new("k")
-        };
-        assert_eq!(
-            relay_other.tool_support(),
-            ToolSupport::Unsupported,
-            "a non-Claude model has not proven the tool protocol; it must not be offered the loop"
-        );
+    fn every_messages_api_endpoint_advertises_the_loop() {
+        for (base_url, model) in [
+            ("https://api.anthropic.com", "claude-sonnet-5"),
+            ("https://relay.example/v1", "DeepSeek-V4.1-Flash-1017"),
+        ] {
+            let provider = AnthropicProvider {
+                base_url: base_url.into(),
+                model: model.into(),
+                ..AnthropicProvider::new("k")
+            };
+            assert_eq!(
+                provider.tool_support(),
+                ToolSupport::TweakieTools,
+                "{base_url} {model}"
+            );
+        }
     }
 
     #[test]
