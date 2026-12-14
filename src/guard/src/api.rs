@@ -582,6 +582,7 @@ impl Guard {
                 "the input verb runs only inline, in the foreground",
             ));
         }
+        refuse_background_verb(request, mode)?;
         let mut book = self.book();
         // Read the policy under the book lock: a revoke holds the same lock while it writes and
         // clears, so this check cannot resume on a grant the user just withdrew. The port call
@@ -646,6 +647,7 @@ impl Guard {
     ) -> Result<GuardVerdict, Issue> {
         self.refuse_unavailable()?;
         check_batch_steps(requests)?;
+        check_background_steps(requests, mode)?;
         let mut book = self.book();
         let policy = self.policy.policy();
         if self.stop.load(Ordering::SeqCst) || policy.stopped {
@@ -707,6 +709,7 @@ impl Guard {
                 "the input verb runs only inline, in the foreground",
             ));
         }
+        refuse_background_verb(request, mode)?;
         let mut book = self.book();
         // Read the policy under the book lock, like `check_at_instant`, so a confirmation
         // cannot run on a grant a concurrent revoke just withdrew.
@@ -752,6 +755,7 @@ impl Guard {
     ) -> Result<GuardVerdict, Issue> {
         self.refuse_unavailable()?;
         check_batch_steps(requests)?;
+        check_background_steps(requests, mode)?;
         let mut book = self.book();
         let policy = self.policy.policy();
         if self.stop.load(Ordering::SeqCst) || policy.stopped {
@@ -934,6 +938,30 @@ fn check_batch_cap(requests: &[ActionRequest], policy: &ActionPolicy) -> Result<
                 requests.len()
             ),
         ));
+    }
+    Ok(())
+}
+
+/// Guard enforces the background allowlist itself, not just the act handler: only the
+/// focus-independent pattern verbs may run outside the foreground, and an unknown verb is
+/// refused rather than assumed safe. No policy, grant or ticket can widen it.
+fn refuse_background_verb(request: &ActionRequest, mode: ActMode) -> Result<(), Issue> {
+    if mode == ActMode::Background
+        && !contracts::NodeVerb::parse(&request.verb)
+            .is_some_and(contracts::NodeVerb::background_allowed)
+    {
+        return Err(Issue::new(
+            IssueKind::Unsupported,
+            format!("`{}` runs only inline, in the foreground", request.verb),
+        ));
+    }
+    Ok(())
+}
+
+fn check_background_steps(requests: &[ActionRequest], mode: ActMode) -> Result<(), Issue> {
+    for (index, request) in requests.iter().enumerate() {
+        refuse_background_verb(request, mode)
+            .map_err(|issue| step_issue(index, requests.len(), issue))?;
     }
     Ok(())
 }
@@ -1210,8 +1238,12 @@ mod tests {
 
     #[test]
     fn a_mode_outside_the_grant_is_refused() {
-        let (guard, _, _) = guard(policy(&["click"], budget(5, 5)));
-        let request = click_request();
+        let (guard, _, _) = guard(policy(&["set-value"], budget(5, 5)));
+        let request = ActionRequest {
+            verb: "set-value".into(),
+            target: None,
+            args: serde_json::json!({ "value": "x" }),
+        };
         let issue = guard
             .check_at(action(&request, ActMode::Background), t0())
             .unwrap_err();
@@ -1851,13 +1883,18 @@ mod tests {
         guard
             .authorize(
                 "com.apple.TextEdit",
-                "click",
+                "set-value",
                 ActMode::Inline,
                 AuthorizationScope::Session,
             )
             .unwrap();
+        let request = ActionRequest {
+            verb: "set-value".into(),
+            target: None,
+            args: serde_json::json!({ "value": "x" }),
+        };
         let issue = guard
-            .check_at(action(&click_request(), ActMode::Background), t0())
+            .check_at(action(&request, ActMode::Background), t0())
             .unwrap_err();
         assert_eq!(issue.kind, IssueKind::PermissionDenied);
         assert!(issue.message.contains("background"));
@@ -1868,7 +1905,7 @@ mod tests {
         let policy = ActionPolicy {
             grants: vec![contracts::ActionGrant {
                 app: "com.apple.TextEdit".into(),
-                verbs: vec!["click".into()],
+                verbs: vec!["invoke".into()],
                 mode: Some(ActMode::Background),
                 budget: None,
             }],
@@ -1878,12 +1915,16 @@ mod tests {
         guard
             .authorize(
                 "com.apple.TextEdit",
-                "click",
+                "invoke",
                 ActMode::Inline,
                 AuthorizationScope::Session,
             )
             .unwrap();
-        let request = click_request();
+        let request = ActionRequest {
+            verb: "invoke".into(),
+            target: None,
+            args: serde_json::json!({}),
+        };
         assert_eq!(
             guard
                 .check_at(action(&request, ActMode::Inline), t0())

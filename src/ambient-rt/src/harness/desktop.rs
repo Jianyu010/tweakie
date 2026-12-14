@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::Cancel;
 use contracts::{
@@ -23,7 +23,7 @@ use model_call::api::AgentToolSpec;
 
 use crate::harness::tool_dispatch::ToolDispatchPort;
 
-pub use contracts::{DESKTOP_ACT, DESKTOP_READ, DESKTOP_SNAPSHOT};
+pub use contracts::{DESKTOP_ACT, DESKTOP_READ, DESKTOP_SNAPSHOT, DESKTOP_WINDOWS};
 
 /// The process and window an ask captured. The tools never read another window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,8 +97,27 @@ pub fn desktop_read_spec() -> AgentToolSpec {
     }
 }
 
+/// The provider-facing declaration of `desktop.windows`.
+pub fn desktop_windows_spec() -> AgentToolSpec {
+    AgentToolSpec {
+        name: DESKTOP_WINDOWS.into(),
+        description: "List the bound app's top-level windows: each one's id, title, whether it \
+                      still exists and whether it is in front. The bound window stays listed \
+                      even while hidden. Read-only: no raise, focus, pointer move or screenshot, \
+                      and no other app's windows."
+            .into(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        }),
+        side_effect: SideEffect::ReadsUserState,
+    }
+}
+
 /// The tools an `AgentRun` offers, in the catalog's order: the three content tools over the
-/// bound workspace, P5's two reads and P6's one write as the desktop fallback.
+/// bound workspace, P5's two reads, the app's window list and P6's one write as the desktop
+/// fallback.
 pub fn tool_specs() -> Vec<AgentToolSpec> {
     vec![
         crate::harness::content::workspace_current_spec(),
@@ -106,6 +125,7 @@ pub fn tool_specs() -> Vec<AgentToolSpec> {
         crate::harness::content::content_edit_spec(),
         desktop_snapshot_spec(),
         desktop_read_spec(),
+        desktop_windows_spec(),
         crate::harness::act::desktop_act_spec(),
     ]
 }
@@ -411,6 +431,72 @@ impl DesktopTools {
         }
     }
 
+    /// List the bound app's top-level windows. Only the app the ask captured is listed, and the
+    /// read passes the same capture binding checks as a tree read; it never raises, focuses or
+    /// screenshots a window. The bound window leads the list and stays listed while hidden, so a
+    /// background action can still name it and see it is not in front.
+    fn windows(&self, call: &ToolCall, cancel: &Cancel) -> ToolResult {
+        if cancel.is_cancelled() {
+            return cancelled(call);
+        }
+        let Some(binding) = &self.binding else {
+            return ToolResult::failed(
+                call.id.clone(),
+                Issue::new(
+                    IssueKind::PermissionDenied,
+                    "desktop.windows needs the app this ask captured; this conversation has no \
+                     live binding",
+                ),
+            );
+        };
+        if let Err(issue) = self.check_binding(binding, DESKTOP_WINDOWS) {
+            return ToolResult::failed(call.id.clone(), issue);
+        }
+        let mut windows = match self.driver.app_windows(binding.pid) {
+            Ok(windows) => windows,
+            Err(error) => return ToolResult::failed(call.id.clone(), issue_from(error)),
+        };
+        // The enumeration skips hidden windows; the bound one is still the model's target and
+        // must stay nameable.
+        if let Some(bound) = binding.window
+            && !windows.iter().any(|window| window.window == bound)
+            && let Ok(exists) = self.driver.window_exists(bound, binding.pid)
+        {
+            windows.push(driver::AppWindow {
+                window: bound,
+                title: None,
+                exists,
+                foreground: false,
+            });
+        }
+        // The bound window is the one the proof depends on, so it leads the list and is never
+        // cut by the render cap.
+        if let Some(bound) = binding.window
+            && let Some(index) = windows.iter().position(|window| window.window == bound)
+        {
+            let bound_window = windows.remove(index);
+            windows.insert(0, bound_window);
+        }
+        let text = render_windows(&windows);
+        let evidence = evidence(
+            DESKTOP_WINDOWS,
+            binding.app_id.as_deref(),
+            text,
+            EvidenceHandle(format!("windows:{}", binding.pid)),
+            false,
+        );
+        ToolResult {
+            id: call.id.clone(),
+            bundle: ContextBundle {
+                evidence: vec![evidence],
+                return_tail: None,
+            },
+            issues: Vec::new(),
+            cached: false,
+            action: None,
+        }
+    }
+
     /// Re-read the bound window once for a reference whose snapshot is gone. The read uses the
     /// same bounds as `desktop.snapshot`, becomes the one current snapshot, and only the same
     /// stable node identity is resolved in it; the caller renders that node, never the tree. A
@@ -538,6 +624,10 @@ impl DesktopTools {
     }
 }
 
+/// How long the session must be idle before a background action may run. The idle clock is
+/// session-wide: any input anywhere resets it, so this can only ever be conservative.
+const BACKGROUND_IDLE: Duration = Duration::from_secs(1);
+
 /// The capture gates one action must pass, reusable outside a live run. A confirmation may age on
 /// screen while the user is elsewhere, so the panel re-runs the same checks before handing the
 /// ticket to the engine registry: a revoked allowance, a paused capture, a closed window, a
@@ -579,11 +669,36 @@ impl ActionGate {
         Arc::clone(&self.driver)
     }
 
-    /// The capture gates for one action in `mode`. Inline keeps its foreground rule; background
-    /// skips only that rule and keeps the allowlist, pause, process and window checks. The
-    /// background path stays closed until a separate acceptance change opens it, so a request
-    /// that passed every check is still refused with a note naming the mode.
+    /// The model-facing preflight for one action in `mode`. Inline keeps its foreground rule;
+    /// background skips only that rule and keeps the allowlist, pause, process and window checks.
+    /// A background action also needs a bound top-level window, a platform that can make it, and
+    /// an idle session: input in the last [`BACKGROUND_IDLE`] may belong to the user, and an
+    /// action racing it is refused.
     pub fn check(&self, mode: ActMode) -> Result<(), Issue> {
+        self.check_capture(mode)?;
+        if mode == ActMode::Background {
+            match self.driver.idle_time() {
+                Ok(Some(idle)) if idle < BACKGROUND_IDLE => {
+                    return Err(Issue::new(
+                        IssueKind::Failed,
+                        "the user was active in the last second; the background action was not run",
+                    ));
+                }
+                Ok(_) | Err(DriverError::Unsupported { .. }) => {}
+                Err(error) => return Err(issue_from(error)),
+            }
+        }
+        Ok(())
+    }
+
+    /// The re-check when the user answers a card. The click itself is the newest session input,
+    /// so the idle wait is not repeated here; it was enforced on the model's request before the
+    /// card appeared. Every other gate still runs.
+    pub fn check_authorized(&self, mode: ActMode) -> Result<(), Issue> {
+        self.check_capture(mode)
+    }
+
+    fn check_capture(&self, mode: ActMode) -> Result<(), Issue> {
         let Some(binding) = &self.binding else {
             return Err(Issue::new(
                 IssueKind::PermissionDenied,
@@ -599,12 +714,23 @@ impl ActionGate {
         check_binding(&*self.driver, &self.policy, binding, DESKTOP_ACT)?;
         match mode {
             ActMode::Inline => check_foreground(&*self.driver, &self.policy, binding, DESKTOP_ACT),
-            // A background action never changes focus or raises the target. The binding checks
-            // above still ran; this refusal is the one the acceptance change removes.
-            ActMode::Background => Err(Issue::new(
-                IssueKind::Unsupported,
-                "background mode is not open yet; this action runs only inline",
-            )),
+            ActMode::Background => {
+                // A card for an action this platform cannot run would ask the user to
+                // authorize nothing, so the capability answers first.
+                if !self.driver.supports_background_act() {
+                    return Err(Issue::new(
+                        IssueKind::Unsupported,
+                        "this platform cannot act on a window without bringing it forward",
+                    ));
+                }
+                if binding.window.is_none() {
+                    return Err(Issue::new(
+                        IssueKind::PermissionDenied,
+                        "this app exposes no bound top-level window to act in",
+                    ));
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -708,6 +834,7 @@ impl ToolDispatchPort for DesktopTools {
                 reference,
                 background,
             } => self.read(call, cancel, reference, *background),
+            TweakieTool::DesktopWindows => self.windows(call, cancel),
             // `ToolHost` routes by the catalog name before dispatch, so this handler never
             // receives another tool (or a malformed one) in production. A direct caller gets a
             // note instead of an untyped run.
@@ -715,7 +842,8 @@ impl ToolDispatchPort for DesktopTools {
                 call.id.clone(),
                 Issue::new(
                     IssueKind::Unsupported,
-                    "the desktop read dispatcher runs only desktop.snapshot and desktop.read",
+                    "the desktop read dispatcher runs only desktop.snapshot, desktop.read and \
+                     desktop.windows",
                 ),
             ),
         }
@@ -806,6 +934,42 @@ fn issue_from(error: DriverError) -> Issue {
     error.issue()
 }
 
+/// The listing is model-facing evidence, so a misbehaving app cannot make it arbitrarily large.
+const MAX_LISTED_WINDOWS: usize = 32;
+
+/// One line per window, escaped so a title can never break the line. The id is the window's
+/// opaque handle; the model passes it to no tool today, it only names the window in a summary.
+fn render_windows(windows: &[driver::AppWindow]) -> String {
+    if windows.is_empty() {
+        return "the bound app has no top-level windows".into();
+    }
+    let listed = windows.len().min(MAX_LISTED_WINDOWS);
+    let mut lines: Vec<String> = windows[..listed]
+        .iter()
+        .map(|window| {
+            let title = window
+                .title
+                .as_deref()
+                .map(|title| format!("{title:?}"))
+                .unwrap_or_else(|| "(untitled)".into());
+            format!(
+                "window {}: {title}, {}, {}",
+                window.window.0,
+                if window.exists { "exists" } else { "gone" },
+                if window.foreground {
+                    "foreground"
+                } else {
+                    "not foreground"
+                }
+            )
+        })
+        .collect();
+    if windows.len() > listed {
+        lines.push(format!("and {} more windows", windows.len() - listed));
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -834,6 +998,9 @@ mod tests {
         foreground_pid: u32,
         foreground_id: Option<String>,
         background_read: bool,
+        background_act: bool,
+        idle: Option<Duration>,
+        app_windows: Vec<driver::AppWindow>,
     }
 
     struct Fake {
@@ -857,6 +1024,9 @@ mod tests {
                     foreground_pid: PID,
                     foreground_id: Some(APP.into()),
                     background_read: true,
+                    background_act: true,
+                    idle: None,
+                    app_windows: Vec::new(),
                 }),
                 policy: CapturePolicy::default(),
                 performed: AtomicUsize::new(0),
@@ -930,6 +1100,21 @@ mod tests {
 
         fn supports_background_read(&self) -> bool {
             self.state.lock().unwrap().background_read
+        }
+
+        fn supports_background_act(&self) -> bool {
+            self.state.lock().unwrap().background_act
+        }
+
+        fn idle_time(&self) -> driver::Result<Option<Duration>> {
+            Ok(self.state.lock().unwrap().idle)
+        }
+
+        fn app_windows(&self, pid: u32) -> driver::Result<Vec<driver::AppWindow>> {
+            if pid != PID {
+                return Ok(Vec::new());
+            }
+            Ok(self.state.lock().unwrap().app_windows.clone())
         }
 
         fn ui_tree(&self, request: &UiTreeRequest) -> driver::Result<UiNode> {
@@ -1426,6 +1611,35 @@ mod tests {
     }
 
     #[test]
+    fn desktop_windows_lists_the_bound_app_and_keeps_the_bound_window_listed() {
+        let fake = std::sync::Arc::new(Fake::new(tree()));
+        fake.set(|state| {
+            state.app_windows = vec![driver::AppWindow {
+                window: WindowId(8),
+                title: Some("Editor".into()),
+                exists: true,
+                foreground: true,
+            }];
+        });
+        let tools = tools(&fake);
+        let result = call(&tools, TweakieTool::DesktopWindows);
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
+        let EvidenceContent::Text(text) = &result.bundle.evidence[0].content else {
+            panic!("windows evidence is text");
+        };
+        assert!(
+            text.contains("window 8: \"Editor\", exists, foreground"),
+            "{text}"
+        );
+        // The bound window was not in the enumeration (it is hidden) but stays nameable.
+        assert!(
+            text.contains("window 7: (untitled), exists, not foreground"),
+            "{text}"
+        );
+        assert_eq!(result.bundle.evidence[0].provenance.tool, DESKTOP_WINDOWS);
+    }
+
+    #[test]
     fn a_truncated_tree_is_reported_and_marked_low_confidence() {
         let mut truncated = tree();
         truncated.truncated = true;
@@ -1467,32 +1681,118 @@ mod tests {
     }
 
     #[test]
-    fn background_mode_skips_only_the_foreground_rule_and_stays_closed() {
+    fn background_mode_skips_only_the_foreground_rule_and_needs_an_idle_session() {
         let fake = std::sync::Arc::new(Fake::new(tree()));
         let gate = gate(&fake);
         assert!(gate.check(ActMode::Inline).is_ok());
+        assert!(gate.check(ActMode::Background).is_ok());
 
-        // Another app in front refuses an inline action. Background never reads focus, so its
-        // refusal is the mode's own note, not a foreground mismatch.
+        // Another app in front refuses an inline action; background never reads focus.
         fake.set(|state| {
             state.foreground_id = Some("other.app".into());
             state.foreground_pid = 99;
+            state.idle = Some(Duration::from_secs(30));
         });
         let inline = gate.check(ActMode::Inline).unwrap_err();
         assert!(
             !inline.message.contains("background mode"),
-            "inline was refused by the foreground rule, not for its mode: {}",
+            "{}",
             inline.message
         );
-        let background = gate.check(ActMode::Background).unwrap_err();
-        assert_eq!(background.kind, IssueKind::Unsupported);
-        assert!(
-            background
-                .message
-                .contains("background mode is not open yet"),
-            "{}",
-            background.message
+        assert!(gate.check(ActMode::Background).is_ok());
+
+        // Input within the idle window may be the user's; the action is refused unresolved.
+        fake.set(|state| state.idle = Some(Duration::from_millis(10)));
+        let active = gate.check(ActMode::Background).unwrap_err();
+        assert_eq!(active.kind, IssueKind::Failed);
+        assert!(active.message.contains("active"), "{}", active.message);
+
+        // A background action needs a bound top-level window.
+        fake.set(|state| state.idle = None);
+        let unbound_window = ActionGate::new(
+            fake.clone(),
+            fake.policy.clone(),
+            Some(DesktopBinding {
+                window: None,
+                ..binding()
+            }),
         );
+        let unbound = unbound_window.check(ActMode::Background).unwrap_err();
+        assert_eq!(unbound.kind, IssueKind::PermissionDenied);
+        assert!(
+            unbound.message.contains("top-level window"),
+            "{}",
+            unbound.message
+        );
+
+        // The card's click is itself the newest input, so the idle wait is read on the model's
+        // request only; the click-time re-check still enforces every other gate.
+        fake.set(|state| state.idle = Some(Duration::from_millis(10)));
+        assert_eq!(
+            gate.check(ActMode::Background).unwrap_err().kind,
+            IssueKind::Failed
+        );
+        assert!(gate.check_authorized(ActMode::Background).is_ok());
+
+        // A platform that cannot act in the background answers before any card.
+        fake.set(|state| {
+            state.idle = None;
+            state.background_act = false;
+        });
+        let unsupported = gate.check(ActMode::Background).unwrap_err();
+        assert_eq!(unsupported.kind, IssueKind::Unsupported);
+
+        fake.set(|state| state.background_act = true);
+        fake.policy.set(Vec::new());
+        let revoked = gate.check_authorized(ActMode::Background).unwrap_err();
+        assert_eq!(revoked.kind, IssueKind::PermissionDenied);
+    }
+
+    #[test]
+    fn desktop_windows_keeps_the_bound_window_when_the_list_is_capped() {
+        let fake = std::sync::Arc::new(Fake::new(tree()));
+        fake.set(|state| {
+            state.app_windows = (0..MAX_LISTED_WINDOWS + 8)
+                .map(|index| driver::AppWindow {
+                    window: WindowId(index as u64 + 10),
+                    title: Some(format!("window {index}")),
+                    exists: true,
+                    foreground: false,
+                })
+                .collect();
+            state.app_windows.push(driver::AppWindow {
+                window: WINDOW,
+                title: Some("Bound".into()),
+                exists: true,
+                foreground: false,
+            });
+        });
+        let tools = tools(&fake);
+        let result = call(&tools, TweakieTool::DesktopWindows);
+        let EvidenceContent::Text(text) = &result.bundle.evidence[0].content else {
+            panic!("windows evidence is text");
+        };
+        assert!(
+            text.starts_with("window 7: \"Bound\", exists, not foreground"),
+            "{text}"
+        );
+        assert!(text.contains("more windows"), "{text}");
+        assert_eq!(text.lines().count(), MAX_LISTED_WINDOWS + 1);
+    }
+
+    #[test]
+    fn desktop_windows_caps_a_large_listing() {
+        let windows: Vec<_> = (0..MAX_LISTED_WINDOWS + 5)
+            .map(|index| driver::AppWindow {
+                window: WindowId(index as u64 + 1),
+                title: Some(format!("window {index}")),
+                exists: true,
+                foreground: false,
+            })
+            .collect();
+        let text = render_windows(&windows);
+        assert!(text.contains("and 5 more windows"), "{text}");
+        assert_eq!(text.lines().count(), MAX_LISTED_WINDOWS + 1);
     }
 
     #[test]

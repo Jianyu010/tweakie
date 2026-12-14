@@ -321,6 +321,20 @@ pub enum Step {
         /// `unverified` or `needs-authorization`.
         #[serde(default)]
         expect: Option<String>,
+        /// `inline` (the default) acts while the bound app stays in front; `background` acts on
+        /// the bound window while another window may be in front. Only the focus-independent
+        /// pattern verbs accept `background`, and a background grant is separate from an inline
+        /// one.
+        #[serde(default)]
+        mode: Option<String>,
+    },
+    /// The bound app's top-level windows as `desktop.windows` returns them. `expect` is `listed`
+    /// (the bound window is present and not in front) or the issue kind a refusal must carry;
+    /// `expect_contains` is a substring the evidence or refusal must carry.
+    Windows {
+        expect: String,
+        #[serde(default)]
+        expect_contains: Option<String>,
     },
     /// One `desktop.act` batch: every step names a node and a verb, the tool asks for the user's
     /// one confirmation card, and `expect` names what the summary shows before any click.
@@ -436,6 +450,7 @@ impl Case {
                     | Step::Read { .. }
                     | Step::Act { .. }
                     | Step::Batch { .. }
+                    | Step::Windows { .. }
             )
         })
     }
@@ -528,6 +543,7 @@ fn numbers(file: &CaseFile) -> Result<(), String> {
                 expect_issue,
                 expect,
                 expect_contains,
+                mode,
                 ..
             } => {
                 let scrolls = matches!(verb.as_str(), "scroll" | "scroll-to");
@@ -634,6 +650,32 @@ fn numbers(file: &CaseFile) -> Result<(), String> {
                         i + 1
                     ));
                 }
+                if let Some(mode) = mode {
+                    if !["inline", "background"].contains(&mode.as_str()) {
+                        return Err(format!(
+                            "step {}: `act.mode` must be `inline` or `background`",
+                            i + 1
+                        ));
+                    }
+                    if mode == "background"
+                        && !matches!(
+                            verb.as_str(),
+                            "invoke"
+                                | "set-value"
+                                | "toggle"
+                                | "select"
+                                | "expand"
+                                | "collapse"
+                                | "scroll"
+                                | "scroll-to"
+                        )
+                    {
+                        return Err(format!(
+                            "step {}: `act` with verb `{verb}` runs only inline",
+                            i + 1
+                        ));
+                    }
+                }
                 if let Some(kind) = expect_issue
                     && serde_json::from_value::<contracts::IssueKind>(serde_json::Value::String(
                         kind.clone(),
@@ -672,6 +714,28 @@ fn numbers(file: &CaseFile) -> Result<(), String> {
                     "step {}: `snapshot` label must not be blank",
                     i + 1
                 ));
+            }
+            Step::Windows {
+                expect,
+                expect_contains,
+            } => {
+                if expect != "listed"
+                    && serde_json::from_value::<contracts::IssueKind>(serde_json::Value::String(
+                        expect.clone(),
+                    ))
+                    .is_err()
+                {
+                    return Err(format!(
+                        "step {}: `windows.expect` must be `listed` or an issue kind",
+                        i + 1
+                    ));
+                }
+                if expect_contains.is_some() && expect == "listed" {
+                    return Err(format!(
+                        "step {}: `windows.expect_contains` needs an issue-kind expectation",
+                        i + 1
+                    ));
+                }
             }
             Step::Confirm(expect) if !confirm_outcome(expect) => {
                 return Err(format!(
@@ -918,6 +982,7 @@ fn shape(file: &CaseFile) -> Result<(), String> {
                     | Step::Read { .. }
                     | Step::Confirm(_)
                     | Step::Batch { .. }
+                    | Step::Windows { .. }
             ) || matches!(step, Step::Act { snapshot: None, .. })
         });
     if live {
@@ -1010,6 +1075,16 @@ fn shape(file: &CaseFile) -> Result<(), String> {
                     i + 1
                 ));
             }
+            if let Step::Act {
+                mode: Some(mode), ..
+            } = step
+                && mode == "background"
+            {
+                return Err(format!(
+                    "step {}: a background act needs a live case with `setup.binding`",
+                    i + 1
+                ));
+            }
         }
     }
     if !looks.is_empty() {
@@ -1040,6 +1115,7 @@ fn shape(file: &CaseFile) -> Result<(), String> {
                     | Step::Read { .. }
                     | Step::Act { .. }
                     | Step::Confirm(_)
+                    | Step::Windows { .. }
             )
         }) {
             return Err("a case has exactly one `ask`, as its last step".into());
@@ -1582,6 +1658,7 @@ mod tests {
                     expect_issue: Some("expired".into()),
                     expect_contains: None,
                     expect: None,
+                    mode: None,
                     text: None,
                     key: None,
                 },

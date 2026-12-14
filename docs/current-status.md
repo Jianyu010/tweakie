@@ -64,14 +64,18 @@ Updated 2026-12-11. This page is mutable current guidance, not a history log.
 - **Default-deny capture policy**: `CapturePolicy` by stable app ID across macOS and Windows drivers,
   `Recorder`, `Session`, and `ConversationStore`, with prompt-injection sanitization in `model-call`
   (#164, #177, #187).
-- **Background CUA is accepted (ADR-0012, 2026-12-11)**: an explicit `background` mode may act on
-  the bound window without changing focus, behind an exact-mode grant and default deny; text
-  input, paste and keys stay inline-only. The mode is parsed and carried through the tool call,
-  the gate and the engine, but the gate still refuses a background action request after its
-  binding checks; opening it is a separate change, as are the conflict checks. Background read
-  is a separate capture exception: `desktop.snapshot` and `desktop.read` take an explicit
-  `background` choice, and on Windows a read may describe the bound window while another app
-  is in front after the same binding, allowlist and pause checks; macOS reports it unsupported.
+- **Background CUA is open (ADR-0012, 2026-12-11; #571, 2026-12-14)**: an explicit `background`
+  mode may act on the bound window without changing focus, behind an exact-mode grant and
+  default deny; text input, paste, keys and opening a menu stay inline-only. The gate keeps every
+  binding, allowlist and pause check, skips only the foreground rule, and requires a session
+  idle for at least one second. A background action is decided from the snapshot: the driver
+  re-checks the process and window were not reused, then compares the node's enabled and state
+  facets after locating it, and refuses without retrying or falling back to inline on any
+  difference. `desktop.windows` lists the bound app's windows read-only as the proof an action
+  did not raise it. Background read stays a separate capture exception: `desktop.snapshot` and
+  `desktop.read` take an explicit `background` choice, and on Windows a read may describe the
+  bound window while another app is in front after the same binding, allowlist and pause checks;
+  macOS reports both as unsupported.
 - **Automation and CI infrastructure**: self-hosted CI gate (`tweakie-gate`), AI review gate
   (`opencode-review`, [ADR-0005](adr/0005-ai-review-gate.md)), automatic merger (`tweakie-merge`,
   [ADR-0002](adr/0002-merge-gate-and-merger.md)), and 15-minute `gate-tick` sweep (`tweakie-tick`, #92).

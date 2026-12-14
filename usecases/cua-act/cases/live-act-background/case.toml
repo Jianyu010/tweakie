@@ -1,0 +1,48 @@
+id = "live-act-background"
+title = "A background toggle acts on the bound window without bringing it forward"
+tier = "weekly"
+status = "probation"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["any"]
+repeats = 1
+budget_minutes = 2
+notes = """
+Live on the committed WinForms fixture app; there is no nightly Windows desktop, so this runs
+when a person selects it on Windows. The case binds the PowerShell fixture window, opens a
+second app in front, and toggles the fixture's checkbox in `background` mode under a background
+grant. The node still matches the snapshot's state, so the action dispatches and verifies while
+the other app stays in front; desktop.windows then lists the bound window as existing and not in
+front, which is the observed proof that the action did not raise it. No focus or pointer change
+is reported, and nothing runs inline as a fallback.
+The action waits for a one-second idle session, so run the case while the desktop is
+idle; any keyboard or pointer input in the preceding second refuses it.
+"""
+
+[setup]
+recent_activity = false
+allow = ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"]
+policy = "../../fixtures/policy-background.json"
+binding = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+snapshot = "../../fixtures/windows-controls.toml"
+
+[[steps]]
+open = { app = "powershell.exe", file = "../../fixtures/windows-controls.ps1" }
+
+[[steps]]
+wait = 2.0
+
+[[steps]]
+snapshot = "controls"
+
+[[steps]]
+open = { app = "notepad.exe", file = "../../fixtures/note.txt" }
+
+[[steps]]
+wait = 3.0
+
+[[steps]]
+act = { node = "toggle", verb = "toggle", mode = "background", expect = "verified" }
+
+[[steps]]
+windows = { expect = "listed" }

@@ -130,6 +130,23 @@ impl NodeVerb {
     pub const fn batchable(self) -> bool {
         !self.needs_confirmation()
     }
+
+    /// Whether this verb may run while another window is in front. Only the pattern verbs that
+    /// do not depend on focus qualify; text input stays inline, and a menu opens a new window
+    /// the user has to see, so it stays inline too.
+    pub const fn background_allowed(self) -> bool {
+        matches!(
+            self,
+            Self::Invoke
+                | Self::SetValue
+                | Self::Toggle
+                | Self::Select
+                | Self::Expand
+                | Self::Collapse
+                | Self::Scroll
+                | Self::ScrollTo
+        )
+    }
 }
 
 /// Whether `verb` always needs a fresh confirmation by contract rather than by policy. An
@@ -487,6 +504,35 @@ mod tests {
         }
         assert_eq!(NodeVerb::parse("click"), None);
         assert_eq!(NodeVerb::parse(""), None);
+    }
+
+    #[test]
+    fn only_focus_independent_verbs_may_run_in_the_background() {
+        let allowed: Vec<_> = NodeVerb::ALL
+            .into_iter()
+            .filter(|verb| verb.background_allowed())
+            .collect();
+        assert_eq!(
+            allowed,
+            [
+                NodeVerb::Invoke,
+                NodeVerb::SetValue,
+                NodeVerb::Toggle,
+                NodeVerb::Select,
+                NodeVerb::Expand,
+                NodeVerb::Collapse,
+                NodeVerb::Scroll,
+                NodeVerb::ScrollTo,
+            ]
+        );
+        for verb in [
+            NodeVerb::OpenMenu,
+            NodeVerb::Type,
+            NodeVerb::Paste,
+            NodeVerb::Key,
+        ] {
+            assert!(!verb.background_allowed(), "{}", verb.as_str());
+        }
     }
 
     #[test]

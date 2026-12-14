@@ -10,8 +10,8 @@ use contracts::{
     TraceEvent,
 };
 use driver::{
-    ExpandedState, NodeAction, NodeActionRequest, NodeResolution, NodeState, OsDriver,
-    ScrollDirection, SnapshotResolver,
+    ExpandedState, NodeAction, NodeActionRequest, NodeExpectation, NodeResolution, NodeState,
+    OsDriver, ScrollDirection, SnapshotResolver,
 };
 use guard::api::{AuthorizationScope, Guard, GuardVerdict, Subject};
 
@@ -361,6 +361,19 @@ impl ActionEngine for QuietNodeEngine {
             action: action.clone(),
             max_depth: snapshot.max_depth,
             max_nodes: snapshot.max_nodes,
+            // A background decision is made without the window in front, so the driver must
+            // confirm the target still matches what this snapshot recorded before it acts.
+            expected: if mode == ActMode::Background {
+                Some(NodeExpectation {
+                    role: before_node.map(|node| node.role).unwrap_or_default(),
+                    enabled: before_node.is_some_and(|node| node.enabled),
+                    state: before.clone().unwrap_or_default(),
+                })
+            } else {
+                None
+            },
+            expected_started_at: snapshot.started_at,
+            background: mode == ActMode::Background,
         };
         match self.driver.act_on_node(&node_request) {
             Err(error) => not_done(error.issue()),
@@ -1228,6 +1241,59 @@ mod tests {
         assert_eq!(call.expected_window, Some(driver::WindowId(7)));
         assert_eq!(call.max_depth, 12);
         assert_eq!(call.max_nodes, 2_000);
+    }
+
+    #[test]
+    fn a_background_action_carries_the_snapshot_expectation_and_started_at() {
+        let mut root = node(driver::UiRole::CheckBox);
+        root.id = Some(NodeId("uia-rt:1.2".into()));
+        root.enabled = true;
+        root.actions = vec![driver::NodeActionKind::Toggle];
+        root.state.toggled = Some(driver::ToggleState::On);
+        let found = || NodeResolution::Found {
+            snapshot: Arc::new(UiSnapshot {
+                root: root.clone(),
+                started_at: Some(1_000),
+                ..(*snapshot()).clone()
+            }),
+            node: NodeId("uia-rt:1.2".into()),
+        };
+        let toggle = || {
+            request(
+                "toggle",
+                serde_json::json!({}),
+                Some(ActionTarget::Node(reference())),
+            )
+        };
+
+        // A background decision was made from the snapshot, so the driver receives the target
+        // facts to re-check after locating the node, plus the process creation stamp.
+        let driver = Arc::new(FakeDriver::ok(None));
+        let engine = QuietNodeEngine::new(driver.clone(), Arc::new(FakeSnapshots(found())), "uia");
+        let report = engine.invoke(&toggle(), ActMode::Background);
+        assert!(matches!(report.outcome, ActionOutcome::Done { .. }));
+        let calls = driver.calls.lock().unwrap();
+        let call = &calls[0];
+        assert!(call.background);
+        assert_eq!(call.expected_started_at, Some(1_000));
+        let expected = call
+            .expected
+            .as_ref()
+            .expect("a background call carries the expectation");
+        assert!(expected.enabled);
+        assert_eq!(expected.state.toggled, Some(driver::ToggleState::On));
+
+        // Inline was decided against the live tree and records no expectation.
+        let inline_driver = Arc::new(FakeDriver::ok(None));
+        let engine = QuietNodeEngine::new(
+            inline_driver.clone(),
+            Arc::new(FakeSnapshots(found())),
+            "uia",
+        );
+        engine.invoke(&toggle(), ActMode::Inline);
+        let calls = inline_driver.calls.lock().unwrap();
+        assert!(!calls[0].background);
+        assert!(calls[0].expected.is_none());
     }
 
     #[test]

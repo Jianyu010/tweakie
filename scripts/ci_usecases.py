@@ -65,6 +65,7 @@ STEPS = {
     "snapshot",
     "snapshot_background",
     "read",
+    "windows",
 }
 # The outcomes a live act step's receipt may be held to (#520).
 ACT_OUTCOMES = {
@@ -92,6 +93,18 @@ BATCH_VERBS = {
     "expand",
     "collapse",
     "open-menu",
+    "scroll",
+    "scroll-to",
+}
+# The verbs a background act may carry: the same set `contracts::NodeVerb::background_allowed`
+# allows (ADR-0012). The input, key and open-menu verbs stay inline.
+BACKGROUND_VERBS = {
+    "invoke",
+    "set-value",
+    "toggle",
+    "select",
+    "expand",
+    "collapse",
     "scroll",
     "scroll-to",
 }
@@ -474,7 +487,15 @@ def check_case(c: Case) -> list[str]:
         isinstance(step, dict)
         and any(
             k in step
-            for k in ("snapshot", "snapshot_background", "read", "act", "batch", "confirm")
+            for k in (
+                "snapshot",
+                "snapshot_background",
+                "read",
+                "windows",
+                "act",
+                "batch",
+                "confirm",
+            )
         )
         for step in steps
     )
@@ -535,6 +556,7 @@ def check_steps(where: str, c: Case) -> list[str]:
                 "snapshot",
                 "node",
                 "verb",
+                "mode",
                 "value",
                 "text",
                 "key",
@@ -556,6 +578,7 @@ def check_steps(where: str, c: Case) -> list[str]:
                     not isinstance(value[k], str)
                     for k in (
                         "snapshot",
+                        "mode",
                         "value",
                         "text",
                         "key",
@@ -585,6 +608,14 @@ def check_steps(where: str, c: Case) -> list[str]:
                 if "expect_issue" in value and value["expect_issue"] not in ISSUE_KINDS:
                     out.append(
                         f"{where}: step {i} `expect_issue` must be one of {sorted(ISSUE_KINDS)}"
+                    )
+                if "mode" in value and value["mode"] not in {"inline", "background"}:
+                    out.append(
+                        f"{where}: step {i} `act.mode` must be `inline` or `background`"
+                    )
+                if value.get("mode") == "background" and value["verb"] not in BACKGROUND_VERBS:
+                    out.append(
+                        f"{where}: step {i} `act` with verb `{value['verb']}` runs only inline"
                     )
                 if "expect" in value and value["expect"] not in ACT_OUTCOMES:
                     out.append(
@@ -807,6 +838,24 @@ def check_steps(where: str, c: Case) -> list[str]:
                 out.append(
                     f"{where}: step {i} `read.expect` must be `recovered` or an issue kind"
                 )
+        elif kind == "windows":
+            if (
+                not isinstance(value, dict)
+                or set(value) - {"expect", "expect_contains"}
+                or not isinstance(value.get("expect"), str)
+                or value.get("expect") not in ISSUE_KINDS | {"listed"}
+                or (
+                    "expect_contains" in value
+                    and not isinstance(value["expect_contains"], str)
+                )
+                or (
+                    "expect_contains" in value and value.get("expect") == "listed"
+                )
+            ):
+                out.append(
+                    f"{where}: step {i} `windows` needs `expect` `listed` or an issue kind, and "
+                    f"takes `expect_contains` only with an issue expectation"
+                )
         elif kind == "look":
             if (
                 not isinstance(value, dict)
@@ -849,7 +898,15 @@ def check_steps(where: str, c: Case) -> list[str]:
         for i, s in enumerate(steps)
         if any(
             k in s
-            for k in ("snapshot", "snapshot_background", "read", "act", "batch", "confirm")
+            for k in (
+                "snapshot",
+                "snapshot_background",
+                "read",
+                "windows",
+                "act",
+                "batch",
+                "confirm",
+            )
         )
     ]
     if looks:
@@ -945,6 +1002,7 @@ def check_live_inputs(where: str, c: Case, setup: dict) -> list[str]:
             "snapshot" in step
             or "snapshot_background" in step
             or "read" in step
+            or "windows" in step
             or "batch" in step
             or "confirm" in step
             or ("act" in step and isinstance(step["act"], dict) and "snapshot" not in step["act"])
@@ -1020,6 +1078,10 @@ def check_live_inputs(where: str, c: Case, setup: dict) -> list[str]:
             if isinstance(act, dict) and "expect" in act:
                 out.append(
                     f"{where}: step {i} `act.expect` needs a live case with `setup.binding`"
+                )
+            if isinstance(act, dict) and act.get("mode") == "background":
+                out.append(
+                    f"{where}: step {i} a background act needs a live case with `setup.binding`"
                 )
             batch = step.get("batch") if isinstance(step, dict) else None
             if isinstance(batch, dict) and "expect" in batch:

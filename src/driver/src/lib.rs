@@ -91,6 +91,14 @@ pub trait OsDriver: Send + Sync {
         Err(DriverError::unsupported("window_exists", self.platform()))
     }
 
+    /// The top-level windows `pid` owns: the id, its title, whether it still exists and whether
+    /// it is the window in front. Read-only; it never focuses, raises, resizes or closes one.
+    /// The default reports [`DriverError::Unsupported`].
+    fn app_windows(&self, pid: u32) -> Result<Vec<AppWindow>> {
+        let _ = pid;
+        Err(DriverError::unsupported("app_windows", self.platform()))
+    }
+
     /// `pid`'s frontmost on-screen window where the platform can name one. The capture samples
     /// it at the same moment it reads the app, so a reader can revisit that window after
     /// Tweakie's panel is frontmost (#418). Kept out of [`Self::focused_app`] so hot focus polls
@@ -259,6 +267,14 @@ pub trait OsDriver: Send + Sync {
     /// asks before it uses a cached snapshot too, because that path never reaches `ui_tree` and
     /// would otherwise report a background read this platform cannot make. The default is `false`.
     fn supports_background_read(&self) -> bool {
+        false
+    }
+
+    /// Whether this driver can act on a bound window without bringing it forward. `desktop.act`
+    /// asks before the authorization card, so a platform without the capability answers
+    /// `Unsupported` instead of asking the user to authorize an action that cannot run. The
+    /// default is `false`.
+    fn supports_background_act(&self) -> bool {
         false
     }
 
@@ -587,6 +603,25 @@ pub struct RunningApp {
     pub label: String,
     /// Visible windows it owns, where the driver counts them; `None` where it does not.
     pub windows: Option<usize>,
+}
+
+/// The longest window title a driver reports, so a misbehaving app cannot make the listing
+/// arbitrarily large.
+pub const MAX_WINDOW_TITLE_CHARS: usize = 200;
+
+/// One top-level window an app owns, as listed by [`OsDriver::app_windows`]. Identity and
+/// metadata only: nothing here is read from the window's content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppWindow {
+    /// An opaque platform window id, meaningful only to this driver.
+    pub window: WindowId,
+    /// The window's title, when it has one, bounded to [`MAX_WINDOW_TITLE_CHARS`].
+    pub title: Option<String>,
+    /// The window still exists. The bound window keeps an entry even while hidden, so its
+    /// absence from the visible list is not mistaken for a closed window.
+    pub exists: bool,
+    /// This window is the one the user is looking at.
+    pub foreground: bool,
 }
 
 /// One visible top-level window in front-to-back Z-order, with bounds normalized to `display`.
@@ -1463,6 +1498,26 @@ pub struct NodeActionRequest {
     /// node the read never labelled cannot claim the identity.
     pub max_depth: u32,
     pub max_nodes: u32,
+    /// The target's state in the snapshot the decision was made from. Present only for a
+    /// background action: the driver re-reads the node after locating it and refuses on any
+    /// difference. `None` leaves the inline behaviour, which was decided against the live tree.
+    pub expected: Option<NodeExpectation>,
+    /// The process creation stamp sampled with the snapshot. A different stamp at action time
+    /// means the pid was reused, so the action is refused before it runs.
+    pub expected_started_at: Option<u64>,
+    /// The action runs while another window may be in front. The driver never focuses or raises
+    /// the target; the flag only selects the conflict checks.
+    pub background: bool,
+}
+
+/// The target facts a background action was decided from. A facet the snapshot left unknown
+/// (for example a provider that reports no selection) is not compared, never treated as absent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeExpectation {
+    /// The role the snapshot recorded; it selects the same value read the snapshot used.
+    pub role: UiRole,
+    pub enabled: bool,
+    pub state: NodeState,
 }
 
 /// What the driver observed about the target after a quiet action. A facet is `None` when the

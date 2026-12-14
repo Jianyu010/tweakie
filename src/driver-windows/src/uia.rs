@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 
 use driver::{
     BrowserText, BrowserTextMode, BrowserTextRequest, CaretField, CaretRequest, DriverError,
-    ExpandedState, NodeAction, NodeActionKind, NodeActionResult, NodeId, NodeObservation, NodeRef,
-    NodeState, PopupTree, PopupTreeRequest, Rect, Result, ScrollDirection, TextCaret, ToggleState,
-    UiNode, UiRole, UiTreeRequest, snapshot_name_matches,
+    ExpandedState, NodeAction, NodeActionKind, NodeActionResult, NodeExpectation, NodeId,
+    NodeObservation, NodeRef, NodeState, PopupTree, PopupTreeRequest, Rect, Result,
+    ScrollDirection, TextCaret, ToggleState, UiNode, UiRole, UiTreeRequest, snapshot_name_matches,
 };
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Com::{
@@ -200,6 +200,8 @@ enum Request {
         /// The bounds the snapshot was read with, so the walk visits the same nodes.
         max_depth: u32,
         max_nodes: u32,
+        /// The state a background action was decided from; `None` for an inline action.
+        expected: Option<NodeExpectation>,
         reply: Sender<Result<NodeActionResult>>,
         /// Sent only after `reply`, so a slow observation can never delay or fail the action.
         observation_reply: Sender<NodeObservation>,
@@ -317,6 +319,7 @@ impl Uia {
     /// The action's result is awaited separately from the observation that follows it: once the
     /// worker reports the result, a slow or wedged observation read can only time out its own
     /// short wait and leave the observation unknown, never turn the action into an error.
+    #[allow(clippy::too_many_arguments)] // the caller already holds the request's fields
     pub(crate) fn act_on_node(
         &self,
         reference: NodeRef,
@@ -325,6 +328,7 @@ impl Uia {
         action: NodeAction,
         max_depth: u32,
         max_nodes: u32,
+        expected: Option<NodeExpectation>,
     ) -> Result<NodeActionResult> {
         let _gate = lock(&self.gate);
         let worker = self
@@ -339,6 +343,7 @@ impl Uia {
             action,
             max_depth,
             max_nodes,
+            expected,
             reply: reply_tx,
             observation_reply: observation_tx,
         };
@@ -598,12 +603,20 @@ fn serve(automation: &IUIAutomation, request: Request) {
             action,
             max_depth,
             max_nodes,
+            expected,
             reply,
             observation_reply,
         } => {
             let acted = catch_unwind(AssertUnwindSafe(|| {
                 node_action(
-                    automation, &reference, pid, window, &action, max_depth, max_nodes,
+                    automation,
+                    &reference,
+                    pid,
+                    window,
+                    &action,
+                    max_depth,
+                    max_nodes,
+                    expected.as_ref(),
                 )
             }))
             .unwrap_or_else(|_| Err(os("act_on_node", "UI Automation panicked".into())));
@@ -1540,6 +1553,7 @@ enum Located {
 /// snapshot emitted, never by position; a positional fallback identity, a node that disappeared,
 /// a disabled/offscreen/password node or a missing pattern is refused. The action itself goes
 /// through the platform pattern, so it does not focus the control or touch the pointer.
+#[allow(clippy::too_many_arguments)] // the worker request already carries these fields
 fn node_action(
     automation: &IUIAutomation,
     reference: &NodeRef,
@@ -1548,6 +1562,7 @@ fn node_action(
     action: &NodeAction,
     max_depth: u32,
     max_nodes: u32,
+    expected: Option<&NodeExpectation>,
 ) -> Result<Acted> {
     let window = HWND(window as *mut _);
     if window.is_invalid() {
@@ -1609,6 +1624,17 @@ fn node_action(
     }
     if is_password(&element) {
         return Err(os("act_on_node", "the node is a password field".into()));
+    }
+    // A background action was decided from a snapshot taken without the window in front, so the
+    // node may have changed since. Anything the snapshot recorded that no longer matches refuses
+    // the action; a facet that can no longer be read counts as a mismatch.
+    if let Some(expected) = expected
+        && !matches_expectation(&element, expected)
+    {
+        return Err(expired(
+            "act_on_node",
+            "the node's state changed since the snapshot; the background action was not run",
+        ));
     }
     match action {
         NodeAction::Invoke => {
@@ -2631,6 +2657,80 @@ fn observe_target(
     observation
 }
 
+/// Whether the located node still looks the way the background decision saw it. Only the facets
+/// the snapshot recorded are compared; a facet that can no longer be read counts as a mismatch,
+/// because the action must not run on a node it cannot verify. A password value fails closed.
+fn matches_expectation(element: &IUIAutomationElement, expected: &NodeExpectation) -> bool {
+    // SAFETY: property and pattern reads on a live element; no state is changed.
+    let enabled = unsafe { element.CurrentIsEnabled() }.is_ok_and(|enabled| enabled.as_bool());
+    if enabled != expected.enabled {
+        return false;
+    }
+    let state = &expected.state;
+    if let Some(toggled) = state.toggled {
+        let Ok(pattern) = (unsafe {
+            element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+        }) else {
+            return false;
+        };
+        // SAFETY: state read on a live element; no state is changed.
+        let now = unsafe { pattern.CurrentToggleState() }
+            .ok()
+            .and_then(toggle_state);
+        if now != Some(toggled) {
+            return false;
+        }
+    }
+    if let Some(selected) = state.selected {
+        let Ok(pattern) = (unsafe {
+            element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                UIA_SelectionItemPatternId,
+            )
+        }) else {
+            return false;
+        };
+        // SAFETY: state read on a live element; no state is changed.
+        let now = unsafe { pattern.CurrentIsSelected() }
+            .ok()
+            .map(|selected| selected.as_bool());
+        if now != Some(selected) {
+            return false;
+        }
+    }
+    if let Some(expanded) = state.expanded {
+        let Ok(pattern) = (unsafe {
+            element.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                UIA_ExpandCollapsePatternId,
+            )
+        }) else {
+            return false;
+        };
+        // SAFETY: state read on a live element; no state is changed.
+        let now = unsafe { pattern.CurrentExpandCollapseState() }
+            .ok()
+            .and_then(expand_state);
+        if now != Some(expanded) {
+            return false;
+        }
+    }
+    if let Some(value) = &state.value {
+        if is_password(element) {
+            return false;
+        }
+        // Compare through the same read the snapshot recorded for this role, so a provider that
+        // answers only through TextPattern or pads its value is not a false conflict.
+        let now = if expected.role == UiRole::TextField {
+            snapshot_value(element)
+        } else {
+            pattern_value(element)
+        };
+        if now.as_ref() != Some(value) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Walk the window's control view in the same order as `ui_tree` — pre-order, children in index
 /// order, offscreen elements skipped — and return the node the snapshot labelled with `id`.
 /// `ui_tree` gives a stable id to the first node that computes it and a positional fallback to
@@ -3011,7 +3111,7 @@ fn node_from(element: &IUIAutomationElement, display: Option<RECT>) -> UiNode {
     ));
     // A password field never exposes its value, even if its provider offers ValuePattern.
     let value = if role == UiRole::TextField && !is_password(element) {
-        non_empty(bounded(&read_value(element), MAX_NODE_VALUE_CHARS))
+        snapshot_value(element)
     } else {
         None
     };
@@ -3228,9 +3328,7 @@ fn pattern_facts(
                     return Some(facts);
                 }
                 ready(deadline)?;
-                facts.value = unsafe { pattern.CurrentValue() }
-                    .ok()
-                    .map(|value| bounded_verbatim(&value.to_string(), MAX_ACTION_VALUE_CHARS));
+                facts.value = value_of(&pattern);
             }
             Some(facts)
         }
@@ -3474,6 +3572,29 @@ fn normalize_rect(rect: RECT, display: RECT) -> Option<Rect> {
 
 fn read_value(element: &IUIAutomationElement) -> String {
     try_read_value(element).unwrap_or_default()
+}
+
+/// The value a snapshot records for a text field. A background action compares its expectation
+/// through this same function, so both sides see one bounded, trimmed read.
+fn snapshot_value(element: &IUIAutomationElement) -> Option<String> {
+    non_empty(bounded(&read_value(element), MAX_NODE_VALUE_CHARS))
+}
+
+/// The value a snapshot records for a non-text role: ValuePattern only, byte-for-byte, bounded.
+/// The expectation compares through this same path.
+fn pattern_value(element: &IUIAutomationElement) -> Option<String> {
+    // SAFETY: pattern read on a live element; no state is changed.
+    let pattern =
+        unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+            .ok()?;
+    value_of(&pattern)
+}
+
+fn value_of(pattern: &IUIAutomationValuePattern) -> Option<String> {
+    // SAFETY: state read on a live element; no state is changed.
+    unsafe { pattern.CurrentValue() }
+        .ok()
+        .map(|value| bounded_verbatim(&value.to_string(), MAX_ACTION_VALUE_CHARS))
 }
 
 /// The value through ValuePattern, or the document text through TextPattern. `None` only when

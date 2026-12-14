@@ -72,9 +72,9 @@ pub use router::{
     ModelCallOrigin, ModelMode, ModelRouteKind, RouteDecision, RoutingEvidence, ThemeSessionId,
 };
 pub use tool::{
-    CONTENT_EDIT, CONTENT_READ, DESKTOP_ACT, DESKTOP_READ, DESKTOP_SNAPSHOT, SideEffect,
-    SnapshotScope, ToolCall, ToolCallId, ToolManifest, ToolName, ToolResult, TweakieTool,
-    WORKSPACE_CURRENT,
+    CONTENT_EDIT, CONTENT_READ, DESKTOP_ACT, DESKTOP_READ, DESKTOP_SNAPSHOT, DESKTOP_WINDOWS,
+    SideEffect, SnapshotScope, ToolCall, ToolCallId, ToolManifest, ToolName, ToolResult,
+    TweakieTool, WORKSPACE_CURRENT,
 };
 pub use trace::TraceEvent;
 pub use usage::{UsageBucket, UsageMode, UsageOutcome, UsageRecord, UsageTrigger};

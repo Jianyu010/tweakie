@@ -16,8 +16,8 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 use driver::{
-    CapturePolicy, DriverError, Exclusion, FocusedApp, ProcessIdentity, ReadSource, Result,
-    RunningApp, WindowId, read_source,
+    AppWindow, CapturePolicy, DriverError, Exclusion, FocusedApp, ProcessIdentity, ReadSource,
+    Result, RunningApp, WindowId, read_source,
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_INVALID_PARAMETER, FALSE, FILETIME, HANDLE, HWND, LPARAM, RECT, TRUE,
@@ -132,6 +132,8 @@ pub(crate) fn window_title(window: HWND) -> Option<String> {
     if length <= 0 {
         return None;
     }
+    // A title is model-facing evidence, so its size is bounded before it is read.
+    let length = length.min(driver::MAX_WINDOW_TITLE_CHARS as i32);
     let mut buffer = vec![0u16; length as usize + 1];
     // SAFETY: `buffer` has room for `length + 1` UTF-16 code units.
     let copied = unsafe { GetWindowTextW(window, &mut buffer) };
@@ -368,6 +370,58 @@ fn window_class(window: HWND) -> Option<String> {
     // SAFETY: `buffer` has room for 256 UTF-16 code units; the API writes at most that many.
     let length = unsafe { GetClassNameW(window, &mut buffer) };
     (length > 0).then(|| String::from_utf16_lossy(&buffer[..length as usize]))
+}
+
+/// The visible top-level windows `pid` owns, each with its title and whether it is in front.
+/// Read-only: it never shows, raises or focuses a window, and tool windows are left out.
+pub(crate) fn app_windows(pid: u32) -> Vec<AppWindow> {
+    let mut search = AppWindows {
+        pid,
+        // SAFETY: no arguments; returns the current foreground window or null.
+        foreground: unsafe { GetForegroundWindow() },
+        found: Vec::new(),
+    };
+    // SAFETY: the callback only touches `search` during this synchronous call.
+    unsafe {
+        let _ = EnumWindows(
+            Some(find_app_window),
+            LPARAM(&mut search as *mut AppWindows as isize),
+        );
+    }
+    search.found
+}
+
+struct AppWindows {
+    pid: u32,
+    foreground: HWND,
+    found: Vec<AppWindow>,
+}
+
+unsafe extern "system" fn find_app_window(window: HWND, param: LPARAM) -> BOOL {
+    // SAFETY: `param` is the pointer to `AppWindows` passed to EnumWindows above.
+    let search = unsafe { &mut *(param.0 as *mut AppWindows) };
+    let mut pid = 0u32;
+    // SAFETY: `pid` is a valid out-pointer.
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    if pid != search.pid {
+        return TRUE;
+    }
+    // SAFETY: plain state query; no borrowed state. Minimized windows stay visible.
+    if !unsafe { IsWindowVisible(window) }.as_bool() {
+        return TRUE;
+    }
+    // SAFETY: plain state query; a stale handle is a value, not a dereference.
+    let style = unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32;
+    if style & WS_EX_TOOLWINDOW.0 != 0 {
+        return TRUE;
+    }
+    search.found.push(AppWindow {
+        window: WindowId(window.0 as usize as u64),
+        title: window_title(window),
+        exists: true,
+        foreground: window == search.foreground,
+    });
+    TRUE
 }
 
 /// The apps running now: every visible top-level window's owner, including minimized windows,

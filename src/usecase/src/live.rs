@@ -36,6 +36,8 @@ pub struct Live {
     desktop: DesktopTools,
     act: ActTools,
     store: Arc<SnapshotStore>,
+    /// The window the ask bound, so a `windows` step can hold it to not being in front.
+    bound: driver::WindowId,
     fixture: SnapshotFixture,
     /// Snapshot label to the id the snapshot step returned.
     labels: BTreeMap<String, String>,
@@ -139,6 +141,7 @@ impl Live {
             desktop,
             act,
             store,
+            bound: window,
             fixture,
             labels: BTreeMap::new(),
             nodes: BTreeMap::new(),
@@ -251,6 +254,53 @@ impl Live {
         Ok(())
     }
 
+    /// One `desktop.windows` through the same read handler. `expect` is `listed` — the bound
+    /// window is present and not in front, which proves the list is the bound app's and the
+    /// foreground flag is observed rather than assumed — or the issue kind a refusal carries.
+    pub fn windows(&self, expect: &str, expect_contains: Option<&str>) -> Result<(), String> {
+        let call = ToolCall {
+            id: ToolCallId("live-windows".into()),
+            tool: TweakieTool::DesktopWindows,
+        };
+        let result = self.desktop.call(&call, &Cancel::default());
+        if expect != "listed" {
+            let issue = only_issue(&result.issues, expect)?;
+            if kind_name(issue.kind) != expect {
+                return Err(format!(
+                    "desktop.windows was refused as `{}`, not `{expect}`",
+                    kind_name(issue.kind)
+                ));
+            }
+            if let Some(needle) = expect_contains
+                && !issue.message.contains(needle)
+            {
+                return Err(format!(
+                    "the refusal does not name `{needle}`: {}",
+                    issue.message
+                ));
+            }
+            return Ok(());
+        }
+        if let Some(issue) = result
+            .issues
+            .iter()
+            .find(|issue| issue.kind != IssueKind::Downgraded)
+        {
+            return Err(format!("desktop.windows did not list: {}", issue.message));
+        }
+        let text = evidence_text(&result).ok_or("desktop.windows returned no text")?;
+        let prefix = format!("window {}: ", self.bound.0);
+        if !text
+            .lines()
+            .any(|line| line.starts_with(&prefix) && line.ends_with("not foreground"))
+        {
+            return Err(format!(
+                "the bound window is not listed as existing and not in front: {text}"
+            ));
+        }
+        Ok(())
+    }
+
     /// One `act` through the same dispatcher, Guard and ladder the model's call takes.
     #[allow(clippy::too_many_arguments)] // one call site already holds the case's fields
     pub fn act(
@@ -258,6 +308,7 @@ impl Live {
         snapshot: Option<&str>,
         node: &str,
         verb: &str,
+        mode: ActMode,
         value: Option<&str>,
         text: Option<&str>,
         key: Option<&str>,
@@ -296,10 +347,7 @@ impl Live {
         };
         let call = ToolCall {
             id: ToolCallId(format!("live-act-{verb}")),
-            tool: TweakieTool::DesktopAct {
-                request,
-                mode: ActMode::Inline,
-            },
+            tool: TweakieTool::DesktopAct { request, mode },
         };
         let result = self.act.call(&call, &Cancel::default());
         let dispatched = result
@@ -547,7 +595,7 @@ impl Live {
             let mut menu_before = None;
             let mut sample_last = |index: usize, request: &ActionRequest| {
                 if index + 1 == offer.steps.len() {
-                    menu_before = Some(renewal.menu_baseline(request)?);
+                    menu_before = Some(renewal.menu_baseline(request, offer.mode)?);
                 }
                 Ok(())
             };
@@ -559,7 +607,12 @@ impl Live {
                 &mut sample_last,
             );
             if let Some(report) = batch.reports.get_mut(offer.steps.len() - 1) {
-                renewal.renew_report(last, report, menu_before.as_deref().unwrap_or(&[]));
+                renewal.renew_report(
+                    last,
+                    report,
+                    menu_before.as_deref().unwrap_or(&[]),
+                    offer.mode,
+                );
             }
             let summary = ActionSummary::of_batch(&offer.steps, &batch);
             if let Some(rest) = expect.strip_prefix("stopped:") {
@@ -618,13 +671,13 @@ impl Live {
             return Err("the waiting action does not need confirmation".into());
         };
         let menu_before = renewal
-            .menu_baseline(&offer.request)
+            .menu_baseline(&offer.request, offer.mode)
             .map_err(|issue| issue.message)?;
         let mut report =
             self.act
                 .engines()
                 .invoke_confirmed(&offer.request, &offer.app, offer.mode, ticket);
-        renewal.renew_report(&offer.request, &mut report, &menu_before);
+        renewal.renew_report(&offer.request, &mut report, &menu_before, offer.mode);
         if let ActionOutcome::NotDone(issue) = &report.outcome {
             return Err(format!(
                 "the confirmed action did not run: {}",

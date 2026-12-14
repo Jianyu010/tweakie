@@ -13,9 +13,12 @@ snapshot so its items become addressable, a type focuses a field that advertises
 write, runs only after its own confirmation and verifies the changed value, a paste places the
 same kind of text through the clipboard after saving and restoring the user's text-only
 clipboard, and a key sends one allowlisted key to the focused node after its own confirmation;
-a snapshot and a read describe the bound window while another app is in front, and the e-stop
+a snapshot and a read describe the bound window while another app is in front, a background
+action toggles the bound window under a background grant while another app stays in front and
+desktop.windows proves it was not raised, a background action without a grant asks for
+authorization and never falls back to inline, and the e-stop
 refuses every later action and is audited (#425, #466, #468, #488, #528, #530, #548, #557, #559,
-#569)."""
+#569, #571)."""
 family = "cua-act"
 feature_issue = 466
 owner = "@tong493"
