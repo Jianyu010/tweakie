@@ -145,7 +145,10 @@ impl LiveTextReader {
                 spent(started),
             ));
         }
-        Ok(self.report(context, "wps-com", text, redacted, next.is_some()))
+        // A slice that pushes the body past the bound is cut by `content_window`; mark it
+        // truncated too, so the confidence matches what the block shows (#577 review F7).
+        let truncated = next.is_some() || text.chars().count() > MAX_TEXT_CHARS;
+        Ok(self.report(context, "wps-com", text, redacted, truncated))
     }
 
     fn report(
@@ -518,6 +521,23 @@ mod tests {
         assert!(report.content().ends_with('B'));
         assert!(!report.render().contains("content.truncated: true"));
         assert_eq!(wps.calls(), 2);
+    }
+
+    #[test]
+    fn a_wps_body_past_the_bound_is_marked_truncated() {
+        let mut snapshot = wps_snapshot();
+        // A whole number of fake nodes past the bound, so the last read ends the page and only
+        // the accumulated length can mark the cut.
+        snapshot.text = "A".repeat(MAX_TEXT_CHARS / FAKE_WPS_NODE * FAKE_WPS_NODE + FAKE_WPS_NODE);
+        let driver = Arc::new(FakeDriver::new(Ok(Some(no_pattern()))));
+        let wps = FakeWps::new(Some(snapshot));
+        let reader = LiveTextReader::with_wps(driver, wps.reader());
+        let report = reader
+            .read(&wps_context(), Budget::default(), &Cancel::default())
+            .expect("a report");
+        assert!(report.render().contains("content.truncated: true"));
+        let evidence = report.into_evidence(contracts::EvidenceHandle("h".into()), Duration::ZERO);
+        assert_eq!(evidence.provenance.confidence, Confidence::Low);
     }
 
     #[test]
