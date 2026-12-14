@@ -100,6 +100,14 @@ const draftStatus = $("draft-status");
 /** @type {PanelState | null} */
 let state = null;
 let showingHistory = false;
+/** Bumped whenever history is left, so a list refresh still loading cannot re-open it. */
+let historyRefresh = 0;
+
+/** Leaves the history view and invalidates any refresh that is still loading. */
+function leaveHistory() {
+  showingHistory = false;
+  historyRefresh += 1;
+}
 let detailsOpen = false;
 let composing = false;
 let submitPending = false;
@@ -848,7 +856,7 @@ function announce(/** @type {PanelState} */ s) {
 function submitQuestion(/** @type {string} */ wanted) {
   const question = wanted.trim();
   if (!state || state.busy || state.readOnly || !question) return;
-  showingHistory = false;
+  leaveHistory();
   setDetails(false);
   showDraft(null);
   submitPending = true;
@@ -864,11 +872,15 @@ function stopAnswer() {
   invoke("cancel");
 }
 
-async function showHistory() {
+/** @param {string | null} [error] A failed delete, shown under the refreshed list. */
+async function showHistory(error = null) {
+  const refresh = ++historyRefresh;
   setDetails(false);
   showDraft(null);
   /** @type {HistoryItem[]} */
   const items = await invoke("history");
+  // History was left, or another refresh started, while the list loaded.
+  if (refresh !== historyRefresh) return;
   if (items.length === 0) {
     historyEl.replaceChildren(Object.assign(document.createElement("div"), {
       className: "muted",
@@ -876,17 +888,60 @@ async function showHistory() {
     }));
   } else {
     const rows = items.map((item) => {
-      const row = document.createElement("button");
-      row.className = "past";
-      row.append(
+      const row = document.createElement("div");
+      row.className = "past-row";
+      const open = document.createElement("button");
+      open.type = "button";
+      open.className = "past";
+      open.append(
         Object.assign(document.createElement("span"), { className: "title", textContent: item.title }),
         Object.assign(document.createElement("span"), { className: "sub", textContent: subtitle(item) }),
       );
-      row.onclick = async () => {
-        showingHistory = false;
+      open.onclick = async () => {
+        leaveHistory();
         await invoke("resume", { id: item.id });
         focusComposer();
       };
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "icon past-delete";
+      const label = tf(
+        t("panel.history.delete-named", "Delete “{title}”"),
+        { title: item.title },
+      );
+      remove.title = label;
+      remove.setAttribute("aria-label", label);
+      const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      icon.setAttribute("viewBox", "0 0 16 16");
+      icon.setAttribute("aria-hidden", "true");
+      for (const d of ["M3.5 4.5h9", "M6.5 4.5V3h3v1.5", "M5 4.5l.5 8.5h5l.5-8.5"]) {
+        const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        path.setAttribute("d", d);
+        icon.append(path);
+      }
+      remove.append(icon);
+      remove.onclick = async () => {
+        // A second click would delete a row that is already gone and report a false error.
+        remove.disabled = true;
+        try {
+          const reset = await invoke("delete_conversation", { id: item.id });
+          if (reset) {
+            leaveHistory();
+            if (state) render(state);
+            focusComposer();
+          } else if (showingHistory) {
+            // A concurrent open-conversation delete may already have left history.
+            showHistory();
+          }
+        } catch (error) {
+          // The panel may already have left history (another delete or Escape);
+          // refreshing it then would pull the user back to a list they left.
+          if (showingHistory) {
+            showHistory(typeof error === "string" ? error : String(error));
+          }
+        }
+      };
+      row.append(open, remove);
       return row;
     });
     const clear = Object.assign(document.createElement("button"), {
@@ -895,9 +950,16 @@ async function showHistory() {
     });
     clear.onclick = async () => {
       await invoke("clear_history");
-      showHistory();
+      // The user may have left history while the store cleared.
+      if (showingHistory) showHistory();
     };
     historyEl.replaceChildren(...rows, clear);
+  }
+  if (error) {
+    historyEl.append(Object.assign(document.createElement("div"), {
+      className: "error",
+      textContent: error,
+    }));
   }
   showingHistory = true;
   if (state) render(state);
@@ -952,7 +1014,7 @@ document.addEventListener("contextmenu", (e) => e.preventDefault());
 
 function close() {
   composing = false;
-  showingHistory = false;
+  leaveHistory();
   setDetails(false);
   showDraft(null);
   invoke("close_panel");
@@ -961,7 +1023,7 @@ function close() {
 function newConversation() {
   if (state?.busy) justStopped = true;
   composing = false;
-  showingHistory = false;
+  leaveHistory();
   setDetails(false);
   showDraft(null);
   input.value = "";
@@ -1003,7 +1065,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !e.isComposing && !composing) {
     e.preventDefault();
     if (showingHistory) {
-      showingHistory = false;
+      leaveHistory();
       if (state) render(state);
       focusComposer();
     } else if (state?.busy) {
@@ -1084,7 +1146,7 @@ draftDismiss.onclick = () => {
 };
 $("history-btn").onclick = () => {
   if (showingHistory) {
-    showingHistory = false;
+    leaveHistory();
     if (state) render(state);
     focusComposer();
   } else {
@@ -1128,7 +1190,7 @@ for (const type of ["pointerdown", "keydown", "wheel"]) {
 listen("panel-opened", (/** @type {{ payload: { prefill?: string | null, draft?: DraftCard | null, side?: string } | null }} */ e) => {
   const opened = e.payload ?? {};
   composing = false;
-  showingHistory = false;
+  leaveHistory();
   setDetails(false);
   input.value = typeof opened.prefill === "string" ? opened.prefill : "";
   setSide(opened.side);
