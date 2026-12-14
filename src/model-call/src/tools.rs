@@ -5,8 +5,8 @@
 use serde_json::{Map, Value};
 
 use contracts::{
-    ActMode, ContentEditRequest, ContentRef, ContentTarget, DESKTOP_ACT, EditMode, EditOp,
-    InsertPosition, NodeRef, SnapshotScope, TargetVersion, ToolName, TweakieTool, WorkspaceId,
+    ActMode, ContentEditRequest, ContentRef, ContentTarget, EditMode, EditOp, InsertPosition,
+    NodeRef, SnapshotScope, TargetVersion, ToolName, TweakieTool, WorkspaceId,
 };
 
 /// The arguments a provider sees for a call.
@@ -136,137 +136,147 @@ pub(crate) fn parse_function(name: &str, input: &Value) -> TweakieTool {
     direct
 }
 
-/// A provider's call as the typed surface. An unknown name or a missing argument becomes
-/// `TweakieTool::Unknown`: it is answered with an error result, never executed (P2 §6.4).
+/// A provider's call as the typed surface. An unknown name or malformed arguments become
+/// `TweakieTool::Unknown` carrying the specific problem: it is answered with an error result the
+/// model can correct, never executed (P2 §6.4).
 pub(crate) fn parse_tool(name: &str, input: &Value) -> TweakieTool {
-    let unknown = || TweakieTool::Unknown {
-        name: name.to_owned(),
-        input: input.to_string(),
-    };
-    match ToolName::parse(name) {
-        Some(ToolName::WorkspaceCurrent) => TweakieTool::WorkspaceCurrent,
-        Some(ToolName::ContentRead) => parse_content_read(input).unwrap_or_else(unknown),
-        Some(ToolName::ContentEdit) => parse_content_edit(input).unwrap_or_else(unknown),
-        Some(ToolName::DesktopSnapshot) => {
-            let scope = match input.get("scope").and_then(|value| value.as_str()) {
-                Some("foreground") => SnapshotScope::Foreground,
-                Some("bound-window") => SnapshotScope::BoundWindow,
-                _ => return unknown(),
-            };
-            let Some(background) = parse_background(input) else {
-                return unknown();
-            };
-            // Background reads the bound window; a foreground scope names whatever window is
-            // in front, so the two choices contradict each other.
-            if background && scope == SnapshotScope::Foreground {
-                return unknown();
-            }
-            TweakieTool::DesktopSnapshot { scope, background }
-        }
-        Some(ToolName::DesktopRead) => match (
-            input.get("snapshot").and_then(|value| value.as_str()),
-            input.get("node").and_then(|value| value.as_str()),
-        ) {
-            (Some(snapshot), Some(node))
-                if !snapshot.trim().is_empty() && !node.trim().is_empty() =>
-            {
-                let Some(background) = parse_background(input) else {
-                    return unknown();
-                };
-                TweakieTool::DesktopRead {
-                    reference: NodeRef {
-                        snapshot: contracts::SnapshotId(snapshot.into()),
-                        node: contracts::NodeId(node.into()),
-                    },
-                    background,
-                }
-            }
-            _ => unknown(),
-        },
-        Some(ToolName::DesktopWindows) => TweakieTool::DesktopWindows,
+    let parsed = match ToolName::parse(name) {
+        Some(ToolName::WorkspaceCurrent) => Ok(TweakieTool::WorkspaceCurrent),
+        Some(ToolName::ContentRead) => parse_content_read(input),
+        Some(ToolName::ContentEdit) => parse_content_edit(input),
+        Some(ToolName::DesktopSnapshot) => parse_snapshot(input),
+        Some(ToolName::DesktopRead) => parse_desktop_read(input),
+        Some(ToolName::DesktopWindows) => Ok(TweakieTool::DesktopWindows),
         Some(ToolName::DesktopAct) => parse_act(input),
-        None => unknown(),
+        None => Err(format!("`{name}` is not a tool this run offers")),
+    };
+    match parsed {
+        Ok(tool) => tool,
+        Err(problem) => TweakieTool::Unknown {
+            name: name.to_owned(),
+            input: input.to_string(),
+            problem,
+        },
+    }
+}
+
+/// A required argument: present? a non-blank string? The problem names the argument.
+fn required_text(object: &Map<String, Value>, key: &str) -> Result<String, String> {
+    match object.get(key) {
+        Some(Value::String(text)) if !text.trim().is_empty() => Ok(text.clone()),
+        Some(Value::String(_)) => Err(format!("`{key}` must be a non-blank string")),
+        Some(_) => Err(format!("`{key}` must be a string")),
+        None => Err(format!("missing required argument `{key}`")),
     }
 }
 
 /// A present optional string: absent or `null` is `Ok(None)`, a non-blank string is
 /// `Ok(Some(..))`, and a blank string or another type is an error so the call becomes `Unknown`.
-fn optional_text(object: &Map<String, Value>, key: &str) -> Result<Option<String>, ()> {
+fn optional_text(object: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
     match object.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) if !text.trim().is_empty() => Ok(Some(text.clone())),
-        Some(_) => Err(()),
+        Some(Value::String(_)) => Err(format!("`{key}` must be a non-blank string")),
+        Some(_) => Err(format!("`{key}` must be a string")),
     }
 }
 
 /// A read's explicit background choice: absent is `false`, a boolean is read, and any other
-/// type is refused. `None` means the call is malformed.
-fn parse_background(input: &Value) -> Option<bool> {
+/// type is refused with the reason.
+fn parse_background(input: &Value) -> Result<bool, String> {
     match input.get("background") {
-        None => Some(false),
-        Some(Value::Bool(background)) => Some(*background),
-        Some(_) => None,
+        None => Ok(false),
+        Some(Value::Bool(background)) => Ok(*background),
+        Some(_) => Err("`background` must be a boolean".into()),
     }
 }
 
 /// `content.read`: the workspace, target, ref and cursor are all optional, but a present one must
 /// be a non-blank string, and a target must name one of the parts a read knows.
-fn parse_content_read(input: &Value) -> Option<TweakieTool> {
-    let object = input.as_object()?;
-    let target = match optional_text(object, "target").ok()? {
-        Some(value) => Some(ContentTarget::parse(&value)?),
+fn parse_content_read(input: &Value) -> Result<TweakieTool, String> {
+    let object = input
+        .as_object()
+        .ok_or("the arguments must be a JSON object")?;
+    let target = match optional_text(object, "target")? {
+        Some(value) => Some(
+            ContentTarget::parse(&value)
+                .ok_or("`target` must be one of `selection`, `paragraph`, `page` or `region`")?,
+        ),
         None => None,
     };
-    Some(TweakieTool::ContentRead {
-        workspace: optional_text(object, "workspace").ok()?.map(WorkspaceId),
+    Ok(TweakieTool::ContentRead {
+        workspace: optional_text(object, "workspace")?.map(WorkspaceId),
         target,
-        reference: optional_text(object, "ref").ok()?.map(ContentRef),
-        cursor: optional_text(object, "cursor").ok()?,
+        reference: optional_text(object, "ref")?.map(ContentRef),
+        cursor: optional_text(object, "cursor")?,
     })
 }
 
 /// `content.edit`: the node, the operation, the value and the mode are required; the prior read
-/// is named by an optional `expected_version` or `proposal_id`. A version of the wrong shape or
-/// with a blank part is `Unknown`, never coerced. Whether an apply names a read at all is
-/// checked by the handler, which can say which requirement is missing.
-fn parse_content_edit(input: &Value) -> Option<TweakieTool> {
-    let object = input.as_object()?;
-    let reference = ContentRef(optional_text(object, "ref").ok()??);
-    let op = match object.get("op")?.as_str()? {
-        "replace" => EditOp::Replace,
-        "insert" => EditOp::Insert,
-        _ => return None,
+/// is named by an optional `expected_version` or `proposal_id`. A missing or malformed argument
+/// is refused with its own name, so the model can correct the call instead of repeating it. An
+/// apply by `proposal_id` still sends the proposal's own ref, op and value.
+fn parse_content_edit(input: &Value) -> Result<TweakieTool, String> {
+    let object = input
+        .as_object()
+        .ok_or("the arguments must be a JSON object")?;
+    let missing: Vec<String> = ["ref", "op", "value", "mode"]
+        .iter()
+        .filter(|key| !object.contains_key(**key))
+        .map(|key| format!("`{key}`"))
+        .collect();
+    if !missing.is_empty() {
+        let mut problem = format!("missing required argument(s) {}", missing.join(", "));
+        if object.get("proposal_id").is_some_and(|id| !id.is_null()) {
+            problem.push_str(
+                "; an apply by `proposal_id` still sends the proposal's own `ref`, `op` and `value`",
+            );
+        }
+        return Err(problem);
+    }
+    let reference = ContentRef(required_text(object, "ref")?);
+    let op = match object["op"].as_str() {
+        Some("replace") => EditOp::Replace,
+        Some("insert") => EditOp::Insert,
+        _ => return Err("`op` must be `replace` or `insert`".into()),
     };
-    let value = match object.get("value")? {
+    let value = match &object["value"] {
         Value::String(value) => value.clone(),
-        _ => return None,
+        _ => return Err("`value` must be a string".into()),
     };
-    let mode = match object.get("mode")?.as_str()? {
-        "propose" => EditMode::Propose,
-        "apply" => EditMode::Apply,
-        _ => return None,
+    let mode = match object["mode"].as_str() {
+        Some("propose") => EditMode::Propose,
+        Some("apply") => EditMode::Apply,
+        _ => return Err("`mode` must be `propose` or `apply`".into()),
     };
     let position = match object.get("position") {
         None | Some(Value::Null) => InsertPosition::Before,
         Some(Value::String(value)) => match value.as_str() {
             "before" => InsertPosition::Before,
             "after" => InsertPosition::After,
-            _ => return None,
+            _ => return Err("`position` must be `before` or `after`".into()),
         },
-        Some(_) => return None,
+        Some(_) => return Err("`position` must be `before` or `after`".into()),
     };
     let expected_version = match object.get("expected_version") {
         None | Some(Value::Null) => None,
         Some(value) => {
-            let version: TargetVersion = serde_json::from_value(value.clone()).ok()?;
+            let version: TargetVersion = serde_json::from_value(value.clone()).map_err(|_| {
+                "`expected_version` must be an object with `workspace_id`, `document_id`, \
+                 `target_anchor` and `target_hash`"
+            })?;
             if !version.is_well_formed() {
-                return None;
+                return Err(
+                    "`expected_version` must have non-blank `workspace_id`, `document_id`, \
+                     `target_anchor` and `target_hash`"
+                        .into(),
+                );
             }
             Some(version)
         }
     };
-    let proposal_id = optional_text(object, "proposal_id").ok()?;
-    Some(TweakieTool::ContentEdit {
+    let proposal_id = optional_text(object, "proposal_id")?;
+    Ok(TweakieTool::ContentEdit {
         request: ContentEditRequest {
             reference,
             op,
@@ -279,32 +289,67 @@ fn parse_content_edit(input: &Value) -> Option<TweakieTool> {
     })
 }
 
+/// `desktop.snapshot`: a scope and a background choice. A foreground scope and a background
+/// read contradict each other, so that combination is refused.
+fn parse_snapshot(input: &Value) -> Result<TweakieTool, String> {
+    let object = input
+        .as_object()
+        .ok_or("the arguments must be a JSON object")?;
+    let scope = match object.get("scope") {
+        Some(Value::String(scope)) => match scope.as_str() {
+            "foreground" => SnapshotScope::Foreground,
+            "bound-window" => SnapshotScope::BoundWindow,
+            _ => return Err("`scope` must be `foreground` or `bound-window`".into()),
+        },
+        Some(_) => return Err("`scope` must be `foreground` or `bound-window`".into()),
+        None => return Err("missing required argument `scope`".into()),
+    };
+    let background = parse_background(input)?;
+    if background && scope == SnapshotScope::Foreground {
+        return Err("a `foreground` snapshot cannot be background".into());
+    }
+    Ok(TweakieTool::DesktopSnapshot { scope, background })
+}
+
+/// `desktop.read`: the snapshot and node ids are required non-blank strings.
+fn parse_desktop_read(input: &Value) -> Result<TweakieTool, String> {
+    let object = input
+        .as_object()
+        .ok_or("the arguments must be a JSON object")?;
+    let snapshot = required_text(object, "snapshot")?;
+    let node = required_text(object, "node")?;
+    Ok(TweakieTool::DesktopRead {
+        reference: NodeRef {
+            snapshot: contracts::SnapshotId(snapshot),
+            node: contracts::NodeId(node),
+        },
+        background: parse_background(input)?,
+    })
+}
+
 /// `desktop.act`'s arguments as an [`ActionRequest`]: a non-blank verb, one target and an
-/// optional object of arguments. Anything else is `Unknown`, so the dispatcher answers with a
-/// note instead of running a half-specified action.
-fn parse_act(input: &Value) -> TweakieTool {
-    let unknown = || TweakieTool::Unknown {
-        name: DESKTOP_ACT.into(),
-        input: input.to_string(),
-    };
-    let Some(object) = input.as_object() else {
-        return unknown();
-    };
+/// optional object of arguments. Anything else is refused with the reason, so the dispatcher
+/// answers with a note instead of running a half-specified action.
+fn parse_act(input: &Value) -> Result<TweakieTool, String> {
+    let object = input
+        .as_object()
+        .ok_or("the arguments must be a JSON object")?;
     // A caller that puts a choice under another spelling would have it dropped silently, and an
     // action would run inline instead. Only the declared keys are read; anything else is refused.
     const CALL_KEYS: [&str; 5] = ["verb", "target", "args", "steps", "mode"];
-    if object.keys().any(|key| !CALL_KEYS.contains(&key.as_str())) {
-        return unknown();
+    if let Some(key) = object.keys().find(|key| !CALL_KEYS.contains(&key.as_str())) {
+        return Err(format!(
+            "unknown argument `{key}`; allowed: `verb`, `target`, `args`, `steps`, `mode`"
+        ));
     }
     // The mode is the model's explicit choice; an omitted mode is inline and an unknown value
     // is refused, never inferred from focus, verb or history (ADR-0012).
     let mode = match object.get("mode") {
         None => ActMode::Inline,
-        Some(Value::String(mode)) => match ActMode::parse(mode) {
-            Some(mode) => mode,
-            None => return unknown(),
-        },
-        Some(_) => return unknown(),
+        Some(Value::String(mode)) => {
+            ActMode::parse(mode).ok_or("`mode` must be `inline` or `background`")?
+        }
+        Some(_) => return Err("`mode` must be `inline` or `background`".into()),
     };
     if let Some(steps) = object.get("steps") {
         // A batch names its steps and one mode, and nothing else: a call that sends both shapes
@@ -313,56 +358,68 @@ fn parse_act(input: &Value) -> TweakieTool {
             .iter()
             .any(|key| object.contains_key(*key))
         {
-            return unknown();
+            return Err(
+                "a batch names `steps`; it cannot also name `verb`, `target` or `args`".into(),
+            );
         }
-        let Some(steps) = steps.as_array() else {
-            return unknown();
-        };
-        if steps.len() < 2 || steps.len() > contracts::MAX_ACTIONS_PER_RUN as usize {
-            return unknown();
+        let steps = steps.as_array().ok_or("`steps` must be an array")?;
+        if steps.len() < 2 {
+            return Err("`steps` must name at least two actions".into());
+        }
+        if steps.len() > contracts::MAX_ACTIONS_PER_RUN as usize {
+            return Err(format!(
+                "`steps` must name at most {} actions",
+                contracts::MAX_ACTIONS_PER_RUN
+            ));
         }
         let mut requests = Vec::with_capacity(steps.len());
         for step in steps {
             // One mode covers the batch. A step that names its own mode — or any key outside
             // the declared step shape — is refused rather than dropped and run inline.
             const STEP_KEYS: [&str; 3] = ["verb", "target", "args"];
-            if step
+            if let Some(key) = step
                 .as_object()
-                .is_some_and(|step| step.keys().any(|key| !STEP_KEYS.contains(&key.as_str())))
+                .and_then(|step| step.keys().find(|key| !STEP_KEYS.contains(&key.as_str())))
             {
-                return unknown();
+                return Err(format!(
+                    "a `steps` entry may only name `verb`, `target` and `args`, not `{key}`"
+                ));
             }
-            match parse_act_step(step) {
-                Some(request) => requests.push(request),
-                None => return unknown(),
-            }
+            requests.push(parse_act_step(step)?);
         }
-        return TweakieTool::DesktopActBatch {
+        return Ok(TweakieTool::DesktopActBatch {
             steps: requests,
             mode,
-        };
+        });
     }
-    match parse_act_step(input) {
-        Some(request) => TweakieTool::DesktopAct { request, mode },
-        None => unknown(),
-    }
+    Ok(TweakieTool::DesktopAct {
+        request: parse_act_step(input)?,
+        mode,
+    })
 }
 
 /// One action's arguments: a non-blank verb, one target and an optional object of arguments.
-fn parse_act_step(input: &Value) -> Option<contracts::ActionRequest> {
-    let object = input.as_object()?;
+fn parse_act_step(input: &Value) -> Result<contracts::ActionRequest, String> {
+    let object = input.as_object().ok_or("an action must be a JSON object")?;
     let verb = object
-        .get("verb")?
+        .get("verb")
+        .ok_or("missing required argument `verb`")?
         .as_str()
-        .filter(|verb| !verb.trim().is_empty())?;
-    let target =
-        serde_json::from_value::<contracts::ActionTarget>(object.get("target")?.clone()).ok()?;
+        .filter(|verb| !verb.trim().is_empty())
+        .ok_or("`verb` must be a non-blank string")?;
+    let target = serde_json::from_value::<contracts::ActionTarget>(
+        object
+            .get("target")
+            .ok_or("missing required argument `target`")?
+            .clone(),
+    )
+    .map_err(|_| "`target` must be an action target object".to_string())?;
     let args = match object.get("args") {
         None => serde_json::json!({}),
         Some(value) if value.is_object() => value.clone(),
-        Some(_) => return None,
+        Some(_) => return Err("`args` must be an object".into()),
     };
-    Some(contracts::ActionRequest {
+    Ok(contracts::ActionRequest {
         verb: verb.to_owned(),
         target: Some(target),
         args,
@@ -912,6 +969,7 @@ mod tests {
             TweakieTool::Unknown {
                 name: "web.search".into(),
                 input: r#"{"q":"x"}"#.into(),
+                problem: "`web.search` is not a tool this run offers".into(),
             }
         );
         // Echoed unchanged, so the provider can match the call it made.
@@ -927,12 +985,53 @@ mod tests {
         let broken = TweakieTool::Unknown {
             name: "content.read".into(),
             input: "{not json".into(),
+            problem: "test".into(),
         };
         assert_eq!(tool_input(&broken), serde_json::json!({}));
         let scalar = TweakieTool::Unknown {
             name: "content.read".into(),
             input: "42".into(),
+            problem: "test".into(),
         };
         assert_eq!(tool_input(&scalar), serde_json::json!({}));
+    }
+
+    #[test]
+    fn a_malformed_edit_names_the_arguments_to_correct() {
+        let tool = parse_tool(
+            "content.edit",
+            &serde_json::json!({ "ref": "r-1", "mode": "apply", "proposal_id": "proposal-1" }),
+        );
+        let TweakieTool::Unknown { problem, .. } = tool else {
+            panic!("the call parsed to {tool:?}");
+        };
+        assert!(problem.contains("`op`"), "{problem}");
+        assert!(problem.contains("`value`"), "{problem}");
+        assert!(
+            problem.contains("proposal's own"),
+            "an apply by proposal says to send its fields: {problem}"
+        );
+
+        let tool = parse_tool(
+            "content.edit",
+            &serde_json::json!({ "ref": "r-1", "op": "append", "value": "x", "mode": "apply",
+                                 "expected_version": version("a", "h") }),
+        );
+        let TweakieTool::Unknown { problem, .. } = tool else {
+            panic!("the call parsed to {tool:?}");
+        };
+        assert!(
+            problem.contains("`op` must be `replace` or `insert`"),
+            "{problem}"
+        );
+
+        let tool = parse_tool(
+            "content.edit",
+            &serde_json::json!({ "ref": "r-1", "op": "replace", "value": "x", "mode": "apply" }),
+        );
+        assert!(
+            matches!(&tool, TweakieTool::ContentEdit { request } if request.mode == EditMode::Apply),
+            "an apply without a version still parses; the handler names the missing read: {tool:?}"
+        );
     }
 }

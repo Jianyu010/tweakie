@@ -168,8 +168,13 @@ pub enum TweakieTool {
     },
     /// A call this run does not offer (or whose arguments did not parse). It is never executed:
     /// the dispatcher answers it with an error result the model can correct, and the original
-    /// name and raw arguments are echoed back unchanged (#431).
-    Unknown { name: String, input: String },
+    /// name and raw arguments are echoed back unchanged (#431). `problem` is the specific reason
+    /// the call did not parse, so the result can name the field to correct.
+    Unknown {
+        name: String,
+        input: String,
+        problem: String,
+    },
 }
 
 impl TweakieTool {
@@ -294,6 +299,7 @@ mod tests {
         let unknown = TweakieTool::Unknown {
             name: "web.search".into(),
             input: "{}".into(),
+            problem: "not offered".into(),
         };
         assert_eq!(unknown.name(), "web.search");
     }
