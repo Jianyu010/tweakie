@@ -132,6 +132,8 @@ pub(crate) fn window_title(window: HWND) -> Option<String> {
     if length <= 0 {
         return None;
     }
+    // A title is model-facing evidence, so its size is bounded before it is read.
+    let length = length.min(driver::MAX_WINDOW_TITLE_CHARS as i32);
     let mut buffer = vec![0u16; length as usize + 1];
     // SAFETY: `buffer` has room for `length + 1` UTF-16 code units.
     let copied = unsafe { GetWindowTextW(window, &mut buffer) };

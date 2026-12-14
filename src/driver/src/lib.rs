@@ -270,6 +270,14 @@ pub trait OsDriver: Send + Sync {
         false
     }
 
+    /// Whether this driver can act on a bound window without bringing it forward. `desktop.act`
+    /// asks before the authorization card, so a platform without the capability answers
+    /// `Unsupported` instead of asking the user to authorize an action that cannot run. The
+    /// default is `false`.
+    fn supports_background_act(&self) -> bool {
+        false
+    }
+
     /// The popup windows visible now, for the baseline an `open-menu` read compares against. The
     /// caller samples this before the action and passes it as [`PopupTreeRequest::before`]. The
     /// default reports [`DriverError::Unsupported`].
@@ -597,13 +605,17 @@ pub struct RunningApp {
     pub windows: Option<usize>,
 }
 
+/// The longest window title a driver reports, so a misbehaving app cannot make the listing
+/// arbitrarily large.
+pub const MAX_WINDOW_TITLE_CHARS: usize = 200;
+
 /// One top-level window an app owns, as listed by [`OsDriver::app_windows`]. Identity and
 /// metadata only: nothing here is read from the window's content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppWindow {
     /// An opaque platform window id, meaningful only to this driver.
     pub window: WindowId,
-    /// The window's title, when it has one.
+    /// The window's title, when it has one, bounded to [`MAX_WINDOW_TITLE_CHARS`].
     pub title: Option<String>,
     /// The window still exists. The bound window keeps an entry even while hidden, so its
     /// absence from the visible list is not mistaken for a closed window.

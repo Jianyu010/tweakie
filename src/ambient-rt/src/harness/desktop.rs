@@ -661,11 +661,36 @@ impl ActionGate {
         Arc::clone(&self.driver)
     }
 
-    /// The capture gates for one action in `mode`. Inline keeps its foreground rule; background
-    /// skips only that rule and keeps the allowlist, pause, process and window checks. A
-    /// background action also needs a bound top-level window and an idle session: input in the
-    /// last [`BACKGROUND_IDLE`] may belong to the user, and an action racing it is refused.
+    /// The model-facing preflight for one action in `mode`. Inline keeps its foreground rule;
+    /// background skips only that rule and keeps the allowlist, pause, process and window checks.
+    /// A background action also needs a bound top-level window, a platform that can make it, and
+    /// an idle session: input in the last [`BACKGROUND_IDLE`] may belong to the user, and an
+    /// action racing it is refused.
     pub fn check(&self, mode: ActMode) -> Result<(), Issue> {
+        self.check_capture(mode)?;
+        if mode == ActMode::Background {
+            match self.driver.idle_time() {
+                Ok(Some(idle)) if idle < BACKGROUND_IDLE => {
+                    return Err(Issue::new(
+                        IssueKind::Failed,
+                        "the user was active in the last second; the background action was not run",
+                    ));
+                }
+                Ok(_) | Err(DriverError::Unsupported { .. }) => {}
+                Err(error) => return Err(issue_from(error)),
+            }
+        }
+        Ok(())
+    }
+
+    /// The re-check when the user answers a card. The click itself is the newest session input,
+    /// so the idle wait is not repeated here; it was enforced on the model's request before the
+    /// card appeared. Every other gate still runs.
+    pub fn check_authorized(&self, mode: ActMode) -> Result<(), Issue> {
+        self.check_capture(mode)
+    }
+
+    fn check_capture(&self, mode: ActMode) -> Result<(), Issue> {
         let Some(binding) = &self.binding else {
             return Err(Issue::new(
                 IssueKind::PermissionDenied,
@@ -682,20 +707,21 @@ impl ActionGate {
         match mode {
             ActMode::Inline => check_foreground(&*self.driver, &self.policy, binding, DESKTOP_ACT),
             ActMode::Background => {
+                // A card for an action this platform cannot run would ask the user to
+                // authorize nothing, so the capability answers first.
+                if !self.driver.supports_background_act() {
+                    return Err(Issue::new(
+                        IssueKind::Unsupported,
+                        "this platform cannot act on a window without bringing it forward",
+                    ));
+                }
                 if binding.window.is_none() {
                     return Err(Issue::new(
                         IssueKind::PermissionDenied,
                         "this app exposes no bound top-level window to act in",
                     ));
                 }
-                match self.driver.idle_time() {
-                    Ok(Some(idle)) if idle < BACKGROUND_IDLE => Err(Issue::new(
-                        IssueKind::Failed,
-                        "the user was active in the last second; the background action was not run",
-                    )),
-                    Ok(_) | Err(DriverError::Unsupported { .. }) => Ok(()),
-                    Err(error) => Err(issue_from(error)),
-                }
+                Ok(())
             }
         }
     }
@@ -900,13 +926,17 @@ fn issue_from(error: DriverError) -> Issue {
     error.issue()
 }
 
+/// The listing is model-facing evidence, so a misbehaving app cannot make it arbitrarily large.
+const MAX_LISTED_WINDOWS: usize = 32;
+
 /// One line per window, escaped so a title can never break the line. The id is the window's
 /// opaque handle; the model passes it to no tool today, it only names the window in a summary.
 fn render_windows(windows: &[driver::AppWindow]) -> String {
     if windows.is_empty() {
         return "the bound app has no top-level windows".into();
     }
-    windows
+    let listed = windows.len().min(MAX_LISTED_WINDOWS);
+    let mut lines: Vec<String> = windows[..listed]
         .iter()
         .map(|window| {
             let title = window
@@ -925,8 +955,11 @@ fn render_windows(windows: &[driver::AppWindow]) -> String {
                 }
             )
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect();
+    if windows.len() > listed {
+        lines.push(format!("and {} more windows", windows.len() - listed));
+    }
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -957,6 +990,7 @@ mod tests {
         foreground_pid: u32,
         foreground_id: Option<String>,
         background_read: bool,
+        background_act: bool,
         idle: Option<Duration>,
         app_windows: Vec<driver::AppWindow>,
     }
@@ -982,6 +1016,7 @@ mod tests {
                     foreground_pid: PID,
                     foreground_id: Some(APP.into()),
                     background_read: true,
+                    background_act: true,
                     idle: None,
                     app_windows: Vec::new(),
                 }),
@@ -1057,6 +1092,10 @@ mod tests {
 
         fn supports_background_read(&self) -> bool {
             self.state.lock().unwrap().background_read
+        }
+
+        fn supports_background_act(&self) -> bool {
+            self.state.lock().unwrap().background_act
         }
 
         fn idle_time(&self) -> driver::Result<Option<Duration>> {
@@ -1677,6 +1716,43 @@ mod tests {
             "{}",
             unbound.message
         );
+
+        // The card's click is itself the newest input, so the idle wait is read on the model's
+        // request only; the click-time re-check still enforces every other gate.
+        fake.set(|state| state.idle = Some(Duration::from_millis(10)));
+        assert_eq!(
+            gate.check(ActMode::Background).unwrap_err().kind,
+            IssueKind::Failed
+        );
+        assert!(gate.check_authorized(ActMode::Background).is_ok());
+
+        // A platform that cannot act in the background answers before any card.
+        fake.set(|state| {
+            state.idle = None;
+            state.background_act = false;
+        });
+        let unsupported = gate.check(ActMode::Background).unwrap_err();
+        assert_eq!(unsupported.kind, IssueKind::Unsupported);
+
+        fake.set(|state| state.background_act = true);
+        fake.policy.set(Vec::new());
+        let revoked = gate.check_authorized(ActMode::Background).unwrap_err();
+        assert_eq!(revoked.kind, IssueKind::PermissionDenied);
+    }
+
+    #[test]
+    fn desktop_windows_caps_a_large_listing() {
+        let windows: Vec<_> = (0..MAX_LISTED_WINDOWS + 5)
+            .map(|index| driver::AppWindow {
+                window: WindowId(index as u64 + 1),
+                title: Some(format!("window {index}")),
+                exists: true,
+                foreground: false,
+            })
+            .collect();
+        let text = render_windows(&windows);
+        assert!(text.contains("and 5 more windows"), "{text}");
+        assert_eq!(text.lines().count(), MAX_LISTED_WINDOWS + 1);
     }
 
     #[test]

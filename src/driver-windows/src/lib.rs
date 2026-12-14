@@ -252,6 +252,10 @@ impl OsDriver for WindowsDriver {
         true
     }
 
+    fn supports_background_act(&self) -> bool {
+        true
+    }
+
     // The popup windows visible now, sampled before an open-menu press. The same binding,
     // policy and pause checks as the read, but no tree walk: it only lists the candidates the
     // read must exclude.

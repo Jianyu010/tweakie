@@ -1525,6 +1525,8 @@ mod tests {
         popup_supported: Arc<AtomicBool>,
         /// Whether the driver claims it can send text.
         input_supported: Arc<AtomicBool>,
+        /// Whether the driver claims it can act on a window in the background.
+        background_supported: Arc<AtomicBool>,
         /// Popups visible before the press, the baseline the read must exclude.
         popup_before: Arc<Mutex<Vec<driver::WindowId>>>,
         /// The baseline the popup read was actually given.
@@ -1552,6 +1554,7 @@ mod tests {
         popup: Arc<Mutex<Option<driver::PopupTree>>>,
         popup_supported: Arc<AtomicBool>,
         input_supported: Arc<AtomicBool>,
+        background_supported: Arc<AtomicBool>,
         popup_before: Arc<Mutex<Vec<driver::WindowId>>>,
         menu_before_seen: Arc<Mutex<Vec<driver::WindowId>>>,
         act_windows: Arc<Mutex<Vec<Option<driver::WindowId>>>>,
@@ -1661,6 +1664,10 @@ mod tests {
 
         fn supports_input(&self) -> bool {
             self.input_supported.load(Ordering::SeqCst)
+        }
+
+        fn supports_background_act(&self) -> bool {
+            self.background_supported.load(Ordering::SeqCst)
         }
 
         fn popup_windows(
@@ -1776,6 +1783,7 @@ mod tests {
             popup: Arc::new(Mutex::new(None)),
             popup_supported: Arc::new(AtomicBool::new(true)),
             input_supported: Arc::new(AtomicBool::new(true)),
+            background_supported: Arc::new(AtomicBool::new(true)),
             popup_before: Arc::new(Mutex::new(Vec::new())),
             menu_before_seen: Arc::new(Mutex::new(Vec::new())),
             act_windows: Arc::new(Mutex::new(Vec::new())),
@@ -1795,6 +1803,7 @@ mod tests {
             popup: Arc::clone(&control.popup),
             popup_supported: Arc::clone(&control.popup_supported),
             input_supported: Arc::clone(&control.input_supported),
+            background_supported: Arc::clone(&control.background_supported),
             popup_before: Arc::clone(&control.popup_before),
             menu_before_seen: Arc::clone(&control.menu_before_seen),
             act_windows: Arc::clone(&control.act_windows),
@@ -2239,6 +2248,24 @@ mod tests {
             );
             assert_eq!(control.calls.load(Ordering::SeqCst), 0, "{verb}");
         }
+    }
+
+    #[test]
+    fn a_platform_without_background_act_answers_before_the_card() {
+        let (tools, control) = tools(policy(&["toggle"], &[]), found());
+        control.background_supported.store(false, Ordering::SeqCst);
+        let result = tools.call(
+            &act_call_with(node_request("toggle"), ActMode::Background),
+            &Cancel::default(),
+        );
+        assert_eq!(result.issues[0].kind, IssueKind::Unsupported);
+        assert_eq!(control.calls.load(Ordering::SeqCst), 0);
+        // The refusal is recorded as an outcome, not as a card the user could authorize.
+        let offer = tools.take_offer().expect("the refusal is recorded");
+        assert!(matches!(
+            offer.report.outcome,
+            ActionOutcome::NotDone(ref issue) if issue.kind == IssueKind::Unsupported
+        ));
     }
 
     #[test]

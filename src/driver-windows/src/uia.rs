@@ -2717,16 +2717,9 @@ fn matches_expectation(element: &IUIAutomationElement, expected: &NodeExpectatio
         if is_password(element) {
             return false;
         }
-        let Ok(pattern) = (unsafe {
-            element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-        }) else {
-            return false;
-        };
-        // SAFETY: value read on a live element; no state is changed.
-        let now = unsafe { pattern.CurrentValue() }
-            .ok()
-            .map(|value| bounded_verbatim(&value.to_string(), MAX_ACTION_VALUE_CHARS));
-        if now.as_ref() != Some(value) {
+        // Compare through the same read the snapshot used, so a provider that answers only
+        // through TextPattern or pads its value is not a false conflict.
+        if snapshot_value(element).as_ref() != Some(value) {
             return false;
         }
     }
@@ -3113,7 +3106,7 @@ fn node_from(element: &IUIAutomationElement, display: Option<RECT>) -> UiNode {
     ));
     // A password field never exposes its value, even if its provider offers ValuePattern.
     let value = if role == UiRole::TextField && !is_password(element) {
-        non_empty(bounded(&read_value(element), MAX_NODE_VALUE_CHARS))
+        snapshot_value(element)
     } else {
         None
     };
@@ -3576,6 +3569,12 @@ fn normalize_rect(rect: RECT, display: RECT) -> Option<Rect> {
 
 fn read_value(element: &IUIAutomationElement) -> String {
     try_read_value(element).unwrap_or_default()
+}
+
+/// The value a snapshot records for a text field. A background action compares its expectation
+/// through this same function, so both sides see one bounded, trimmed read.
+fn snapshot_value(element: &IUIAutomationElement) -> Option<String> {
+    non_empty(bounded(&read_value(element), MAX_NODE_VALUE_CHARS))
 }
 
 /// The value through ValuePattern, or the document text through TextPattern. `None` only when
