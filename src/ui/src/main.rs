@@ -3852,6 +3852,7 @@ fn main() {
             commands::history,
             commands::resume,
             commands::clear_history,
+            commands::delete_conversation,
             commands::resize_panel,
             commands::chatbox_activity,
             commands::open_settings_window,

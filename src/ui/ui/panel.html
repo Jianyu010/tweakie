@@ -443,10 +443,14 @@
     @keyframes spin { to { transform: rotate(360deg); } }
     .error { font-size: 12.5px; }
     #history { max-height: 280px; overflow-y: auto; }
-    .past { display: flex; align-items: baseline; width: 100%; gap: 8px; border: 0; background: transparent; text-align: left; padding: 4px 6px; border-radius: 5px; cursor: default; }
+    .past-row { display: flex; align-items: center; gap: 2px; }
+    .past { display: flex; align-items: baseline; flex: 1 1 auto; min-width: 0; gap: 8px; border: 0; background: transparent; text-align: left; padding: 4px 6px; border-radius: 5px; cursor: default; }
     .past:hover { background: var(--pet-hover); }
     .past .title { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .past .sub { font-size: 11px; color: var(--pet-muted); white-space: nowrap; }
+    .past-delete { flex: 0 0 auto; width: 22px; height: 22px; opacity: 0.5; }
+    .past-row:hover .past-delete, .past-delete:focus-visible { opacity: 1; }
+    .past-delete:hover { color: var(--danger); }
     .link { border: 0; background: transparent; padding: 4px 6px; font-size: 11px; cursor: default; }
 
     /* Suggestions are invitations gated by facts the capture actually has. */

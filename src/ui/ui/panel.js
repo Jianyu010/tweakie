@@ -876,17 +876,41 @@ async function showHistory() {
     }));
   } else {
     const rows = items.map((item) => {
-      const row = document.createElement("button");
-      row.className = "past";
-      row.append(
+      const row = document.createElement("div");
+      row.className = "past-row";
+      const open = document.createElement("button");
+      open.type = "button";
+      open.className = "past";
+      open.append(
         Object.assign(document.createElement("span"), { className: "title", textContent: item.title }),
         Object.assign(document.createElement("span"), { className: "sub", textContent: subtitle(item) }),
       );
-      row.onclick = async () => {
+      open.onclick = async () => {
         showingHistory = false;
         await invoke("resume", { id: item.id });
         focusComposer();
       };
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "icon past-delete";
+      remove.title = remove.ariaLabel = tf(
+        t("panel.history.delete-named", "Delete “{title}”"),
+        { title: item.title },
+      );
+      const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      icon.setAttribute("viewBox", "0 0 16 16");
+      icon.setAttribute("aria-hidden", "true");
+      for (const d of ["M3.5 4.5h9", "M6.5 4.5V3h3v1.5", "M5 4.5l.5 8.5h5l.5-8.5"]) {
+        const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        path.setAttribute("d", d);
+        icon.append(path);
+      }
+      remove.append(icon);
+      remove.onclick = async () => {
+        await invoke("delete_conversation", { id: item.id });
+        showHistory();
+      };
+      row.append(open, remove);
       return row;
     });
     const clear = Object.assign(document.createElement("button"), {

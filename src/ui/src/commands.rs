@@ -23,7 +23,7 @@ use contracts::{
 use driver::{Permission, PermissionState};
 use engines::api::Engines;
 use guard::api::{AuthorizationScope, DEFAULT_AUTHORIZATION_BUDGET, Guard, GuardVerdict, Subject};
-use media_manager::api::EvidenceCachePort;
+use media_manager::api::{EvidenceCachePort, HistoryErase};
 use model_call::api::{
     AgentChoice, AgentError, AgentOutput, AgentProvider, AgentRound, AnswerStream,
     ClaudeCodeProvider, ModelConfig,
@@ -2547,6 +2547,30 @@ pub fn resume(app: AppHandle, state: State<'_, App>, id: String) -> Result<(), S
 #[tauri::command]
 pub fn clear_history(state: State<'_, App>) -> Result<(), String> {
     lock(&state.store).clear().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_conversation(
+    app: AppHandle,
+    state: State<'_, App>,
+    id: String,
+) -> Result<(), String> {
+    let target = lock(&state.store)
+        .conversations()
+        .iter()
+        .find(|c| c.id.to_string().eq_ignore_ascii_case(&id))
+        .map(|c| c.id)
+        .ok_or("That conversation is no longer in history.")?;
+    let was_open = lock(&state.session).conversation().id == target;
+    let (report, _) = lock(&state.store).erase(&HistoryErase::Conversation { id: target });
+    if report.conversations == 0 {
+        return Err("That conversation is no longer in history.".to_owned());
+    }
+    // The open conversation cannot stay on screen once its row is gone; a fresh one replaces it.
+    if was_open {
+        new_conversation(app, state);
+    }
+    Ok(())
 }
 
 /// The panel sizes itself to its content.

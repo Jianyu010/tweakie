@@ -392,6 +392,7 @@
   "panel.live.ready": "回答已就绪。",
   "panel.history.empty": "还没有过去的对话。",
   "panel.history.clear": "清除历史记录",
+  "panel.history.delete-named": "删除“{title}”",
   "settings.nav.attention": "{name}，需要注意",
   "settings.model.placeholder.model-openai": "例如 deepseek-chat",
   "settings.model.placeholder.model-claude-default": "Claude Code 的默认模型",
