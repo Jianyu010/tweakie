@@ -134,22 +134,36 @@ impl OpenAiProvider {
     }
 
     /// The tool conversation so far in Chat Completions shape: one assistant message carrying
-    /// every `tool_calls` entry of a turn, then one `tool` message per result. A result's images
-    /// follow after the tool messages as one user message, because a `tool` message is text-only
+    /// every `tool_calls` entry of a turn, then one `tool` message per result. A turn's result
+    /// images follow as one user message once the turn ends, because a `tool` message is text-only
     /// and all results of a turn must stay contiguous (#573).
     fn tool_turns(&self, messages: &mut Vec<Value>, turns: &[AgentMessage]) {
+        fn flush_images(messages: &mut Vec<Value>, images: &mut Vec<Value>) {
+            if !images.is_empty() {
+                messages.push(json!({
+                    "role": "user",
+                    "content": Value::Array(std::mem::take(images)),
+                }));
+            }
+        }
+
         let mut images: Vec<Value> = Vec::new();
         for turn in turns {
             match turn {
-                AgentMessage::AssistantText(text) => match messages.last_mut() {
-                    Some(last)
-                        if last["role"] == "assistant" && last.get("tool_calls").is_none() =>
-                    {
-                        let current = last["content"].as_str().unwrap_or_default();
-                        last["content"] = json!(format!("{current}{text}"));
+                AgentMessage::AssistantText(text) => {
+                    let merge = messages.last().is_some_and(|last| {
+                        last["role"] == "assistant" && last.get("tool_calls").is_none()
+                    });
+                    if merge {
+                        if let Some(last) = messages.last_mut() {
+                            let current = last["content"].as_str().unwrap_or_default();
+                            last["content"] = json!(format!("{current}{text}"));
+                        }
+                    } else {
+                        flush_images(messages, &mut images);
+                        messages.push(json!({ "role": "assistant", "content": text }));
                     }
-                    _ => messages.push(json!({ "role": "assistant", "content": text })),
-                },
+                }
                 AgentMessage::AssistantToolCall(call) => {
                     let call = json!({
                         "id": call.id.0,
@@ -159,18 +173,23 @@ impl OpenAiProvider {
                             "arguments": tool_input(&call.tool).to_string(),
                         },
                     });
-                    match messages.last_mut() {
-                        Some(last) if last["role"] == "assistant" => {
+                    let attach = messages
+                        .last()
+                        .is_some_and(|last| last["role"] == "assistant");
+                    if attach {
+                        if let Some(last) = messages.last_mut() {
                             match last.get_mut("tool_calls").and_then(Value::as_array_mut) {
                                 Some(calls) => calls.push(call),
                                 None => last["tool_calls"] = json!([call]),
                             }
                         }
-                        _ => messages.push(json!({
+                    } else {
+                        flush_images(messages, &mut images);
+                        messages.push(json!({
                             "role": "assistant",
                             "content": Value::Null,
                             "tool_calls": [call],
-                        })),
+                        }));
                     }
                 }
                 AgentMessage::ToolResult(result) => {
@@ -207,9 +226,7 @@ impl OpenAiProvider {
                 }
             }
         }
-        if !images.is_empty() {
-            messages.push(json!({ "role": "user", "content": Value::Array(images) }));
-        }
+        flush_images(messages, &mut images);
     }
 
     /// Earlier turns as alternating text-only user/assistant messages.
@@ -933,6 +950,45 @@ mod tests {
         assert_eq!(messages[4]["role"], "tool");
         assert_eq!(messages[5]["role"], "user");
         assert_eq!(messages[5]["content"][2]["type"], "image_url");
+    }
+
+    #[test]
+    fn images_follow_the_turn_they_belong_to() {
+        let call = |id: &str, reference: &str| ToolCall {
+            id: ToolCallId(id.into()),
+            tool: parse_tool("content.read", &json!({ "ref": reference })),
+        };
+        let result = |call: &ToolCall| contracts::ToolResult {
+            id: call.id.clone(),
+            bundle: packet(),
+            issues: vec![],
+            cached: false,
+            action: None,
+        };
+        let first = call("call_1", "r-1");
+        let second = call("call_2", "r-2");
+        let request = provider().make_round_request(&round_with(vec![
+            AgentMessage::AssistantToolCall(first.clone()),
+            AgentMessage::ToolResult(result(&first)),
+            AgentMessage::AssistantToolCall(second.clone()),
+            AgentMessage::ToolResult(result(&second)),
+        ]));
+
+        let messages = request.body["messages"].as_array().unwrap();
+        let roles: Vec<_> = messages.iter().map(|m| m["role"].as_str()).collect();
+        assert_eq!(
+            roles,
+            [
+                Some("system"),
+                Some("user"),
+                Some("assistant"),
+                Some("tool"),
+                Some("user"),
+                Some("assistant"),
+                Some("tool"),
+                Some("user"),
+            ]
+        );
     }
 
     #[test]

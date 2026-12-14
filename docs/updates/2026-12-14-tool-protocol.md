@@ -13,15 +13,15 @@
   with an error result and never executed.
 
   The OpenAI adapter declares tools as function schemas, replays one assistant message carrying
-  every `tool_calls` entry of a turn plus one `tool` message per result, and collects the
-  results' images into a user message after the last `tool` message because a `tool` message is
-  text-only and results of a turn stay contiguous. Streamed `tool_calls` deltas are assembled by
-  index, with the id, name and arguments split across chunks; a call that arrives without an id
-  gets a generated one. A provider that writes markup instead of `tool_calls` uses the same parse
-  as the Messages API.
+  every `tool_calls` entry of a turn plus one `tool` message per result, and appends the turn's
+  result images as a user message once the turn ends, because a `tool` message is text-only and
+  results of a turn stay contiguous. Streamed `tool_calls` deltas are assembled by index, with
+  the id, name and arguments split across chunks; a call that arrives without an id gets a
+  generated one. A provider that writes markup instead of `tool_calls` uses the same parse as the
+  Messages API.
 
   Local gates pass: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets --locked
-  -- -D warnings`; `cargo test --workspace --locked` (2,569 passed); and, with
+  -- -D warnings`; `cargo test --workspace --locked` (2,570 passed); and, with
   `PYTHONUTF8=1 py -3.12`, `scripts/ci_layers.py` (19 crates), `scripts/ci_i18n.py` (630 keys),
   `scripts/ci_usecases.py` (7 scenarios, 62 cases) and the script tests (382 passed). Unit tests
   cover the capability, a complete call split across deltas, an ASCII-bar opener, the prose
