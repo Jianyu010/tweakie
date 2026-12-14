@@ -950,7 +950,8 @@ async function showHistory(error = null) {
     });
     clear.onclick = async () => {
       await invoke("clear_history");
-      showHistory();
+      // The user may have left history while the store cleared.
+      if (showingHistory) showHistory();
     };
     historyEl.replaceChildren(...rows, clear);
   }
