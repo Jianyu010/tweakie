@@ -13,6 +13,8 @@ when a person selects it on Windows. The policy fixture grants nothing, so a bac
 the bound window reaches the authorization card instead of the engine: nothing dispatches, the
 summary reports that the action waits for authorization, and the run never falls back to inline
 or retries itself. desktop.windows still lists the bound window while another app is in front.
+The action waits for a one-second idle session, so run the case while the desktop is
+idle; any keyboard or pointer input in the preceding second refuses it.
 """
 
 [setup]
@@ -35,7 +37,7 @@ snapshot = "controls"
 open = { app = "notepad.exe", file = "../../fixtures/note.txt" }
 
 [[steps]]
-wait = 1.5
+wait = 3.0
 
 [[steps]]
 act = { node = "toggle", verb = "toggle", mode = "background", expect = "needs-authorization" }

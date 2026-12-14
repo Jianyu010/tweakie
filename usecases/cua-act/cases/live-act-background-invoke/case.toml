@@ -14,6 +14,8 @@ second app in front, and invokes the fixture's button in `background` mode under
 grant. Invoke exposes no state to re-read, so the receipt is held to `dispatched`; desktop.windows
 then lists the bound window as existing and not in front, which is the observed proof that the
 action did not raise or focus it.
+The action waits for a one-second idle session, so run the case while the desktop is
+idle; any keyboard or pointer input in the preceding second refuses it.
 """
 
 [setup]
@@ -36,7 +38,7 @@ snapshot = "controls"
 open = { app = "notepad.exe", file = "../../fixtures/note.txt" }
 
 [[steps]]
-wait = 1.5
+wait = 3.0
 
 [[steps]]
 act = { node = "button", verb = "invoke", mode = "background", expect = "dispatched" }

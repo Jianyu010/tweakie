@@ -1514,6 +1514,8 @@ pub struct NodeActionRequest {
 /// (for example a provider that reports no selection) is not compared, never treated as absent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NodeExpectation {
+    /// The role the snapshot recorded; it selects the same value read the snapshot used.
+    pub role: UiRole,
     pub enabled: bool,
     pub state: NodeState,
 }

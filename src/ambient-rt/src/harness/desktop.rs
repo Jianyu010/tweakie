@@ -433,8 +433,8 @@ impl DesktopTools {
 
     /// List the bound app's top-level windows. Only the app the ask captured is listed, and the
     /// read passes the same capture binding checks as a tree read; it never raises, focuses or
-    /// screenshots a window. The bound window stays listed while hidden, so a background action
-    /// can still name it and see it is not in front.
+    /// screenshots a window. The bound window leads the list and stays listed while hidden, so a
+    /// background action can still name it and see it is not in front.
     fn windows(&self, call: &ToolCall, cancel: &Cancel) -> ToolResult {
         if cancel.is_cancelled() {
             return cancelled(call);
@@ -468,6 +468,14 @@ impl DesktopTools {
                 exists,
                 foreground: false,
             });
+        }
+        // The bound window is the one the proof depends on, so it leads the list and is never
+        // cut by the render cap.
+        if let Some(bound) = binding.window
+            && let Some(index) = windows.iter().position(|window| window.window == bound)
+        {
+            let bound_window = windows.remove(index);
+            windows.insert(0, bound_window);
         }
         let text = render_windows(&windows);
         let evidence = evidence(
@@ -1738,6 +1746,38 @@ mod tests {
         fake.policy.set(Vec::new());
         let revoked = gate.check_authorized(ActMode::Background).unwrap_err();
         assert_eq!(revoked.kind, IssueKind::PermissionDenied);
+    }
+
+    #[test]
+    fn desktop_windows_keeps_the_bound_window_when_the_list_is_capped() {
+        let fake = std::sync::Arc::new(Fake::new(tree()));
+        fake.set(|state| {
+            state.app_windows = (0..MAX_LISTED_WINDOWS + 8)
+                .map(|index| driver::AppWindow {
+                    window: WindowId(index as u64 + 10),
+                    title: Some(format!("window {index}")),
+                    exists: true,
+                    foreground: false,
+                })
+                .collect();
+            state.app_windows.push(driver::AppWindow {
+                window: WINDOW,
+                title: Some("Bound".into()),
+                exists: true,
+                foreground: false,
+            });
+        });
+        let tools = tools(&fake);
+        let result = call(&tools, TweakieTool::DesktopWindows);
+        let EvidenceContent::Text(text) = &result.bundle.evidence[0].content else {
+            panic!("windows evidence is text");
+        };
+        assert!(
+            text.starts_with("window 7: \"Bound\", exists, not foreground"),
+            "{text}"
+        );
+        assert!(text.contains("more windows"), "{text}");
+        assert_eq!(text.lines().count(), MAX_LISTED_WINDOWS + 1);
     }
 
     #[test]

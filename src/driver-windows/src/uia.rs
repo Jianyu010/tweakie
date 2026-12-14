@@ -2717,9 +2717,14 @@ fn matches_expectation(element: &IUIAutomationElement, expected: &NodeExpectatio
         if is_password(element) {
             return false;
         }
-        // Compare through the same read the snapshot used, so a provider that answers only
-        // through TextPattern or pads its value is not a false conflict.
-        if snapshot_value(element).as_ref() != Some(value) {
+        // Compare through the same read the snapshot recorded for this role, so a provider that
+        // answers only through TextPattern or pads its value is not a false conflict.
+        let now = if expected.role == UiRole::TextField {
+            snapshot_value(element)
+        } else {
+            pattern_value(element)
+        };
+        if now.as_ref() != Some(value) {
             return false;
         }
     }
@@ -3323,9 +3328,7 @@ fn pattern_facts(
                     return Some(facts);
                 }
                 ready(deadline)?;
-                facts.value = unsafe { pattern.CurrentValue() }
-                    .ok()
-                    .map(|value| bounded_verbatim(&value.to_string(), MAX_ACTION_VALUE_CHARS));
+                facts.value = value_of(&pattern);
             }
             Some(facts)
         }
@@ -3575,6 +3578,23 @@ fn read_value(element: &IUIAutomationElement) -> String {
 /// through this same function, so both sides see one bounded, trimmed read.
 fn snapshot_value(element: &IUIAutomationElement) -> Option<String> {
     non_empty(bounded(&read_value(element), MAX_NODE_VALUE_CHARS))
+}
+
+/// The value a snapshot records for a non-text role: ValuePattern only, byte-for-byte, bounded.
+/// The expectation compares through this same path.
+fn pattern_value(element: &IUIAutomationElement) -> Option<String> {
+    // SAFETY: pattern read on a live element; no state is changed.
+    let pattern =
+        unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+            .ok()?;
+    value_of(&pattern)
+}
+
+fn value_of(pattern: &IUIAutomationValuePattern) -> Option<String> {
+    // SAFETY: state read on a live element; no state is changed.
+    unsafe { pattern.CurrentValue() }
+        .ok()
+        .map(|value| bounded_verbatim(&value.to_string(), MAX_ACTION_VALUE_CHARS))
 }
 
 /// The value through ValuePattern, or the document text through TextPattern. `None` only when

@@ -365,6 +365,7 @@ impl ActionEngine for QuietNodeEngine {
             // confirm the target still matches what this snapshot recorded before it acts.
             expected: if mode == ActMode::Background {
                 Some(NodeExpectation {
+                    role: before_node.map(|node| node.role).unwrap_or_default(),
                     enabled: before_node.is_some_and(|node| node.enabled),
                     state: before.clone().unwrap_or_default(),
                 })

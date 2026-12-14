@@ -154,8 +154,10 @@ impl ActionRenewal {
         // The action passed the gate before it ran, but this read happens after it; re-run the
         // same capture gates `desktop.read`'s refresh does, so an allowance revoked, a pause
         // turned on or a window changed during the action is not read around. A background
-        // action's re-read also skips the foreground rule, exactly as its action did.
-        self.gate.check(mode)?;
+        // action's re-read also skips the foreground rule, exactly as its action did. The wait
+        // belongs to the request, not this re-read: a card-authorized action renews right after
+        // the click, which is itself input.
+        self.gate.check_authorized(mode)?;
         let Some(binding) = self.gate.binding() else {
             return Err(Issue::new(
                 IssueKind::PermissionDenied,
@@ -221,7 +223,7 @@ impl ActionRenewal {
         if NodeVerb::parse(&request.verb) != Some(NodeVerb::OpenMenu) {
             return Ok(Vec::new());
         }
-        self.gate.check(mode)?;
+        self.gate.check_authorized(mode)?;
         let Some(binding) = self.gate.binding() else {
             return Err(Issue::new(
                 IssueKind::PermissionDenied,
@@ -248,7 +250,7 @@ impl ActionRenewal {
     /// without one is refused instead of replacing the bound window. `before` are the popup
     /// windows that were already visible before the press.
     fn renew_menu(&self, before: &[driver::WindowId], mode: ActMode) -> Result<Renewed, Issue> {
-        self.gate.check(mode)?;
+        self.gate.check_authorized(mode)?;
         let Some(binding) = self.gate.binding() else {
             return Err(Issue::new(
                 IssueKind::PermissionDenied,
@@ -1543,6 +1545,8 @@ mod tests {
         foreground: Arc<AtomicBool>,
         /// The tree the renewal read returns, so a scroll-to can find its target in it.
         tree: Arc<Mutex<driver::UiNode>>,
+        /// How long since the last session input; `None` when the driver cannot tell.
+        idle: Arc<Mutex<Option<std::time::Duration>>>,
         allowlist: CapturePolicy,
     }
 
@@ -1564,6 +1568,7 @@ mod tests {
         paused: Arc<AtomicBool>,
         foreground: Arc<AtomicBool>,
         tree: Arc<Mutex<driver::UiNode>>,
+        idle: Arc<Mutex<Option<std::time::Duration>>>,
     }
 
     impl OsDriver for NoDriver {
@@ -1620,7 +1625,7 @@ mod tests {
         }
 
         fn idle_time(&self) -> driver::Result<Option<std::time::Duration>> {
-            Ok(None)
+            Ok(*self.idle.lock().unwrap())
         }
 
         fn selected_text(&self, _: Option<&driver::FocusedApp>) -> driver::Result<Option<String>> {
@@ -1793,6 +1798,7 @@ mod tests {
             paused: Arc::new(AtomicBool::new(false)),
             foreground: Arc::new(AtomicBool::new(true)),
             tree: Arc::new(Mutex::new(driver::UiNode::default())),
+            idle: Arc::new(Mutex::new(None)),
             allowlist,
         };
         let driver: Arc<dyn OsDriver> = Arc::new(NoDriver {
@@ -1813,6 +1819,7 @@ mod tests {
             paused: Arc::clone(&control.paused),
             foreground: Arc::clone(&control.foreground),
             tree: Arc::clone(&control.tree),
+            idle: Arc::clone(&control.idle),
         });
         let snapshots = Arc::new(Fixed::new(resolution));
         let resolver: Arc<dyn SnapshotResolver> = snapshots.clone();
@@ -2266,6 +2273,22 @@ mod tests {
             offer.report.outcome,
             ActionOutcome::NotDone(ref issue) if issue.kind == IssueKind::Unsupported
         ));
+    }
+
+    #[test]
+    fn a_background_renewal_is_not_refused_by_the_click_that_authorized_it() {
+        let (tools, control) = tools(policy(&["scroll"], &[]), found());
+        // The click that authorizes or confirms the action is itself the newest session input,
+        // and the renewal follows it at once.
+        *control.idle.lock().unwrap() = Some(std::time::Duration::from_millis(10));
+        let renewed = tools
+            .action_renewal()
+            .renew(false, ActMode::Background)
+            .expect("the renewal reads after the click");
+        assert!(renewed.text.starts_with("snapshot "), "{}", renewed.text);
+        assert_eq!(control.tree_reads.load(Ordering::SeqCst), 1);
+        // The model's request still waits for the idle session.
+        assert!(tools.gate.check(ActMode::Background).is_err());
     }
 
     #[test]
