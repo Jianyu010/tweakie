@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use contracts::{ToolCall, ToolCallId};
 use serde_json::{Map, Value};
 
-use crate::tools::parse_tool;
+use crate::tools::parse_function;
 
 pub(crate) const TOOL_MARKUP_MESSAGE: &str = "The model wrote tool calls as text instead of using the tool protocol. Step-by-step cannot \
      continue; retry, or choose an agent that supports Tweakie's tools.";
@@ -147,7 +147,7 @@ fn parse_call(text: &str) -> Option<(ToolCall, &str)> {
     Some((
         ToolCall {
             id: next_id("toolu_text"),
-            tool: parse_tool(name, &Value::Object(input)),
+            tool: parse_function(name, &Value::Object(input)),
         },
         tail,
     ))

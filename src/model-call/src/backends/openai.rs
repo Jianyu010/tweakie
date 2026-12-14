@@ -22,7 +22,7 @@ use crate::http::{ApiRequest, LineBuffer};
 use crate::model::{ModelConfig, env_value, openai_chat_endpoint};
 use crate::prompt::TweakiePrompt;
 use crate::stream::{AnswerStream, Sink};
-use crate::tools::{parse_tool, tool_input};
+use crate::tools::{function_name, parse_function, tool_input};
 
 use super::anthropic::action_text;
 use super::tool_text::{Ready, TOOL_MARKUP_MESSAGE, TextGuard, next_id};
@@ -168,7 +168,7 @@ impl OpenAiProvider {
                         "id": call.id.0,
                         "type": "function",
                         "function": {
-                            "name": call.tool.name(),
+                            "name": function_name(call.tool.name()),
                             "arguments": tool_input(&call.tool).to_string(),
                         },
                     });
@@ -257,7 +257,7 @@ fn tools(specs: &[AgentToolSpec]) -> Value {
                 json!({
                     "type": "function",
                     "function": {
-                        "name": spec.name,
+                        "name": function_name(&spec.name),
                         "description": spec.description,
                         "parameters": spec.input_schema,
                     },
@@ -525,7 +525,7 @@ impl ToolCalls {
                 };
                 ToolCall {
                     id,
-                    tool: parse_tool(&part.name, &input),
+                    tool: parse_function(&part.name, &input),
                 }
             })
             .collect()
@@ -661,6 +661,7 @@ pub(crate) mod sse {
 mod tests {
     use super::sse::{Event, parse};
     use super::*;
+    use crate::tools::parse_tool;
     use contracts::ContextBundle;
 
     fn packet() -> ContextBundle {
@@ -917,7 +918,8 @@ mod tests {
         let request = provider().make_round_request(&round);
 
         assert_eq!(request.body["tools"][0]["type"], "function");
-        assert_eq!(request.body["tools"][0]["function"]["name"], "content.read");
+        // Chat Completions names may not contain a dot.
+        assert_eq!(request.body["tools"][0]["function"]["name"], "content_read");
         assert_eq!(
             request.body["tools"][0]["function"]["parameters"]["required"][0],
             "ref"
@@ -932,7 +934,7 @@ mod tests {
         assert_eq!(assistant["tool_calls"][0]["id"], "call_1");
         assert_eq!(
             assistant["tool_calls"][0]["function"]["name"],
-            "content.read"
+            "content_read"
         );
         assert_eq!(
             assistant["tool_calls"][0]["function"]["arguments"],
@@ -1102,6 +1104,20 @@ mod tests {
         assert_eq!(calls[0].id.0, "call_a");
         assert!(matches!(
             calls[0].tool,
+            contracts::TweakieTool::ContentRead { .. }
+        ));
+    }
+
+    #[test]
+    fn a_function_name_spelling_is_parsed_back_to_the_catalog_tool() {
+        let line = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"content_read","arguments":"{\"ref\":\"r-1\"}"}}]}}]}"#;
+        let mut calls = ToolCalls::default();
+        let event = parse(line).expect("a tool delta");
+        for delta in &event.tool_calls {
+            calls.on_delta(delta);
+        }
+        assert!(matches!(
+            calls.finish()[0].tool,
             contracts::TweakieTool::ContentRead { .. }
         ));
     }

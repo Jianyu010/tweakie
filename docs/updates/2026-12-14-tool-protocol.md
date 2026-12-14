@@ -14,10 +14,12 @@
   carries no call id, so one is generated; an unknown name or argument is `Unknown`, answered
   with an error result and never executed.
 
-  The OpenAI adapter declares tools as function schemas, replays one assistant message carrying
-  every `tool_calls` entry of a turn plus one `tool` message per result, and appends the turn's
-  result images as a user message once the turn ends, because a `tool` message is text-only and
-  results of a turn stay contiguous. Streamed `tool_calls` deltas are assembled by index, with
+  The OpenAI adapter declares tools as function schemas, using the function-name spelling of a
+  dotted tool (`content_read`) because a Chat Completions name may not contain a dot; an incoming
+  call in either spelling parses back to the catalog tool. It replays one assistant message
+  carrying every `tool_calls` entry of a turn plus one `tool` message per result, and appends the
+  turn's result images as a user message once the turn ends, because a `tool` message is
+  text-only and results of a turn stay contiguous. Streamed `tool_calls` deltas are assembled by index, with
   the id, name and arguments split across chunks; an endpoint that omits the index is keyed by
   id, and an index that arrives on a later fragment joins the call it started, so one call is
   never split. A call that arrives without an id gets a generated one. A provider that writes
@@ -26,14 +28,14 @@
   closed rather than silently dropping the user's step-by-step choice.
 
   Local gates pass: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets --locked
-  -- -D warnings`; `cargo test --workspace --locked` (2,576 passed); and, with
+  -- -D warnings`; `cargo test --workspace --locked` (2,578 passed); and, with
   `PYTHONUTF8=1 py -3.12`, `scripts/ci_layers.py` (19 crates), `scripts/ci_i18n.py` (630 keys),
   `scripts/ci_usecases.py` (7 scenarios, 62 cases) and the script tests (382 passed). Unit tests
   cover the capability, a complete call split across deltas, an ASCII-bar opener, the prose
   before a marker, truncated calls, malformed markup, a non-string parameter, every invoke of a
   block, a value that names `invoke>`, edge whitespace in a string value, the round request and
-  replay shape, parallel calls with their images, delta assembly by index or id, and a missing
-  id. Both ignored live tests completed a read, a failed result and a round-two answer
+  replay shape, parallel calls with their images, the function-name spelling, delta assembly by
+  index or id, and a missing id. Both ignored live tests completed a read, a failed result and a round-two answer
   against the configured relay, one over the Messages API and one over Chat Completions.
   `capability-disabled` now names Claude Code only, since both URL backends run the loop.
   Closes [#573](https://github.com/Jianyu010/tweakie/issues/573).

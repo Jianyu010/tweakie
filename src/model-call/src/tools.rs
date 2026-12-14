@@ -111,6 +111,22 @@ pub(crate) fn tool_input(tool: &TweakieTool) -> Value {
     }
 }
 
+/// A tool name in the Chat Completions function-name form, whose pattern allows no dot.
+pub(crate) fn function_name(name: &str) -> String {
+    name.replace('.', "_")
+}
+
+/// A provider's call as the typed surface, accepting either the catalog spelling (`content.read`)
+/// or the function-name spelling (`content_read`) a Chat Completions model saw. Otherwise like
+/// [`parse_tool`].
+pub(crate) fn parse_function(name: &str, input: &Value) -> TweakieTool {
+    let direct = parse_tool(name, input);
+    if matches!(direct, TweakieTool::Unknown { .. }) && name.contains('_') {
+        return parse_tool(&name.replace('_', "."), input);
+    }
+    direct
+}
+
 /// A provider's call as the typed surface. An unknown name or a missing argument becomes
 /// `TweakieTool::Unknown`: it is answered with an error result, never executed (P2 §6.4).
 pub(crate) fn parse_tool(name: &str, input: &Value) -> TweakieTool {
@@ -625,6 +641,19 @@ mod tests {
         assert_eq!(windows, TweakieTool::DesktopWindows);
         assert_eq!(windows.name(), "desktop.windows");
         assert_eq!(tool_input(&windows), serde_json::json!({}));
+    }
+
+    #[test]
+    fn a_function_name_spelling_parses_to_the_catalog_tool() {
+        assert_eq!(function_name("desktop.windows"), "desktop_windows");
+        assert_eq!(
+            parse_function("desktop_windows", &serde_json::json!({})),
+            TweakieTool::DesktopWindows
+        );
+        assert_eq!(
+            parse_function("content.read", &serde_json::json!({ "ref": "r-1" })).name(),
+            "content.read"
+        );
     }
 
     #[test]
