@@ -78,7 +78,7 @@ pub fn desktop_act_spec() -> AgentToolSpec {
                     "type": "string",
                     "enum": ["inline", "background"],
                     "default": "inline",
-                    "description": "How the action runs relative to the user's foreground: `inline` (the default) acts in the bound window while the app stays in front. `background` is not open yet; until it is, a background call is refused before anything runs. One mode covers a whole batch."
+                    "description": "How the action runs relative to the user's foreground: `inline` (the default) acts in the bound window while the app stays in front. `background` acts on the bound window while another window may be in front, without focusing or raising it; only `invoke`, `set-value`, `toggle`, `select`, `expand`, `collapse`, `scroll` and `scroll-to` qualify, and a background grant is separate from an inline one. One mode covers a whole batch."
                 }
             },
             "additionalProperties": false,
@@ -149,13 +149,13 @@ impl ActionRenewal {
     /// exactly one new read is installed; a failed read leaves the references expired instead of
     /// keeping the old tree resolvable. One bounded local read, no retry. The tree is copied out
     /// only when `keep_tree` is set: a scroll-to matches against it, a plain scroll does not.
-    fn renew(&self, keep_tree: bool) -> Result<Renewed, Issue> {
+    fn renew(&self, keep_tree: bool, mode: ActMode) -> Result<Renewed, Issue> {
         self.snapshots.expire();
         // The action passed the gate before it ran, but this read happens after it; re-run the
         // same capture gates `desktop.read`'s refresh does, so an allowance revoked, a pause
-        // turned on or a window changed during the action is not read around. A renewal is a
-        // bound-window read of an inline action until background read opens.
-        self.gate.check(ActMode::Inline)?;
+        // turned on or a window changed during the action is not read around. A background
+        // action's re-read also skips the foreground rule, exactly as its action did.
+        self.gate.check(mode)?;
         let Some(binding) = self.gate.binding() else {
             return Err(Issue::new(
                 IssueKind::PermissionDenied,
@@ -166,6 +166,7 @@ impl ActionRenewal {
             expected_pid: Some(binding.pid),
             expected_window: binding.window,
             expected_started_at: binding.started_at,
+            allow_background: mode == ActMode::Background,
             ..UiTreeRequest::default()
         };
         let root = self
@@ -212,11 +213,15 @@ impl ActionRenewal {
     /// The popup windows visible before an `open-menu` press, so its read can accept only a
     /// window that appeared after it. Every other verb has no baseline. A failed sample refuses
     /// the press: without it a window that was already open could be installed as the menu.
-    pub fn menu_baseline(&self, request: &ActionRequest) -> Result<Vec<driver::WindowId>, Issue> {
+    pub fn menu_baseline(
+        &self,
+        request: &ActionRequest,
+        mode: ActMode,
+    ) -> Result<Vec<driver::WindowId>, Issue> {
         if NodeVerb::parse(&request.verb) != Some(NodeVerb::OpenMenu) {
             return Ok(Vec::new());
         }
-        self.gate.check(ActMode::Inline)?;
+        self.gate.check(mode)?;
         let Some(binding) = self.gate.binding() else {
             return Err(Issue::new(
                 IssueKind::PermissionDenied,
@@ -242,8 +247,8 @@ impl ActionRenewal {
     /// is not evidence that its tree changed. Only a tree with a menu role installs, so a popup
     /// without one is refused instead of replacing the bound window. `before` are the popup
     /// windows that were already visible before the press.
-    fn renew_menu(&self, before: &[driver::WindowId]) -> Result<Renewed, Issue> {
-        self.gate.check(ActMode::Inline)?;
+    fn renew_menu(&self, before: &[driver::WindowId], mode: ActMode) -> Result<Renewed, Issue> {
+        self.gate.check(mode)?;
         let Some(binding) = self.gate.binding() else {
             return Err(Issue::new(
                 IssueKind::PermissionDenied,
@@ -325,6 +330,7 @@ impl ActionRenewal {
         request: &ActionRequest,
         report: &mut ActionReport,
         menu_before: &[driver::WindowId],
+        mode: ActMode,
     ) {
         let verb = NodeVerb::parse(&request.verb);
         if !report.receipt.dispatched {
@@ -333,7 +339,7 @@ impl ActionRenewal {
         match verb {
             Some(NodeVerb::Scroll | NodeVerb::ScrollTo) => {
                 let scroll_to = verb == Some(NodeVerb::ScrollTo);
-                match self.renew(scroll_to) {
+                match self.renew(scroll_to, mode) {
                     Ok(renewed) => apply_scroll_to_match(request, report, &renewed),
                     Err(issue) => report.receipt.issues.push(Issue::new(
                         IssueKind::Downgraded,
@@ -345,7 +351,7 @@ impl ActionRenewal {
                     )),
                 }
             }
-            Some(NodeVerb::OpenMenu) => match self.renew_menu(menu_before) {
+            Some(NodeVerb::OpenMenu) => match self.renew_menu(menu_before, mode) {
                 Ok(_) => mark_menu_verified(report),
                 Err(issue) => report.receipt.issues.push(Issue::new(
                     issue.kind,
@@ -737,6 +743,21 @@ impl ActTools {
                     ),
                 );
             }
+            if mode == ActMode::Background && !verb.background_allowed() {
+                return self.refused_batch(
+                    call,
+                    steps,
+                    mode,
+                    step_issue(
+                        index,
+                        total,
+                        Issue::new(
+                            IssueKind::Unsupported,
+                            format!("`{}` runs only inline, in the foreground", verb.as_str()),
+                        ),
+                    ),
+                );
+            }
             if matches!(
                 verb,
                 NodeVerb::Scroll | NodeVerb::ScrollTo | NodeVerb::OpenMenu
@@ -803,7 +824,7 @@ impl ActTools {
         }
         // Refuse the card early when a last open-menu step's popup list cannot be sampled at
         // all. The press happens after the card, so the panel samples again just before it.
-        if let Err(issue) = self.action_renewal().menu_baseline(&steps[total - 1]) {
+        if let Err(issue) = self.action_renewal().menu_baseline(&steps[total - 1], mode) {
             return self.refused_batch(call, steps, mode, issue);
         }
         // Guard asks for the batch's one confirmation; nothing runs until the panel confirms the
@@ -880,12 +901,16 @@ impl ActTools {
         }
     }
 
-    fn renew_after_scroll(&self, keep_tree: bool) -> Result<Renewed, Issue> {
-        self.action_renewal().renew(keep_tree)
+    fn renew_after_scroll(&self, keep_tree: bool, mode: ActMode) -> Result<Renewed, Issue> {
+        self.action_renewal().renew(keep_tree, mode)
     }
 
-    fn renew_after_menu(&self, before: &[driver::WindowId]) -> Result<Renewed, Issue> {
-        ActionRenewal::renew_menu(&self.action_renewal(), before)
+    fn renew_after_menu(
+        &self,
+        before: &[driver::WindowId],
+        mode: ActMode,
+    ) -> Result<Renewed, Issue> {
+        ActionRenewal::renew_menu(&self.action_renewal(), before, mode)
     }
 
     /// The follow-up audit line for an action a renewal verified. A log gap is a note on a
@@ -967,6 +992,19 @@ fn cancelled_issue() -> Issue {
     )
 }
 
+/// A background call may only ask for a verb that does not depend on the foreground. The
+/// allowlist is exhaustive: an unknown verb is refused too, never treated as background-safe.
+fn background_refusal(request: &ActionRequest, mode: ActMode) -> Option<Issue> {
+    (mode == ActMode::Background
+        && !NodeVerb::parse(&request.verb).is_some_and(NodeVerb::background_allowed))
+    .then(|| {
+        Issue::new(
+            IssueKind::Unsupported,
+            format!("`{}` runs only inline, in the foreground", request.verb),
+        )
+    })
+}
+
 /// A batch step's failure, named by its position so the model can tell which action stopped it.
 fn step_issue(index: usize, total: usize, issue: Issue) -> Issue {
     Issue::new(
@@ -1029,6 +1067,9 @@ impl ToolDispatchPort for ActTools {
                     "the run was cancelled before the act ran",
                 ),
             );
+        }
+        if let Some(issue) = background_refusal(request, mode) {
+            return self.refused(call, request, mode, issue);
         }
         let Some(ActionTarget::Node(reference)) = &request.target else {
             return self.refused(
@@ -1205,7 +1246,7 @@ impl ToolDispatchPort for ActTools {
             );
         }
         // Sampled before the press; the read accepts only a window absent here.
-        let menu_before = match self.action_renewal().menu_baseline(request) {
+        let menu_before = match self.action_renewal().menu_baseline(request, mode) {
             Ok(before) => before,
             Err(issue) => return self.refused(call, request, mode, issue),
         };
@@ -1217,7 +1258,7 @@ impl ToolDispatchPort for ActTools {
         let scroll_to = verb == Some(NodeVerb::ScrollTo);
         let renewed = match verb {
             Some(NodeVerb::Scroll | NodeVerb::ScrollTo) if report.receipt.dispatched => {
-                match self.renew_after_scroll(scroll_to) {
+                match self.renew_after_scroll(scroll_to, mode) {
                     Ok(renewed) => {
                         apply_scroll_to_match(request, &mut report, &renewed);
                         // The result audit was written at dispatch, before this read; one
@@ -1241,7 +1282,7 @@ impl ToolDispatchPort for ActTools {
                 }
             }
             Some(NodeVerb::OpenMenu) if report.receipt.dispatched => {
-                match self.renew_after_menu(&menu_before) {
+                match self.renew_after_menu(&menu_before, mode) {
                     Ok(renewed) => {
                         mark_menu_verified(&mut report);
                         self.record_verification(&mut report, request, &app, mode);
@@ -2129,28 +2170,32 @@ mod tests {
     }
 
     #[test]
-    fn background_mode_is_refused_before_any_action_or_card() {
-        let (single, control) = tools(policy(&["invoke"], &[]), found());
+    fn a_background_action_without_a_background_grant_asks_for_authorization() {
+        // Nothing grants the verb in the background, so the call reaches the card, not the
+        // engine: a background grant is a separate authorization from an inline one.
+        let (single, control) = tools(ActionPolicy::default(), found());
         let result = single.call(
             &act_call_with(node_request("invoke"), ActMode::Background),
             &Cancel::default(),
         );
-        assert_eq!(result.issues[0].kind, IssueKind::Unsupported);
-        assert!(
-            result.issues[0]
-                .message
-                .contains("background mode is not open yet"),
-            "{}",
-            result.issues[0].message
-        );
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
         assert_eq!(control.calls.load(Ordering::SeqCst), 0);
-        // The panel still records the refusal, with the mode the call named.
-        let offer = single.take_offer().expect("the refused action is visible");
+        let offer = single
+            .take_offer()
+            .expect("the background offer is visible");
         assert_eq!(offer.mode, ActMode::Background);
-        assert!(matches!(offer.report.outcome, ActionOutcome::NotDone(_)));
+        assert!(matches!(
+            offer.report.outcome,
+            ActionOutcome::NeedsAuthorization
+        ));
 
-        // A batch carries the same one mode and is refused the same way, before any step.
-        let (batched, control) = tools(batch_policy(&["invoke", "toggle"], 3), found());
+        // A batch carries the same one mode; every step needs a background grant, so the whole
+        // batch is one authorization card.
+        let no_grants = ActionPolicy {
+            max_actions_per_run: 3,
+            ..ActionPolicy::default()
+        };
+        let (batched, control) = tools(no_grants, found());
         let result = batched.call(
             &batch_call_with(
                 vec![node_request("invoke"), node_request("toggle")],
@@ -2158,18 +2203,42 @@ mod tests {
             ),
             &Cancel::default(),
         );
-        assert_eq!(result.issues[0].kind, IssueKind::Unsupported);
-        assert!(
-            result.issues[0]
-                .message
-                .contains("background mode is not open yet"),
-            "{}",
-            result.issues[0].message
-        );
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
         assert_eq!(control.calls.load(Ordering::SeqCst), 0);
         let offer = batched.take_offer().expect("the refused batch is visible");
         assert_eq!(offer.mode, ActMode::Background);
-        assert!(matches!(offer.report.outcome, ActionOutcome::NotDone(_)));
+        assert!(matches!(
+            offer.report.outcome,
+            ActionOutcome::NeedsAuthorization
+        ));
+    }
+
+    #[test]
+    fn a_background_call_refuses_a_verb_that_needs_the_foreground() {
+        // Even with a would-be grant, an input verb or open-menu is refused before resolution,
+        // authorization or dispatch: the background allowlist is exhaustive.
+        for (verb, args) in [
+            ("type", serde_json::json!({ "text": "hello" })),
+            ("open-menu", serde_json::json!({})),
+        ] {
+            let (tools, control) = tools(policy(&["type", "open-menu"], &[]), found());
+            let request = ActionRequest {
+                verb: verb.into(),
+                target: Some(ActionTarget::Node(reference())),
+                args,
+            };
+            let result = tools.call(
+                &act_call_with(request, ActMode::Background),
+                &Cancel::default(),
+            );
+            assert_eq!(result.issues[0].kind, IssueKind::Unsupported, "{verb}");
+            assert!(
+                result.issues[0].message.contains("only inline"),
+                "{}",
+                result.issues[0].message
+            );
+            assert_eq!(control.calls.load(Ordering::SeqCst), 0, "{verb}");
+        }
     }
 
     #[test]
@@ -2347,7 +2416,7 @@ mod tests {
         let mut report = dispatched_report(&request);
         // The panel's confirmed or authorized click runs the registry directly; it holds this
         // renewal so the old reference still expires and one new read is installed.
-        renewal.renew_report(&request, &mut report, &[]);
+        renewal.renew_report(&request, &mut report, &[], ActMode::Inline);
         assert_eq!(control.tree_reads.load(Ordering::SeqCst), 1);
         assert_eq!(store.expired.load(Ordering::SeqCst), 1);
         assert_eq!(store.replacements.lock().unwrap().len(), 1);
@@ -2370,7 +2439,7 @@ mod tests {
         let renewal = tools.action_renewal();
         let request = node_request("open-menu");
         let mut report = dispatched_report(&request);
-        renewal.renew_report(&request, &mut report, &[]);
+        renewal.renew_report(&request, &mut report, &[], ActMode::Inline);
         assert_eq!(control.popup_reads.load(Ordering::SeqCst), 1);
         assert_eq!(store.expired.load(Ordering::SeqCst), 0);
         assert_eq!(store.replacements.lock().unwrap().len(), 1);
@@ -2394,7 +2463,7 @@ mod tests {
         let renewal = tools.action_renewal();
         let request = scroll_request();
         let mut report = dispatched_report(&request);
-        renewal.renew_report(&request, &mut report, &[]);
+        renewal.renew_report(&request, &mut report, &[], ActMode::Inline);
         assert_eq!(report.receipt.issues.len(), 1);
         assert_eq!(report.receipt.issues[0].kind, IssueKind::Downgraded);
         assert!(store.replacements.lock().unwrap().is_empty());
@@ -2414,7 +2483,7 @@ mod tests {
         let renewal = tools.action_renewal();
         let request = scroll_request();
         let mut report = dispatched_report(&request);
-        renewal.renew_report(&request, &mut report, &[]);
+        renewal.renew_report(&request, &mut report, &[], ActMode::Inline);
         assert_eq!(control.tree_reads.load(Ordering::SeqCst), 0);
         assert_eq!(store.expired.load(Ordering::SeqCst), 1);
         assert!(store.replacements.lock().unwrap().is_empty());
@@ -2433,11 +2502,11 @@ mod tests {
         let renewal = tools.action_renewal();
         let invoke = node_request("invoke");
         let mut invoked = dispatched_report(&invoke);
-        renewal.renew_report(&invoke, &mut invoked, &[]);
+        renewal.renew_report(&invoke, &mut invoked, &[], ActMode::Inline);
         let scroll = scroll_request();
         let mut unrun = dispatched_report(&scroll);
         unrun.receipt.dispatched = false;
-        renewal.renew_report(&scroll, &mut unrun, &[]);
+        renewal.renew_report(&scroll, &mut unrun, &[], ActMode::Inline);
         assert_eq!(control.tree_reads.load(Ordering::SeqCst), 0);
         assert_eq!(store.expired.load(Ordering::SeqCst), 0);
         assert!(invoked.receipt.issues.is_empty() && unrun.receipt.issues.is_empty());
@@ -2698,7 +2767,7 @@ mod tests {
         let renewal = tools.action_renewal();
         let request = scroll_to_request();
         let mut report = dispatched_report(&request);
-        renewal.renew_report(&request, &mut report, &[]);
+        renewal.renew_report(&request, &mut report, &[], ActMode::Inline);
         assert!(
             report.receipt.issues.is_empty(),
             "{:?}",

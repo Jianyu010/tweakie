@@ -140,7 +140,9 @@ impl ToolDispatchPort for ToolHost {
             ToolName::WorkspaceCurrent | ToolName::ContentRead | ToolName::ContentEdit => {
                 self.content.call(call, cancel)
             }
-            ToolName::DesktopSnapshot | ToolName::DesktopRead => self.desktop.call(call, cancel),
+            ToolName::DesktopSnapshot | ToolName::DesktopRead | ToolName::DesktopWindows => {
+                self.desktop.call(call, cancel)
+            }
             ToolName::DesktopAct => self.act.call(call, cancel),
         }
     }

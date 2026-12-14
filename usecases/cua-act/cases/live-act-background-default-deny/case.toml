@@ -1,0 +1,44 @@
+id = "live-act-background-default-deny"
+title = "Without a background grant the background act asks for authorization and does not run"
+tier = "weekly"
+status = "probation"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["any"]
+repeats = 1
+budget_minutes = 2
+notes = """
+Live on the committed WinForms fixture app; there is no nightly Windows desktop, so this runs
+when a person selects it on Windows. The policy fixture grants nothing, so a background toggle of
+the bound window reaches the authorization card instead of the engine: nothing dispatches, the
+summary reports that the action waits for authorization, and the run never falls back to inline
+or retries itself. desktop.windows still lists the bound window while another app is in front.
+"""
+
+[setup]
+recent_activity = false
+allow = ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"]
+policy = "../../fixtures/policy-empty.json"
+binding = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+snapshot = "../../fixtures/windows-controls.toml"
+
+[[steps]]
+open = { app = "powershell.exe", file = "../../fixtures/windows-controls.ps1" }
+
+[[steps]]
+wait = 2.0
+
+[[steps]]
+snapshot = "controls"
+
+[[steps]]
+open = { app = "notepad.exe", file = "../../fixtures/note.txt" }
+
+[[steps]]
+wait = 1.5
+
+[[steps]]
+act = { node = "toggle", verb = "toggle", mode = "background", expect = "needs-authorization" }
+
+[[steps]]
+windows = { expect = "listed" }

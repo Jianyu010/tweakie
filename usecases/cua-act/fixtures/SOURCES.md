@@ -21,3 +21,4 @@ All synthetic (docs/specs/2026-10-23-use-cases.md §9).
 | `policy-batch-budget.json` | the same grant with a two-action session budget and five per run | written for this suite |
 | `policy-stopped.json` | the same grant with the e-stop set | written for this suite |
 | `policy-empty.json` | the default-deny policy | written for this suite |
+| `policy-background.json` | a background-mode grant for the fixture app's focus-independent verbs | written for this suite |

@@ -83,6 +83,7 @@ pub(crate) fn tool_input(tool: &TweakieTool) -> Value {
             "node": reference.node.0,
             "background": background,
         }),
+        TweakieTool::DesktopWindows => serde_json::json!({}),
         TweakieTool::DesktopAct { request, mode } => serde_json::json!({
             "verb": request.verb,
             "target": request.target,
@@ -157,6 +158,7 @@ pub(crate) fn parse_tool(name: &str, input: &Value) -> TweakieTool {
             }
             _ => unknown(),
         },
+        Some(ToolName::DesktopWindows) => TweakieTool::DesktopWindows,
         Some(ToolName::DesktopAct) => parse_act(input),
         None => unknown(),
     }
@@ -618,6 +620,11 @@ mod tests {
             tool_input(&read),
             serde_json::json!({ "snapshot": "s-1", "node": "uia-rt:1.2", "background": false })
         );
+
+        let windows = parse_tool("desktop.windows", &serde_json::json!({}));
+        assert_eq!(windows, TweakieTool::DesktopWindows);
+        assert_eq!(windows.name(), "desktop.windows");
+        assert_eq!(tool_input(&windows), serde_json::json!({}));
     }
 
     #[test]

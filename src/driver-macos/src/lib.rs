@@ -466,6 +466,11 @@ impl OsDriver for MacDriver {
         ) {
             return Err(DriverError::unsupported("input", Platform::MacOs));
         }
+        // macOS has no background action adapter yet; the interface stays and answers Unsupported
+        // before any accessibility check.
+        if request.background {
+            return Err(DriverError::unsupported("act_on_node", Platform::MacOs));
+        }
         autoreleasepool(|_| {
             if !ax::trusted() {
                 return Err(DriverError::PermissionDenied(Permission::Accessibility));

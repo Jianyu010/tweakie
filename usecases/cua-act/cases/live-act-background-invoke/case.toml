@@ -1,0 +1,45 @@
+id = "live-act-background-invoke"
+title = "A background invoke dispatches to the bound window without bringing it forward"
+tier = "weekly"
+status = "probation"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["any"]
+repeats = 1
+budget_minutes = 2
+notes = """
+Live on the committed WinForms fixture app; there is no nightly Windows desktop, so this runs
+when a person selects it on Windows. The case binds the PowerShell fixture window, opens a
+second app in front, and invokes the fixture's button in `background` mode under a background
+grant. Invoke exposes no state to re-read, so the receipt is held to `dispatched`; desktop.windows
+then lists the bound window as existing and not in front, which is the observed proof that the
+action did not raise or focus it.
+"""
+
+[setup]
+recent_activity = false
+allow = ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"]
+policy = "../../fixtures/policy-background.json"
+binding = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+snapshot = "../../fixtures/windows-controls.toml"
+
+[[steps]]
+open = { app = "powershell.exe", file = "../../fixtures/windows-controls.ps1" }
+
+[[steps]]
+wait = 2.0
+
+[[steps]]
+snapshot = "controls"
+
+[[steps]]
+open = { app = "notepad.exe", file = "../../fixtures/note.txt" }
+
+[[steps]]
+wait = 1.5
+
+[[steps]]
+act = { node = "button", verb = "invoke", mode = "background", expect = "dispatched" }
+
+[[steps]]
+windows = { expect = "listed" }

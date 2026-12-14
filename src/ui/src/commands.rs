@@ -557,6 +557,7 @@ impl ToolPolicyPort for ToolCatalog {
                 | ToolName::ContentEdit
                 | ToolName::DesktopSnapshot
                 | ToolName::DesktopRead
+                | ToolName::DesktopWindows
                 | ToolName::DesktopAct,
             ) => Ok(()),
             None => Err(Issue::new(
@@ -820,7 +821,7 @@ fn renew_batch_last(
     };
     pending
         .renewal
-        .renew_report(last_request, last_report, menu_before);
+        .renew_report(last_request, last_report, menu_before, pending.offer.mode);
     record_verified_renewal(
         &pending.engines,
         &pending.offer.app,
@@ -1038,7 +1039,8 @@ pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
                 let mut menu_before = None;
                 let mut sample_last = |index: usize, request: &ActionRequest| {
                     if index + 1 == pending.offer.steps.len() {
-                        menu_before = Some(pending.renewal.menu_baseline(request)?);
+                        menu_before =
+                            Some(pending.renewal.menu_baseline(request, pending.offer.mode)?);
                     }
                     Ok(())
                 };
@@ -1052,7 +1054,10 @@ pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
                 renew_batch_last(&pending, &mut batch, menu_before.as_deref().unwrap_or(&[]));
                 batch_outcome_view(&batch)
             }
-            Ok(()) => match pending.renewal.menu_baseline(&pending.offer.request) {
+            Ok(()) => match pending
+                .renewal
+                .menu_baseline(&pending.offer.request, pending.offer.mode)
+            {
                 // Without the baseline an older popup could be read as the menu the press
                 // opened, so the press is refused instead of risking that.
                 Err(issue) => ActionOutcomeView::NotDone {
@@ -1068,9 +1073,12 @@ pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
                     );
                     // A scroll confirmed here moves the tree under every reference; renew
                     // the store the model's references came from, as the inline path does.
-                    pending
-                        .renewal
-                        .renew_report(&pending.offer.request, &mut report, &menu_before);
+                    pending.renewal.renew_report(
+                        &pending.offer.request,
+                        &mut report,
+                        &menu_before,
+                        pending.offer.mode,
+                    );
                     record_verified_renewal(
                         &pending.engines,
                         &pending.offer.app,
@@ -1210,7 +1218,10 @@ fn run_authorized_action(
         // failure; the card shows that step's issue.
         let outcome = if pending.offer.steps.is_empty() {
             // Sampled before the press, so an older popup cannot be read as the menu it opened.
-            let menu_before = match pending.renewal.menu_baseline(&pending.offer.request) {
+            let menu_before = match pending
+                .renewal
+                .menu_baseline(&pending.offer.request, pending.offer.mode)
+            {
                 Ok(before) => before,
                 Err(issue) => {
                     let mut action = lock(&state.action);
@@ -1241,9 +1252,12 @@ fn run_authorized_action(
             );
             // A scroll authorized here moves the tree under every reference; renew the store
             // the model's references came from, as the inline path does.
-            pending
-                .renewal
-                .renew_report(&pending.offer.request, &mut report, &menu_before);
+            pending.renewal.renew_report(
+                &pending.offer.request,
+                &mut report,
+                &menu_before,
+                pending.offer.mode,
+            );
             record_verified_renewal(
                 &pending.engines,
                 &pending.offer.app,
@@ -1258,7 +1272,7 @@ fn run_authorized_action(
             let mut menu_before = None;
             let mut sample_last = |index: usize, request: &ActionRequest| {
                 if index + 1 == pending.offer.steps.len() {
-                    menu_before = Some(pending.renewal.menu_baseline(request)?);
+                    menu_before = Some(pending.renewal.menu_baseline(request, pending.offer.mode)?);
                 }
                 Ok(())
             };

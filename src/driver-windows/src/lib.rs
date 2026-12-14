@@ -38,10 +38,10 @@ use std::time::Duration;
 use windows::Win32::Foundation::HWND;
 
 use driver::{
-    BrowserText, BrowserTextRequest, CapturePolicy, CaretRequest, CursorPosition, DisplayId,
-    DriverError, FocusCallback, FocusedApp, GeometryCallback, HotKey, HotKeyCallback, HotKeyId,
-    InputAction, InputEventCallback, MotionCallback, NodeActionRequest, NodeActionResult, OsDriver,
-    PauseReason, Permission, PermissionStatus, Platform, PopupTree, PopupTreeRequest,
+    AppWindow, BrowserText, BrowserTextRequest, CapturePolicy, CaretRequest, CursorPosition,
+    DisplayId, DriverError, FocusCallback, FocusedApp, GeometryCallback, HotKey, HotKeyCallback,
+    HotKeyId, InputAction, InputEventCallback, MotionCallback, NodeActionRequest, NodeActionResult,
+    OsDriver, PauseReason, Permission, PermissionStatus, Platform, PopupTree, PopupTreeRequest,
     PopupWindowRequest, ProcessIdentity, Rect, Result, Screenshot, ScreenshotRequest, SystemProxy,
     TextCaret, UiNode, UiTreeRequest, VisibleWindow, WatchId, WindowId,
 };
@@ -115,6 +115,10 @@ impl OsDriver for WindowsDriver {
 
     fn window_exists(&self, window: WindowId, pid: u32) -> Result<bool> {
         Ok(process::window_alive(window, pid))
+    }
+
+    fn app_windows(&self, pid: u32) -> Result<Vec<AppWindow>> {
+        Ok(process::app_windows(pid))
     }
 
     fn selected_text(&self, app: Option<&FocusedApp>) -> Result<Option<String>> {
@@ -342,6 +346,21 @@ impl OsDriver for WindowsDriver {
                 message: "the window the snapshot was read under is gone".into(),
             });
         }
+        // A background action is decided without the window in front, so the process could have
+        // exited and the pid been reused since the capture. Re-read the creation stamp here,
+        // after the longest possible gap, before the target is located.
+        if request.background
+            && let Some(expected) = request.expected_started_at
+            && let Ok(Some(identity)) = process::process_identity(request.expected_pid)
+            && identity
+                .started_at
+                .is_some_and(|current| current != expected)
+        {
+            return Err(DriverError::Expired {
+                operation: "act_on_node",
+                message: "the process id was reused since the snapshot".into(),
+            });
+        }
         if let Some(reason) = pause::pause()? {
             return Err(DriverError::Skipped {
                 operation: "act_on_node",
@@ -369,6 +388,7 @@ impl OsDriver for WindowsDriver {
             request.action.clone(),
             request.max_depth,
             request.max_nodes,
+            request.expected.clone(),
         )
     }
 

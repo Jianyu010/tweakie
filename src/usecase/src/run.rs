@@ -627,13 +627,22 @@ fn steps(
                 expect_issue,
                 expect_contains,
                 expect,
+                mode,
             } => {
+                let mode = match mode.as_deref() {
+                    None | Some("inline") => ActMode::Inline,
+                    Some("background") => ActMode::Background,
+                    Some(other) => {
+                        return Err(format!("step {}: unknown act mode `{other}`", i + 1));
+                    }
+                };
                 if case.file.setup.binding.is_some() {
                     live_tools(&mut live, case, driver, host, workdir)?
                         .act(
                             snapshot.as_deref(),
                             node,
                             verb,
+                            mode,
                             value.as_deref(),
                             text.as_deref(),
                             key.as_deref(),
@@ -646,6 +655,12 @@ fn steps(
                         )
                         .map_err(|reason| format!("step {}: {reason}", i + 1))?;
                 } else {
+                    if mode != ActMode::Inline {
+                        return Err(format!(
+                            "step {}: a background act needs a live case with `setup.binding`",
+                            i + 1
+                        ));
+                    }
                     let snapshot = snapshot.as_deref().ok_or_else(|| {
                         format!("step {}: a refusal act needs a literal `snapshot`", i + 1)
                     })?;
@@ -667,6 +682,14 @@ fn steps(
                     )
                     .map_err(|reason| format!("step {}: {reason}", i + 1))?;
                 }
+            }
+            Step::Windows {
+                expect,
+                expect_contains,
+            } => {
+                live_tools(&mut live, case, driver, host, workdir)?
+                    .windows(expect, expect_contains.as_deref())
+                    .map_err(|reason| format!("step {}: {reason}", i + 1))?;
             }
             Step::Batch {
                 snapshot,
