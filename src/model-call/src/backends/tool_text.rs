@@ -111,25 +111,36 @@ fn parse_markup(text: &str) -> Option<Vec<ToolCall>> {
 }
 
 /// Parses one `invoke` block at the start of `text`, returning it and the rest after its closer.
-/// The closing tag is `</… invoke>`; the space before the name keeps a value that mentions
-/// `invoke>` from cutting the block short.
+/// Parameters are read one closing tag at a time, so tag text inside a value cannot end the block
+/// early; a value that does contain a closing parameter tag makes the block fail closed.
 fn parse_call(text: &str) -> Option<(ToolCall, &str)> {
     let after = &text["invoke name=\"".len()..];
     let name = after.get(..after.find('"')?)?;
-    let body = after.get(after.find('>')? + 1..)?;
-    let (body, tail) = body.split_once(" invoke>")?;
+    let mut rest = after.get(after.find('>')? + 1..)?;
 
     let mut input = Map::new();
-    let mut rest = body;
-    while let Some(at) = rest.find("parameter name=\"") {
+    loop {
+        rest = rest.trim_start();
+        if let Some((0, end)) = closing_tag(rest, "invoke") {
+            return Some((
+                ToolCall {
+                    id: next_id("toolu_text"),
+                    tool: parse_function(name, &Value::Object(input)),
+                },
+                rest.get(end..)?,
+            ));
+        }
+        let at = rest.find("parameter name=\"")?;
+        if closing_tag(rest, "invoke").is_some_and(|(close, _)| close < at) {
+            return None;
+        }
         rest = rest.get(at + "parameter name=\"".len()..)?;
         let key = rest.get(..rest.find('"')?)?;
         let open = rest.find('>')?;
         let string = !rest.get(..open)?.contains("string=\"false\"");
-        rest = rest.get(open + 1..)?;
-        let close = rest.find("parameter>")?;
-        let raw = rest.get(..close)?;
-        let raw = raw.get(..raw.rfind('<')?)?;
+        let value_start = rest.get(open + 1..)?;
+        let (close, end) = closing_tag(value_start, "parameter")?;
+        let raw = value_start.get(..close)?;
         let value = if string {
             // Keep the value's own edge whitespace: an edit's text may start with indentation.
             let raw = raw
@@ -142,15 +153,24 @@ fn parse_call(text: &str) -> Option<(ToolCall, &str)> {
             serde_json::from_str(trimmed).unwrap_or_else(|_| Value::String(trimmed.to_owned()))
         };
         input.insert(key.to_owned(), value);
-        rest = rest.get(close..)?;
+        rest = value_start.get(end..)?;
     }
-    Some((
-        ToolCall {
-            id: next_id("toolu_text"),
-            tool: parse_function(name, &Value::Object(input)),
-        },
-        tail,
-    ))
+}
+
+/// The first closing tag named `tag` after `from`: the byte range of `</… tag>`, ending after its
+/// `>`. Other closing tags inside a value are skipped, so only the real tag ends it.
+fn closing_tag(text: &str, tag: &str) -> Option<(usize, usize)> {
+    let mut from = 0;
+    while let Some(offset) = text.get(from..)?.find("</") {
+        let start = from + offset;
+        let rest = text.get(start + 2..)?;
+        let end = rest.find('>')?;
+        if rest.get(..end)?.trim_end().ends_with(tag) {
+            return Some((start, start + 2 + end + 1));
+        }
+        from = start + 2 + end + 1;
+    }
+    None
 }
 
 /// A call id for a provider stream that carried none.
@@ -345,6 +365,29 @@ mod tests {
         assert!(matches!(
             &calls[0].tool,
             TweakieTool::ContentEdit { request } if request.value == "    indented\n"
+        ));
+    }
+
+    #[test]
+    fn a_value_that_mentions_tags_does_not_cut_the_block() {
+        let markup = concat!(
+            "<｜｜DSML｜｜ calls>\n",
+            "<｜｜DSML｜｜ invoke name=\"content.edit\">\n",
+            "<｜｜DSML｜｜ parameter name=\"ref\" string=\"true\">r-1</｜｜DSML｜｜ parameter>\n",
+            "<｜｜DSML｜｜ parameter name=\"op\" string=\"true\">insert</｜｜DSML｜｜ parameter>\n",
+            "<｜｜DSML｜｜ parameter name=\"position\" string=\"true\">after</｜｜DSML｜｜ parameter>\n",
+            "<｜｜DSML｜｜ parameter name=\"value\" string=\"true\">edit <parameter> here, not </｜｜DSML｜｜ invoke></｜｜DSML｜｜ parameter>\n",
+            "<｜｜DSML｜｜ parameter name=\"mode\" string=\"true\">apply</｜｜DSML｜｜ parameter>\n",
+            "</｜｜DSML｜｜ invoke>\n",
+            "</｜｜DSML｜｜ calls>"
+        );
+        let mut guard = TextGuard::default();
+        let _ = guard.push(markup);
+        let calls = guard.calls().expect("a complete block");
+        assert!(matches!(
+            &calls[0].tool,
+            TweakieTool::ContentEdit { request }
+                if request.value == "edit <parameter> here, not </｜｜DSML｜｜ invoke>"
         ));
     }
 

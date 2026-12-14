@@ -481,7 +481,7 @@ impl ToolCalls {
                 .parts
                 .iter()
                 .enumerate()
-                .filter(|(_, part)| part.index.is_none() && !part.id.is_empty());
+                .filter(|(_, part)| part.index.is_none());
             match (unindexed.next(), unindexed.next()) {
                 (Some((at, _)), None) => Some(at),
                 _ => None,
@@ -1118,6 +1118,27 @@ mod tests {
         }
         assert!(matches!(
             calls.finish()[0].tool,
+            contracts::TweakieTool::ContentRead { .. }
+        ));
+    }
+
+    #[test]
+    fn an_index_arriving_later_joins_a_call_with_neither_index_nor_id() {
+        let lines = [
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"content.read","arguments":"{\"ref\":"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"r-1\"}"}}]}}]}"#,
+        ];
+        let mut calls = ToolCalls::default();
+        for line in lines {
+            let event = parse(line).expect("a tool delta");
+            for delta in &event.tool_calls {
+                calls.on_delta(delta);
+            }
+        }
+        let calls = calls.finish();
+        assert_eq!(calls.len(), 1);
+        assert!(matches!(
+            calls[0].tool,
             contracts::TweakieTool::ContentRead { .. }
         ));
     }

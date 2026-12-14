@@ -111,9 +111,18 @@ pub(crate) fn tool_input(tool: &TweakieTool) -> Value {
     }
 }
 
-/// A tool name in the Chat Completions function-name form, whose pattern allows no dot.
+/// A tool name in the Chat Completions function-name form: `[A-Za-z0-9_-]`, at most 64 bytes.
 pub(crate) fn function_name(name: &str) -> String {
-    name.replace('.', "_")
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect()
 }
 
 /// A provider's call as the typed surface, accepting either the catalog spelling (`content.read`)
@@ -646,6 +655,8 @@ mod tests {
     #[test]
     fn a_function_name_spelling_parses_to_the_catalog_tool() {
         assert_eq!(function_name("desktop.windows"), "desktop_windows");
+        assert_eq!(function_name("fetch URL"), "fetch_URL");
+        assert_eq!(function_name(&"x".repeat(80)).len(), 64);
         assert_eq!(
             parse_function("desktop_windows", &serde_json::json!({})),
             TweakieTool::DesktopWindows
