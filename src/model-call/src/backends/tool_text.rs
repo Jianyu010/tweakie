@@ -1,0 +1,231 @@
+//! Tool calls written as text (#546, #573): a model whose relay does not translate the provider
+//! tool protocol may print markup such as DeepSeek's DSML in its visible answer. The guard holds
+//! the tail of the text stream, detects the opener, and parses the first complete call so the
+//! round can continue. Malformed markup stays fail-closed.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use contracts::{ToolCall, ToolCallId};
+use serde_json::{Map, Value};
+
+use crate::tools::parse_tool;
+
+pub(crate) const TOOL_MARKUP_MESSAGE: &str = "The model wrote tool calls as text instead of using the tool protocol. Step-by-step cannot \
+     continue; retry, or choose an agent that supports Tweakie's tools.";
+
+/// What a text delta yields: prose that is safe to show, or the stream is holding markup.
+pub(crate) enum Ready {
+    Text(String),
+    Markup,
+}
+
+/// Visible text of one stream, held back by a few characters so a marker split across deltas is
+/// still caught. Once an opener appears the rest is held and parsed at the end of the stream.
+#[derive(Default)]
+pub(crate) struct TextGuard {
+    held: String,
+    markup: bool,
+}
+
+impl TextGuard {
+    /// The text that is safe to show now. At most [`GUARD_TAIL`] characters stay behind, so no
+    /// prose is delayed noticeably.
+    pub(crate) fn push(&mut self, text: &str) -> Ready {
+        self.held.push_str(text);
+        if self.markup || carries_tool_markup(&self.held) {
+            self.markup = true;
+            return Ready::Markup;
+        }
+        let cut = tail_start(&self.held);
+        Ready::Text(self.held.drain(..cut).collect())
+    }
+
+    pub(crate) fn is_markup(&self) -> bool {
+        self.markup
+    }
+
+    /// The prose still held when the stream ends. Empty once markup was seen.
+    pub(crate) fn finish(&mut self) -> String {
+        if self.markup {
+            self.held.clear();
+            String::new()
+        } else {
+            std::mem::take(&mut self.held)
+        }
+    }
+
+    /// The first complete call in the held markup. `None` is not a call. Call before `finish`.
+    pub(crate) fn call(&self) -> Option<ToolCall> {
+        parse_markup(&self.held)
+    }
+}
+
+/// Characters kept back across deltas: longer than any marker, so a marker split at any point
+/// is completed in the buffer before it is checked.
+const GUARD_TAIL: usize = 10;
+
+/// Whether the text contains a tool-call markup opener. Both the full-width and ASCII bar
+/// spellings are seen in practice; matching the opener plus `DSML` avoids failing an answer that
+/// merely discusses the format.
+fn carries_tool_markup(text: &str) -> bool {
+    ["<｜DSML", "<｜｜DSML", "<|DSML", "<||DSML"]
+        .iter()
+        .any(|marker| text.contains(marker))
+}
+
+/// The byte index where the last [`GUARD_TAIL`] characters start.
+fn tail_start(text: &str) -> usize {
+    text.char_indices()
+        .rev()
+        .nth(GUARD_TAIL - 1)
+        .map_or(0, |(index, _)| index)
+}
+
+/// Parses the first DSML call in `text`: `invoke name="…"` with `parameter name="…"` values.
+/// DSML has no call id, so one is generated; the typed parse validates the name and arguments
+/// and turns anything unknown or malformed into `TweakieTool::Unknown`, which is answered but
+/// never executed.
+fn parse_markup(text: &str) -> Option<ToolCall> {
+    let start = text.find("invoke name=\"")?;
+    let after = &text[start + "invoke name=\"".len()..];
+    let name = after.get(..after.find('"')?)?;
+    let body = after.get(after.find('>')? + 1..)?;
+    let body = body.split("invoke>").next()?;
+
+    let mut input = Map::new();
+    let mut rest = body;
+    while let Some(at) = rest.find("parameter name=\"") {
+        rest = rest.get(at + "parameter name=\"".len()..)?;
+        let key = rest.get(..rest.find('"')?)?;
+        let open = rest.find('>')?;
+        let string = !rest.get(..open)?.contains("string=\"false\"");
+        rest = rest.get(open + 1..)?;
+        let close = rest.find("parameter>")?;
+        let value = rest.get(..close)?;
+        let value = value.get(..value.rfind('<')?)?.trim();
+        let value = if string {
+            Value::String(value.to_owned())
+        } else {
+            serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_owned()))
+        };
+        input.insert(key.to_owned(), value);
+        rest = rest.get(close..)?;
+    }
+    Some(ToolCall {
+        id: next_id("toolu_text"),
+        tool: parse_tool(name, &Value::Object(input)),
+    })
+}
+
+/// A call id for a provider stream that carried none.
+pub(crate) fn next_id(prefix: &str) -> ToolCallId {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    ToolCallId(format!("{prefix}_{}", NEXT.fetch_add(1, Ordering::Relaxed)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::{EditMode, EditOp, InsertPosition, SnapshotScope, TweakieTool};
+
+    fn forward(chunks: &[&str]) -> Option<String> {
+        let mut guard = TextGuard::default();
+        let mut out = String::new();
+        for chunk in chunks {
+            match guard.push(chunk) {
+                Ready::Text(ready) => out += &ready,
+                Ready::Markup => {}
+            }
+        }
+        if guard.is_markup() {
+            return None;
+        }
+        out += &guard.finish();
+        Some(out)
+    }
+
+    #[test]
+    fn prose_is_forwarded_intact_despite_the_guard_tail() {
+        let text = "The paragraph says hello and keeps going.";
+        let chunks: Vec<String> = text.chars().map(|c| c.to_string()).collect();
+        let refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
+        assert_eq!(forward(&refs).as_deref(), Some(text));
+    }
+
+    #[test]
+    fn an_answer_that_merely_names_dsml_is_forwarded() {
+        assert_eq!(
+            forward(&["DSML is a text format. "]).as_deref(),
+            Some("DSML is a text format. ")
+        );
+    }
+
+    #[test]
+    fn a_complete_call_split_across_deltas_is_parsed() {
+        let markup = concat!(
+            "<｜｜DSML｜｜ calls>\n",
+            "<｜｜DSML｜｜ invoke name=\"content.edit\">\n",
+            "<｜｜DSML｜｜ parameter name=\"ref\" string=\"true\">r-1</｜｜DSML｜｜ parameter>\n",
+            "<｜｜DSML｜｜ parameter name=\"op\" string=\"true\">insert</｜｜DSML｜｜ parameter>\n",
+            "<｜｜DSML｜｜ parameter name=\"position\" string=\"true\">after</｜｜DSML｜｜ parameter>\n",
+            "<｜｜DSML｜｜ parameter name=\"value\" string=\"true\">世界！很高兴见到你。</｜｜DSML｜｜ parameter>\n",
+            "<｜｜DSML｜｜ parameter name=\"mode\" string=\"true\">apply</｜｜DSML｜｜ parameter>\n",
+            "</｜｜DSML｜｜ invoke>\n",
+            "</｜｜DSML｜｜ calls>"
+        );
+        let chunks: Vec<String> = markup.chars().map(|c| c.to_string()).collect();
+        let mut guard = TextGuard::default();
+        for chunk in &chunks {
+            let _ = guard.push(chunk);
+        }
+        assert!(guard.is_markup());
+        let call = guard.call().expect("a complete call");
+        assert!(call.id.0.starts_with("toolu_text_"));
+        assert!(matches!(
+            call.tool,
+            TweakieTool::ContentEdit { ref request }
+                if request.reference.0 == "r-1"
+                    && request.op == EditOp::Insert
+                    && request.position == InsertPosition::After
+                    && request.value == "世界！很高兴见到你。"
+                    && request.mode == EditMode::Apply
+        ));
+    }
+
+    #[test]
+    fn the_ascii_bar_opener_is_detected_too() {
+        let mut guard = TextGuard::default();
+        assert!(matches!(guard.push("<|DSML|"), Ready::Markup));
+        assert!(guard.is_markup());
+    }
+
+    #[test]
+    fn an_incomplete_or_malformed_call_is_not_parsed() {
+        let mut guard = TextGuard::default();
+        let _ = guard.push("<｜｜DSML｜｜ calls> ...");
+        assert!(guard.is_markup());
+        assert!(guard.call().is_none());
+    }
+
+    #[test]
+    fn a_non_string_parameter_is_json() {
+        let markup = concat!(
+            "<｜｜DSML｜｜ calls>\n",
+            "<｜｜DSML｜｜ invoke name=\"desktop.snapshot\">\n",
+            "<｜｜DSML｜｜ parameter name=\"scope\" string=\"true\">bound-window</｜｜DSML｜｜ parameter>\n",
+            "<｜｜DSML｜｜ parameter name=\"background\" string=\"false\">true</｜｜DSML｜｜ parameter>\n",
+            "</｜｜DSML｜｜ invoke>\n",
+            "</｜｜DSML｜｜ calls>"
+        );
+        let mut guard = TextGuard::default();
+        let _ = guard.push(markup);
+        let call = guard.call().expect("a complete call");
+        assert!(matches!(
+            call.tool,
+            TweakieTool::DesktopSnapshot {
+                scope: SnapshotScope::BoundWindow,
+                background: true
+            }
+        ));
+    }
+}

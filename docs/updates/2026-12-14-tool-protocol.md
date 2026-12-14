@@ -1,0 +1,29 @@
+- 2026-12-14 — **Every connected agent runs Tweakie's tool loop (#573)**: capability is now a
+  property of the adapter, not of a model id. Every Anthropic-compatible endpoint advertises
+  `TweakieTools`, and the OpenAI-compatible adapter implements Chat Completions tool rounds. The
+  model-name and official-URL check is gone; an endpoint that ignores the tool declarations still
+  answers in one text round, which ends normally.
+
+  A text-shaped first call no longer ends the round. The shared guard holds the text tail, detects
+  DeepSeek DSML markup, and parses the first complete call into the typed surface; the round
+  continues with its result. A malformed or incomplete call still ends in the protocol error, so
+  markup is never shown or saved as an answer. DSML carries no call id, so one is generated; an
+  unknown name or argument is `Unknown`, answered with an error result and never executed.
+
+  The OpenAI adapter declares tools as function schemas, replays an assistant message carrying
+  `tool_calls` plus one `tool` message per result, and attaches a result's images as a following
+  user message because a `tool` message is text-only. Streamed `tool_calls` deltas are assembled
+  by index, with the id, name and arguments split across chunks; a call that arrives without an
+  id gets a generated one. A provider that writes markup instead of `tool_calls` uses the same
+  parse as the Messages API.
+
+  Local gates pass: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets --locked
+  -- -D warnings`; `cargo test --workspace --locked` (2,566 passed); and, with
+  `PYTHONUTF8=1 py -3.12`, `scripts/ci_layers.py` (19 crates), `scripts/ci_i18n.py` (630 keys),
+  `scripts/ci_usecases.py` (7 scenarios, 62 cases) and the script tests (382 passed). Unit tests
+  cover the capability, a complete call split across deltas, an ASCII-bar opener, malformed
+  markup, a non-string parameter, the round request and replay shape, delta assembly and a
+  missing id. Both ignored live tests completed a read, a failed result and a round-two answer
+  against the configured relay, one over the Messages API and one over Chat Completions.
+  `capability-disabled` now names Claude Code only, since both URL backends run the loop.
+  Closes [#573](https://github.com/Jianyu010/tweakie/issues/573).

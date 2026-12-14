@@ -4,21 +4,29 @@
 //! part when the configured model accepts images; text-only models get the same context without
 //! it, so they still answer from the app, window title, URL, selection and cursor.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
+use contracts::{ContextBundle, ToolCall, ToolCallId};
 use futures_util::StreamExt;
 use inference::api::{Backend, DEFAULT_MAX_TOKENS, Inference, InferenceConfig, StructuredAgent};
 use media_manager::api::ConversationTurn;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::api::{AgentError, AgentProvider, AgentRound, AskRequest, ToolSupport};
+use crate::api::{
+    AgentError, AgentMessage, AgentProvider, AgentRound, AgentToolSpec, AskRequest, ToolSupport,
+};
 use crate::http::{ApiRequest, LineBuffer};
 use crate::model::{ModelConfig, env_value, openai_chat_endpoint};
 use crate::prompt::TweakiePrompt;
 use crate::stream::{AnswerStream, Sink};
+use crate::tools::{parse_tool, tool_input};
+
+use super::anthropic::action_text;
+use super::tool_text::{Ready, TOOL_MARKUP_MESSAGE, TextGuard, next_id};
 
 /// Endpoint used when Settings has no base URL. OpenAI's API root.
 pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
@@ -59,15 +67,40 @@ impl OpenAiProvider {
     }
 
     pub(crate) fn make_request(&self, request: &AskRequest) -> ApiRequest {
-        let mut messages = Vec::with_capacity(request.history.len() * 2 + 2);
+        let messages = self.messages(&request.history, &request.question, &request.bundle);
+        self.api_request(messages)
+    }
+
+    /// One round of the tool loop (#573). Every round re-sends the question and bundle because
+    /// the endpoint is stateless; later rounds add the assistant `tool_calls` and their `tool`
+    /// results after that first user turn. Tools are declared only when the run offers them.
+    pub(crate) fn make_round_request(&self, round: &AgentRound) -> ApiRequest {
+        let bundle = round.bundle.as_deref().cloned().unwrap_or_default();
+        let history = round.history.as_deref().map(Vec::as_slice).unwrap_or(&[]);
+        let mut messages = self.messages(history, &round.question, &bundle);
+        self.tool_turns(&mut messages, &round.messages);
+        let mut request = self.api_request(messages);
+        if !round.tools.is_empty() {
+            request.body["tools"] = tools(&round.tools);
+        }
+        request
+    }
+
+    fn messages(
+        &self,
+        history: &[ConversationTurn],
+        question: &str,
+        bundle: &ContextBundle,
+    ) -> Vec<Value> {
+        let mut messages = Vec::with_capacity(history.len() * 2 + 2);
         messages.push(json!({
             "role": "system",
             "content": TweakiePrompt::system(false),
         }));
-        messages.extend(Self::history_messages(&request.history));
+        messages.extend(Self::history_messages(history));
 
-        let rendered = crate::render::render(&request.bundle, self.supports_images);
-        let text = TweakiePrompt::user_text(&request.question, &rendered.text);
+        let rendered = crate::render::render(bundle, self.supports_images);
+        let text = TweakiePrompt::user_text(question, &rendered.text);
         let images = image_parts(&rendered.images);
         let content = if images.is_empty() {
             json!(text)
@@ -77,7 +110,10 @@ impl OpenAiProvider {
             Value::Array(parts)
         };
         messages.push(json!({ "role": "user", "content": content }));
+        messages
+    }
 
+    fn api_request(&self, messages: Vec<Value>) -> ApiRequest {
         let mut headers = vec![("content-type", "application/json".into())];
         if let Some(key) = self.api_key.as_deref().filter(|k| !k.is_empty()) {
             headers.push(("authorization", format!("Bearer {key}")));
@@ -94,6 +130,79 @@ impl OpenAiProvider {
                 "stream_options": { "include_usage": true },
                 "messages": messages,
             }),
+        }
+    }
+
+    /// The tool conversation so far in Chat Completions shape: an assistant message carrying
+    /// `tool_calls`, then one `tool` message per result. A result's images follow as a user
+    /// message, because a `tool` message itself is text-only (#573).
+    fn tool_turns(&self, messages: &mut Vec<Value>, turns: &[AgentMessage]) {
+        for turn in turns {
+            match turn {
+                AgentMessage::AssistantText(text) => match messages.last_mut() {
+                    Some(last)
+                        if last["role"] == "assistant" && last.get("tool_calls").is_none() =>
+                    {
+                        let current = last["content"].as_str().unwrap_or_default();
+                        last["content"] = json!(format!("{current}{text}"));
+                    }
+                    _ => messages.push(json!({ "role": "assistant", "content": text })),
+                },
+                AgentMessage::AssistantToolCall(call) => {
+                    let call = json!({
+                        "id": call.id.0,
+                        "type": "function",
+                        "function": {
+                            "name": call.tool.name(),
+                            "arguments": tool_input(&call.tool).to_string(),
+                        },
+                    });
+                    match messages.last_mut() {
+                        Some(last)
+                            if last["role"] == "assistant" && last.get("tool_calls").is_none() =>
+                        {
+                            last["tool_calls"] = json!([call]);
+                        }
+                        _ => messages.push(json!({
+                            "role": "assistant",
+                            "content": Value::Null,
+                            "tool_calls": [call],
+                        })),
+                    }
+                }
+                AgentMessage::ToolResult(result) => {
+                    let rendered = crate::render::render(&result.bundle, self.supports_images);
+                    let mut text = rendered.text;
+                    if !result.issues.is_empty() {
+                        let notes: Vec<String> = result
+                            .issues
+                            .iter()
+                            .map(|issue| format!("- {}", crate::render::fence_safe(&issue.message)))
+                            .collect();
+                        text.push_str(&format!(
+                            "\n\n<tool_notes>\n{}\n</tool_notes>",
+                            notes.join("\n")
+                        ));
+                    }
+                    if let Some(action) = &result.action {
+                        text.push_str(&format!(
+                            "\n\n<action>\n{}\n</action>",
+                            crate::render::fence_safe(&action_text(action))
+                        ));
+                    }
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": result.id.0,
+                        "content": text,
+                    }));
+                    if !rendered.images.is_empty() {
+                        let mut parts =
+                            vec![json!({ "type": "text", "text": "Images from the tool result:" })];
+                        parts.extend(image_parts(&rendered.images));
+                        messages.push(json!({ "role": "user", "content": parts }));
+                    }
+                }
+            }
         }
     }
 
@@ -115,6 +224,25 @@ impl OpenAiProvider {
             })
             .collect()
     }
+}
+
+/// Tweakie's tool manifests as Chat Completions function declarations.
+fn tools(specs: &[AgentToolSpec]) -> Value {
+    Value::Array(
+        specs
+            .iter()
+            .map(|spec| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": spec.name,
+                        "description": spec.description,
+                        "parameters": spec.input_schema,
+                    },
+                })
+            })
+            .collect(),
+    )
 }
 
 /// Every image, each after a text part naming it, in the bundle's order.
@@ -143,19 +271,21 @@ impl AgentProvider for OpenAiProvider {
         self.supports_images
     }
 
-    /// The capability gate only (#431): no tools are sent until the adapter parses `tool_calls`.
+    /// The adapter declares tools, replays `tool_calls` and parses streamed deltas, so this
+    /// endpoint takes the loop whenever the run offers it (#573).
     fn tool_support(&self) -> ToolSupport {
-        ToolSupport::Unsupported
+        ToolSupport::TweakieTools
     }
 
     fn ask(&self, request: AskRequest) -> AnswerStream {
         let api = self.make_request(&request);
-        AnswerStream::spawn(|sink| stream(api, sink))
+        AnswerStream::spawn(|sink| stream(api, sink, false))
     }
 
-    /// Single-turn until `tool_calls` parsing is implemented (#431).
     fn ask_round(&self, round: AgentRound) -> AnswerStream {
-        self.ask(round.into_ask())
+        let tools_offered = !round.tools.is_empty();
+        let api = self.make_round_request(&round);
+        AnswerStream::spawn(|sink| stream(api, sink, tools_offered))
     }
 
     fn structured(&self) -> Result<Arc<dyn StructuredAgent>, contracts::Issue> {
@@ -188,7 +318,7 @@ fn rejects_stream_options(status: u16, body: &str) -> bool {
     status == 400 && body.contains("stream_options")
 }
 
-async fn stream(mut api: ApiRequest, sink: Sink) -> Result<(), AgentError> {
+async fn stream(mut api: ApiRequest, sink: Sink, tools_offered: bool) -> Result<(), AgentError> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(600))
         .build()
@@ -222,6 +352,9 @@ async fn stream(mut api: ApiRequest, sink: Sink) -> Result<(), AgentError> {
     // The usage is held until the stream ends: a chunk can carry it together with the answer's
     // last text, and a consumer reads it as "the answer is complete".
     let mut usage = None;
+    let mut guard = TextGuard::default();
+    let mut calls = ToolCalls::default();
+    let mut native = false;
     'stream: while let Some(chunk) = bytes.next().await {
         let chunk = chunk.map_err(|e| AgentError::Api(e.to_string()))?;
         for line in lines.push(&chunk) {
@@ -232,7 +365,18 @@ async fn stream(mut api: ApiRequest, sink: Sink) -> Result<(), AgentError> {
                 return Err(AgentError::Api(message));
             }
             if let Some(text) = event.text {
-                sink.text(text);
+                if !tools_offered {
+                    sink.text(text);
+                } else if let Ready::Text(ready) = guard.push(&text)
+                    && !ready.is_empty()
+                {
+                    sink.text(ready);
+                }
+            }
+            if tools_offered {
+                for delta in &event.tool_calls {
+                    calls.on_delta(delta);
+                }
             }
             if let Some(cost) = event.usage {
                 usage = Some(cost);
@@ -242,23 +386,99 @@ async fn stream(mut api: ApiRequest, sink: Sink) -> Result<(), AgentError> {
             }
         }
     }
+    if tools_offered && !guard.is_markup() {
+        let tail = guard.finish();
+        if !tail.is_empty() {
+            sink.text(tail);
+        }
+    }
+    if tools_offered {
+        for call in calls.finish() {
+            native = true;
+            sink.tool_call(call);
+        }
+    }
+    if tools_offered && guard.is_markup() && !native {
+        match guard.call() {
+            Some(call) => sink.tool_call(call),
+            None => return Err(AgentError::Protocol(TOOL_MARKUP_MESSAGE.into())),
+        }
+    }
     if let Some((input_tokens, output_tokens)) = usage {
         sink.usage(input_tokens, output_tokens);
     }
     Ok(())
 }
 
-/// One parsed chat-completions line: the text of `choices[0].delta.content` and/or the run's
-/// usage, or the stream's end.
+/// Streamed `tool_calls` deltas, assembled by index: the first chunk carries the id and name,
+/// and arguments arrive as fragments across later chunks (#573).
+#[derive(Default)]
+struct ToolCalls {
+    parts: BTreeMap<u64, PartialCall>,
+}
+
+#[derive(Default)]
+struct PartialCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+impl ToolCalls {
+    fn on_delta(&mut self, delta: &sse::ToolCallDelta) {
+        let call = self.parts.entry(delta.index).or_default();
+        if let Some(id) = delta.id.as_deref().filter(|id| !id.is_empty()) {
+            call.id = id.to_owned();
+        }
+        if let Some(name) = delta.name.as_deref().filter(|name| !name.is_empty()) {
+            call.name = name.to_owned();
+        }
+        if let Some(arguments) = &delta.arguments {
+            call.arguments.push_str(arguments);
+        }
+    }
+
+    /// Complete calls in index order. An endpoint that omits the id gets a generated one.
+    fn finish(&mut self) -> Vec<ToolCall> {
+        std::mem::take(&mut self.parts)
+            .into_values()
+            .map(|part| {
+                let input = serde_json::from_str(&part.arguments).unwrap_or(Value::Null);
+                let id = if part.id.is_empty() {
+                    next_id("toolu_openai")
+                } else {
+                    ToolCallId(part.id)
+                };
+                ToolCall {
+                    id,
+                    tool: parse_tool(&part.name, &input),
+                }
+            })
+            .collect()
+    }
+}
+
+/// One parsed chat-completions line: the text of `choices[0].delta.content`, a `tool_calls`
+/// delta, and/or the run's usage, or the stream's end.
 pub(crate) mod sse {
     use super::*;
 
     #[derive(Debug, Default, PartialEq, Eq)]
     pub struct Event {
         pub text: Option<String>,
+        pub tool_calls: Vec<ToolCallDelta>,
         pub usage: Option<(u64, u64)>,
         pub done: bool,
         pub error: Option<String>,
+    }
+
+    /// One entry of `delta.tool_calls`: `index` groups fragments of the same call.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct ToolCallDelta {
+        pub index: u64,
+        pub id: Option<String>,
+        pub name: Option<String>,
+        pub arguments: Option<String>,
     }
 
     #[derive(Deserialize)]
@@ -282,6 +502,20 @@ pub(crate) mod sse {
     #[derive(Deserialize)]
     struct Delta {
         content: Option<String>,
+        tool_calls: Option<Vec<RawToolCall>>,
+    }
+
+    #[derive(Deserialize)]
+    struct RawToolCall {
+        index: Option<u64>,
+        id: Option<String>,
+        function: Option<RawFunction>,
+    }
+
+    #[derive(Deserialize)]
+    struct RawFunction {
+        name: Option<String>,
+        arguments: Option<String>,
     }
 
     #[derive(Deserialize)]
@@ -304,14 +538,27 @@ pub(crate) mod sse {
                 ..Event::default()
             });
         }
-        // Text and usage are read from the same line: some servers attach the usage to the
-        // chunk that carries the last text instead of sending a choices-less chunk after it.
-        let text = payload
+        // Text, calls and usage are read from the same line: some servers attach the usage to
+        // the chunk that carries the last text instead of sending a choices-less chunk after it.
+        let delta = payload
             .choices
             .and_then(|choices| choices.into_iter().next())
-            .and_then(|choice| choice.delta)
-            .and_then(|delta| delta.content)
+            .and_then(|choice| choice.delta);
+        let text = delta
+            .as_ref()
+            .and_then(|delta| delta.content.clone())
             .filter(|text| !text.is_empty());
+        let tool_calls: Vec<ToolCallDelta> = delta
+            .and_then(|delta| delta.tool_calls)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|call| ToolCallDelta {
+                index: call.index.unwrap_or(0),
+                id: call.id,
+                name: call.function.as_ref().and_then(|f| f.name.clone()),
+                arguments: call.function.and_then(|f| f.arguments),
+            })
+            .collect();
         let usage = match payload.usage {
             Some(Usage {
                 prompt_tokens: Some(input_tokens),
@@ -319,11 +566,12 @@ pub(crate) mod sse {
             }) => Some((input_tokens, output_tokens)),
             _ => None,
         };
-        if text.is_none() && usage.is_none() {
+        if text.is_none() && usage.is_none() && tool_calls.is_empty() {
             return None;
         }
         Some(Event {
             text,
+            tool_calls,
             usage,
             ..Event::default()
         })
@@ -547,5 +795,198 @@ mod tests {
             Some("invalid key")
         );
         assert_eq!(sse::error_message("<html>"), None);
+    }
+
+    fn read_spec() -> AgentToolSpec {
+        AgentToolSpec {
+            name: "content.read".into(),
+            description: "Return the full cached item behind a handle.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "ref": { "type": "string" } },
+                "required": ["ref"],
+            }),
+            side_effect: contracts::SideEffect::ReadsUserState,
+        }
+    }
+
+    #[test]
+    fn the_openai_backend_offers_tweakie_tools() {
+        assert_eq!(provider().tool_support(), ToolSupport::TweakieTools);
+    }
+
+    #[test]
+    fn a_round_declares_tools_and_replays_tool_calls_and_results() {
+        let call = ToolCall {
+            id: ToolCallId("call_1".into()),
+            tool: parse_tool("content.read", &json!({ "ref": "r-1" })),
+        };
+        let round = AgentRound {
+            round: 1,
+            question: "Where is this?".into(),
+            bundle: Some(Arc::new(packet())),
+            history: Some(Arc::new(Vec::new())),
+            messages: Arc::new(vec![
+                AgentMessage::AssistantToolCall(call.clone()),
+                AgentMessage::ToolResult(contracts::ToolResult {
+                    id: call.id.clone(),
+                    bundle: packet(),
+                    issues: vec![],
+                    cached: false,
+                    action: None,
+                }),
+            ]),
+            tools: Arc::new(vec![read_spec()]),
+            notice: None,
+            target: contracts::TargetModel::default(),
+        };
+        let request = provider().make_round_request(&round);
+
+        assert_eq!(request.body["tools"][0]["type"], "function");
+        assert_eq!(request.body["tools"][0]["function"]["name"], "content.read");
+        assert_eq!(
+            request.body["tools"][0]["function"]["parameters"]["required"][0],
+            "ref"
+        );
+
+        let messages = request.body["messages"].as_array().unwrap();
+        let assistant = messages
+            .iter()
+            .find(|message| message["role"] == "assistant")
+            .expect("the assistant call");
+        assert_eq!(assistant["content"], Value::Null);
+        assert_eq!(assistant["tool_calls"][0]["id"], "call_1");
+        assert_eq!(
+            assistant["tool_calls"][0]["function"]["name"],
+            "content.read"
+        );
+        assert_eq!(
+            assistant["tool_calls"][0]["function"]["arguments"],
+            r#"{"ref":"r-1"}"#
+        );
+
+        let tool = messages
+            .iter()
+            .find(|message| message["role"] == "tool")
+            .expect("the result");
+        assert_eq!(tool["tool_call_id"], "call_1");
+        assert!(tool["content"].as_str().unwrap().contains("app: Preview"));
+
+        // A result's image follows as a user message, after the text-only tool message.
+        let tail = messages
+            .iter()
+            .skip_while(|message| message["role"] != "tool")
+            .nth(1)
+            .expect("the image message");
+        assert_eq!(tail["role"], "user");
+        assert_eq!(tail["content"][2]["type"], "image_url");
+    }
+
+    #[test]
+    fn streamed_tool_call_deltas_are_assembled() {
+        let lines = [
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_9","function":{"name":"content.read","arguments":"{\"ref\":"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"r-1\"}"}}]}}]}"#,
+        ];
+        let mut calls = ToolCalls::default();
+        for line in lines {
+            let event = parse(line).expect("a tool delta");
+            assert_eq!(event.tool_calls.len(), 1);
+            for delta in &event.tool_calls {
+                calls.on_delta(delta);
+            }
+        }
+        let calls = calls.finish();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, ToolCallId("call_9".into()));
+        assert!(matches!(
+            calls[0].tool,
+            contracts::TweakieTool::ContentRead { .. }
+        ));
+    }
+
+    #[test]
+    fn a_call_without_an_id_gets_one() {
+        let line = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"desktop.windows","arguments":"{}"}}]}}]}"#;
+        let mut calls = ToolCalls::default();
+        let event = parse(line).expect("a tool delta");
+        for delta in &event.tool_calls {
+            calls.on_delta(delta);
+        }
+        let calls = calls.finish();
+        assert!(calls[0].id.0.starts_with("toolu_openai_"));
+        assert!(matches!(
+            calls[0].tool,
+            contracts::TweakieTool::DesktopWindows
+        ));
+    }
+
+    /// Manual evidence for #573: a real two-round tool loop over Chat Completions. Ignored by
+    /// default so CI never makes a network call; run it by hand with
+    /// `cargo test -p model-call live_openai_two_round_tool_use -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "live network round-trip; manual evidence for #573, never run in CI"]
+    async fn live_openai_two_round_tool_use() {
+        let base_url = env_value("OPENAI_BASE_URL").expect("OPENAI_BASE_URL");
+        let api_key = env_value("OPENAI_API_KEY").expect("OPENAI_API_KEY");
+        let provider = OpenAiProvider {
+            api_key: Some(api_key),
+            base_url,
+            model: env_value("OPENAI_MODEL").expect("OPENAI_MODEL"),
+            supports_images: false,
+        };
+
+        let ask = AgentRound {
+            round: 0,
+            question: "Call content.read once with ref \"r-live\" and then, in one short \
+                       sentence, say what the tool returned."
+                .into(),
+            bundle: Some(Arc::new(packet())),
+            history: Some(Arc::new(vec![])),
+            messages: Arc::new(vec![]),
+            tools: Arc::new(vec![read_spec()]),
+            notice: None,
+            target: contracts::TargetModel::default(),
+        };
+        let mut stream = provider.ask_round(ask.clone());
+        let mut text = String::new();
+        let mut call = None;
+        while let Some(item) = stream.next().await {
+            match item.expect("round 0 item") {
+                crate::stream::AgentOutput::Text(chunk) => text += &chunk,
+                crate::stream::AgentOutput::ToolCall(found) => call = Some(found),
+                _ => {}
+            }
+        }
+        let call = call.expect("round 0 asks for content.read");
+        println!("round 0 text: {text:?}\nround 0 call: {call:?}");
+
+        let result = contracts::ToolResult::failed(
+            call.id.clone(),
+            contracts::Issue::new(
+                contracts::IssueKind::Expired,
+                "r-live is not in this workspace",
+            ),
+        );
+        let ask = AgentRound {
+            round: 1,
+            messages: Arc::new(vec![
+                AgentMessage::AssistantToolCall(call),
+                AgentMessage::ToolResult(result),
+            ]),
+            ..ask
+        };
+        let mut stream = provider.ask_round(ask);
+        let mut answer = String::new();
+        while let Some(item) = stream.next().await {
+            if let crate::stream::AgentOutput::Text(chunk) = item.expect("round 1 item") {
+                answer += &chunk;
+            }
+        }
+        println!("round 1 answer: {answer:?}");
+        assert!(
+            !answer.trim().is_empty(),
+            "round 1 answers after the result"
+        );
     }
 }

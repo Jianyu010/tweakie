@@ -4,14 +4,15 @@ tier = "weekly"
 status = "documented"
 differs_by = "state"
 platforms = ["macos", "windows"]
-backends = ["claude-code", "openai-compatible"]
+backends = ["claude-code"]
 budget_minutes = 3
 notes = """
-The runner picks one backend for the whole run and has no step that switches the conversation's
-agent mid-case, so it cannot start on a tool-capable backend and then observe the control after a
-switch. It also reads no panel state: a case can check the answer, never that the step-by-step
-control is disabled and showing its reason. Unblocks when the runner can name a backend per case
-and assert the panel's mode control (disabled, with the reason text).
+Both URL backends advertise the loop (#573), so Claude Code is the only agent that answers
+single-turn. The runner picks one backend for the whole run and has no step that switches the
+conversation's agent mid-case, so it cannot start on a tool-capable backend and then observe the
+control after a switch. It also reads no panel state: a case can check the answer, never that the
+step-by-step control is disabled and showing its reason. Unblocks when the runner can name a
+backend per case and assert the panel's mode control (disabled, with the reason text).
 """
 
 [setup]
