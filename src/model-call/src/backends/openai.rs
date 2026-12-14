@@ -310,14 +310,13 @@ impl AgentProvider for OpenAiProvider {
     fn ask(&self, request: AskRequest) -> AnswerStream {
         let api = self.make_request(&request);
         // A single-turn answer may legitimately quote tool markup as prose.
-        AnswerStream::spawn(|sink| stream(api, sink, false, false))
+        AnswerStream::spawn(|sink| stream(api, sink, false))
     }
 
     fn ask_round(&self, round: AgentRound) -> AnswerStream {
-        let tools_offered = !round.tools.is_empty();
         let guard_text = round.guards_tool_markup();
         let api = self.make_round_request(&round);
-        AnswerStream::spawn(|sink| stream(api, sink, tools_offered, guard_text))
+        AnswerStream::spawn(|sink| stream(api, sink, guard_text))
     }
 
     fn structured(&self) -> Result<Arc<dyn StructuredAgent>, contracts::Issue> {
@@ -350,12 +349,7 @@ fn rejects_stream_options(status: u16, body: &str) -> bool {
     status == 400 && body.contains("stream_options")
 }
 
-async fn stream(
-    mut api: ApiRequest,
-    sink: Sink,
-    tools_offered: bool,
-    guard_text: bool,
-) -> Result<(), AgentError> {
+async fn stream(mut api: ApiRequest, sink: Sink, guard_text: bool) -> Result<(), AgentError> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(600))
         .build()
@@ -410,7 +404,10 @@ async fn stream(
                     sink.text(ready);
                 }
             }
-            if tools_offered {
+            // A closing round declares no tools, but an endpoint may still emit a native call.
+            // Assembling it lets the closed run refuse it, instead of dropping the request and
+            // ending with an empty answer (#579 review F1).
+            if guard_text {
                 for delta in &event.tool_calls {
                     calls.on_delta(delta);
                 }
@@ -429,7 +426,7 @@ async fn stream(
             sink.text(tail);
         }
     }
-    if tools_offered {
+    if guard_text {
         for call in calls.finish() {
             native = true;
             sink.tool_call(call);

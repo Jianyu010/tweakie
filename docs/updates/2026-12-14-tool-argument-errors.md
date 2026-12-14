@@ -23,7 +23,9 @@
   for a normal tool round and for the closing round of the same run, and false for a single-turn
   round, which may still quote the markup as prose. If the model answers the closing round with
   markup anyway, it is parsed as a call and refused by the closed run; it is never forwarded to
-  the answer stream or saved.
+  the answer stream or saved. Native `tool_calls` are assembled on the closing round too, so an
+  endpoint that keeps function-calling on reaches the same refusal instead of being dropped and
+  ending with an empty answer.
 
   Unit tests cover the missing, mistyped and refused arguments of `content.edit`, the dispatcher
   note that carries the problem, and both backends' closing-round request (no tools, notice

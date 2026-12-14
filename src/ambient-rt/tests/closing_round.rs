@@ -277,6 +277,29 @@ async fn a_malformed_edit_says_which_arguments_are_missing_and_the_closing_round
 }
 
 #[tokio::test]
+async fn a_native_call_in_the_closing_round_is_refused_not_dropped() {
+    let driven = drive(vec![
+        Script::MalformedEdit,
+        Script::MalformedEdit,
+        Script::MalformedEdit,
+        // The closing request declares no tools; the endpoint emits a native call anyway.
+        Script::MalformedEdit,
+    ])
+    .await;
+
+    assert_eq!(driven.finalize, Some(FinalizeReason::RepeatedTool));
+    let failed = driven
+        .failed
+        .expect("the closing native call reaches the run and is refused");
+    assert!(
+        failed.message.contains("tools are closed"),
+        "{}",
+        failed.message
+    );
+    assert!(driven.answer.is_empty(), "{:?}", driven.answer);
+}
+
+#[tokio::test]
 async fn closing_round_markup_is_never_saved_as_the_answer() {
     let driven = drive(vec![
         Script::MalformedEdit,
