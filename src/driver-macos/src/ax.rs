@@ -4,6 +4,7 @@
 //! AX calls are thread-safe; each reads from another process, so they get a short messaging
 //! timeout instead of the 6 s default, so a hung app cannot stall capture.
 
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
@@ -241,35 +242,44 @@ pub fn document_text(pid: i32, request: &DocumentTextRequest) -> Result<Option<D
     {
         return Ok(Some(password_document()));
     }
-    let selection = focused
-        .as_deref()
-        .and_then(|element| selection_text(element, max_chars));
+    // The selection is read from the element that supplies the body, never from the focused
+    // element alone: an address bar or search field can hold a selection while the document is
+    // elsewhere (#577 review F2).
     if let Some(focused) = &focused
-        && let Some(document) = web_document_ancestor(focused, max_chars)
+        && let Some((document, selection)) = web_document_ancestor(focused, max_chars)
     {
         return Ok(Some(with_selection(document, selection)));
     }
-    if let Some(document) = window_web_document(&window, max_chars) {
+    if let Some((document, selection)) = window_web_document(&window, max_chars) {
         return Ok(Some(with_selection(document, selection)));
     }
     if let Some(focused) = &focused
         && let Some(document) = text_area_document(focused, max_chars)
     {
-        return Ok(Some(with_selection(document, selection)));
+        return Ok(Some(with_selection(
+            document,
+            selection_text(focused, max_chars),
+        )));
     }
     Ok(Some(no_document_text()))
 }
 
-/// The first web/document ancestor of `element`, including the element itself.
-fn web_document_ancestor(element: &AXUIElement, max_chars: usize) -> Option<DocumentText> {
+/// The nearest web/document ancestor of `element`, including the element itself. The selection
+/// is read from the focused element: it is inside the document found here, so it cannot be the
+/// window chrome's (#577 review F2).
+fn web_document_ancestor(
+    element: &AXUIElement,
+    max_chars: usize,
+) -> Option<(DocumentText, Option<(String, bool)>)> {
+    let selection = selection_text(element, max_chars);
     if let Some(document) = direct_web_document(element, max_chars) {
-        return Some(document);
+        return Some((document, selection));
     }
     let mut current = self::element(element, "AXParent").ok().flatten();
     for _ in 0..MAX_DOCUMENT_DEPTH {
         let element = current?;
         if let Some(document) = direct_web_document(&element, max_chars) {
-            return Some(document);
+            return Some((document, selection));
         }
         current = self::element(&element, "AXParent").ok().flatten();
     }
@@ -289,13 +299,18 @@ fn secure_field(element: &AXUIElement, role: &str) -> bool {
     role == "AXSecureTextField" || secure_text_field(element) != Some(false)
 }
 
+fn is_web_document(element: &AXUIElement) -> bool {
+    matches!(
+        string(element, "AXRole").ok().flatten().as_deref(),
+        Some("AXWebArea" | "AXDocument")
+    )
+}
+
 /// The element itself when it is a web area or document, read as text.
 fn direct_web_document(element: &AXUIElement, max_chars: usize) -> Option<DocumentText> {
-    let role = string(element, "AXRole").ok().flatten()?;
-    if !matches!(role.as_str(), "AXWebArea" | "AXDocument") {
-        return None;
-    }
-    web_document(element, max_chars)
+    is_web_document(element)
+        .then(|| web_document(element, max_chars))
+        .flatten()
 }
 
 /// The focused element's own text area or field, when it is one.
@@ -312,38 +327,63 @@ fn text_area_document(element: &AXUIElement, max_chars: usize) -> Option<Documen
     Some(text_document(text, truncated))
 }
 
-/// The first web area or document in the focused window, found with a bounded depth-first walk.
-fn window_web_document(window: &AXUIElement, max_chars: usize) -> Option<DocumentText> {
-    let mut walk = FindDocument {
+/// The web area or document in the focused window with the largest visible area, with its
+/// selection. A single candidate is used as-is; among several, off-screen ones are skipped, so a
+/// hidden tab or side panel cannot shadow the visible document (#577 review F3).
+fn window_web_document(
+    window: &CFRetained<AXUIElement>,
+    max_chars: usize,
+) -> Option<(DocumentText, Option<(String, bool)>)> {
+    let mut walk = FindDocuments {
         nodes: 0,
         deadline: Instant::now() + DOCUMENT_WALK_BUDGET,
-        max_chars,
+        found: Vec::new(),
     };
-    find_document(window, 0, &mut walk)
+    find_documents(window, 0, &mut walk);
+    let mut candidates = walk.found;
+    if candidates.len() > 1 {
+        candidates.retain(|element| visible_area(element).is_some());
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.sort_by(|a, b| {
+            visible_area(b)
+                .partial_cmp(&visible_area(a))
+                .unwrap_or(Ordering::Equal)
+        });
+    }
+    candidates.into_iter().find_map(|element| {
+        web_document(&element, max_chars)
+            .map(|document| (document, selection_text(&element, max_chars)))
+    })
 }
 
-struct FindDocument {
+/// The visible area of an element in points; `None` when it is off every display.
+fn visible_area(element: &AXUIElement) -> Option<f64> {
+    window_cg_rect(element).map(|(_, rect)| rect.size.width * rect.size.height)
+}
+
+struct FindDocuments {
     nodes: u32,
     deadline: Instant,
-    max_chars: usize,
+    found: Vec<CFRetained<AXUIElement>>,
 }
 
-fn find_document(
-    element: &AXUIElement,
-    depth: u32,
-    walk: &mut FindDocument,
-) -> Option<DocumentText> {
+fn find_documents(element: &CFRetained<AXUIElement>, depth: u32, walk: &mut FindDocuments) {
     if walk.nodes >= MAX_DOCUMENT_NODES || Instant::now() >= walk.deadline {
-        return None;
+        return;
     }
     walk.nodes += 1;
-    if let Some(document) = direct_web_document(element, walk.max_chars) {
-        return Some(document);
+    if is_web_document(element) {
+        walk.found.push(element.clone());
+        return;
     }
     if depth >= MAX_DOCUMENT_DEPTH {
-        return None;
+        return;
     }
-    let children = children(element)?;
+    let Some(children) = children(element) else {
+        return;
+    };
     for index in 0..children.count() {
         let raw = unsafe { children.value_at_index(index) };
         let Some(raw) = NonNull::new(raw.cast_mut().cast::<CFType>()) else {
@@ -353,11 +393,8 @@ fn find_document(
         let Ok(child) = value.downcast::<AXUIElement>() else {
             continue;
         };
-        if let Some(document) = find_document(&child, depth + 1, walk) {
-            return Some(document);
-        }
+        find_documents(&child, depth + 1, walk);
     }
-    None
 }
 
 /// The text of a web area or document: its static-text leaves joined by newlines, bounded.

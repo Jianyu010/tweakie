@@ -221,15 +221,89 @@ impl OsDriver for MacDriver {
     // AX document text of the expected app: the selection and up to `max_chars` of the document
     // body (a web area's static text, or a focused native text area's value), never the UI tree.
     // The read is bound to the pid, so another app coming forward mid-read cannot return its
-    // text, and a focused password field refuses the whole read (#577).
+    // text, and a focused password field refuses the whole read (#577). The capture policy and
+    // window binding are enforced like `ui_tree`: a stale or foreign binding must not read.
     fn document_text(&self, request: &DocumentTextRequest) -> Result<Option<DocumentText>> {
-        if !ax::trusted() {
-            return Err(DriverError::PermissionDenied(Permission::Accessibility));
-        }
-        let Some(pid) = i32::try_from(request.expected_pid).ok() else {
-            return Ok(None);
-        };
-        ax::document_text(pid, request)
+        autoreleasepool(|_| {
+            if !ax::trusted() {
+                return Err(DriverError::PermissionDenied(Permission::Accessibility));
+            }
+            let Some(pid) = i32::try_from(request.expected_pid).ok() else {
+                return Ok(None);
+            };
+            // A deny that arrived after capture stops the read; an unknown bundle id fails
+            // closed, as on the action path.
+            let id = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+                .and_then(|app| app.bundleIdentifier())
+                .map(|id| id.to_string())
+                .filter(|id| !id.trim().is_empty());
+            if self
+                .policy
+                .exclusion_parts(id.as_deref(), Some(request.expected_pid))
+                != Exclusion::Allowed
+            {
+                return Err(DriverError::Os {
+                    operation: "document_text",
+                    message: "the app is not in the capture allowlist".into(),
+                });
+            }
+            let Some(app) = NSWorkspace::sharedWorkspace().frontmostApplication() else {
+                return Err(DriverError::Os {
+                    operation: "document_text",
+                    message: "no frontmost app".into(),
+                });
+            };
+            let foreground_id = app
+                .bundleIdentifier()
+                .map(|id| id.to_string())
+                .filter(|id| !id.trim().is_empty());
+            let foreground_pid =
+                u32::try_from(app.processIdentifier()).map_err(|_| DriverError::Os {
+                    operation: "document_text",
+                    message: "the foreground app has no process id".into(),
+                })?;
+            let exclusion = self
+                .policy
+                .exclusion_parts(foreground_id.as_deref(), Some(foreground_pid));
+            if exclusion == Exclusion::Denied && foreground_id.is_none() {
+                return Err(DriverError::Os {
+                    operation: "document_text",
+                    message: "the foreground app could not be identified".into(),
+                });
+            }
+            match read_source(
+                exclusion,
+                foreground_pid,
+                Some(request.expected_pid),
+                request.expected_window,
+                "document_text",
+            )? {
+                ReadSource::Foreground => ax::document_text(pid, request),
+                // Tweakie's panel is frontmost. The AX read follows the app's AX-focused
+                // window, so require the bound window to still be that app's front window.
+                // macOS has no process creation stamp, so this is the binding proof available.
+                ReadSource::Bound(expected_window) => {
+                    if screen::front_window(request.expected_pid) == Some(expected_window.0) {
+                        return ax::document_text(pid, request);
+                    }
+                    Err(
+                        if screen::window_exists(expected_window, request.expected_pid) {
+                            DriverError::Skipped {
+                                operation: "document_text",
+                                message: "the app's front window changed after the capture".into(),
+                            }
+                        } else {
+                            DriverError::Expired {
+                                operation: "document_text",
+                                message:
+                                    "the bound window was closed before the accessibility read"
+                                        .into(),
+                            }
+                        },
+                    )
+                }
+            }
+        })
     }
 
     fn cursor(&self) -> Result<CursorPosition> {
