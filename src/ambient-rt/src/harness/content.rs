@@ -366,12 +366,15 @@ pub fn content_edit_spec() -> AgentToolSpec {
     AgentToolSpec {
         name: CONTENT_EDIT.into(),
         description: "Propose or apply a replacement or insertion in the current workspace. \
-                      mode=propose returns a proposal id and a diff and changes nothing; \
-                      mode=apply writes and must name the read it is based on, either as \
-                      expected_version or as a proposal_id. An edit whose target changed since \
-                      that read is refused instead of overwriting. An insert lands before the \
-                      referenced slice unless position=after names the slice's end; there is no \
-                      caret or arbitrary offset. A write may ask the user to authorize it."
+                      ref, op, value and mode are required. mode=propose returns a proposal id \
+                      and a diff and changes nothing; mode=apply writes and also names the read \
+                      it is based on, as expected_version or as proposal_id. When applying by \
+                      proposal_id, send that proposal's own ref, op and value. If the user has \
+                      not said what text to write, ask them instead of applying a guess. An edit \
+                      whose target changed since that read is refused instead of overwriting. An \
+                      insert lands before the referenced slice unless position=after names the \
+                      slice's end; there is no caret or arbitrary offset. A write may ask the \
+                      user to authorize it."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
@@ -380,9 +383,20 @@ pub fn content_edit_spec() -> AgentToolSpec {
                     "type": "string",
                     "description": "The node ref returned by content.read."
                 },
-                "op": { "type": "string", "enum": ["replace", "insert"] },
-                "value": { "type": "string" },
-                "mode": { "type": "string", "enum": ["propose", "apply"] },
+                "op": {
+                    "type": "string",
+                    "enum": ["replace", "insert"],
+                    "description": "replace rewrites the referenced slice; insert adds the value beside it."
+                },
+                "value": {
+                    "type": "string",
+                    "description": "The text to write. Ask the user when they have not supplied it."
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["propose", "apply"],
+                    "description": "propose previews without writing; apply writes after naming the read."
+                },
                 "position": {
                     "type": "string",
                     "enum": ["before", "after"],
@@ -401,7 +415,7 @@ pub fn content_edit_spec() -> AgentToolSpec {
                 },
                 "proposal_id": {
                     "type": "string",
-                    "description": "A proposal id from an earlier mode=propose call."
+                    "description": "A proposal id from an earlier mode=propose call; an apply still sends that proposal's own ref, op and value."
                 }
             },
             "required": ["ref", "op", "value", "mode"]

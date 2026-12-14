@@ -123,16 +123,14 @@ impl ToolDispatchPort for ToolHost {
             );
         };
         // An offered tool with unusable arguments is a different mistake from a tool that does
-        // not exist, and the note says which so the model can retry the first (#431 review F1).
-        if matches!(call.tool, TweakieTool::Unknown { .. }) {
+        // not exist, and the note names the argument to correct so the model can retry it
+        // instead of repeating the same call (#431 review F1, #579).
+        if let TweakieTool::Unknown { problem, .. } = &call.tool {
             return ToolResult::failed(
                 call.id.clone(),
                 Issue::new(
                     IssueKind::Failed,
-                    format!(
-                        "the call to `{name}` was not run: its arguments did not parse or were \
-                         incomplete"
-                    ),
+                    format!("the call to `{name}` was not run: {problem}"),
                 ),
             );
         }
@@ -246,11 +244,14 @@ mod tests {
                 TweakieTool::Unknown {
                     name: name.into(),
                     input: r#"{"h":1}"#.into(),
+                    problem: "missing required argument `ref`".into(),
                 },
             );
             assert_eq!(result.issues[0].kind, IssueKind::Failed, "{name}");
             assert!(
-                result.issues[0].message.contains("did not parse"),
+                result.issues[0]
+                    .message
+                    .contains("missing required argument `ref`"),
                 "{name}: {}",
                 result.issues[0].message
             );
@@ -269,6 +270,7 @@ mod tests {
             TweakieTool::Unknown {
                 name: "web.search".into(),
                 input: "{}".into(),
+                problem: "`web.search` is not a tool this run offers".into(),
             },
         );
         assert_eq!(result.issues[0].kind, IssueKind::Unsupported);

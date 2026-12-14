@@ -5194,6 +5194,7 @@ mod tests {
             tool: TweakieTool::Unknown {
                 name: CONTENT_READ.into(),
                 input: r#"{"h":1}"#.into(),
+                problem: "missing required argument `ref`".into(),
             },
         };
         assert!(ToolCatalog.allow(&bad_arguments, Budget::default()).is_ok());
@@ -5203,6 +5204,7 @@ mod tests {
             tool: TweakieTool::Unknown {
                 name: "web.search".into(),
                 input: "{}".into(),
+                problem: "`web.search` is not a tool this run offers".into(),
             },
         };
         let issue = ToolCatalog

@@ -119,6 +119,23 @@ impl AnthropicProvider {
             self.supports_images,
         ));
         Self::tool_turns(&mut messages, &round.messages, self.supports_images);
+        // The closing round says why no tools are declared, or the model may keep answering with
+        // the tool markup it used in the rounds before (#579). It joins the last tool-result user
+        // message so the two roles still alternate.
+        if let Some(notice) = &round.notice {
+            let block = json!({
+                "type": "text",
+                "text": format!("Runtime notice: {notice}"),
+            });
+            match messages.last_mut() {
+                Some(last) if Self::is_tool_result_message(last) => {
+                    if let Some(content) = last.get_mut("content").and_then(Value::as_array_mut) {
+                        content.push(block);
+                    }
+                }
+                _ => messages.push(json!({ "role": "user", "content": [block] })),
+            }
+        }
         let mut request = self.api_request(messages);
         if !round.tools.is_empty() {
             request.body["tools"] = tools(&round.tools);
@@ -452,9 +469,9 @@ impl AgentProvider for AnthropicProvider {
     }
 
     fn ask_round(&self, round: AgentRound) -> AnswerStream {
-        let tools_offered = !round.tools.is_empty();
+        let guard_text = round.guards_tool_markup();
         let api = self.make_round_request(&round);
-        AnswerStream::spawn(|sink| stream(api, sink, tools_offered))
+        AnswerStream::spawn(|sink| stream(api, sink, guard_text))
     }
 
     fn structured(&self) -> Result<Arc<dyn StructuredAgent>, contracts::Issue> {
@@ -470,7 +487,7 @@ impl AgentProvider for AnthropicProvider {
     }
 }
 
-async fn stream(api: ApiRequest, sink: Sink, tools_offered: bool) -> Result<(), AgentError> {
+async fn stream(api: ApiRequest, sink: Sink, guard_text: bool) -> Result<(), AgentError> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(600))
         .build()
@@ -494,7 +511,7 @@ async fn stream(api: ApiRequest, sink: Sink, tools_offered: bool) -> Result<(), 
     let mut bytes = response.bytes_stream();
     let mut lines = LineBuffer::default();
     let mut pump = MessagePump {
-        guard_text: tools_offered,
+        guard_text,
         ..MessagePump::default()
     };
     while let Some(chunk) = bytes.next().await {
@@ -517,8 +534,9 @@ struct MessagePump {
     output_tokens: Option<u64>,
     tools: ToolStream,
     guard: TextGuard,
-    /// Whether this round offered Tweakie's tools. Only then is text-shaped markup a call; a
-    /// single-turn answer may legitimately quote it (#546 review F3).
+    /// Whether text-shaped markup in this round is a call. A normal tool round and the closing
+    /// round of the same run both are; a single-turn answer may legitimately quote the markup as
+    /// prose (#546 review F3, #579).
     guard_text: bool,
     /// Whether a native `tool_use` block was answered. Markup beside it is not a second call.
     native: bool,
@@ -1356,6 +1374,52 @@ mod tests {
         // The result's images travel under the same fixed label as an item's image.
         assert_eq!(tool_result["content"][1]["text"], "Image 1 (screenshot):");
         assert_eq!(tool_result["content"][2]["type"], "image");
+    }
+
+    #[test]
+    fn a_closing_round_appends_the_notice_to_the_last_tool_result_turn() {
+        use contracts::TweakieTool;
+        let call = ToolCall {
+            id: ToolCallId("toolu_3".into()),
+            tool: TweakieTool::ContentRead {
+                target: None,
+                workspace: None,
+                reference: Some(contracts::ContentRef("r-1".into())),
+                cursor: None,
+            },
+        };
+        let result = ToolResult {
+            id: call.id.clone(),
+            bundle: packet(),
+            issues: vec![],
+            cached: false,
+            action: None,
+        };
+        let mut round = round(vec![
+            AgentMessage::AssistantToolCall(call),
+            AgentMessage::ToolResult(result),
+        ]);
+        round.tools = Arc::new(Vec::new());
+        round.notice = Some("The tool budget is spent. Answer with what you have.".into());
+        let request = AnthropicProvider::new("k").make_round_request(&round);
+
+        assert!(request.body.get("tools").is_none(), "no tools are declared");
+        assert!(
+            round.guards_tool_markup(),
+            "the closing round still guards markup"
+        );
+        let messages = request.body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3, "the notice joins the tool-result turn");
+        let last = messages[2]["content"].as_array().unwrap();
+        let notice = last.last().expect("the notice block");
+        assert_eq!(notice["type"], "text");
+        assert!(
+            notice["text"]
+                .as_str()
+                .unwrap()
+                .contains("The tool budget is spent."),
+            "{notice}"
+        );
     }
 
     #[test]

@@ -78,6 +78,14 @@ impl OpenAiProvider {
         let history = round.history.as_deref().map(Vec::as_slice).unwrap_or(&[]);
         let mut messages = self.messages(history, &round.question, &bundle);
         self.tool_turns(&mut messages, &round.messages);
+        // The closing round says why no tools are declared, or the model may keep answering with
+        // the tool markup it used in the rounds before (#579).
+        if let Some(notice) = &round.notice {
+            messages.push(json!({
+                "role": "user",
+                "content": format!("Runtime notice: {notice}"),
+            }));
+        }
         let mut request = self.api_request(messages);
         if !round.tools.is_empty() {
             request.body["tools"] = tools(&round.tools);
@@ -301,13 +309,14 @@ impl AgentProvider for OpenAiProvider {
 
     fn ask(&self, request: AskRequest) -> AnswerStream {
         let api = self.make_request(&request);
+        // A single-turn answer may legitimately quote tool markup as prose.
         AnswerStream::spawn(|sink| stream(api, sink, false))
     }
 
     fn ask_round(&self, round: AgentRound) -> AnswerStream {
-        let tools_offered = !round.tools.is_empty();
+        let guard_text = round.guards_tool_markup();
         let api = self.make_round_request(&round);
-        AnswerStream::spawn(|sink| stream(api, sink, tools_offered))
+        AnswerStream::spawn(|sink| stream(api, sink, guard_text))
     }
 
     fn structured(&self) -> Result<Arc<dyn StructuredAgent>, contracts::Issue> {
@@ -340,7 +349,7 @@ fn rejects_stream_options(status: u16, body: &str) -> bool {
     status == 400 && body.contains("stream_options")
 }
 
-async fn stream(mut api: ApiRequest, sink: Sink, tools_offered: bool) -> Result<(), AgentError> {
+async fn stream(mut api: ApiRequest, sink: Sink, guard_text: bool) -> Result<(), AgentError> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(600))
         .build()
@@ -387,7 +396,7 @@ async fn stream(mut api: ApiRequest, sink: Sink, tools_offered: bool) -> Result<
                 return Err(AgentError::Api(message));
             }
             if let Some(text) = event.text {
-                if !tools_offered {
+                if !guard_text {
                     sink.text(text);
                 } else if let Ready::Text(ready) = guard.push(&text)
                     && !ready.is_empty()
@@ -395,7 +404,10 @@ async fn stream(mut api: ApiRequest, sink: Sink, tools_offered: bool) -> Result<
                     sink.text(ready);
                 }
             }
-            if tools_offered {
+            // A closing round declares no tools, but an endpoint may still emit a native call.
+            // Assembling it lets the closed run refuse it, instead of dropping the request and
+            // ending with an empty answer (#579 review F1).
+            if guard_text {
                 for delta in &event.tool_calls {
                     calls.on_delta(delta);
                 }
@@ -408,19 +420,21 @@ async fn stream(mut api: ApiRequest, sink: Sink, tools_offered: bool) -> Result<
             }
         }
     }
-    if tools_offered && !guard.is_markup() {
+    if guard_text && !guard.is_markup() {
         let tail = guard.finish();
         if !tail.is_empty() {
             sink.text(tail);
         }
     }
-    if tools_offered {
+    if guard_text {
         for call in calls.finish() {
             native = true;
             sink.tool_call(call);
         }
     }
-    if tools_offered && guard.is_markup() && !native {
+    // Even the closing round can answer with the markup it used when tools were open. It is
+    // still a call, never answer text: the run refuses it because the tools are closed (#579).
+    if guard_text && guard.is_markup() && !native {
         let Some(parsed) = guard.calls() else {
             return Err(AgentError::Protocol(TOOL_MARKUP_MESSAGE.into()));
         };
@@ -958,6 +972,31 @@ mod tests {
             .expect("the image message");
         assert_eq!(tail["role"], "user");
         assert_eq!(tail["content"][2]["type"], "image_url");
+    }
+
+    #[test]
+    fn a_closing_round_carries_the_notice_and_declares_no_tools() {
+        let mut round = round_with(vec![]);
+        round.tools = Arc::new(Vec::new());
+        round.notice = Some("The tool budget is spent. Answer with what you have.".into());
+        let request = provider().make_round_request(&round);
+
+        assert!(request.body.get("tools").is_none(), "no tools are declared");
+        assert!(
+            round.guards_tool_markup(),
+            "the closing round still guards markup"
+        );
+        let messages = request.body["messages"].as_array().unwrap();
+        let last = messages.last().expect("the notice message");
+        assert_eq!(last["role"], "user");
+        assert!(
+            last["content"]
+                .as_str()
+                .unwrap()
+                .contains("The tool budget is spent."),
+            "{}",
+            last["content"]
+        );
     }
 
     fn round_with(messages: Vec<AgentMessage>) -> AgentRound {

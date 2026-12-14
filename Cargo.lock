@@ -60,6 +60,7 @@ dependencies = [
  "rules",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

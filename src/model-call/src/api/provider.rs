@@ -89,6 +89,14 @@ pub struct AgentRound {
 }
 
 impl AgentRound {
+    /// Whether text-shaped tool markup in this round is a call rather than prose. A normal tool
+    /// round qualifies; so does the forced final round, which offers no tools but still belongs
+    /// to a tool-capable run. A single-turn round stays unguarded, so its answer may quote the
+    /// markup as prose.
+    pub fn guards_tool_markup(&self) -> bool {
+        !self.tools.is_empty() || self.notice.is_some()
+    }
+
     /// P1's single-turn request, carried through the same port.
     pub fn single_turn(request: AskRequest, target: TargetModel) -> Self {
         Self {
