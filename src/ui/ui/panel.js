@@ -100,6 +100,14 @@ const draftStatus = $("draft-status");
 /** @type {PanelState | null} */
 let state = null;
 let showingHistory = false;
+/** Bumped whenever history is left, so a list refresh still loading cannot re-open it. */
+let historyRefresh = 0;
+
+/** Leaves the history view and invalidates any refresh that is still loading. */
+function leaveHistory() {
+  showingHistory = false;
+  historyRefresh += 1;
+}
 let detailsOpen = false;
 let composing = false;
 let submitPending = false;
@@ -848,7 +856,7 @@ function announce(/** @type {PanelState} */ s) {
 function submitQuestion(/** @type {string} */ wanted) {
   const question = wanted.trim();
   if (!state || state.busy || state.readOnly || !question) return;
-  showingHistory = false;
+  leaveHistory();
   setDetails(false);
   showDraft(null);
   submitPending = true;
@@ -866,10 +874,13 @@ function stopAnswer() {
 
 /** @param {string | null} [error] A failed delete, shown under the refreshed list. */
 async function showHistory(error = null) {
+  const refresh = ++historyRefresh;
   setDetails(false);
   showDraft(null);
   /** @type {HistoryItem[]} */
   const items = await invoke("history");
+  // History was left, or another refresh started, while the list loaded.
+  if (refresh !== historyRefresh) return;
   if (items.length === 0) {
     historyEl.replaceChildren(Object.assign(document.createElement("div"), {
       className: "muted",
@@ -887,7 +898,7 @@ async function showHistory(error = null) {
         Object.assign(document.createElement("span"), { className: "sub", textContent: subtitle(item) }),
       );
       open.onclick = async () => {
-        showingHistory = false;
+        leaveHistory();
         await invoke("resume", { id: item.id });
         focusComposer();
       };
@@ -915,7 +926,7 @@ async function showHistory(error = null) {
         try {
           const reset = await invoke("delete_conversation", { id: item.id });
           if (reset) {
-            showingHistory = false;
+            leaveHistory();
             if (state) render(state);
             focusComposer();
           } else if (showingHistory) {
@@ -923,7 +934,11 @@ async function showHistory(error = null) {
             showHistory();
           }
         } catch (error) {
-          showHistory(typeof error === "string" ? error : String(error));
+          // The panel may already have left history (another delete or Escape);
+          // refreshing it then would pull the user back to a list they left.
+          if (showingHistory) {
+            showHistory(typeof error === "string" ? error : String(error));
+          }
         }
       };
       row.append(open, remove);
@@ -998,7 +1013,7 @@ document.addEventListener("contextmenu", (e) => e.preventDefault());
 
 function close() {
   composing = false;
-  showingHistory = false;
+  leaveHistory();
   setDetails(false);
   showDraft(null);
   invoke("close_panel");
@@ -1007,7 +1022,7 @@ function close() {
 function newConversation() {
   if (state?.busy) justStopped = true;
   composing = false;
-  showingHistory = false;
+  leaveHistory();
   setDetails(false);
   showDraft(null);
   input.value = "";
@@ -1049,7 +1064,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !e.isComposing && !composing) {
     e.preventDefault();
     if (showingHistory) {
-      showingHistory = false;
+      leaveHistory();
       if (state) render(state);
       focusComposer();
     } else if (state?.busy) {
@@ -1130,7 +1145,7 @@ draftDismiss.onclick = () => {
 };
 $("history-btn").onclick = () => {
   if (showingHistory) {
-    showingHistory = false;
+    leaveHistory();
     if (state) render(state);
     focusComposer();
   } else {
@@ -1174,7 +1189,7 @@ for (const type of ["pointerdown", "keydown", "wheel"]) {
 listen("panel-opened", (/** @type {{ payload: { prefill?: string | null, draft?: DraftCard | null, side?: string } | null }} */ e) => {
   const opened = e.payload ?? {};
   composing = false;
-  showingHistory = false;
+  leaveHistory();
   setDetails(false);
   input.value = typeof opened.prefill === "string" ? opened.prefill : "";
   setSide(opened.side);
