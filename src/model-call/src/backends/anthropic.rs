@@ -606,7 +606,9 @@ impl MessagePump {
             sink.tool_call(call);
         }
         if self.guard_text && self.guard.is_markup() && !self.native {
-            let calls = self.guard.calls();
+            let Some(calls) = self.guard.calls() else {
+                return Err(AgentError::Protocol(TOOL_MARKUP_MESSAGE.into()));
+            };
             if calls.is_empty() {
                 return Err(AgentError::Protocol(TOOL_MARKUP_MESSAGE.into()));
             }

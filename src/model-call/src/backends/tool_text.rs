@@ -63,9 +63,9 @@ impl TextGuard {
         }
     }
 
-    /// Every complete call in the held markup, in order. Empty is not a call. Call before
-    /// `finish`.
-    pub(crate) fn calls(&self) -> Vec<ToolCall> {
+    /// Every complete call in the held markup, in order. `None` is a truncated call; an empty
+    /// list is no call at all. Call before `finish`.
+    pub(crate) fn calls(&self) -> Option<Vec<ToolCall>> {
         parse_markup(&self.held)
     }
 }
@@ -93,27 +93,31 @@ fn tail_start(text: &str) -> usize {
 }
 
 /// Parses every complete DSML call in `text`, in order: `invoke name="…"` with
-/// `parameter name="…"` values. DSML has no call id, so one is generated per call; the typed
-/// parse validates the name and arguments and turns anything unknown or malformed into
-/// `TweakieTool::Unknown`, which is answered but never executed.
-fn parse_markup(text: &str) -> Vec<ToolCall> {
+/// `parameter name="…"` values. A call whose closer is missing makes the whole block `None`, so
+/// a truncated stream is never answered as if it were complete. DSML has no call id, so one is
+/// generated per call; the typed parse validates the name and arguments and turns anything
+/// unknown or malformed into `TweakieTool::Unknown`, which is answered but never executed.
+fn parse_markup(text: &str) -> Option<Vec<ToolCall>> {
     let mut calls = Vec::new();
     let mut rest = text;
-    while let Some(call) = next_call(&mut rest) {
+    loop {
+        let Some(at) = rest.find("invoke name=\"") else {
+            return Some(calls);
+        };
+        let (call, tail) = parse_call(&rest[at..])?;
         calls.push(call);
+        rest = tail;
     }
-    calls
 }
 
-/// Consumes the next complete `invoke` block. The closing tag is required: an opener alone is a
-/// truncated stream, not a call.
-fn next_call(text: &mut &str) -> Option<ToolCall> {
-    let start = text.find("invoke name=\"")?;
-    let after = &text[start + "invoke name=\"".len()..];
+/// Parses one `invoke` block at the start of `text`, returning it and the rest after its closer.
+/// The closing tag is `</… invoke>`; the space before the name keeps a value that mentions
+/// `invoke>` from cutting the block short.
+fn parse_call(text: &str) -> Option<(ToolCall, &str)> {
+    let after = &text["invoke name=\"".len()..];
     let name = after.get(..after.find('"')?)?;
     let body = after.get(after.find('>')? + 1..)?;
-    let (body, tail) = body.split_once("invoke>")?;
-    *text = tail;
+    let (body, tail) = body.split_once(" invoke>")?;
 
     let mut input = Map::new();
     let mut rest = body;
@@ -140,10 +144,13 @@ fn next_call(text: &mut &str) -> Option<ToolCall> {
         input.insert(key.to_owned(), value);
         rest = rest.get(close..)?;
     }
-    Some(ToolCall {
-        id: next_id("toolu_text"),
-        tool: parse_tool(name, &Value::Object(input)),
-    })
+    Some((
+        ToolCall {
+            id: next_id("toolu_text"),
+            tool: parse_tool(name, &Value::Object(input)),
+        },
+        tail,
+    ))
 }
 
 /// A call id for a provider stream that carried none.
@@ -208,7 +215,7 @@ mod tests {
             let _ = guard.push(chunk);
         }
         assert!(guard.is_markup());
-        let calls = guard.calls();
+        let calls = guard.calls().expect("a complete block");
         assert_eq!(calls.len(), 1);
         let call = &calls[0];
         assert!(call.id.0.starts_with("toolu_text_"));
@@ -236,7 +243,7 @@ mod tests {
         let mut guard = TextGuard::default();
         assert!(matches!(guard.push(markup), Ready::Text(text) if text == "Let me look. "));
         assert!(guard.is_markup());
-        assert_eq!(guard.calls().len(), 1);
+        assert_eq!(guard.calls().map(|calls| calls.len()), Some(1));
     }
 
     #[test]
@@ -248,7 +255,7 @@ mod tests {
             "<｜｜DSML｜｜ parameter name=\"ref\" string=\"true\">r-1</｜｜DSML｜｜ parameter>\n"
         ));
         assert!(guard.is_markup());
-        assert!(guard.calls().is_empty());
+        assert!(guard.calls().is_none());
     }
 
     #[test]
@@ -263,7 +270,7 @@ mod tests {
         let mut guard = TextGuard::default();
         let _ = guard.push("<｜｜DSML｜｜ calls> ...");
         assert!(guard.is_markup());
-        assert!(guard.calls().is_empty());
+        assert_eq!(guard.calls().map(|calls| calls.len()), Some(0));
     }
 
     #[test]
@@ -278,7 +285,7 @@ mod tests {
         );
         let mut guard = TextGuard::default();
         let _ = guard.push(markup);
-        let calls = guard.calls();
+        let calls = guard.calls().expect("a complete block");
         assert_eq!(calls.len(), 1);
         assert!(matches!(
             calls[0].tool,
@@ -303,7 +310,7 @@ mod tests {
         );
         let mut guard = TextGuard::default();
         let _ = guard.push(markup);
-        let calls = guard.calls();
+        let calls = guard.calls().expect("a complete block");
         assert_eq!(calls.len(), 2);
         let refs: Vec<_> = calls
             .iter()
@@ -334,10 +341,47 @@ mod tests {
         );
         let mut guard = TextGuard::default();
         let _ = guard.push(markup);
-        let calls = guard.calls();
+        let calls = guard.calls().expect("a complete block");
         assert!(matches!(
             &calls[0].tool,
             TweakieTool::ContentEdit { request } if request.value == "    indented\n"
         ));
+    }
+
+    #[test]
+    fn a_value_that_names_invoke_does_not_cut_the_block() {
+        let markup = concat!(
+            "<｜｜DSML｜｜ calls>\n",
+            "<｜｜DSML｜｜ invoke name=\"content.edit\">\n",
+            "<｜｜DSML｜｜ parameter name=\"ref\" string=\"true\">r-1</｜｜DSML｜｜ parameter>\n",
+            "<｜｜DSML｜｜ parameter name=\"op\" string=\"true\">insert</｜｜DSML｜｜ parameter>\n",
+            "<｜｜DSML｜｜ parameter name=\"position\" string=\"true\">after</｜｜DSML｜｜ parameter>\n",
+            "<｜｜DSML｜｜ parameter name=\"value\" string=\"true\">f(\"<invoke>\")</｜｜DSML｜｜ parameter>\n",
+            "<｜｜DSML｜｜ parameter name=\"mode\" string=\"true\">apply</｜｜DSML｜｜ parameter>\n",
+            "</｜｜DSML｜｜ invoke>\n",
+            "</｜｜DSML｜｜ calls>"
+        );
+        let mut guard = TextGuard::default();
+        let _ = guard.push(markup);
+        let calls = guard.calls().expect("a complete block");
+        assert!(matches!(
+            &calls[0].tool,
+            TweakieTool::ContentEdit { request } if request.value == "f(\"<invoke>\")"
+        ));
+    }
+
+    #[test]
+    fn a_truncated_trailing_invoke_fails_the_block() {
+        let markup = concat!(
+            "<｜｜DSML｜｜ calls>\n",
+            "<｜｜DSML｜｜ invoke name=\"content.read\">\n",
+            "<｜｜DSML｜｜ parameter name=\"ref\" string=\"true\">r-1</｜｜DSML｜｜ parameter>\n",
+            "</｜｜DSML｜｜ invoke>\n",
+            "<｜｜DSML｜｜ invoke name=\"content.read\">\n",
+            "<｜｜DSML｜｜ parameter name=\"ref\" string=\"true\">r-2</｜｜DSML｜｜ parameter>\n"
+        );
+        let mut guard = TextGuard::default();
+        let _ = guard.push(markup);
+        assert!(guard.calls().is_none());
     }
 }

@@ -421,7 +421,9 @@ async fn stream(mut api: ApiRequest, sink: Sink, tools_offered: bool) -> Result<
         }
     }
     if tools_offered && guard.is_markup() && !native {
-        let parsed = guard.calls();
+        let Some(parsed) = guard.calls() else {
+            return Err(AgentError::Protocol(TOOL_MARKUP_MESSAGE.into()));
+        };
         if parsed.is_empty() {
             return Err(AgentError::Protocol(TOOL_MARKUP_MESSAGE.into()));
         }
@@ -454,13 +456,40 @@ struct PartialCall {
 impl ToolCalls {
     fn on_delta(&mut self, delta: &sse::ToolCallDelta) {
         let id = delta.id.as_deref().filter(|id| !id.is_empty());
-        let slot = match (delta.index, id) {
-            (Some(index), _) => self.parts.iter().position(|part| part.index == Some(index)),
-            (None, Some(id)) => self.parts.iter().position(|part| part.id == id),
-            // A fragment with no index and no id continues the call most recently started.
-            (None, None) => self.parts.len().checked_sub(1),
+        // Prefer the id: it stays the same when an endpoint sends the index only on a later
+        // fragment, so one call is never split in two.
+        let slot = if let Some(id) = id {
+            self.parts
+                .iter()
+                .position(|part| part.id == id)
+                .or_else(|| {
+                    delta
+                        .index
+                        .and_then(|index| self.parts.iter().position(|p| p.index == Some(index)))
+                })
+        } else {
+            match delta.index {
+                Some(index) => self.parts.iter().position(|p| p.index == Some(index)),
+                // A fragment with no index and no id continues the call most recently started.
+                None => self.parts.len().checked_sub(1),
+            }
         };
-        let slot = slot.unwrap_or_else(|| {
+        // A call whose first fragment had no index is adopted by the fragment that brings one,
+        // as long as it is the only call started without an index.
+        let adopt = if slot.is_none() && delta.index.is_some() && id.is_none() {
+            let mut unindexed = self
+                .parts
+                .iter()
+                .enumerate()
+                .filter(|(_, part)| part.index.is_none() && !part.id.is_empty());
+            match (unindexed.next(), unindexed.next()) {
+                (Some((at, _)), None) => Some(at),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let slot = slot.or(adopt).unwrap_or_else(|| {
             self.parts.push(PartialCall {
                 index: delta.index,
                 ..PartialCall::default()
@@ -468,6 +497,9 @@ impl ToolCalls {
             self.parts.len() - 1
         });
         let call = &mut self.parts[slot];
+        if let Some(index) = delta.index {
+            call.index = Some(index);
+        }
         if let Some(id) = id {
             call.id = id.to_owned();
         }
@@ -1050,6 +1082,28 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].id.0, "call_a");
         assert_eq!(calls[1].id.0, "call_b");
+    }
+
+    #[test]
+    fn an_index_arriving_later_joins_the_call_started_without_one() {
+        let lines = [
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"call_a","function":{"name":"content.read","arguments":"{\"ref\":"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"r-1\"}"}}]}}]}"#,
+        ];
+        let mut calls = ToolCalls::default();
+        for line in lines {
+            let event = parse(line).expect("a tool delta");
+            for delta in &event.tool_calls {
+                calls.on_delta(delta);
+            }
+        }
+        let calls = calls.finish();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id.0, "call_a");
+        assert!(matches!(
+            calls[0].tool,
+            contracts::TweakieTool::ContentRead { .. }
+        ));
     }
 
     #[test]
