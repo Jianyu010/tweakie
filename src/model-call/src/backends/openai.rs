@@ -133,10 +133,12 @@ impl OpenAiProvider {
         }
     }
 
-    /// The tool conversation so far in Chat Completions shape: an assistant message carrying
-    /// `tool_calls`, then one `tool` message per result. A result's images follow as a user
-    /// message, because a `tool` message itself is text-only (#573).
+    /// The tool conversation so far in Chat Completions shape: one assistant message carrying
+    /// every `tool_calls` entry of a turn, then one `tool` message per result. A result's images
+    /// follow after the tool messages as one user message, because a `tool` message is text-only
+    /// and all results of a turn must stay contiguous (#573).
     fn tool_turns(&self, messages: &mut Vec<Value>, turns: &[AgentMessage]) {
+        let mut images: Vec<Value> = Vec::new();
         for turn in turns {
             match turn {
                 AgentMessage::AssistantText(text) => match messages.last_mut() {
@@ -158,10 +160,11 @@ impl OpenAiProvider {
                         },
                     });
                     match messages.last_mut() {
-                        Some(last)
-                            if last["role"] == "assistant" && last.get("tool_calls").is_none() =>
-                        {
-                            last["tool_calls"] = json!([call]);
+                        Some(last) if last["role"] == "assistant" => {
+                            match last.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                                Some(calls) => calls.push(call),
+                                None => last["tool_calls"] = json!([call]),
+                            }
                         }
                         _ => messages.push(json!({
                             "role": "assistant",
@@ -196,13 +199,16 @@ impl OpenAiProvider {
                         "content": text,
                     }));
                     if !rendered.images.is_empty() {
-                        let mut parts =
-                            vec![json!({ "type": "text", "text": "Images from the tool result:" })];
-                        parts.extend(image_parts(&rendered.images));
-                        messages.push(json!({ "role": "user", "content": parts }));
+                        images.push(
+                            json!({ "type": "text", "text": "Images from the tool result:" }),
+                        );
+                        images.extend(image_parts(&rendered.images));
                     }
                 }
             }
+        }
+        if !images.is_empty() {
+            messages.push(json!({ "role": "user", "content": Value::Array(images) }));
         }
     }
 
@@ -880,6 +886,53 @@ mod tests {
             .expect("the image message");
         assert_eq!(tail["role"], "user");
         assert_eq!(tail["content"][2]["type"], "image_url");
+    }
+
+    fn round_with(messages: Vec<AgentMessage>) -> AgentRound {
+        AgentRound {
+            round: 1,
+            question: "Where is this?".into(),
+            bundle: Some(Arc::new(packet())),
+            history: Some(Arc::new(Vec::new())),
+            messages: Arc::new(messages),
+            tools: Arc::new(vec![read_spec()]),
+            notice: None,
+            target: contracts::TargetModel::default(),
+        }
+    }
+
+    #[test]
+    fn parallel_calls_share_one_assistant_message_and_images_follow_every_tool_message() {
+        let call = |id: &str, reference: &str| ToolCall {
+            id: ToolCallId(id.into()),
+            tool: parse_tool("content.read", &json!({ "ref": reference })),
+        };
+        let result = |call: &ToolCall| contracts::ToolResult {
+            id: call.id.clone(),
+            bundle: packet(),
+            issues: vec![],
+            cached: false,
+            action: None,
+        };
+        let first = call("call_1", "r-1");
+        let second = call("call_2", "r-2");
+        let request = provider().make_round_request(&round_with(vec![
+            AgentMessage::AssistantToolCall(first.clone()),
+            AgentMessage::AssistantToolCall(second.clone()),
+            AgentMessage::ToolResult(result(&first)),
+            AgentMessage::ToolResult(result(&second)),
+        ]));
+
+        let messages = request.body["messages"].as_array().unwrap();
+        assert_eq!(messages[2]["role"], "assistant");
+        let calls = messages[2]["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1]["id"], "call_2");
+        // Both results stay contiguous; the image message follows the last one.
+        assert_eq!(messages[3]["role"], "tool");
+        assert_eq!(messages[4]["role"], "tool");
+        assert_eq!(messages[5]["role"], "user");
+        assert_eq!(messages[5]["content"][2]["type"], "image_url");
     }
 
     #[test]

@@ -29,12 +29,21 @@ pub(crate) struct TextGuard {
 
 impl TextGuard {
     /// The text that is safe to show now. At most [`GUARD_TAIL`] characters stay behind, so no
-    /// prose is delayed noticeably.
+    /// prose is delayed noticeably. The prose before an opener is returned once, then the rest is
+    /// held for the parse.
     pub(crate) fn push(&mut self, text: &str) -> Ready {
         self.held.push_str(text);
-        if self.markup || carries_tool_markup(&self.held) {
-            self.markup = true;
+        if self.markup {
             return Ready::Markup;
+        }
+        if let Some(at) = markup_start(&self.held) {
+            self.markup = true;
+            let preamble = self.held[..at].to_owned();
+            return if preamble.is_empty() {
+                Ready::Markup
+            } else {
+                Ready::Text(preamble)
+            };
         }
         let cut = tail_start(&self.held);
         Ready::Text(self.held.drain(..cut).collect())
@@ -64,13 +73,14 @@ impl TextGuard {
 /// is completed in the buffer before it is checked.
 const GUARD_TAIL: usize = 10;
 
-/// Whether the text contains a tool-call markup opener. Both the full-width and ASCII bar
-/// spellings are seen in practice; matching the opener plus `DSML` avoids failing an answer that
-/// merely discusses the format.
-fn carries_tool_markup(text: &str) -> bool {
+/// The earliest tool-call markup opener. Both the full-width and ASCII bar spellings are seen in
+/// practice; matching the opener plus `DSML` avoids failing an answer that merely discusses the
+/// format.
+fn markup_start(text: &str) -> Option<usize> {
     ["<｜DSML", "<｜｜DSML", "<|DSML", "<||DSML"]
         .iter()
-        .any(|marker| text.contains(marker))
+        .filter_map(|marker| text.find(marker))
+        .min()
 }
 
 /// The byte index where the last [`GUARD_TAIL`] characters start.
@@ -90,7 +100,8 @@ fn parse_markup(text: &str) -> Option<ToolCall> {
     let after = &text[start + "invoke name=\"".len()..];
     let name = after.get(..after.find('"')?)?;
     let body = after.get(after.find('>')? + 1..)?;
-    let body = body.split("invoke>").next()?;
+    // The closing tag is required: an opener alone is a truncated stream, not a call.
+    let (body, _) = body.split_once("invoke>")?;
 
     let mut input = Map::new();
     let mut rest = body;
@@ -190,6 +201,34 @@ mod tests {
                     && request.value == "世界！很高兴见到你。"
                     && request.mode == EditMode::Apply
         ));
+    }
+
+    #[test]
+    fn the_prose_before_a_marker_is_still_shown() {
+        let markup = concat!(
+            "Let me look. ",
+            "<｜｜DSML｜｜ calls>\n",
+            "<｜｜DSML｜｜ invoke name=\"content.read\">\n",
+            "<｜｜DSML｜｜ parameter name=\"ref\" string=\"true\">r-1</｜｜DSML｜｜ parameter>\n",
+            "</｜｜DSML｜｜ invoke>\n",
+            "</｜｜DSML｜｜ calls>"
+        );
+        let mut guard = TextGuard::default();
+        assert!(matches!(guard.push(markup), Ready::Text(text) if text == "Let me look. "));
+        assert!(guard.is_markup());
+        assert!(guard.call().is_some());
+    }
+
+    #[test]
+    fn an_invoke_without_its_closer_is_not_a_call() {
+        let mut guard = TextGuard::default();
+        let _ = guard.push(concat!(
+            "<｜｜DSML｜｜ calls>\n",
+            "<｜｜DSML｜｜ invoke name=\"content.read\">\n",
+            "<｜｜DSML｜｜ parameter name=\"ref\" string=\"true\">r-1</｜｜DSML｜｜ parameter>\n"
+        ));
+        assert!(guard.is_markup());
+        assert!(guard.call().is_none());
     }
 
     #[test]
