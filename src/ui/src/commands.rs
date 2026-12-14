@@ -2334,9 +2334,13 @@ pub async fn copy_draft(text: String) -> Result<(), String> {
 
 #[tauri::command]
 pub fn new_conversation(app: AppHandle, state: State<'_, App>) {
+    start_new_conversation(&app, &state);
+}
+
+fn start_new_conversation(app: &AppHandle, state: &App) {
     state.cancel_tails();
     state.cancel_tools();
-    abort_task(&state);
+    abort_task(state);
     // The previous hunt's notes and trace describe a context this conversation no longer has.
     lock(&state.hunt_notes).take();
     lock(&state.hunt_trace).take();
@@ -2350,10 +2354,10 @@ pub fn new_conversation(app: AppHandle, state: State<'_, App>) {
     state.guard.reset_session();
     // Cleared after the session moved on (as in `submit`), so a dispatch pump still holding the
     // old run fails its post-tool run check and cannot draw a card after this.
-    clear_action(&state);
+    clear_action(state);
     // The cat stops showing the previous answer's activity with the conversation that produced it.
     lock(&state.companion).set_chat_activity(None);
-    emit_panel(&app);
+    emit_panel(app);
 }
 
 /// Why a mode choice is refused, if it is. The loop needs a provider that can run Tweakie's
@@ -2555,6 +2559,9 @@ pub fn delete_conversation(
     state: State<'_, App>,
     id: String,
 ) -> Result<(), String> {
+    // Serialize with `finish_run`, which saves the live conversation under this lock: a run
+    // finishing after the erase must not write the deleted row back.
+    let change = lock(&state.policy_change);
     let target = lock(&state.store)
         .conversations()
         .iter()
@@ -2567,9 +2574,11 @@ pub fn delete_conversation(
         return Err("That conversation is no longer in history.".to_owned());
     }
     // The open conversation cannot stay on screen once its row is gone; a fresh one replaces it.
+    // This happens while the lock is still held so the reset wins against a finishing run's save.
     if was_open {
-        new_conversation(app, state);
+        start_new_conversation(&app, &state);
     }
+    drop(change);
     Ok(())
 }
 

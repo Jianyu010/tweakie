@@ -864,7 +864,8 @@ function stopAnswer() {
   invoke("cancel");
 }
 
-async function showHistory() {
+/** @param {string | null} [error] A failed delete, shown under the refreshed list. */
+async function showHistory(error = null) {
   setDetails(false);
   showDraft(null);
   /** @type {HistoryItem[]} */
@@ -893,10 +894,12 @@ async function showHistory() {
       const remove = document.createElement("button");
       remove.type = "button";
       remove.className = "icon past-delete";
-      remove.title = remove.ariaLabel = tf(
+      const label = tf(
         t("panel.history.delete-named", "Delete “{title}”"),
         { title: item.title },
       );
+      remove.title = label;
+      remove.setAttribute("aria-label", label);
       const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
       icon.setAttribute("viewBox", "0 0 16 16");
       icon.setAttribute("aria-hidden", "true");
@@ -907,8 +910,12 @@ async function showHistory() {
       }
       remove.append(icon);
       remove.onclick = async () => {
-        await invoke("delete_conversation", { id: item.id });
-        showHistory();
+        try {
+          await invoke("delete_conversation", { id: item.id });
+          showHistory();
+        } catch (error) {
+          showHistory(typeof error === "string" ? error : String(error));
+        }
       };
       row.append(open, remove);
       return row;
@@ -922,6 +929,12 @@ async function showHistory() {
       showHistory();
     };
     historyEl.replaceChildren(...rows, clear);
+  }
+  if (error) {
+    historyEl.append(Object.assign(document.createElement("div"), {
+      className: "error",
+      textContent: error,
+    }));
   }
   showingHistory = true;
   if (state) render(state);
