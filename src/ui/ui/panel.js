@@ -910,9 +910,17 @@ async function showHistory(error = null) {
       }
       remove.append(icon);
       remove.onclick = async () => {
+        // A second click would delete a row that is already gone and report a false error.
+        remove.disabled = true;
         try {
-          await invoke("delete_conversation", { id: item.id });
-          showHistory();
+          const reset = await invoke("delete_conversation", { id: item.id });
+          if (reset) {
+            showingHistory = false;
+            if (state) render(state);
+            focusComposer();
+          } else {
+            showHistory();
+          }
         } catch (error) {
           showHistory(typeof error === "string" ? error : String(error));
         }

@@ -2553,12 +2553,14 @@ pub fn clear_history(state: State<'_, App>) -> Result<(), String> {
     lock(&state.store).clear().map_err(|e| e.to_string())
 }
 
+/// Erases one conversation. Returns whether it was the open one, so the panel knows to leave the
+/// history view for the fresh conversation that replaced it.
 #[tauri::command]
 pub fn delete_conversation(
     app: AppHandle,
     state: State<'_, App>,
     id: String,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     // Serialize with `finish_run`, which saves the live conversation under this lock: a run
     // finishing after the erase must not write the deleted row back.
     let change = lock(&state.policy_change);
@@ -2579,7 +2581,7 @@ pub fn delete_conversation(
         start_new_conversation(&app, &state);
     }
     drop(change);
-    Ok(())
+    Ok(was_open)
 }
 
 /// The panel sizes itself to its content.
