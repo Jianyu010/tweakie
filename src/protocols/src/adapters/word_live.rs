@@ -129,6 +129,10 @@ impl WordSelection {
 /// The workspace id Word documents are read under; the document id names the file.
 pub const WORD_WORKSPACE_ID: &str = "word";
 
+/// The workspace id WPS Writer documents are read under. WPS is a read-only channel, so its
+/// workspace never offers `Replace` or `Insert`.
+pub const WPS_WORKSPACE_ID: &str = "wps";
+
 /// The selection's bounds and caret, without its text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WordCaret {

@@ -131,7 +131,7 @@ fn write_ready(
 struct LiveWorkspace {
     reader: protocols::api::OfficeWorkspaceReader,
     content: protocols::api::OfficeContentReader,
-    browser: protocols::api::BrowserContentReader,
+    browser: protocols::api::LiveTextContentReader,
     browser_workspace: protocols::api::BrowserWorkspaceReader,
     word_editor: protocols::api::WordEditor,
     excel_editor: protocols::api::ExcelEditor,
@@ -150,7 +150,7 @@ impl LiveWorkspace {
         Self {
             reader: protocols::api::OfficeWorkspaceReader::new(),
             content: protocols::api::OfficeContentReader::new(),
-            browser: protocols::api::BrowserContentReader::new(Arc::clone(&driver)),
+            browser: protocols::api::LiveTextContentReader::new(Arc::clone(&driver)),
             browser_workspace: protocols::api::BrowserWorkspaceReader::new(),
             word_editor: protocols::api::WordEditor::new(),
             excel_editor: protocols::api::ExcelEditor::new(),
@@ -187,48 +187,18 @@ impl WorkspaceReadPort for LiveWorkspace {
 
 impl ContentReadPort for LiveWorkspace {
     fn read(&self, request: &ContentReadRequest, cancel: &Cancel) -> ContentRead {
-        if protocols::api::BrowserContentReader::claimed(&self.context).is_some() {
-            let target = match request.target {
-                None => None,
-                Some(contracts::ContentTarget::Selection) => {
-                    Some(protocols::api::BrowserTarget::Selection)
-                }
-                Some(contracts::ContentTarget::Page) => Some(protocols::api::BrowserTarget::Page),
-                Some(contracts::ContentTarget::Paragraph | contracts::ContentTarget::Region) => {
-                    return ContentRead::Failed(Issue::new(
-                        IssueKind::Unsupported,
-                        "a browser exposes a selection or a page; that target is not read",
-                    ));
-                }
-            };
-            return match self.browser.read(
-                &self.context,
-                target,
-                request
-                    .reference
-                    .as_ref()
-                    .map(|reference| reference.0.as_str()),
-                request.cursor.as_deref(),
-                None,
-                cancel,
-            ) {
-                Ok(protocols::api::BrowserContentRead::Slice(slice)) => {
-                    let cursor = slice.next.map(|next| {
-                        protocols::api::browser_cursor(&slice.fingerprint, slice.target, next)
-                    });
-                    let redacted = slice.redacted;
-                    ContentRead::Nodes(ContentReadResult {
-                        nodes: vec![browser_content_node(*slice)],
-                        cursor,
-                        redacted,
-                        dirty: None,
-                    })
-                }
-                Ok(protocols::api::BrowserContentRead::Empty) => ContentRead::Empty,
-                Ok(protocols::api::BrowserContentRead::NotBrowser) => ContentRead::NotWorkspace,
-                Err(issue) => ContentRead::Failed(issue),
-            };
+        // Word and Excel keep their channels; WPS Writer then serves its own read-only
+        // Word-compatible channel. Any other app with a captured window goes through the generic
+        // live-text read, so its channel never guesses at another app's document.
+        if protocols::api::OfficeContentReader::applies(&self.context) {
+            return self.read_office(request, cancel);
         }
+        self.read_live_text(request, cancel)
+    }
+}
+
+impl LiveWorkspace {
+    fn read_office(&self, request: &ContentReadRequest, cancel: &Cancel) -> ContentRead {
         let read = self.content.read(
             &self.context,
             request.target,
@@ -265,6 +235,28 @@ impl ContentReadPort for LiveWorkspace {
                 protocols::api::WordContentRead::NotWord,
             ))
             | Ok(protocols::api::OfficeContentRead::NotWorkspace) => ContentRead::NotWorkspace,
+            Ok(protocols::api::OfficeContentRead::Wps(protocols::api::WordContentRead::Slice(
+                slice,
+            ))) => {
+                let next = slice.next;
+                let cursor = next.map(|next| protocols::api::word_cursor(slice.target, next));
+                let redacted = slice.redacted;
+                ContentRead::Nodes(ContentReadResult {
+                    nodes: vec![wps_content_node(slice)],
+                    cursor,
+                    redacted,
+                    dirty: None,
+                })
+            }
+            Ok(protocols::api::OfficeContentRead::Wps(protocols::api::WordContentRead::Empty)) => {
+                ContentRead::Empty
+            }
+            Ok(protocols::api::OfficeContentRead::Wps(
+                protocols::api::WordContentRead::NoDocument,
+            )) => ContentRead::NoDocument,
+            Ok(protocols::api::OfficeContentRead::Wps(
+                protocols::api::WordContentRead::NotWord,
+            )) => ContentRead::NotWorkspace,
             Ok(protocols::api::OfficeContentRead::Excel(
                 protocols::api::ExcelContentRead::Cells(result),
             )) => ContentRead::Nodes(ContentReadResult {
@@ -282,6 +274,49 @@ impl ContentReadPort for LiveWorkspace {
             Ok(protocols::api::OfficeContentRead::Excel(
                 protocols::api::ExcelContentRead::NotExcel,
             )) => ContentRead::NotWorkspace,
+            Err(issue) => ContentRead::Failed(issue),
+        }
+    }
+
+    fn read_live_text(&self, request: &ContentReadRequest, cancel: &Cancel) -> ContentRead {
+        let target = match request.target {
+            None => None,
+            Some(contracts::ContentTarget::Selection) => {
+                Some(protocols::api::LiveTextTarget::Selection)
+            }
+            Some(contracts::ContentTarget::Page) => Some(protocols::api::LiveTextTarget::Page),
+            Some(contracts::ContentTarget::Paragraph | contracts::ContentTarget::Region) => {
+                return ContentRead::Failed(Issue::new(
+                    IssueKind::Unsupported,
+                    "the live-text channel exposes a selection or a page; that target is not read",
+                ));
+            }
+        };
+        match self.browser.read(
+            &self.context,
+            target,
+            request
+                .reference
+                .as_ref()
+                .map(|reference| reference.0.as_str()),
+            request.cursor.as_deref(),
+            None,
+            cancel,
+        ) {
+            Ok(protocols::api::LiveTextRead::Slice(slice)) => {
+                let cursor = slice.next.map(|next| {
+                    protocols::api::live_text_cursor(&slice.fingerprint, slice.target, next)
+                });
+                let redacted = slice.redacted;
+                ContentRead::Nodes(ContentReadResult {
+                    nodes: vec![live_text_content_node(*slice)],
+                    cursor,
+                    redacted,
+                    dirty: None,
+                })
+            }
+            Ok(protocols::api::LiveTextRead::Empty) => ContentRead::Empty,
+            Ok(protocols::api::LiveTextRead::NotLive) => ContentRead::NotWorkspace,
             Err(issue) => ContentRead::Failed(issue),
         }
     }
@@ -306,19 +341,21 @@ impl LiveWorkspace {
         cancel: &Cancel,
         user_initiated: bool,
     ) -> ContentApply {
-        // The browser channel is read-only: a page ref cannot name an editable target, so the
-        // request is refused before Guard would offer a card for it.
-        if protocols::api::BrowserContentReader::claimed(&self.context).is_some() {
+        let Some(app) = self.context.app.as_ref().and_then(|app| app.id.as_deref()) else {
+            return ContentApply::NotWorkspace;
+        };
+        // Only Word and Excel are writable. A WPS Writer, browser or generic live-text ref
+        // cannot name an editable target, so the request is refused before Guard would offer a
+        // card for it.
+        if !protocols::api::OfficeContentReader::writable(&self.context) {
             return ContentApply::NotDone(Issue::new(
                 IssueKind::Unsupported,
-                "a browser page is read-only through this channel; nothing was written",
+                "this channel is read-only; only Word and Excel content can be edited; nothing \
+                 was written",
             ));
         }
         // Guard comes first: an unauthorized apply makes no write. NeedsAuthorization is the
         // panel's card, and a granted card reruns the held request.
-        let Some(app) = self.context.app.as_ref().and_then(|app| app.id.as_deref()) else {
-            return ContentApply::NotWorkspace;
-        };
         let action = ActionRequest {
             verb: "content.edit".into(),
             target: None,
@@ -498,9 +535,10 @@ fn excel_content_apply(applied: protocols::api::ExcelContentApply) -> ContentApp
 
 /// One browser slice as a content node. The ref carries the page fingerprint, target and chunk;
 /// the version hashes the raw slice, so a later read after a tab switch is refused.
-fn browser_content_node(slice: protocols::api::BrowserContentSlice) -> ContentNode {
+fn live_text_content_node(slice: protocols::api::LiveTextSlice) -> ContentNode {
     ContentNode {
-        reference: ContentRef(protocols::api::browser_ref(
+        reference: ContentRef(protocols::api::live_text_ref(
+            slice.channel,
             &slice.fingerprint,
             slice.target,
             slice.chunk_start,
@@ -510,12 +548,34 @@ fn browser_content_node(slice: protocols::api::BrowserContentSlice) -> ContentNo
         value: None,
         actions: vec![ContentAction::Read],
         version: TargetVersion {
-            workspace_id: WorkspaceId(protocols::api::BROWSER_WORKSPACE_ID.into()),
+            workspace_id: WorkspaceId(slice.channel.workspace_id().into()),
             document_id: DocumentId(slice.document.id),
             target_anchor: TargetAnchor(format!("{}:{}", slice.target.as_str(), slice.chunk_start)),
             target_hash: TargetHash(slice.hash),
         },
         source: ContentSource::Uia,
+        revision: None,
+        children: Vec::new(),
+    }
+}
+
+/// One WPS Writer slice as a read-only content node. The ref is the `wps:` one the channel
+/// parses, and the version carries the WPS workspace id, so a Word edit ref cannot land here.
+fn wps_content_node(slice: protocols::api::WordContentSlice) -> ContentNode {
+    let reference = protocols::api::wps_ref(&slice.document.id, slice.target, slice.chunk_start);
+    ContentNode {
+        reference: ContentRef(reference),
+        kind: slice.target.kind(),
+        text: Some(slice.text),
+        value: None,
+        actions: vec![ContentAction::Read],
+        version: TargetVersion {
+            workspace_id: WorkspaceId(protocols::api::WPS_WORKSPACE_ID.into()),
+            document_id: DocumentId(slice.document.id),
+            target_anchor: TargetAnchor(format!("{}:{}", slice.target.as_str(), slice.chunk_start)),
+            target_hash: TargetHash(slice.hash),
+        },
+        source: ContentSource::Com,
         revision: None,
         children: Vec::new(),
     }
@@ -4875,6 +4935,36 @@ mod tests {
     use contracts::{AttentionTail, Frame, FrameTier, TailKind, TweakieTool};
 
     use super::*;
+
+    #[test]
+    fn a_wps_slice_becomes_a_read_only_com_node() {
+        let slice = protocols::api::WordContentSlice {
+            document: protocols::api::WordDocument {
+                id: "wps:report.doc".into(),
+                display_name: Some("report.doc".into()),
+                saved: Some(true),
+            },
+            target: protocols::api::WordTarget::Page,
+            start: 0,
+            end: 9,
+            chunk_start: 0,
+            chunk_end: 9,
+            text: "page body".into(),
+            redacted: false,
+            hash: "sha1:abc".into(),
+            editable: false,
+            protected: false,
+            read_only: true,
+            next: Some(9),
+        };
+        let node = wps_content_node(slice);
+        assert_eq!(node.actions, vec![ContentAction::Read]);
+        assert_eq!(node.source, ContentSource::Com);
+        assert_eq!(node.version.workspace_id.0, "wps");
+        assert!(node.reference.0.starts_with("wps:"));
+        assert!(!node.actions.contains(&ContentAction::Replace));
+        assert!(!node.actions.contains(&ContentAction::Insert));
+    }
 
     #[test]
     fn the_loop_is_refused_without_a_tool_capable_agent_or_in_a_read_only_view() {

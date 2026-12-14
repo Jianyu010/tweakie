@@ -1,9 +1,9 @@
 //! The facade: everything other crates may use from `protocols`.
 
 pub use crate::adapters::browser::{
-    BROWSER_WORKSPACE_ID, BrowserContentRead, BrowserContentReader, BrowserContentSlice,
-    BrowserDocument, BrowserTarget, BrowserWorkspaceRead, BrowserWorkspaceReader,
-    MAX_BROWSER_NODE_CHARS, browser_cursor, browser_ref,
+    BROWSER_WORKSPACE_ID, BrowserWorkspaceRead, BrowserWorkspaceReader, LIVE_WORKSPACE_ID,
+    LiveTextChannel, LiveTextContentReader, LiveTextDocument, LiveTextRead, LiveTextSlice,
+    LiveTextTarget, MAX_LIVE_TEXT_NODE_CHARS, browser_document_id, live_text_cursor, live_text_ref,
 };
 pub use crate::adapters::notepad::{
     NOTEPAD_LINE_TEXT_CHARS, NOTEPAD_TIMEOUT, NotepadPositionProvider,
@@ -20,7 +20,7 @@ pub use crate::adapters::office::{
 };
 pub use crate::adapters::word_live::content::{
     MAX_CONTENT_NODE_CHARS, WordContentApplied, WordContentApply, WordContentEdit, WordContentRead,
-    WordContentReader, WordContentSlice, WordTarget, word_cursor, word_ref,
+    WordContentReader, WordContentSlice, WordTarget, word_cursor, word_ref, wps_ref,
 };
 pub use crate::adapters::word_live::edit::{
     WORD_WRITE_TIMEOUT, WordEdit, WordEditEffects, WordEditOutcome, WordEditReason,
@@ -28,15 +28,15 @@ pub use crate::adapters::word_live::edit::{
     WordUndoReceipt,
 };
 pub use crate::adapters::word_live::{
-    MAX_SELECTION_CHARS, WORD_LIVE_TIMEOUT, WORD_WORKSPACE_ID, WordCaret, WordDocument,
-    WordLiveRead, WordSelection, WordSelectionReader, WordWorkspace, WordWorkspaceRead,
-    WordWorkspaceReader, selection_hash,
+    MAX_SELECTION_CHARS, WORD_LIVE_TIMEOUT, WORD_WORKSPACE_ID, WPS_WORKSPACE_ID, WordCaret,
+    WordDocument, WordLiveRead, WordSelection, WordSelectionReader, WordWorkspace,
+    WordWorkspaceRead, WordWorkspaceReader, selection_hash,
 };
 pub use crate::adapters::workspace::{
     OfficeContentApply, OfficeContentEdit, OfficeContentRead, OfficeContentReader,
     OfficeWorkspaceRead, OfficeWorkspaceReader,
 };
-pub use crate::adapters::wps::{WPS_DIRTY_SOURCE, WPS_TIMEOUT, WpsPositionProvider};
+pub use crate::adapters::wps::{WPS_DIRTY_SOURCE, WPS_TIMEOUT, WpsPositionProvider, is_wps_writer};
 pub use crate::cdp::{
     BrowserOptions, CDP_TOOL, CdpEndpoint, CdpError, CdpPage, CdpTarget, ChromiumFamily,
     ControlledBrowser, MAX_LINKS, MAX_PAGE_TEXT_CHARS, MAX_VIEWPORT_TEXT_CHARS, MediaElement,
@@ -52,27 +52,26 @@ pub use crate::media::{
     media_sessions_with_timeout,
 };
 pub use crate::readers::{
-    AUDIO_EXTRACTION_TIMEOUT, AUDIO_TOOL, AccessMode, AccessibleTextReader, AudioExtractionPort,
-    AudioReader, CAPABILITY_SCHEMA, CAPTION_WINDOW_CHARS, CAPTION_WINDOW_CUES,
-    CAPTION_WINDOW_SECONDS, CapabilityLevel, CapabilityManifest, CapabilityView, ContentCapability,
-    ContentOrigin, DIRTY_MARKERS, DOCUMENT_CONTENT_CHARS, DOCUMENT_OUTLINE_ENTRIES,
-    DOCUMENT_PREVIEW_COLUMNS, DOCUMENT_PREVIEW_ROWS, DOCUMENT_PREVIEW_SHEETS, DOCUMENT_SHEETS,
-    DOCUMENT_TOOL, DocumentFormat, DocumentHeading, DocumentLiveState, DocumentPosition,
-    DocumentPositionProvider, DocumentReader, FfmpegAudio, FfmpegKeyframes, Freshness,
-    KEYFRAME_TIMEOUT, KeyframeProvider, LiveHandle, LivePageProvider, LivePositionProviders,
-    LiveState, LocatorKind, MAX_AUDIO_TRACK_BYTES, MAX_CAPTION_CUES, MAX_CAPTION_FILE_BYTES,
-    MAX_DOCUMENT_BYTES, MAX_INLINE_CONTENT_CHARS, MAX_KEYFRAME_BYTES, MAX_PDF_BYTES,
-    MAX_TRANSCRIPT_SEGMENT_CHARS, MAX_TRANSCRIPT_SEGMENTS, ManifestPlatform, MediaSessionProvider,
-    OpenerCapability, PDF_OUTLINE_ENTRIES, PDF_PAGE_CHARS, PDF_SCAN_PAGES, PDF_TOOL, PageProvider,
-    PdfReader, PlatformSupport, PositionAlignment, READER_BLOCK_SCHEMA, Reader, ReaderApp,
-    ReaderAvailability, ReaderCapture, ReaderCatalogEntry, ReaderContext, ReaderFailure,
-    ReaderField, ReaderKind, ReaderLocator, ReaderRegistry, ReaderReport, SCREEN_TEXT_TOOL,
-    STALE_NOTE, SupportStatus, TRANSCRIPT_WINDOW_CHARS, TRANSCRIPT_WINDOW_SECONDS,
-    TRANSCRIPT_WINDOW_SEGMENTS, Transcript, TranscriptSegment, TranscriptionPort, VIDEO_TOOL,
-    VideoPositionSource, VideoReader, VideoState, VideoStateProvider, ViewedPage,
-    WEBPAGE_BODY_CHARS, WEBPAGE_LINKS, WEBPAGE_TOOL, WEBPAGE_VIEWPORT_CHARS, WebPageReader,
-    anchor_label, capability_manifest, capture_pause_issue, context_from_capture, dirty_marker,
-    freshness_for, read_reader_context,
+    AUDIO_EXTRACTION_TIMEOUT, AUDIO_TOOL, AccessMode, AudioExtractionPort, AudioReader,
+    CAPABILITY_SCHEMA, CAPTION_WINDOW_CHARS, CAPTION_WINDOW_CUES, CAPTION_WINDOW_SECONDS,
+    CapabilityLevel, CapabilityManifest, CapabilityView, ContentCapability, ContentOrigin,
+    DIRTY_MARKERS, DOCUMENT_CONTENT_CHARS, DOCUMENT_OUTLINE_ENTRIES, DOCUMENT_PREVIEW_COLUMNS,
+    DOCUMENT_PREVIEW_ROWS, DOCUMENT_PREVIEW_SHEETS, DOCUMENT_SHEETS, DOCUMENT_TOOL, DocumentFormat,
+    DocumentHeading, DocumentLiveState, DocumentPosition, DocumentPositionProvider, DocumentReader,
+    FfmpegAudio, FfmpegKeyframes, Freshness, KEYFRAME_TIMEOUT, KeyframeProvider, LiveHandle,
+    LivePageProvider, LivePositionProviders, LiveState, LiveTextReader, LocatorKind,
+    MAX_AUDIO_TRACK_BYTES, MAX_CAPTION_CUES, MAX_CAPTION_FILE_BYTES, MAX_DOCUMENT_BYTES,
+    MAX_INLINE_CONTENT_CHARS, MAX_KEYFRAME_BYTES, MAX_PDF_BYTES, MAX_TRANSCRIPT_SEGMENT_CHARS,
+    MAX_TRANSCRIPT_SEGMENTS, ManifestPlatform, MediaSessionProvider, OpenerCapability,
+    PDF_OUTLINE_ENTRIES, PDF_PAGE_CHARS, PDF_SCAN_PAGES, PDF_TOOL, PageProvider, PdfReader,
+    PlatformSupport, PositionAlignment, READER_BLOCK_SCHEMA, Reader, ReaderApp, ReaderAvailability,
+    ReaderCapture, ReaderCatalogEntry, ReaderContext, ReaderFailure, ReaderField, ReaderKind,
+    ReaderLocator, ReaderRegistry, ReaderReport, SCREEN_TEXT_TOOL, STALE_NOTE, SupportStatus,
+    TRANSCRIPT_WINDOW_CHARS, TRANSCRIPT_WINDOW_SECONDS, TRANSCRIPT_WINDOW_SEGMENTS, Transcript,
+    TranscriptSegment, TranscriptionPort, VIDEO_TOOL, VideoPositionSource, VideoReader, VideoState,
+    VideoStateProvider, ViewedPage, WEBPAGE_BODY_CHARS, WEBPAGE_LINKS, WEBPAGE_TOOL,
+    WEBPAGE_VIEWPORT_CHARS, WebPageReader, anchor_label, capability_manifest, capture_pause_issue,
+    context_from_capture, dirty_marker, freshness_for, read_reader_context,
 };
 pub use crate::sensors::{
     capture_context, capture_context_traced, capture_context_with_binding_traced,

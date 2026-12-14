@@ -1,37 +1,45 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use common::Cancel;
 use contracts::{ContentKind, ContentSource, IssueKind};
-use driver::{BrowserText, BrowserTextMode, BrowserTextRequest};
+use driver::{DocumentText, DocumentTextMode, DocumentTextRequest};
 
 use super::*;
 use crate::readers::{LiveHandle, ReaderApp};
 
 struct FakeBackend {
-    text: Mutex<BrowserText>,
+    text: Mutex<DocumentText>,
+    calls: AtomicUsize,
 }
 
 impl FakeBackend {
-    fn new(text: BrowserText) -> Arc<Self> {
+    fn new(text: DocumentText) -> Arc<Self> {
         Arc::new(Self {
             text: Mutex::new(text),
+            calls: AtomicUsize::new(0),
         })
     }
 
-    fn set(&self, text: BrowserText) {
+    fn set(&self, text: DocumentText) {
         *self.text.lock().unwrap() = text;
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
     }
 }
 
-impl BrowserTextBackend for FakeBackend {
-    fn read(&self, _request: &BrowserTextRequest) -> Result<Option<BrowserText>, Issue> {
+impl DocumentTextBackend for FakeBackend {
+    fn read(&self, _request: &DocumentTextRequest) -> Result<Option<DocumentText>, Issue> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(Some(self.text.lock().unwrap().clone()))
     }
 }
 
-fn text(selection: Option<&str>, document: &str) -> BrowserText {
-    BrowserText {
-        mode: BrowserTextMode::Text,
+fn text(selection: Option<&str>, document: &str) -> DocumentText {
+    DocumentText {
+        mode: DocumentTextMode::Text,
         selection: selection.map(str::to_owned),
         selection_truncated: false,
         document: Some(document.to_owned()),
@@ -78,33 +86,110 @@ fn edge() -> ReaderContext {
     }
 }
 
-fn reader(text: BrowserText) -> (BrowserContentReader, Arc<FakeBackend>) {
+fn reader(text: DocumentText) -> (LiveTextContentReader, Arc<FakeBackend>) {
     let backend = FakeBackend::new(text);
     (
-        BrowserContentReader::with_backend(Arc::clone(&backend) as Arc<dyn BrowserTextBackend>),
+        LiveTextContentReader::with_backend(Arc::clone(&backend) as Arc<dyn DocumentTextBackend>),
         backend,
     )
 }
 
-fn slice(read: BrowserContentRead) -> BrowserContentSlice {
+fn slice(read: LiveTextRead) -> LiveTextSlice {
     match read {
-        BrowserContentRead::Slice(slice) => *slice,
+        LiveTextRead::Slice(slice) => *slice,
         other => panic!("expected a slice, got {other:?}"),
     }
 }
 
 #[test]
-fn recognizes_chrome_and_edge_and_refuses_other_apps() {
-    assert_eq!(BrowserContentReader::claimed(&chrome()), Some("Chrome"));
-    assert_eq!(BrowserContentReader::claimed(&edge()), Some("Edge"));
+fn chrome_and_edge_keep_the_web_channel_and_other_apps_use_live() {
+    assert_eq!(
+        LiveTextContentReader::channel(&chrome()),
+        Some(LiveTextChannel::Web)
+    );
+    assert_eq!(
+        LiveTextContentReader::channel(&edge()),
+        Some(LiveTextChannel::Web)
+    );
     let mut notepad = chrome();
     notepad.app.as_mut().unwrap().id = Some("notepad.exe".into());
     notepad.app.as_mut().unwrap().name = Some("Notepad".into());
-    assert_eq!(BrowserContentReader::claimed(&notepad), None);
+    assert_eq!(
+        LiveTextContentReader::channel(&notepad),
+        Some(LiveTextChannel::Generic)
+    );
     let mut lookalike = chrome();
     lookalike.app.as_mut().unwrap().id = Some("chrome-helper.exe".into());
     lookalike.app.as_mut().unwrap().name = Some("chrome helper".into());
-    assert_eq!(BrowserContentReader::claimed(&lookalike), None);
+    assert_eq!(
+        LiveTextContentReader::channel(&lookalike),
+        Some(LiveTextChannel::Generic)
+    );
+    let mut unbound = chrome();
+    unbound.live = None;
+    assert_eq!(LiveTextContentReader::channel(&unbound), None);
+}
+
+#[test]
+fn a_generic_app_reads_the_same_body_under_the_live_identity() {
+    let (reader, _) = reader(text(Some("selected"), "A document body"));
+    let mut context = chrome();
+    context.app.as_mut().unwrap().id = Some("notepad.exe".into());
+    context.app.as_mut().unwrap().name = Some("Notepad".into());
+    let slice = slice(
+        reader
+            .read(&context, None, None, None, None, &Cancel::default())
+            .unwrap(),
+    );
+    assert_eq!(slice.channel, LiveTextChannel::Generic);
+    assert_eq!(
+        slice.document.id,
+        live_text_document_id(&context, LiveTextChannel::Generic).unwrap()
+    );
+    assert!(slice.document.id.starts_with("live:"));
+    assert!(
+        live_text_ref(
+            slice.channel,
+            &slice.fingerprint,
+            slice.target,
+            slice.chunk_start
+        )
+        .starts_with("live:")
+    );
+    assert!(
+        !live_text_ref(
+            slice.channel,
+            &slice.fingerprint,
+            slice.target,
+            slice.chunk_start
+        )
+        .starts_with("web:")
+    );
+}
+
+#[test]
+fn a_web_ref_is_refused_by_the_live_channel() {
+    let (reader, _) = reader(text(Some("selected"), "A document body"));
+    let mut context = chrome();
+    context.app.as_mut().unwrap().id = Some("notepad.exe".into());
+    let web_ref = live_text_ref(
+        LiveTextChannel::Web,
+        &"a".repeat(40),
+        LiveTextTarget::Page,
+        0,
+    );
+    let issue = reader
+        .read(
+            &context,
+            None,
+            Some(&web_ref),
+            None,
+            None,
+            &Cancel::default(),
+        )
+        .unwrap_err();
+    assert_eq!(issue.kind, IssueKind::Failed);
+    assert!(issue.message.contains("not one content.read returned"));
 }
 
 #[test]
@@ -114,7 +199,7 @@ fn a_selection_read_returns_redacted_text_and_a_version() {
         .read(&chrome(), None, None, None, None, &Cancel::default())
         .unwrap();
     let slice = slice(read);
-    assert_eq!(slice.target, BrowserTarget::Selection);
+    assert_eq!(slice.target, LiveTextTarget::Selection);
     assert_eq!(slice.document.id, browser_document_id(&chrome()).unwrap());
     assert!(slice.text.contains("[redacted token]"));
     assert!(!slice.text.contains("sk-1234567890abcdef"));
@@ -133,7 +218,7 @@ fn an_empty_selection_is_an_empty_answer() {
         reader
             .read(&chrome(), None, None, None, None, &Cancel::default())
             .unwrap(),
-        BrowserContentRead::Empty
+        LiveTextRead::Empty
     );
 }
 
@@ -147,7 +232,7 @@ fn a_page_read_pages_by_cursor_and_refuses_unissued_positions() {
         reader
             .read(
                 &chrome(),
-                Some(BrowserTarget::Page),
+                Some(LiveTextTarget::Page),
                 None,
                 None,
                 None,
@@ -157,16 +242,20 @@ fn a_page_read_pages_by_cursor_and_refuses_unissued_positions() {
     );
     assert_eq!(first.total_chars as usize, body.len());
     assert_eq!(first.chunk_start, 0);
-    assert_eq!(first.chunk_end as usize, MAX_BROWSER_NODE_CHARS);
-    assert_eq!(first.next, Some(MAX_BROWSER_NODE_CHARS as u32));
-    assert_eq!(first.text, &body[..MAX_BROWSER_NODE_CHARS]);
+    assert_eq!(first.chunk_end as usize, MAX_LIVE_TEXT_NODE_CHARS);
+    assert_eq!(first.next, Some(MAX_LIVE_TEXT_NODE_CHARS as u32));
+    assert_eq!(first.text, &body[..MAX_LIVE_TEXT_NODE_CHARS]);
 
-    let cursor = browser_cursor(&first.fingerprint, BrowserTarget::Page, first.next.unwrap());
+    let cursor = live_text_cursor(
+        &first.fingerprint,
+        LiveTextTarget::Page,
+        first.next.unwrap(),
+    );
     let second = slice(
         reader
             .read(
                 &chrome(),
-                Some(BrowserTarget::Page),
+                Some(LiveTextTarget::Page),
                 None,
                 Some(&cursor),
                 None,
@@ -174,14 +263,14 @@ fn a_page_read_pages_by_cursor_and_refuses_unissued_positions() {
             )
             .unwrap(),
     );
-    assert_eq!(second.chunk_start as usize, MAX_BROWSER_NODE_CHARS);
-    assert_eq!(second.chunk_end as usize, MAX_BROWSER_NODE_CHARS * 2);
+    assert_eq!(second.chunk_start as usize, MAX_LIVE_TEXT_NODE_CHARS);
+    assert_eq!(second.chunk_end as usize, MAX_LIVE_TEXT_NODE_CHARS * 2);
 
-    let unissued = browser_cursor(&page_fingerprint(&body, false), BrowserTarget::Page, 1);
+    let unissued = live_text_cursor(&page_fingerprint(&body, false), LiveTextTarget::Page, 1);
     let issue = reader
         .read(
             &chrome(),
-            Some(BrowserTarget::Page),
+            Some(LiveTextTarget::Page),
             None,
             Some(&unissued),
             None,
@@ -198,7 +287,7 @@ fn a_ref_is_refused_after_the_page_changes() {
         reader
             .read(
                 &chrome(),
-                Some(BrowserTarget::Page),
+                Some(LiveTextTarget::Page),
                 None,
                 None,
                 None,
@@ -207,14 +296,14 @@ fn a_ref_is_refused_after_the_page_changes() {
             .unwrap(),
     );
     let fingerprint = page_fingerprint("one page", false);
-    let reference = browser_ref(&fingerprint, BrowserTarget::Page, 0);
+    let reference = live_text_ref(LiveTextChannel::Web, &fingerprint, LiveTextTarget::Page, 0);
     assert_eq!(reference.len(), "web:".len() + 40 + ":page:0".len());
 
     backend.set(text(None, "another page entirely"));
     let issue = reader
         .read(
             &chrome(),
-            Some(BrowserTarget::Page),
+            Some(LiveTextTarget::Page),
             Some(&reference),
             None,
             None,
@@ -233,7 +322,7 @@ fn a_selection_ref_is_refused_after_the_selection_changes() {
         reader
             .read(
                 &chrome(),
-                Some(BrowserTarget::Selection),
+                Some(LiveTextTarget::Selection),
                 None,
                 None,
                 None,
@@ -241,13 +330,18 @@ fn a_selection_ref_is_refused_after_the_selection_changes() {
             )
             .unwrap(),
     );
-    let reference = browser_ref(&first.fingerprint, BrowserTarget::Selection, 0);
+    let reference = live_text_ref(
+        LiveTextChannel::Web,
+        &first.fingerprint,
+        LiveTextTarget::Selection,
+        0,
+    );
 
     backend.set(text(Some("second selection"), "same page"));
     let issue = reader
         .read(
             &chrome(),
-            Some(BrowserTarget::Selection),
+            Some(LiveTextTarget::Selection),
             Some(&reference),
             None,
             None,
@@ -260,13 +354,13 @@ fn a_selection_ref_is_refused_after_the_selection_changes() {
 
 #[test]
 fn a_selection_ref_is_refused_when_the_selection_grows_past_the_bound() {
-    let body: String = "s".repeat(MAX_BROWSER_NODE_CHARS);
+    let body: String = "s".repeat(MAX_LIVE_TEXT_NODE_CHARS);
     let (reader, backend) = reader(text(Some(&body), "same page"));
     let first = slice(
         reader
             .read(
                 &chrome(),
-                Some(BrowserTarget::Selection),
+                Some(LiveTextTarget::Selection),
                 None,
                 None,
                 None,
@@ -274,7 +368,12 @@ fn a_selection_ref_is_refused_when_the_selection_grows_past_the_bound() {
             )
             .unwrap(),
     );
-    let reference = browser_ref(&first.fingerprint, BrowserTarget::Selection, 0);
+    let reference = live_text_ref(
+        LiveTextChannel::Web,
+        &first.fingerprint,
+        LiveTextTarget::Selection,
+        0,
+    );
 
     // The same bounded prefix now stands for a longer selection: the truncation flag alone must
     // invalidate the ref, or the stale one would be read at an unchanged offset.
@@ -284,7 +383,7 @@ fn a_selection_ref_is_refused_when_the_selection_grows_past_the_bound() {
     let issue = reader
         .read(
             &chrome(),
-            Some(BrowserTarget::Selection),
+            Some(LiveTextTarget::Selection),
             Some(&reference),
             None,
             None,
@@ -304,7 +403,7 @@ fn a_cursor_is_refused_after_the_page_changes() {
         reader
             .read(
                 &chrome(),
-                Some(BrowserTarget::Page),
+                Some(LiveTextTarget::Page),
                 None,
                 None,
                 None,
@@ -312,7 +411,11 @@ fn a_cursor_is_refused_after_the_page_changes() {
             )
             .unwrap(),
     );
-    let cursor = browser_cursor(&first.fingerprint, BrowserTarget::Page, first.next.unwrap());
+    let cursor = live_text_cursor(
+        &first.fingerprint,
+        LiveTextTarget::Page,
+        first.next.unwrap(),
+    );
 
     // Read the new page fresh, which also issues the same offset on it; the cursor from the old
     // page must still be refused instead of returning the new page at that offset.
@@ -321,7 +424,7 @@ fn a_cursor_is_refused_after_the_page_changes() {
         reader
             .read(
                 &chrome(),
-                Some(BrowserTarget::Page),
+                Some(LiveTextTarget::Page),
                 None,
                 None,
                 None,
@@ -333,7 +436,7 @@ fn a_cursor_is_refused_after_the_page_changes() {
     let issue = reader
         .read(
             &chrome(),
-            Some(BrowserTarget::Page),
+            Some(LiveTextTarget::Page),
             None,
             Some(&cursor),
             None,
@@ -346,7 +449,7 @@ fn a_cursor_is_refused_after_the_page_changes() {
 
 #[test]
 fn a_slice_past_the_platform_bound_is_marked_truncated() {
-    let body: String = (0..MAX_BROWSER_DOCUMENT_CHARS).map(|_| 'x').collect();
+    let body: String = (0..MAX_LIVE_TEXT_DOCUMENT_CHARS).map(|_| 'x').collect();
     let mut truncated = text(None, &body);
     truncated.document_truncated = true;
     let (reader, _) = reader(truncated);
@@ -354,12 +457,12 @@ fn a_slice_past_the_platform_bound_is_marked_truncated() {
     let mut fingerprint = String::new();
     let last = loop {
         let cursor =
-            (position > 0).then(|| browser_cursor(&fingerprint, BrowserTarget::Page, position));
+            (position > 0).then(|| live_text_cursor(&fingerprint, LiveTextTarget::Page, position));
         let slice = slice(
             reader
                 .read(
                     &chrome(),
-                    Some(BrowserTarget::Page),
+                    Some(LiveTextTarget::Page),
                     None,
                     cursor.as_deref(),
                     None,
@@ -379,7 +482,7 @@ fn a_slice_past_the_platform_bound_is_marked_truncated() {
 
 #[test]
 fn a_selection_past_the_platform_bound_is_marked_truncated() {
-    let body: String = (0..MAX_BROWSER_DOCUMENT_CHARS).map(|_| 's').collect();
+    let body: String = (0..MAX_LIVE_TEXT_DOCUMENT_CHARS).map(|_| 's').collect();
     let mut truncated = text(Some(&body), "page");
     truncated.selection_truncated = true;
     let (reader, _) = reader(truncated);
@@ -387,12 +490,12 @@ fn a_selection_past_the_platform_bound_is_marked_truncated() {
     let mut fingerprint = String::new();
     let last = loop {
         let cursor = (position > 0)
-            .then(|| browser_cursor(&fingerprint, BrowserTarget::Selection, position));
+            .then(|| live_text_cursor(&fingerprint, LiveTextTarget::Selection, position));
         let slice = slice(
             reader
                 .read(
                     &chrome(),
-                    Some(BrowserTarget::Selection),
+                    Some(LiveTextTarget::Selection),
                     None,
                     cursor.as_deref(),
                     None,
@@ -413,8 +516,8 @@ fn a_selection_past_the_platform_bound_is_marked_truncated() {
 #[test]
 fn an_absent_text_pattern_is_unsupported() {
     let (reader, backend) = reader(text(None, "body"));
-    backend.set(BrowserText {
-        mode: BrowserTextMode::NoPattern,
+    backend.set(DocumentText {
+        mode: DocumentTextMode::NoPattern,
         selection: None,
         selection_truncated: false,
         document: None,
@@ -429,8 +532,8 @@ fn an_absent_text_pattern_is_unsupported() {
 #[test]
 fn a_password_field_is_refused() {
     let (reader, backend) = reader(text(None, "body"));
-    backend.set(BrowserText {
-        mode: BrowserTextMode::Password,
+    backend.set(DocumentText {
+        mode: DocumentTextMode::Password,
         selection: None,
         selection_truncated: false,
         document: None,
@@ -444,29 +547,38 @@ fn a_password_field_is_refused() {
 }
 
 #[test]
-fn a_read_without_a_live_binding_is_refused_before_any_platform_call() {
+fn a_read_without_a_live_binding_answers_not_live_before_any_platform_call() {
     let (reader, backend) = reader(text(None, "body"));
     let mut context = chrome();
     context.live = None;
-    let issue = reader
-        .read(&context, None, None, None, None, &Cancel::default())
-        .unwrap_err();
-    assert_eq!(issue.kind, IssueKind::Unsupported);
-    assert!(issue.message.contains("binding"));
-    assert_eq!(backend.text.lock().unwrap().mode, BrowserTextMode::Text);
-}
-
-#[test]
-fn a_non_browser_capture_is_not_browser() {
-    let (reader, _) = reader(text(None, "body"));
-    let mut context = chrome();
-    context.app.as_mut().unwrap().id = Some("notepad.exe".into());
     assert_eq!(
         reader
             .read(&context, None, None, None, None, &Cancel::default())
             .unwrap(),
-        BrowserContentRead::NotBrowser
+        LiveTextRead::NotLive
     );
+    assert_eq!(backend.calls(), 0);
+}
+
+#[test]
+fn a_non_browser_capture_is_read_through_the_generic_channel() {
+    let (reader, _) = reader(text(None, "body"));
+    let mut context = chrome();
+    context.app.as_mut().unwrap().id = Some("notepad.exe".into());
+    let slice = slice(
+        reader
+            .read(
+                &context,
+                Some(LiveTextTarget::Page),
+                None,
+                None,
+                None,
+                &Cancel::default(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(slice.channel, LiveTextChannel::Generic);
+    assert_eq!(slice.text, "body");
 }
 
 #[test]
@@ -536,15 +648,15 @@ fn a_label_is_flattened_bounded_and_redacted() {
 #[test]
 fn a_platform_that_cannot_read_is_reported_as_unsupported() {
     struct NoBackend;
-    impl BrowserTextBackend for NoBackend {
-        fn read(&self, _: &BrowserTextRequest) -> Result<Option<BrowserText>, Issue> {
+    impl DocumentTextBackend for NoBackend {
+        fn read(&self, _: &DocumentTextRequest) -> Result<Option<DocumentText>, Issue> {
             Err(Issue::new(
                 IssueKind::Unsupported,
                 "browser text reads are not available on this platform",
             ))
         }
     }
-    let reader = BrowserContentReader::with_backend(Arc::new(NoBackend));
+    let reader = LiveTextContentReader::with_backend(Arc::new(NoBackend));
     let issue = reader
         .read(&chrome(), None, None, None, None, &Cancel::default())
         .unwrap_err();

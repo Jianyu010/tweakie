@@ -448,6 +448,11 @@ fn same_file_name(path: &Path, name: &str) -> bool {
 /// The WPS document app behind the focused window. A PDF context is not a writer document even
 /// when the same `wps.exe` process serves both. A WPS app on macOS or Linux is still recognized
 /// so the provider reports `Unsupported` instead of silently claiming nothing is running.
+/// Whether the captured app is WPS Writer, for a caller choosing a channel before any COM call.
+pub fn is_wps_writer(context: &ReaderContext) -> bool {
+    matches!(wps_app(context), Some(WpsApp::Writer))
+}
+
 pub(crate) fn wps_app(context: &ReaderContext) -> Option<WpsApp> {
     if looks_like_pdf_context(context) {
         return None;

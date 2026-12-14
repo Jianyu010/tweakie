@@ -24,6 +24,7 @@ use super::word_live::content::{
     WordContentApply, WordContentEdit, WordContentRead, WordContentReader, WordTarget,
 };
 use super::word_live::edit::WordEditor;
+use super::wps::{WpsApp, wps_app};
 use crate::readers::ReaderContext;
 
 /// What one workspace read found. An absent workspace or document is an ordinary answer; only
@@ -99,6 +100,8 @@ impl Default for OfficeWorkspaceReader {
 pub enum OfficeContentRead {
     Word(WordContentRead),
     Excel(ExcelContentRead),
+    /// WPS Writer through the Word-compatible read-only channel.
+    Wps(WordContentRead),
     NotWorkspace,
 }
 
@@ -129,6 +132,7 @@ pub enum OfficeContentApply {
 pub struct OfficeContentReader {
     word: WordContentReader,
     excel: ExcelContentReader,
+    wps: WordContentReader,
 }
 
 impl OfficeContentReader {
@@ -136,12 +140,49 @@ impl OfficeContentReader {
         Self {
             word: WordContentReader::new(),
             excel: ExcelContentReader::new(),
+            wps: WordContentReader::wps_writer(),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn with_readers(word: WordContentReader, excel: ExcelContentReader) -> Self {
-        Self { word, excel }
+        Self {
+            word,
+            excel,
+            wps: WordContentReader::wps_writer(),
+        }
+    }
+
+    /// Whether this reader serves the captured app, so its answer is authoritative and the
+    /// generic live-text channel must not run behind it. Word, Excel and WPS Writer.
+    pub fn applies(context: &ReaderContext) -> bool {
+        matches!(
+            office_app(context),
+            Some(OfficeApp::Word | OfficeApp::Excel)
+        ) || matches!(wps_app(context), Some(WpsApp::Writer))
+    }
+
+    /// Whether `content.edit` may write through this app. Only Word and Excel; WPS Writer and
+    /// the generic live-text channel are read-only.
+    pub fn writable(context: &ReaderContext) -> bool {
+        matches!(
+            office_app(context),
+            Some(OfficeApp::Word | OfficeApp::Excel)
+        )
+    }
+
+    fn word_target(target: Option<ContentTarget>) -> Result<Option<WordTarget>, Issue> {
+        match target {
+            Some(ContentTarget::Selection) => Ok(Some(WordTarget::Selection)),
+            Some(ContentTarget::Paragraph) => Ok(Some(WordTarget::Paragraph)),
+            Some(ContentTarget::Page) => Ok(Some(WordTarget::Page)),
+            Some(ContentTarget::Region) => Err(Issue::new(
+                IssueKind::Unsupported,
+                "this channel has no used-region target; read the selection, its paragraph or \
+                 the page",
+            )),
+            None => Ok(None),
+        }
     }
 
     /// Reads one bounded page from the captured app's channel. A target the channel does not
@@ -158,19 +199,7 @@ impl OfficeContentReader {
     ) -> Result<OfficeContentRead, Issue> {
         match office_app(context) {
             Some(OfficeApp::Word) => {
-                let target = match target {
-                    Some(ContentTarget::Selection) => Some(WordTarget::Selection),
-                    Some(ContentTarget::Paragraph) => Some(WordTarget::Paragraph),
-                    Some(ContentTarget::Page) => Some(WordTarget::Page),
-                    Some(ContentTarget::Region) => {
-                        return Err(Issue::new(
-                            IssueKind::Unsupported,
-                            "Word has no used-region target; read the selection, its paragraph or \
-                             the page",
-                        ));
-                    }
-                    None => None,
-                };
+                let target = Self::word_target(target)?;
                 self.word
                     .read(context, target, reference, cursor, deadline, cancel)
                     .map(OfficeContentRead::Word)
@@ -192,7 +221,14 @@ impl OfficeContentReader {
                     .read(context, target, reference, cursor, deadline, cancel)
                     .map(OfficeContentRead::Excel)
             }
-            Some(OfficeApp::PowerPoint) | None => Ok(OfficeContentRead::NotWorkspace),
+            Some(OfficeApp::PowerPoint) => Ok(OfficeContentRead::NotWorkspace),
+            None if matches!(wps_app(context), Some(WpsApp::Writer)) => {
+                let target = Self::word_target(target)?;
+                self.wps
+                    .read(context, target, reference, cursor, deadline, cancel)
+                    .map(OfficeContentRead::Wps)
+            }
+            None => Ok(OfficeContentRead::NotWorkspace),
         }
     }
 }
@@ -234,6 +270,8 @@ impl OfficeContentReader {
                     .apply(context, excel_editor, &excel_edit, deadline, cancel)
                     .map(OfficeContentApply::Excel)
             }
+            // WPS Writer and every other app are read-only through this channel; the caller
+            // refuses before Guard, so this is only a second line.
             Some(OfficeApp::PowerPoint) | None => Ok(OfficeContentApply::NotWorkspace),
         }
     }
@@ -503,6 +541,45 @@ mod tests {
                 OfficeContentRead::NotWorkspace
             );
         }
+    }
+
+    #[test]
+    fn only_word_excel_and_wps_writer_are_office_channels() {
+        for (app, applies, writable) in [
+            ("winword.exe", true, true),
+            ("excel.exe", true, true),
+            ("wps.exe", true, false),
+            ("wpp.exe", false, false),
+            ("notepad.exe", false, false),
+        ] {
+            assert_eq!(
+                OfficeContentReader::applies(&context(app)),
+                applies,
+                "{app} applies"
+            );
+            assert_eq!(
+                OfficeContentReader::writable(&context(app)),
+                writable,
+                "{app} writable"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wps_writer_target_maps_like_word_and_refuses_the_used_region() {
+        // The WPS branch shares Word's target mapping. A refused target is answered before any
+        // COM call, so no backend is needed here.
+        assert!(
+            OfficeContentReader::word_target(Some(ContentTarget::Page)).is_ok(),
+            "the page target is supported"
+        );
+        assert!(
+            OfficeContentReader::word_target(Some(ContentTarget::Paragraph)).is_ok(),
+            "the paragraph target is supported"
+        );
+        let issue = OfficeContentReader::word_target(Some(ContentTarget::Region)).unwrap_err();
+        assert_eq!(issue.kind, IssueKind::Unsupported);
+        assert!(issue.message.contains("used-region"));
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! `cargo run -p probe-cli -- word-gate [--replacement <text>] [--runs <1-15>] [--accept]`
 //! `cargo run -p probe-cli -- excel-gate [--replacement <text>] [--runs <1-15>] [--accept]`
 //! `cargo run -p probe-cli -- workspace-gate [--app word|excel] [--runs <1-50>]`
-//! `cargo run -p probe-cli -- content-gate [--app word|excel] [--runs <1-50>]`
+//! `cargo run -p probe-cli -- content-gate [--app word|excel|wps] [--runs <1-50>]`
 //! `cargo run -p probe-cli -- web-gate [--app chrome|edge|auto] [--runs <1-50>] [--wait <0-120>]`
 //! `cargo run -p probe-cli -- desktop-ref`
 //! `cargo run -p probe-cli -- node-actions`
@@ -70,14 +70,14 @@ use probe::api::{
 #[cfg(windows)]
 use protocols::api::render_snapshot_tree;
 use protocols::api::{
-    AccessibleTextReader, AudioReader, DocumentReader, ExcelContentApply, ExcelContentEdit,
-    ExcelContentRead, ExcelContentReader, ExcelContentRoundTrip, ExcelEditor, ExcelFillOutcome,
-    ExcelRegionFill, ExcelTarget, ExcelUndoOutcome, LivePositionProviders, MAX_EXCEL_CELL_NODES,
+    AudioReader, DocumentReader, ExcelContentApply, ExcelContentEdit, ExcelContentRead,
+    ExcelContentReader, ExcelContentRoundTrip, ExcelEditor, ExcelFillOutcome, ExcelRegionFill,
+    ExcelTarget, ExcelUndoOutcome, LivePositionProviders, LiveTextReader, MAX_EXCEL_CELL_NODES,
     MAX_EXCEL_FILL_CELLS, NotepadPositionProvider, OfficePositionProvider, OfficeWorkspaceRead,
     OfficeWorkspaceReader, PdfReader, ReaderApp, ReaderContext, ReaderRegistry, VideoReader,
     WebPageReader, WordContentRead, WordContentReader, WordEdit, WordEditOutcome, WordEditor,
     WordLiveRead, WordRoundTrip, WordSelectionReader, WordTarget, WordUndoOutcome,
-    WpsPositionProvider, word_cursor, word_ref,
+    WpsPositionProvider, is_wps_writer, word_cursor, word_ref, wps_ref,
 };
 use recorder::api::Recorder;
 use rules::DebounceRules;
@@ -1330,7 +1330,7 @@ fn content_gate(args: Vec<String>) -> ExitCode {
                 None => return usage(),
             },
             "--app" => match args.next().as_deref() {
-                Some(value @ ("word" | "excel")) => app = value.to_owned(),
+                Some(value @ ("word" | "excel" | "wps")) => app = value.to_owned(),
                 _ => return usage(),
             },
             _ => return usage(),
@@ -1350,7 +1350,106 @@ fn content_gate(args: Vec<String>) -> ExitCode {
     if app == "excel" {
         return excel_content_gate(&apps, runs);
     }
+    if app == "wps" {
+        return wps_content_gate(&apps, runs);
+    }
     word_content_gate(&apps, runs)
+}
+
+/// The WPS Writer bounded-read gate: reads the page through the read-only Word-compatible
+/// channel, then re-reads it by ref. Counts and lengths only.
+fn wps_content_gate(apps: &[RunningApp], runs: usize) -> ExitCode {
+    let reader = WordContentReader::wps_writer();
+    let cancel = Cancel::default();
+    let context_for = |app: &RunningApp| ReaderContext {
+        app: Some(ReaderApp {
+            id: Some(app.id.clone()),
+            name: Some(app.label.clone()),
+            ..ReaderApp::default()
+        }),
+        ..ReaderContext::default()
+    };
+    let Some(writer) = apps
+        .iter()
+        .map(|app| (app, context_for(app)))
+        .find(|(_, context)| is_wps_writer(context))
+        .map(|(_, context)| context)
+    else {
+        println!("content gate: WPS Writer is not running; start it with a document");
+        return ExitCode::FAILURE;
+    };
+    let mut first = None;
+    for run in 1..=runs {
+        let started = Instant::now();
+        let read = match reader.read(&writer, Some(WordTarget::Page), None, None, None, &cancel) {
+            Ok(read) => read,
+            Err(issue) => {
+                println!("content gate: the WPS read failed: {}", issue.message);
+                return ExitCode::FAILURE;
+            }
+        };
+        match read {
+            WordContentRead::Slice(slice) => {
+                if run == 1 {
+                    println!(
+                        "content gate: WPS page {}..{} of {}..{}, {} chars, redacted={}, \
+                         editable={}, continues={}, {:.1} ms",
+                        slice.chunk_start,
+                        slice.chunk_end,
+                        slice.start,
+                        slice.end,
+                        slice.text.chars().count(),
+                        slice.redacted,
+                        slice.editable,
+                        slice.next.is_some(),
+                        started.elapsed().as_secs_f64() * 1_000.0
+                    );
+                    first = Some(slice);
+                }
+            }
+            WordContentRead::Empty => {
+                println!("content gate: the WPS page is empty");
+                return ExitCode::FAILURE;
+            }
+            WordContentRead::NoDocument => {
+                println!("content gate: WPS Writer is running with no open document");
+                return ExitCode::FAILURE;
+            }
+            WordContentRead::NotWord => {
+                println!("content gate: the WPS app answered not-WPS");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let first = first.expect("the loop read at least once");
+    if first.editable {
+        println!("content gate: the WPS channel marked the page editable");
+        return ExitCode::FAILURE;
+    }
+    let page_ref = wps_ref(&first.document.id, WordTarget::Page, first.chunk_start);
+    match reader.read(&writer, None, Some(&page_ref), None, None, &cancel) {
+        Ok(WordContentRead::Slice(slice))
+            if slice.chunk_start == first.chunk_start && !slice.text.is_empty() =>
+        {
+            println!(
+                "content gate: the WPS page ref re-read {} chars; read-only",
+                slice.text.chars().count()
+            );
+        }
+        Ok(_) => {
+            println!("content gate: the WPS page ref did not re-read the page");
+            return ExitCode::FAILURE;
+        }
+        Err(issue) => {
+            println!(
+                "content gate: the WPS page ref read failed: {}",
+                issue.message
+            );
+            return ExitCode::FAILURE;
+        }
+    }
+    println!("content gate: WPS passed");
+    ExitCode::SUCCESS
 }
 
 /// The Word bounded-read gate: reads the active selection, follows a returned cursor once, and
@@ -1971,14 +2070,14 @@ fn is_excel_app(app: &RunningApp) -> bool {
 /// Which browser the web gate targets.
 #[cfg(windows)]
 #[derive(Clone, Copy)]
-enum BrowserTarget {
+enum LiveTextTarget {
     Auto,
     Chrome,
     Edge,
 }
 
 #[cfg(windows)]
-impl BrowserTarget {
+impl LiveTextTarget {
     const fn label(self) -> &'static str {
         match self {
             Self::Auto => "Chrome or Edge",
@@ -2025,7 +2124,7 @@ fn browser_name(app: &FocusedApp) -> Option<&'static str> {
 #[cfg(windows)]
 fn wait_for_browser(
     driver: &dyn OsDriver,
-    target: BrowserTarget,
+    target: LiveTextTarget,
     seconds: u64,
 ) -> Option<(FocusedApp, &'static str)> {
     let deadline = Instant::now() + Duration::from_secs(seconds);
@@ -2061,7 +2160,7 @@ fn web_gate(args: Vec<String>) -> ExitCode {
     #[cfg(windows)]
     {
         let mut runs = 10usize;
-        let mut target = BrowserTarget::Auto;
+        let mut target = LiveTextTarget::Auto;
         let mut wait_seconds = 10u64;
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
@@ -2075,9 +2174,9 @@ fn web_gate(args: Vec<String>) -> ExitCode {
                     None => return usage(),
                 },
                 "--app" => match args.next().as_deref() {
-                    Some("chrome") => target = BrowserTarget::Chrome,
-                    Some("edge") => target = BrowserTarget::Edge,
-                    Some("auto") => target = BrowserTarget::Auto,
+                    Some("chrome") => target = LiveTextTarget::Chrome,
+                    Some("edge") => target = LiveTextTarget::Edge,
+                    Some("auto") => target = LiveTextTarget::Auto,
                     _ => return usage(),
                 },
                 _ => return usage(),
@@ -2096,7 +2195,7 @@ fn web_gate(args: Vec<String>) -> ExitCode {
 }
 
 #[cfg(windows)]
-fn web_gate_windows(target: BrowserTarget, runs: usize, wait_seconds: u64) -> ExitCode {
+fn web_gate_windows(target: LiveTextTarget, runs: usize, wait_seconds: u64) -> ExitCode {
     let driver = current_driver();
     let Some((focused, name)) = wait_for_browser(driver.as_ref(), target, wait_seconds) else {
         println!(
@@ -2266,11 +2365,11 @@ fn web_gate_windows(target: BrowserTarget, runs: usize, wait_seconds: u64) -> Ex
             process_started_at: expected_started_at,
         }),
     };
-    let product = protocols::api::BrowserContentReader::new(Arc::clone(&driver));
+    let product = protocols::api::LiveTextContentReader::new(Arc::clone(&driver));
     let started = Instant::now();
     let selection_read = product.read(
         &context,
-        Some(protocols::api::BrowserTarget::Selection),
+        Some(protocols::api::LiveTextTarget::Selection),
         None,
         None,
         None,
@@ -2280,7 +2379,7 @@ fn web_gate_windows(target: BrowserTarget, runs: usize, wait_seconds: u64) -> Ex
     let started = Instant::now();
     let page_read = product.read(
         &context,
-        Some(protocols::api::BrowserTarget::Page),
+        Some(protocols::api::LiveTextTarget::Page),
         None,
         None,
         None,
@@ -2296,10 +2395,10 @@ fn web_gate_windows(target: BrowserTarget, runs: usize, wait_seconds: u64) -> Ex
     );
     // Continue the page once through the cursor it handed out, so the gate proves paging as well
     // as the first slice. The second slice is not counted as a fresh page read.
-    if let Ok(protocols::api::BrowserContentRead::Slice(slice)) = &page_read
+    if let Ok(protocols::api::LiveTextRead::Slice(slice)) = &page_read
         && let Some(next) = slice.next
     {
-        let cursor = protocols::api::browser_cursor(&slice.fingerprint, slice.target, next);
+        let cursor = protocols::api::live_text_cursor(&slice.fingerprint, slice.target, next);
         let started = Instant::now();
         let continued = product.read(
             &context,
@@ -2331,7 +2430,7 @@ fn web_gate_windows(target: BrowserTarget, runs: usize, wait_seconds: u64) -> Ex
     println!("web gate: conclusion: {conclusion}");
     // When the probe can read document text, the shipped adapter must read it too: otherwise the
     // gate would pass on a channel the product path cannot use.
-    let product_page_ok = matches!(page_read, Ok(protocols::api::BrowserContentRead::Slice(_)));
+    let product_page_ok = matches!(page_read, Ok(protocols::api::LiveTextRead::Slice(_)));
     if readable && max_document_chars > 0 && !product_page_ok {
         println!(
             "web gate: the probe read document text but the product adapter did not; this run \
@@ -2349,10 +2448,10 @@ fn web_gate_windows(target: BrowserTarget, runs: usize, wait_seconds: u64) -> Ex
 /// A count-only description of one product read: no text, URL, title or path.
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
-fn browser_read_summary(read: &Result<protocols::api::BrowserContentRead, Issue>) -> String {
-    use protocols::api::BrowserContentRead;
+fn browser_read_summary(read: &Result<protocols::api::LiveTextRead, Issue>) -> String {
+    use protocols::api::LiveTextRead;
     match read {
-        Ok(BrowserContentRead::Slice(slice)) => format!(
+        Ok(LiveTextRead::Slice(slice)) => format!(
             "slice {} of {} chars ({}-{}), redacted={}, truncated={}, continues={}",
             slice.text.chars().count(),
             slice.total_chars,
@@ -2362,8 +2461,8 @@ fn browser_read_summary(read: &Result<protocols::api::BrowserContentRead, Issue>
             slice.truncated,
             slice.next.is_some()
         ),
-        Ok(BrowserContentRead::Empty) => "empty".into(),
-        Ok(BrowserContentRead::NotBrowser) => "not browser".into(),
+        Ok(LiveTextRead::Empty) => "empty".into(),
+        Ok(LiveTextRead::NotLive) => "not browser".into(),
         Err(issue) => format!("{:?}: {}", issue.kind, issue.message),
     }
 }
@@ -2584,7 +2683,7 @@ fn daemon_service(
                 Arc::new(NotepadPositionProvider::new(driver.clone())),
             ]),
         ))),
-        Arc::new(AccessibleTextReader::new(driver.clone())),
+        Arc::new(LiveTextReader::new(driver.clone())),
     ]));
     // The daemon's own Recorder feeds the text ring too (#384), but only when the launch
     // allowed page text. The sampler reads the settle value and switches live either way.
@@ -3479,7 +3578,7 @@ fn usage() -> ExitCode {
          \x20      probe-cli daemon [--port <port>] [--allow <stable-id>]... [--remember-text]\n\
          \x20      probe-cli word-gate [--replacement <text>] [--runs <1-15>] [--accept]\n\
          \x20      probe-cli workspace-gate [--app word|excel] [--runs <1-50>]\n\
-         \x20      probe-cli content-gate [--app word|excel] [--runs <1-50>]\n\
+         \x20      probe-cli content-gate [--app word|excel|wps] [--runs <1-50>]\n\
          \x20      probe-cli web-gate [--app chrome|edge|auto] [--runs <1-50>] \
          [--wait <0-120>]\n\
          \x20      probe-cli desktop-ref\n\
@@ -3619,14 +3718,15 @@ mod tests {
     #[test]
     fn the_product_read_summary_carries_counts_only() {
         use protocols::api::{
-            BrowserContentRead, BrowserContentSlice, BrowserDocument, BrowserTarget,
+            LiveTextChannel, LiveTextDocument, LiveTextRead, LiveTextSlice, LiveTextTarget,
         };
-        let slice = BrowserContentSlice {
-            document: BrowserDocument {
+        let slice = LiveTextSlice {
+            channel: LiveTextChannel::Web,
+            document: LiveTextDocument {
                 id: "web:abc".into(),
                 label: Some("Notes".into()),
             },
-            target: BrowserTarget::Page,
+            target: LiveTextTarget::Page,
             total_chars: 4_096,
             chunk_start: 0,
             chunk_end: 1_500,
@@ -3637,7 +3737,7 @@ mod tests {
             truncated: false,
             next: Some(1_500),
         };
-        let summary = browser_read_summary(&Ok(BrowserContentRead::Slice(Box::new(slice))));
+        let summary = browser_read_summary(&Ok(LiveTextRead::Slice(Box::new(slice))));
         assert!(summary.contains("16 of 4096 chars"), "{summary}");
         assert!(summary.contains("redacted=true") && summary.contains("continues=true"));
         assert!(!summary.contains("secret"), "{summary}");

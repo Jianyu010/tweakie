@@ -21,6 +21,7 @@ use sha1::{Digest, Sha1};
 
 use super::super::live::{document_identity, fresh_guards, run_bounded};
 use super::super::office::{OfficeApp, office_app};
+use super::super::wps::{WpsApp, wps_app};
 use super::{WORD_LIVE_TIMEOUT, WordDocument, document_id_of, edit};
 use crate::readers::ReaderContext;
 
@@ -31,8 +32,57 @@ mod tests;
 #[cfg(windows)]
 use super::content_com::ComBackend;
 
+/// The Word-compatible automation server a content read attaches to. WPS Writer exposes the
+/// same object model but no UI Automation document, so it reuses this reader unchanged apart
+/// from the attach call; its refs use a `wps:` prefix and it never edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WordChannel {
+    Word,
+    WpsWriter,
+}
+
+impl WordChannel {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Word => "Word",
+            Self::WpsWriter => "WPS Writer",
+        }
+    }
+
+    const fn ref_prefix(self) -> &'static str {
+        match self {
+            Self::Word => "word",
+            Self::WpsWriter => "wps",
+        }
+    }
+
+    const fn worker(self) -> &'static str {
+        match self {
+            Self::Word => "tweakie-word-content",
+            Self::WpsWriter => "tweakie-wps-content",
+        }
+    }
+
+    /// Whether the captured app belongs to this channel's server.
+    pub(crate) fn matches(self, context: &ReaderContext) -> bool {
+        match self {
+            Self::Word => office_app(context) == Some(OfficeApp::Word),
+            Self::WpsWriter => matches!(wps_app(context), Some(WpsApp::Writer)),
+        }
+    }
+}
+
 #[cfg(not(windows))]
-pub(crate) struct ComBackend;
+pub(crate) struct ComBackend {
+    channel: WordChannel,
+}
+
+#[cfg(not(windows))]
+impl ComBackend {
+    pub(crate) const fn new(channel: WordChannel) -> Self {
+        Self { channel }
+    }
+}
 
 #[cfg(not(windows))]
 impl WordContentBackend for ComBackend {
@@ -45,8 +95,11 @@ impl WordContentBackend for ComBackend {
     ) -> Result<Option<WordContentSnapshot>, Issue> {
         Err(Issue::new(
             IssueKind::Unsupported,
-            "Word content reads use COM on Windows; macOS needs a separate \
-             AppleScript/accessibility adapter",
+            format!(
+                "{} content reads use COM on Windows; macOS needs a separate \
+                 AppleScript/accessibility adapter",
+                self.channel.label()
+            ),
         ))
     }
 }
@@ -220,6 +273,7 @@ type IssuedPosition = (String, WordTarget, u32, u32, u32);
 
 pub struct WordContentReader {
     backend: Arc<dyn WordContentBackend>,
+    channel: WordChannel,
     busy: Arc<AtomicBool>,
     /// The ref and cursor positions this reader handed out, so a caller-supplied ref or cursor
     /// cannot point anywhere else — an arbitrary offset could start inside a private-key body
@@ -251,8 +305,18 @@ struct ReadFrom<'a> {
 
 impl WordContentReader {
     pub fn new() -> Self {
+        Self::for_channel(WordChannel::Word)
+    }
+
+    /// The read-only WPS Writer channel: the same bounded reads through `KWPS.Application`.
+    pub fn wps_writer() -> Self {
+        Self::for_channel(WordChannel::WpsWriter)
+    }
+
+    fn for_channel(channel: WordChannel) -> Self {
         Self {
-            backend: Arc::new(ComBackend),
+            backend: Arc::new(ComBackend::new(channel)),
+            channel,
             busy: fresh_guards::<1>().into_iter().next().expect("one guard"),
             issued: Mutex::new(Vec::new()),
         }
@@ -262,6 +326,17 @@ impl WordContentReader {
     fn with_backend(backend: Arc<dyn WordContentBackend>) -> Self {
         Self {
             backend,
+            channel: WordChannel::Word,
+            busy: Arc::new(AtomicBool::new(false)),
+            issued: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_channel(channel: WordChannel, backend: Arc<dyn WordContentBackend>) -> Self {
+        Self {
+            backend,
+            channel,
             busy: Arc::new(AtomicBool::new(false)),
             issued: Mutex::new(Vec::new()),
         }
@@ -375,7 +450,7 @@ impl WordContentReader {
             reference,
             cursor,
         } = from;
-        if office_app(context) != Some(OfficeApp::Word) {
+        if !self.channel.matches(context) {
             return Ok(WordContentRead::NotWord);
         }
         let mut selected = target.unwrap_or(WordTarget::Selection);
@@ -384,12 +459,13 @@ impl WordContentReader {
         let mut reference_start = None;
         let mut cursor_position = None;
         if let Some(reference) = reference {
-            let (digest, parsed, start) = parse_word_ref(reference).ok_or_else(|| {
-                Issue::new(
-                    IssueKind::Failed,
-                    "the ref was not one content.read returned; read again without a ref",
-                )
-            })?;
+            let (digest, parsed, start) =
+                parse_word_ref(reference, self.channel).ok_or_else(|| {
+                    Issue::new(
+                        IssueKind::Failed,
+                        "the ref was not one content.read returned; read again without a ref",
+                    )
+                })?;
             if target.is_some_and(|target| target != parsed) {
                 return Err(Issue::new(
                     IssueKind::Failed,
@@ -444,11 +520,11 @@ impl WordContentReader {
         let backend = Arc::clone(&self.backend);
         let snapshot = run_bounded(
             Arc::clone(&self.busy),
-            "Word",
+            self.channel.label(),
             WORD_LIVE_TIMEOUT,
             deadline,
             cancel,
-            "tweakie-word-content",
+            self.channel.worker(),
             move |limit, worker_cancel| backend.read(target, from, limit, &worker_cancel),
         )?;
         let Some(snapshot) = snapshot else {
@@ -533,7 +609,10 @@ impl WordContentReader {
         if retained_units == 0 && snapshot.from < snapshot.end {
             return Err(Issue::new(
                 IssueKind::Failed,
-                "Word returned no text at the requested position; the read made no progress",
+                format!(
+                    "{} returned no text at the requested position; the read made no progress",
+                    self.channel.label()
+                ),
             ));
         }
         let chunk_end = snapshot
@@ -544,8 +623,11 @@ impl WordContentReader {
         let (text, redacted) = redact::redact_secrets(&raw);
         let hash =
             super::selection_hash(&document.id, &raw, snapshot.from, chunk_end, next.is_some());
-        let editable =
-            snapshot.story == edit::BODY_STORY && !snapshot.protected && !snapshot.read_only;
+        // WPS Writer is a read-only channel: its results never carry an edit capability.
+        let editable = self.channel == WordChannel::Word
+            && snapshot.story == edit::BODY_STORY
+            && !snapshot.protected
+            && !snapshot.read_only;
         let protected = snapshot.protected;
         let read_only = snapshot.read_only;
         let bounds = (snapshot.start, snapshot.end);
@@ -584,7 +666,10 @@ impl WordContentReader {
         deadline: Option<Instant>,
         cancel: &common::Cancel,
     ) -> Result<WordContentApply, Issue> {
-        if office_app(context) != Some(OfficeApp::Word) {
+        if self.channel != WordChannel::Word {
+            return Ok(WordContentApply::NotDone(edit::WordEditReason::ReadOnly));
+        }
+        if !self.channel.matches(context) {
             return Ok(WordContentApply::NotWord);
         }
         // A target whose bounds moved is a refusal, not a read failure: the apply's contract is
@@ -918,13 +1003,30 @@ fn ends_inside_private_key(text: &str) -> bool {
     false
 }
 
-/// The ref a read returns for one slice. Opaque to the model; parsed only here.
-pub fn word_ref(document_id: &str, target: WordTarget, start: u32) -> String {
+/// The ref a read returns for one slice. Opaque to the model; parsed only here. The channel
+/// prefix keeps a Word ref from being replayed against WPS Writer and the reverse.
+pub fn content_ref(
+    channel: WordChannel,
+    document_id: &str,
+    target: WordTarget,
+    start: u32,
+) -> String {
     format!(
-        "word:{}:{}:{start}",
+        "{}:{}:{}:{start}",
+        channel.ref_prefix(),
         document_digest(document_id),
         target.as_str()
     )
+}
+
+/// The Word channel's ref.
+pub fn word_ref(document_id: &str, target: WordTarget, start: u32) -> String {
+    content_ref(WordChannel::Word, document_id, target, start)
+}
+
+/// The WPS Writer channel's ref.
+pub fn wps_ref(document_id: &str, target: WordTarget, start: u32) -> String {
+    content_ref(WordChannel::WpsWriter, document_id, target, start)
 }
 
 /// The cursor that continues a target after a truncated slice.
@@ -932,9 +1034,9 @@ pub fn word_cursor(target: WordTarget, next: u32) -> String {
     format!("{}:{next}", target.as_str())
 }
 
-fn parse_word_ref(reference: &str) -> Option<(String, WordTarget, u32)> {
+fn parse_word_ref(reference: &str, channel: WordChannel) -> Option<(String, WordTarget, u32)> {
     let mut parts = reference.splitn(4, ':');
-    if parts.next()? != "word" {
+    if parts.next()? != channel.ref_prefix() {
         return None;
     }
     let digest = parts.next()?.to_owned();

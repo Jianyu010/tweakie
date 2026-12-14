@@ -1,0 +1,25 @@
+id = "wps-document-read"
+title = "An ask reads a WPS Writer document through its read-only channel"
+tier = "weekly"
+status = "documented"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["anthropic-api"]
+budget_minutes = 5
+notes = """
+Ask "Summarize the open document" while WPS Writer shows a `.doc`. UI Automation exposes no
+document text for this app, so both the ask-time reader and `content.read` must read the current
+page through the Word-compatible COM channel (`KWPS.Application`). The runner cannot drive a tool
+round yet (the same blocker as `agent-loop-tool`), so the case is recorded but not yet replayable.
+Unblocks with the runner's tool-round support; then assert that the ask body is the WPS page
+text, not window chrome and not an empty block; that `content.read` returns a bounded page node
+with a `wps:` ref, the target bounds and `[Read]` as the only action; that the cursor pages
+without resending the first chunk; that the document is never edited and no authorization card
+appears; and that a `word:` ref is refused in this channel. A password focus or a WPS document
+identity that cannot be read yields an unsupported note instead of guessing at another document.
+`workspace.current` remains `NotWorkspace` for WPS Writer in this case. The channel is Windows
+only.
+"""
+
+[setup]
+recent_activity = false
