@@ -12,12 +12,21 @@ use common::Cancel;
 use contracts::{Issue, IssueKind};
 
 use super::super::dispatch::{self, Object, Session};
+use super::super::wps::WpsApp;
 use super::com::WORD_CLSID;
 use super::content::{
-    CHUNK_UNITS, LOOKBACK_UNITS, WordContentBackend, WordContentSnapshot, WordTarget,
+    CHUNK_UNITS, LOOKBACK_UNITS, WordChannel, WordContentBackend, WordContentSnapshot, WordTarget,
 };
 
-pub(crate) struct ComBackend;
+pub(crate) struct ComBackend {
+    channel: WordChannel,
+}
+
+impl ComBackend {
+    pub(crate) const fn new(channel: WordChannel) -> Self {
+        Self { channel }
+    }
+}
 
 impl WordContentBackend for ComBackend {
     fn read(
@@ -27,11 +36,16 @@ impl WordContentBackend for ComBackend {
         deadline: Option<Instant>,
         cancel: &Cancel,
     ) -> Result<Option<WordContentSnapshot>, Issue> {
-        let _session = Session::enter("Word")?;
-        let Some(application) = dispatch::attach_clsid(&WORD_CLSID, "Word")? else {
+        let label = self.channel.label();
+        let _session = Session::enter(label)?;
+        let application = match self.channel {
+            WordChannel::Word => dispatch::attach_clsid(&WORD_CLSID, label)?,
+            WordChannel::WpsWriter => dispatch::attach_progid(WpsApp::Writer.progid(), label)?,
+        };
+        let Some(application) = application else {
             return Ok(None);
         };
-        check(deadline, cancel)?;
+        check(deadline, cancel, label)?;
         let documents = application.object("Documents")?;
         if documents.integer("Count")? <= 0 {
             return Ok(None);
@@ -40,18 +54,18 @@ impl WordContentBackend for ComBackend {
             Issue::new(
                 IssueKind::Failed,
                 format!(
-                    "Word has a document open but its active document could not be read: {}",
+                    "{label} has a document open but its active document could not be read: {}",
                     error.message
                 ),
             )
         })?;
-        check(deadline, cancel)?;
+        check(deadline, cancel, label)?;
         let full_name = document.text_or_empty("FullName")?;
         let name = document.text("Name")?;
         if full_name.trim().is_empty() && name.trim().is_empty() {
             return Err(Issue::new(
                 IssueKind::Failed,
-                "Word has a document open but reported no identity for it",
+                format!("{label} has a document open but reported no identity for it"),
             ));
         }
         let path_hint = document.text_or_empty("Path")?;
@@ -67,7 +81,7 @@ impl WordContentBackend for ComBackend {
             WordTarget::Selection => base,
             WordTarget::Paragraph => paragraph_range(&base)?,
             WordTarget::ParagraphWindow => paragraph_window(&document, &base)?,
-            WordTarget::Page => page_range(&document)?,
+            WordTarget::Page => page_range(&document, label)?,
         };
         // The edit gate follows the selection, but the lookback must read the story of the range
         // actually read: a page target lives in the body even when the caret sits in a header.
@@ -84,8 +98,8 @@ impl WordContentBackend for ComBackend {
         } else {
             String::new()
         };
-        let lookback = lookback(&document, read_story, from)?;
-        check(deadline, cancel)?;
+        let lookback = lookback(&document, read_story, from, label)?;
+        check(deadline, cancel, label)?;
         Ok(Some(WordContentSnapshot {
             full_name,
             path_hint,
@@ -112,14 +126,14 @@ struct Lookback {
 /// The story text just before `from`, up to [`LOOKBACK_UNITS`], so the guard can tell whether a
 /// slice starts inside a private-key block. The guard cannot run without it, so an unreadable
 /// story refuses the read instead of returning unguarded text.
-fn lookback(document: &Object, story: i32, from: u32) -> Result<Lookback, Issue> {
+fn lookback(document: &Object, story: i32, from: u32, label: &str) -> Result<Lookback, Issue> {
     let stories = document.object("StoryRanges")?;
     let story_range = stories.call_object("Item", story).map_err(|error| {
         Issue::new(
             IssueKind::Unsupported,
             format!(
-                "Word could not expose the story before the target ({}); the private-key guard \
-                 cannot run",
+                "{label} could not expose the story before the target ({}); the private-key \
+                 guard cannot run",
                 error.message
             ),
         )
@@ -174,7 +188,7 @@ fn paragraph_window(_document: &Object, selection: &Object) -> Result<Object, Is
 const WDPARAGRAPH: i32 = 4;
 
 /// `ActiveDocument.Bookmarks.Item("\page").Range`: the page containing the selection.
-fn page_range(document: &Object) -> Result<Object, Issue> {
+fn page_range(document: &Object, label: &str) -> Result<Object, Issue> {
     let bookmarks = document.object("Bookmarks")?;
     let page = bookmarks
         .call_text_object("Item", "\\page")
@@ -182,7 +196,8 @@ fn page_range(document: &Object) -> Result<Object, Issue> {
             Issue::new(
                 IssueKind::Unsupported,
                 format!(
-                    "Word could not expose the current page ({}); read the paragraph or selection",
+                    "{label} could not expose the current page ({}); read the paragraph or \
+                     selection",
                     error.message
                 ),
             )
@@ -202,6 +217,6 @@ fn choose(range: &Object, from: u32, to: u32) -> Result<(), Issue> {
     range.call2("SetRange", first, second)
 }
 
-fn check(deadline: Option<Instant>, cancel: &Cancel) -> Result<(), Issue> {
-    dispatch::check(deadline, cancel, "Word")
+fn check(deadline: Option<Instant>, cancel: &Cancel, label: &str) -> Result<(), Issue> {
+    dispatch::check(deadline, cancel, label)
 }

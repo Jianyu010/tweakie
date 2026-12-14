@@ -128,6 +128,11 @@ impl Reader for DocumentReader {
         detect(context, self.provider.as_deref()).is_some()
     }
 
+    /// The saved-file fallback: live document text is primary (#577).
+    fn fallback(&self) -> bool {
+        true
+    }
+
     fn read(
         &self,
         context: &ReaderContext,

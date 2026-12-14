@@ -1,13 +1,15 @@
-//! A bounded browser content read through UI Automation text patterns (#562).
+//! A bounded live document text read through UI Automation text patterns (#562, #577).
 //!
-//! Chrome and Edge expose the page document as a text pattern, as the web probe established, so
-//! a captured browser's selection or page text can be read without the DOM, DevTools, an
-//! extension, a screenshot or OCR. The read is bound to the captured process and window, bounded
-//! in characters and pages, redacted with the shared sensitive-pattern rule, and versioned with
-//! the existing four-part target identity. Nothing here focuses, scrolls, selects or copies.
+//! Any captured window that exposes its document as a text pattern can have its selection or
+//! page read without the DOM, DevTools, an extension, a screenshot or OCR. The read is bound to
+//! the captured process and window, bounded in characters and pages, redacted with the shared
+//! sensitive-pattern rule, and versioned with the existing four-part target identity. Nothing
+//! here focuses, scrolls, selects or copies.
 //!
-//! Another platform has no accessible browser read: the driver answers `Unsupported`, which the
-//! adapter surfaces as an ordinary issue instead of a fabricated page.
+//! Chrome and Edge keep the `web` workspace id and `web:` refs; any other app uses `live` and
+//! `live:`. The app name only decides that label and the browser workspace metadata. A platform
+//! whose driver has no document-text read answers `Unsupported`, which the adapter surfaces as
+//! an ordinary issue instead of a fabricated page.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -18,24 +20,27 @@ use contracts::{
     ContentAction, ContentKind, ContentSource, DocumentId, Issue, IssueKind, WorkspaceId,
     WorkspaceInfo,
 };
-use driver::{BrowserText, BrowserTextMode, BrowserTextRequest, OsDriver, Platform};
+use driver::{DocumentText, DocumentTextMode, DocumentTextRequest, OsDriver, Platform};
 use sha1::{Digest, Sha1};
 
 use super::live::run_bounded;
 use crate::readers::ReaderContext;
 
-/// The workspace id every browser read reports.
+/// The workspace id a captured browser reports.
 pub const BROWSER_WORKSPACE_ID: &str = "web";
 
+/// The workspace id a generic live-text read reports.
+pub const LIVE_WORKSPACE_ID: &str = "live";
+
 /// The most characters one content node carries.
-pub const MAX_BROWSER_NODE_CHARS: usize = 1_500;
+pub const MAX_LIVE_TEXT_NODE_CHARS: usize = 1_500;
 
 /// The most document characters one platform read fetches; pages page within it.
-const MAX_BROWSER_DOCUMENT_CHARS: u32 = 65_536;
+const MAX_LIVE_TEXT_DOCUMENT_CHARS: u32 = 65_536;
 
 /// The live-read bound; a page read fetches a bounded document prefix through the accessibility
 /// worker.
-const BROWSER_READ_TIMEOUT: Duration = Duration::from_secs(8);
+const LIVE_TEXT_READ_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// How many issued positions a reader remembers, bounded so a long session cannot grow it.
 const MAX_ISSUED_POSITIONS: usize = 256;
@@ -47,12 +52,12 @@ const EDGE_EXES: [&str; 1] = ["msedge.exe"];
 
 /// The part of a browser page a read asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum BrowserTarget {
+pub enum LiveTextTarget {
     Selection,
     Page,
 }
 
-impl BrowserTarget {
+impl LiveTextTarget {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Selection => "selection",
@@ -76,9 +81,56 @@ impl BrowserTarget {
     }
 }
 
+/// The naming channel a live-text read reports. Chrome and Edge keep the `web` identity; every
+/// other app is `live`. The read itself is identical.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LiveTextChannel {
+    Web,
+    Generic,
+}
+
+impl LiveTextChannel {
+    pub const fn ref_prefix(self) -> &'static str {
+        match self {
+            Self::Web => "web",
+            Self::Generic => "live",
+        }
+    }
+
+    pub const fn workspace_id(self) -> &'static str {
+        match self {
+            Self::Web => BROWSER_WORKSPACE_ID,
+            Self::Generic => LIVE_WORKSPACE_ID,
+        }
+    }
+
+    const fn identity_prefix(self) -> &'static [u8] {
+        match self {
+            Self::Web => b"web\0",
+            Self::Generic => b"live\0",
+        }
+    }
+
+    const fn worker(self) -> &'static str {
+        match self {
+            Self::Web => "tweakie-browser-content",
+            Self::Generic => "tweakie-live-content",
+        }
+    }
+
+    /// The channel the captured app names.
+    pub fn of(context: &ReaderContext) -> Self {
+        if browser_name(context).is_some() {
+            Self::Web
+        } else {
+            Self::Generic
+        }
+    }
+}
+
 /// The page a slice was read from.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BrowserDocument {
+pub struct LiveTextDocument {
     pub id: String,
     /// A sanitized display label; never the full URL or body.
     pub label: Option<String>,
@@ -86,9 +138,10 @@ pub struct BrowserDocument {
 
 /// One bounded slice of the selection or page, ready to become a content node.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BrowserContentSlice {
-    pub document: BrowserDocument,
-    pub target: BrowserTarget,
+pub struct LiveTextSlice {
+    pub channel: LiveTextChannel,
+    pub document: LiveTextDocument,
+    pub target: LiveTextTarget,
     /// The target's length in characters.
     pub total_chars: u32,
     pub chunk_start: u32,
@@ -108,39 +161,39 @@ pub struct BrowserContentSlice {
 
 /// What one read found.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BrowserContentRead {
-    Slice(Box<BrowserContentSlice>),
+pub enum LiveTextRead {
+    Slice(Box<LiveTextSlice>),
     /// The selection is empty; there is nothing to read.
     Empty,
-    NotBrowser,
+    NotLive,
 }
 
-/// The platform read behind [`BrowserContentReader`]. Implemented over the OS driver.
-pub(crate) trait BrowserTextBackend: Send + Sync {
-    fn read(&self, request: &BrowserTextRequest) -> Result<Option<BrowserText>, Issue>;
+/// The platform read behind [`LiveTextContentReader`]. Implemented over the OS driver.
+pub(crate) trait DocumentTextBackend: Send + Sync {
+    fn read(&self, request: &DocumentTextRequest) -> Result<Option<DocumentText>, Issue>;
 }
 
-impl BrowserTextBackend for Arc<dyn OsDriver> {
-    fn read(&self, request: &BrowserTextRequest) -> Result<Option<BrowserText>, Issue> {
-        self.browser_text(request).map_err(|error| error.issue())
+impl DocumentTextBackend for Arc<dyn OsDriver> {
+    fn read(&self, request: &DocumentTextRequest) -> Result<Option<DocumentText>, Issue> {
+        self.document_text(request).map_err(|error| error.issue())
     }
 }
 
 /// One issued position: page fingerprint, target and chunk start.
-type IssuedPosition = (String, BrowserTarget, u32);
+type IssuedPosition = (String, LiveTextTarget, u32);
 
-pub struct BrowserContentReader {
-    backend: Arc<dyn BrowserTextBackend>,
+pub struct LiveTextContentReader {
+    backend: Arc<dyn DocumentTextBackend>,
     busy: Arc<AtomicBool>,
     issued: Mutex<Vec<IssuedPosition>>,
 }
 
-impl BrowserContentReader {
+impl LiveTextContentReader {
     pub fn new(driver: Arc<dyn OsDriver>) -> Self {
         Self::with_backend(Arc::new(driver))
     }
 
-    pub(crate) fn with_backend(backend: Arc<dyn BrowserTextBackend>) -> Self {
+    pub(crate) fn with_backend(backend: Arc<dyn DocumentTextBackend>) -> Self {
         Self {
             backend,
             busy: Arc::new(AtomicBool::new(false)),
@@ -148,9 +201,10 @@ impl BrowserContentReader {
         }
     }
 
-    /// The browser channel the captured app names, or `None` for any other app.
-    pub fn claimed(context: &ReaderContext) -> Option<&'static str> {
-        browser_name(context)
+    /// The live-text channel for the captured app, or `None` without a process and window
+    /// binding to read. Every app is eligible: the text read is app-agnostic.
+    pub fn channel(context: &ReaderContext) -> Option<LiveTextChannel> {
+        (context.app_id().is_some() && context.live.is_some()).then(|| LiveTextChannel::of(context))
     }
 
     /// Reads one bounded slice. `target` chooses the part when neither a ref nor a cursor names
@@ -159,38 +213,35 @@ impl BrowserContentReader {
     pub fn read(
         &self,
         context: &ReaderContext,
-        target: Option<BrowserTarget>,
+        target: Option<LiveTextTarget>,
         reference: Option<&str>,
         cursor: Option<&str>,
         deadline: Option<Instant>,
         cancel: &Cancel,
-    ) -> Result<BrowserContentRead, Issue> {
-        let Some(app) = browser_name(context) else {
-            return Ok(BrowserContentRead::NotBrowser);
+    ) -> Result<LiveTextRead, Issue> {
+        let Some(channel) = Self::channel(context) else {
+            return Ok(LiveTextRead::NotLive);
         };
-        let Some(document_id) = browser_document_id(context) else {
-            return Err(unsupported(
-                "the browser read needs the captured window and process binding; nothing was read",
-            ));
+        let Some(document_id) = live_text_document_id(context, channel) else {
+            return Ok(LiveTextRead::NotLive);
         };
         let Some(live) = context.live.as_ref() else {
-            return Err(unsupported(
-                "the browser read needs the captured window and process binding; nothing was read",
-            ));
+            return Ok(LiveTextRead::NotLive);
         };
-        let mut selected = target.unwrap_or(BrowserTarget::Selection);
+        let mut selected = target.unwrap_or(LiveTextTarget::Selection);
         let mut from = None;
         let mut reference_fingerprint = None;
         let mut reference_start = None;
         let mut cursor_fingerprint = None;
         let mut cursor_position = None;
         if let Some(reference) = reference {
-            let (fingerprint, parsed, start) = parse_browser_ref(reference).ok_or_else(|| {
-                Issue::new(
-                    IssueKind::Failed,
-                    "the ref was not one content.read returned; read again without a ref",
-                )
-            })?;
+            let (fingerprint, parsed, start) =
+                parse_live_text_ref(reference, channel).ok_or_else(|| {
+                    Issue::new(
+                        IssueKind::Failed,
+                        "the ref was not one content.read returned; read again without a ref",
+                    )
+                })?;
             if target.is_some_and(|target| target != parsed) {
                 return Err(Issue::new(
                     IssueKind::Failed,
@@ -210,7 +261,7 @@ impl BrowserContentReader {
         }
         if let Some(cursor) = cursor {
             let (fingerprint, parsed, position) =
-                parse_browser_cursor(cursor).ok_or_else(|| {
+                parse_live_text_cursor(cursor).ok_or_else(|| {
                     Issue::new(
                         IssueKind::Failed,
                         "the cursor was not one content.read returned; read again without it",
@@ -233,25 +284,25 @@ impl BrowserContentReader {
             selected = parsed;
             from = Some(position);
         }
-        let request = BrowserTextRequest {
+        let request = DocumentTextRequest {
             expected_pid: live.pid,
             expected_window: live.window,
             expected_started_at: live.process_started_at,
-            max_chars: MAX_BROWSER_DOCUMENT_CHARS,
+            max_chars: MAX_LIVE_TEXT_DOCUMENT_CHARS,
         };
         let backend = Arc::clone(&self.backend);
         let text = run_bounded(
             Arc::clone(&self.busy),
-            app,
-            BROWSER_READ_TIMEOUT,
+            channel.ref_prefix(),
+            LIVE_TEXT_READ_TIMEOUT,
             deadline,
             cancel,
-            "tweakie-browser-content",
+            channel.worker(),
             move |_, worker_cancel| {
                 if worker_cancel.is_cancelled() {
                     return Err(Issue::new(
                         IssueKind::Cancelled,
-                        "the browser live read was cancelled",
+                        "the live document text read was cancelled",
                     ));
                 }
                 backend.read(&request)
@@ -259,18 +310,18 @@ impl BrowserContentReader {
         )?;
         let Some(text) = text else {
             return Err(unsupported(
-                "the captured browser window is not available to read; nothing was read",
+                "the captured window is not available to read; nothing was read",
             ));
         };
         match text.mode {
-            BrowserTextMode::Text => {}
-            BrowserTextMode::NoPattern => {
+            DocumentTextMode::Text => {}
+            DocumentTextMode::NoPattern => {
                 return Err(unsupported(
-                    "the captured window exposes no readable page text; open a page and read \
-                     again",
+                    "the captured window exposes no document text; use desktop.snapshot or \
+                     desktop.read for its UI elements",
                 ));
             }
-            BrowserTextMode::Password => {
+            DocumentTextMode::Password => {
                 return Err(unsupported(
                     "a password field has focus in the captured window; nothing was read",
                 ));
@@ -282,8 +333,10 @@ impl BrowserContentReader {
         // own text is the fingerprint; a page ref uses the page's bounded text. Both cover the
         // truncation flag, so extending a target past the driver bound still invalidates a ref.
         let fingerprint = match selected {
-            BrowserTarget::Selection => selection_fingerprint(&selection, text.selection_truncated),
-            BrowserTarget::Page => page_fingerprint(&document, text.document_truncated),
+            LiveTextTarget::Selection => {
+                selection_fingerprint(&selection, text.selection_truncated)
+            }
+            LiveTextTarget::Page => page_fingerprint(&document, text.document_truncated),
         };
         if let Some(expected) = reference_fingerprint
             && expected != fingerprint
@@ -316,15 +369,15 @@ impl BrowserContentReader {
             ));
         }
         let raw_target = match selected {
-            BrowserTarget::Selection => selection,
-            BrowserTarget::Page => document.clone(),
+            LiveTextTarget::Selection => selection,
+            LiveTextTarget::Page => document.clone(),
         };
         if raw_target.trim().is_empty() {
-            return if selected == BrowserTarget::Selection {
-                Ok(BrowserContentRead::Empty)
+            return if selected == LiveTextTarget::Selection {
+                Ok(LiveTextRead::Empty)
             } else {
                 Err(unsupported(
-                    "the page exposed no readable text; nothing was read",
+                    "the captured window exposed no readable text; nothing was read",
                 ))
             };
         }
@@ -337,18 +390,18 @@ impl BrowserContentReader {
                 "the position is past the end of the target; read again without a cursor",
             ));
         }
-        let end = (start as usize + MAX_BROWSER_NODE_CHARS).min(characters.len());
+        let end = (start as usize + MAX_LIVE_TEXT_NODE_CHARS).min(characters.len());
         let mut raw: String = characters[start as usize..end].iter().collect();
         let continues = end < characters.len();
         let at_platform_bound = !continues
             && match selected {
-                BrowserTarget::Selection => text.selection_truncated,
-                BrowserTarget::Page => text.document_truncated,
+                LiveTextTarget::Selection => text.selection_truncated,
+                LiveTextTarget::Page => text.document_truncated,
             };
         let truncated = at_platform_bound;
         if truncated {
             raw.push_str(&format!(
-                "\n[truncated at {MAX_BROWSER_DOCUMENT_CHARS} characters]"
+                "\n[truncated at {MAX_LIVE_TEXT_DOCUMENT_CHARS} characters]"
             ));
         }
         let next = continues.then_some(end as u32);
@@ -359,8 +412,9 @@ impl BrowserContentReader {
             self.remember(&fingerprint, selected, next);
         }
         let label = context_label(context);
-        Ok(BrowserContentRead::Slice(Box::new(BrowserContentSlice {
-            document: BrowserDocument {
+        Ok(LiveTextRead::Slice(Box::new(LiveTextSlice {
+            channel,
+            document: LiveTextDocument {
                 id: document_id,
                 label,
             },
@@ -377,7 +431,7 @@ impl BrowserContentReader {
         })))
     }
 
-    fn remember(&self, fingerprint: &str, target: BrowserTarget, start: u32) {
+    fn remember(&self, fingerprint: &str, target: LiveTextTarget, start: u32) {
         let mut issued = self
             .issued
             .lock()
@@ -388,7 +442,7 @@ impl BrowserContentReader {
         issued.push((fingerprint.to_owned(), target, start));
     }
 
-    fn was_issued(&self, fingerprint: &str, target: BrowserTarget, start: u32) -> bool {
+    fn was_issued(&self, fingerprint: &str, target: LiveTextTarget, start: u32) -> bool {
         let issued = self
             .issued
             .lock()
@@ -423,8 +477,8 @@ impl BrowserWorkspaceReader {
     }
 
     pub fn read(&self, context: &ReaderContext) -> BrowserWorkspaceRead {
-        // Only the Windows driver reads browser text; another platform must not advertise a
-        // readable workspace whose reads the driver refuses.
+        // Only the Windows browser workspace channel is established; another platform must not
+        // advertise a readable workspace whose reads the driver refuses.
         if context.platform != Platform::Windows || browser_name(context).is_none() {
             return BrowserWorkspaceRead::NotBrowser;
         }
@@ -448,38 +502,51 @@ impl BrowserWorkspaceReader {
     }
 }
 
-/// The ref that names a slice: the page fingerprint at issue time, the target and the chunk start.
-pub fn browser_ref(fingerprint: &str, target: BrowserTarget, start: u32) -> String {
-    format!("web:{fingerprint}:{}:{start}", target.as_str())
+/// The ref that names a slice: the channel, the page fingerprint at issue time, the target and
+/// the chunk start. The channel prefix keeps a `web:` ref out of a `live:` channel and back.
+pub fn live_text_ref(
+    channel: LiveTextChannel,
+    fingerprint: &str,
+    target: LiveTextTarget,
+    start: u32,
+) -> String {
+    format!(
+        "{}:{fingerprint}:{}:{start}",
+        channel.ref_prefix(),
+        target.as_str()
+    )
 }
 
 /// The cursor that continues a target after one slice: the page fingerprint at issue time, the
 /// target and the next position, so a cursor from another page is refused rather than applied.
-pub fn browser_cursor(fingerprint: &str, target: BrowserTarget, next: u32) -> String {
+pub fn live_text_cursor(fingerprint: &str, target: LiveTextTarget, next: u32) -> String {
     format!("{fingerprint}:{}:{next}", target.as_str())
 }
 
-fn parse_browser_ref(reference: &str) -> Option<(String, BrowserTarget, u32)> {
+fn parse_live_text_ref(
+    reference: &str,
+    channel: LiveTextChannel,
+) -> Option<(String, LiveTextTarget, u32)> {
     let mut parts = reference.splitn(4, ':');
-    if parts.next()? != "web" {
+    if parts.next()? != channel.ref_prefix() {
         return None;
     }
     let fingerprint = parts.next()?.to_owned();
     if fingerprint.len() != 40 || !fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
-    let target = BrowserTarget::parse(parts.next()?)?;
+    let target = LiveTextTarget::parse(parts.next()?)?;
     let start = parts.next()?.parse().ok()?;
     Some((fingerprint, target, start))
 }
 
-fn parse_browser_cursor(cursor: &str) -> Option<(String, BrowserTarget, u32)> {
+fn parse_live_text_cursor(cursor: &str) -> Option<(String, LiveTextTarget, u32)> {
     let mut parts = cursor.splitn(3, ':');
     let fingerprint = parts.next()?.to_owned();
     if fingerprint.len() != 40 || !fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
-    let target = BrowserTarget::parse(parts.next()?)?;
+    let target = LiveTextTarget::parse(parts.next()?)?;
     let position = parts.next()?.parse().ok()?;
     Some((fingerprint, target, position))
 }
@@ -512,10 +579,10 @@ fn browser_name(context: &ReaderContext) -> Option<&'static str> {
     None
 }
 
-/// A stable id for the captured page: the app, process, window, creation stamp and captured
-/// title. The title makes a tab switch a different page; the page fingerprint in the ref covers
-/// a switch between pages that share a title.
-pub fn browser_document_id(context: &ReaderContext) -> Option<String> {
+/// A stable id for the captured document: the channel, app, process, window, creation stamp and
+/// captured title. The title makes a tab or document switch a different id; the page
+/// fingerprint in the ref covers a switch between pages that share a title.
+pub fn live_text_document_id(context: &ReaderContext, channel: LiveTextChannel) -> Option<String> {
     let app_id = context.app_id()?;
     let live = context.live.as_ref()?;
     let title = context
@@ -524,7 +591,7 @@ pub fn browser_document_id(context: &ReaderContext) -> Option<String> {
         .and_then(|app| app.window_title.as_deref())
         .unwrap_or_default();
     let mut hasher = Sha1::new();
-    hasher.update(b"web\0");
+    hasher.update(channel.identity_prefix());
     hasher.update(app_id.as_bytes());
     hasher.update([0]);
     hasher.update(live.pid.to_le_bytes());
@@ -538,7 +605,12 @@ pub fn browser_document_id(context: &ReaderContext) -> Option<String> {
     }
     hasher.update([0]);
     hasher.update(title.as_bytes());
-    Some(format!("web:{:x}", hasher.finalize()))
+    Some(format!("{}:{:x}", channel.ref_prefix(), hasher.finalize()))
+}
+
+/// The browser workspace identity; the same `web:` id a browser live-text read reports.
+pub fn browser_document_id(context: &ReaderContext) -> Option<String> {
+    live_text_document_id(context, LiveTextChannel::Web)
 }
 
 /// The page fingerprint a ref carries: the bounded document prefix and whether it continued.
@@ -565,7 +637,7 @@ fn selection_fingerprint(selection: &str, truncated: bool) -> String {
 #[allow(clippy::too_many_arguments)]
 fn slice_hash(
     document_id: &str,
-    target: BrowserTarget,
+    target: LiveTextTarget,
     chunk_start: u32,
     chunk_end: u32,
     raw: &str,

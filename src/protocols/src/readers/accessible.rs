@@ -1,52 +1,191 @@
-//! Generic accessible-text reader (issue #240, part of #205).
+//! The generic live-text reader (issue #240, reworked by #577).
 //!
-//! The dedicated readers cover known content kinds and openers. When none of them has evidence,
-//! an app without an adapter still exposes its window's accessibility tree: this reader turns
-//! that tree into one bounded reader block with the same [`crate::ui_tree`] renderer the #4
-//! context compiler uses. It never screenshots, focuses, scrolls, clicks, types or touches the
-//! clipboard; it is one read-only driver call behind the reader budget and panic boundary.
+//! An app without a dedicated reader still exposes its document body through one bounded read:
+//! the driver's `document_text` primitive (UI Automation `TextPattern` on Windows, accessibility
+//! text on macOS). WPS Writer exposes no UI Automation document, so its page is read through the
+//! Word-compatible COM object model instead. This reader never walks the window tree: buttons,
+//! groups and other UI elements belong to `desktop.snapshot`, `desktop.read` and `desktop.act`.
 //!
-//! It is a registry fallback: `ReaderRegistry::capture` runs it unless a specific reader produced
-//! a document body, or a body long enough to be the content itself (#418; #240's rule was "any
-//! content"), and records a `Downgraded` note when it skips.
+//! It is the primary pass. When it produces a non-empty body, the anonymous web fetch and the
+//! file parsers do not run for that ask; a login-walled page therefore never turns its HTTP
+//! status into the body. An empty or refused read is an issue, never a block of window chrome.
 
 use std::sync::Arc;
 use std::time::Instant;
 
-use common::Cancel;
-use contracts::{Budget, Confidence, Issue, IssueKind, SideEffect, Tier, ToolManifest};
-use driver::{OsDriver, UiNode, UiTreeRequest};
+use common::{Cancel, redact};
+use contracts::{
+    Budget, Confidence, Issue, IssueKind, RedactionStatus, SideEffect, Tier, ToolManifest,
+};
+use driver::{DocumentText, DocumentTextMode, DocumentTextRequest, OsDriver};
 
+use crate::adapters::word_live::content::{
+    WordContentRead, WordContentReader, WordContentSlice, WordTarget,
+};
+use crate::adapters::wps::{WpsApp, wps_app};
 use crate::readers::context::ReaderContext;
 use crate::readers::registry::{Reader, ReaderFailure};
 use crate::readers::report::{
     ContentOrigin, Freshness, PositionAlignment, ReaderKind, ReaderLocator, ReaderReport,
 };
-use crate::ui_tree::{MAX_TEXT_CHARS, issue_from, render_text};
+use crate::ui_tree::{MAX_TEXT_CHARS, issue_from};
 
-/// The reader and `provenance.tool` name for the generic accessibility read.
+/// The reader and `provenance.tool` name for the generic live-text read.
 pub const SCREEN_TEXT_TOOL: &str = "screen_text_reader";
 
-/// Reads the focused window's accessibility tree through the driver it was constructed with.
-pub struct AccessibleTextReader {
+/// Reads the captured window's live document text through the driver it was constructed with,
+/// falling back to WPS Writer's COM object model when UI Automation exposes no document.
+pub struct LiveTextReader {
     driver: Arc<dyn OsDriver>,
+    /// The read-only WPS Writer channel. Built lazily in the sense that no COM call happens
+    /// until a WPS context asks for one.
+    wps: Arc<WordContentReader>,
 }
 
-impl AccessibleTextReader {
-    /// Take the same default-deny driver the Probe uses. `Reader::read` receives no driver, so
-    /// the reader holds it for the tree read.
+impl LiveTextReader {
     pub fn new(driver: Arc<dyn OsDriver>) -> Self {
-        Self { driver }
+        Self {
+            driver,
+            wps: Arc::new(WordContentReader::wps_writer()),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_wps(driver: Arc<dyn OsDriver>, wps: Arc<WordContentReader>) -> Self {
+        Self { driver, wps }
+    }
+
+    /// The WPS page, then its selection when the page is empty. A password refusal never
+    /// reaches here: it stops the whole read.
+    fn read_wps(
+        &self,
+        context: &ReaderContext,
+        started: Instant,
+        cancel: &Cancel,
+    ) -> Result<ReaderReport, ReaderFailure> {
+        let page = self
+            .wps
+            .read(context, Some(WordTarget::Page), None, None, None, cancel)
+            .map_err(|issue| ReaderFailure::spent(issue, spent(started)))?;
+        let slice = match page {
+            WordContentRead::Slice(slice) if !slice.text.trim().is_empty() => slice,
+            WordContentRead::Slice(_) | WordContentRead::Empty => {
+                let selection = self
+                    .wps
+                    .read(
+                        context,
+                        Some(WordTarget::Selection),
+                        None,
+                        None,
+                        None,
+                        cancel,
+                    )
+                    .map_err(|issue| ReaderFailure::spent(issue, spent(started)))?;
+                match selection {
+                    WordContentRead::Slice(slice) if !slice.text.trim().is_empty() => slice,
+                    _ => return Err(no_text(started, "WPS Writer returned no document text")),
+                }
+            }
+            WordContentRead::NoDocument => {
+                return Err(no_text(started, "WPS Writer has no document open"));
+            }
+            WordContentRead::NotWord => {
+                return Err(no_text(started, "the captured app exposes no document"));
+            }
+        };
+        if cancel.is_cancelled() {
+            return Err(ReaderFailure::spent(
+                Issue::new(
+                    IssueKind::Cancelled,
+                    format!("{SCREEN_TEXT_TOOL} was cancelled; its partial result was dropped"),
+                ),
+                spent(started),
+            ));
+        }
+        Ok(self.report(context, "wps-com", slice))
+    }
+
+    fn report(
+        &self,
+        context: &ReaderContext,
+        channel: &str,
+        slice: WordContentSlice,
+    ) -> ReaderReport {
+        let truncated = slice.next.is_some();
+        let mut report = base_report(context, channel)
+            .content_window(slice.text, MAX_TEXT_CHARS)
+            .content_already_truncated(truncated)
+            .confidence(if truncated {
+                Confidence::Low
+            } else {
+                Confidence::High
+            });
+        if slice.redacted {
+            report = report.redaction(RedactionStatus::Applied {
+                rule: redact::RULE.into(),
+            });
+        }
+        report
+    }
+
+    /// The UI Automation body as one live block, with the selection when it is part of the body.
+    fn uia_report(
+        &self,
+        context: &ReaderContext,
+        text: &DocumentText,
+        body: String,
+    ) -> ReaderReport {
+        let (body, redacted) = redact::redact_secrets(&body);
+        let selection = text
+            .selection
+            .as_deref()
+            .map(redact::redact_secrets)
+            .filter(|(selection, _)| {
+                let selection = selection.trim();
+                !selection.is_empty() && body.contains(selection)
+            });
+        let truncated = text.document_truncated;
+        let mut report = base_report(context, "uia-document")
+            .content_window(body, MAX_TEXT_CHARS)
+            .content_already_truncated(truncated)
+            .confidence(if truncated {
+                Confidence::Low
+            } else {
+                Confidence::High
+            });
+        if redacted || selection.as_ref().is_some_and(|(_, masked)| *masked) {
+            report = report.redaction(RedactionStatus::Applied {
+                rule: redact::RULE.into(),
+            });
+        }
+        if let Some((selection, _)) = selection {
+            report = report.attention("selection", selection);
+        }
+        report
+    }
+
+    fn read_wps_or(
+        &self,
+        context: &ReaderContext,
+        message: &str,
+        started: Instant,
+        cancel: &Cancel,
+    ) -> Result<ReaderReport, ReaderFailure> {
+        if matches!(wps_app(context), Some(WpsApp::Writer)) {
+            self.read_wps(context, started, cancel)
+        } else {
+            Err(no_text(started, message))
+        }
     }
 }
 
-impl Reader for AccessibleTextReader {
+impl Reader for LiveTextReader {
     fn manifest(&self) -> ToolManifest {
         ToolManifest {
             name: SCREEN_TEXT_TOOL.into(),
-            description: "Reads the focused window's bounded accessibility text (UI Automation \
-                          or Accessibility) as a read-only fallback when no dedicated reader \
-                          applies."
+            description: "Reads the captured window's live document text (UI Automation \
+                          TextPattern, accessibility text, or WPS Writer through COM). Buttons, \
+                          groups and other UI elements come from the desktop tools."
                 .into(),
             input_schema: serde_json::json!({
                 "type": "object",
@@ -62,13 +201,15 @@ impl Reader for AccessibleTextReader {
         ReaderKind::ScreenText
     }
 
-    /// The generic read needs an identified app; an empty context has no window to walk.
+    /// The generic read needs an identified app; an empty context has no window to read.
     fn applies(&self, context: &ReaderContext) -> bool {
         context.app.is_some()
     }
 
+    /// Live document text is the primary body source; the web fetch and file parsers are the
+    /// fallbacks it suppresses.
     fn fallback(&self) -> bool {
-        true
+        false
     }
 
     fn read(
@@ -78,7 +219,7 @@ impl Reader for AccessibleTextReader {
         cancel: &Cancel,
     ) -> Result<ReaderReport, ReaderFailure> {
         let started = Instant::now();
-        // The driver reads the frontmost window, so name the app this read belongs to: the
+        // The driver reads the captured window, so name the app this read belongs to: the
         // context was sampled before the read, and a focus change in between must not return
         // another app's text under this app's id (#240 review).
         let Some(pid) = context
@@ -87,34 +228,35 @@ impl Reader for AccessibleTextReader {
             .map(|live| live.pid)
             .or_else(|| context.app.as_ref().and_then(|app| app.pid))
         else {
-            return Err(ReaderFailure::spent(
-                Issue::new(
-                    IssueKind::Downgraded,
-                    format!(
-                        "{SCREEN_TEXT_TOOL} skipped: the focused app has no process id, so the \
-                         read cannot be bound"
-                    ),
-                ),
-                spent(started),
+            return Err(no_text(
+                started,
+                "the captured app has no process id, so the read cannot be bound",
             ));
         };
         // A capture binding lets the read continue after Tweakie's own panel takes focus (#418):
         // the driver verifies the captured window and process before reading it, and refuses a
-        // foreground app the user switched to. Without one the read stays foreground-only, and
-        // the panel being frontmost becomes a `Skipped` note instead of a failure.
-        let mut request = UiTreeRequest {
-            expected_pid: Some(pid),
-            ..UiTreeRequest::default()
+        // foreground app the user switched to.
+        let request = DocumentTextRequest {
+            expected_pid: pid,
+            expected_window: context.live.as_ref().and_then(|live| live.window),
+            expected_started_at: context
+                .live
+                .as_ref()
+                .and_then(|live| live.process_started_at),
+            max_chars: MAX_TEXT_CHARS as u32,
         };
-        if let Some(live) = &context.live {
-            request.expected_window = live.window;
-            request.expected_started_at = live.process_started_at;
-        }
         // One blocking driver call; the registry checks the budget and cancel before and after.
-        // A platform without a tree returns `Unsupported`, which becomes a reader issue.
-        let tree = match self.driver.ui_tree(&request) {
-            Ok(tree) => tree,
-            Err(error) => return Err(ReaderFailure::spent(issue_from(error), spent(started))),
+        let document = match self.driver.document_text(&request) {
+            Ok(document) => document,
+            Err(error) => {
+                // A platform without the primitive may still reach a WPS document through COM.
+                if matches!(wps_app(context), Some(WpsApp::Writer))
+                    && matches!(error, driver::DriverError::Unsupported { .. })
+                {
+                    return self.read_wps(context, started, cancel);
+                }
+                return Err(ReaderFailure::spent(issue_from(error), spent(started)));
+            }
         };
         if cancel.is_cancelled() {
             return Err(ReaderFailure::spent(
@@ -125,57 +267,71 @@ impl Reader for AccessibleTextReader {
                 spent(started),
             ));
         }
-
-        let (text, rendered_truncated) = render_text(&tree);
-        // An empty tree is not a live window with nothing to say: the driver may have found no
-        // focused window at all. Publishing it would let a failed read look like a successful
-        // one, so it becomes a note instead (#240 review).
-        if text.trim().is_empty() {
-            return Err(ReaderFailure::spent(
+        let Some(text) = document else {
+            return self.read_wps_or(context, "the captured window is gone", started, cancel);
+        };
+        match text.mode {
+            DocumentTextMode::Password => Err(ReaderFailure::spent(
                 Issue::new(
-                    IssueKind::Downgraded,
-                    format!("{SCREEN_TEXT_TOOL} found no accessible text"),
+                    IssueKind::Unsupported,
+                    format!(
+                        "{SCREEN_TEXT_TOOL} did not read the document: a password field has focus"
+                    ),
                 ),
                 spent(started),
-            ));
+            )),
+            DocumentTextMode::NoPattern => self.read_wps_or(
+                context,
+                "the captured window exposes no document text",
+                started,
+                cancel,
+            ),
+            DocumentTextMode::Text => {
+                let body = text.document.clone().unwrap_or_default();
+                if body.trim().is_empty() {
+                    self.read_wps_or(
+                        context,
+                        "the captured window exposes no document text",
+                        started,
+                        cancel,
+                    )
+                } else {
+                    Ok(self.uia_report(context, &text, body))
+                }
+            }
         }
-        // The renderer reports its own character cap; the driver marks a walk stopped by the
-        // depth, node or time bound. Either one means this block is partial.
-        let truncated = rendered_truncated || tree_truncated(&tree);
-        // The window name is the only locator this read has; the content itself is app-live.
-        let window = tree
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                context
-                    .app
-                    .as_ref()
-                    .and_then(|app| app.window_title.clone())
-            })
-            .unwrap_or_else(|| "unknown".into());
-        let report = ReaderReport::new(ReaderKind::ScreenText, ReaderLocator::none())
-            .position("window", window)
-            .freshness(Freshness::Live)
-            .origin(ContentOrigin::AppLive)
-            .position_alignment(PositionAlignment::SameSource)
-            .content_window(text, MAX_TEXT_CHARS)
-            .content_already_truncated(truncated)
-            // A capped tree is partial: say so instead of presenting it as a complete read.
-            .confidence(if truncated {
-                Confidence::Low
-            } else {
-                Confidence::High
-            });
-        Ok(report)
     }
 }
 
-/// Whether any node in the tree was cut by the driver's walk bounds.
-fn tree_truncated(node: &UiNode) -> bool {
-    node.truncated || node.children.iter().any(tree_truncated)
+fn base_report(context: &ReaderContext, channel: &str) -> ReaderReport {
+    ReaderReport::new(ReaderKind::ScreenText, ReaderLocator::none())
+        .position("channel", channel)
+        .position("window", window_name(context))
+        .freshness(Freshness::Live)
+        .origin(ContentOrigin::AppLive)
+        .position_alignment(PositionAlignment::SameSource)
+}
+
+/// The window name is the only locator this read has; the content itself is app-live.
+fn window_name(context: &ReaderContext) -> String {
+    context
+        .app
+        .as_ref()
+        .and_then(|app| app.window_title.as_deref())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn no_text(started: Instant, message: &str) -> ReaderFailure {
+    ReaderFailure::spent(
+        Issue::new(
+            IssueKind::Downgraded,
+            format!("{SCREEN_TEXT_TOOL} found no text: {message}"),
+        ),
+        spent(started),
+    )
 }
 
 fn spent(started: Instant) -> Budget {
@@ -188,213 +344,215 @@ fn spent(started: Instant) -> Budget {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use contracts::EvidenceContent;
     use driver::{
         CursorPosition, DisplayId, DriverError, FocusedApp, HotKey, HotKeyCallback, HotKeyId,
         InputAction, Permission, PermissionStatus, Platform, Result as DriverResult, Screenshot,
-        ScreenshotRequest, UiNode, UiRole,
+        ScreenshotRequest, UiNode, UiTreeRequest,
     };
 
     use super::*;
+    use crate::adapters::word_live::content::{
+        WordChannel, WordContentBackend, WordContentSnapshot,
+    };
+    use crate::readers::context::ReaderApp;
     use crate::readers::freshness::LiveHandle;
-    use crate::readers::registry::ReaderRegistry;
-    use crate::readers::report::{READER_BLOCK_SCHEMA, STALE_NOTE};
+    use crate::readers::report::READER_BLOCK_SCHEMA;
     use contracts::EvidenceHandle;
 
     #[test]
-    fn the_manifest_is_a_read_only_text_fallback() {
-        let reader = reader(Ok(tree()));
+    fn the_manifest_is_the_primary_read_only_text_reader() {
+        let reader = reader(text(None, "body"));
         let manifest = reader.manifest();
         assert_eq!(manifest.name, SCREEN_TEXT_TOOL);
         assert_eq!(manifest.tier, Tier::Text);
         assert_eq!(manifest.side_effect, SideEffect::ReadsUserState);
-        assert!(reader.fallback());
+        assert!(!reader.fallback());
         assert_eq!(reader.kind(), ReaderKind::ScreenText);
     }
 
     #[test]
-    fn a_tree_becomes_one_live_reader_block() {
-        let report = reader(Ok(tree())).read(&context(), Budget::default(), &Cancel::default());
-        let evidence = report
-            .expect("a report")
-            .into_evidence(EvidenceHandle("h".into()), Duration::ZERO);
+    fn a_document_becomes_one_live_reader_block_and_never_walks_the_tree() {
+        let driver = Arc::new(FakeDriver::new(Ok(Some(text(None, "Page body")))));
+        let report = LiveTextReader::new(driver.clone())
+            .read(&context(), Budget::default(), &Cancel::default())
+            .expect("a report");
+        let evidence = report.into_evidence(EvidenceHandle("h".into()), Duration::ZERO);
         let EvidenceContent::Text(text) = &evidence.content else {
             panic!("expected text evidence");
         };
-        assert!(text.contains(&format!("schema: {READER_BLOCK_SCHEMA}")));
-        assert!(text.contains("kind: screen-text"), "{text}");
-        assert!(text.contains("locator.type: none"), "{text}");
-        assert!(text.contains("position.window: Notes"), "{text}");
-        assert!(text.contains("content.freshness: live"), "{text}");
-        assert!(text.contains("content.origin: app-live"), "{text}");
         assert!(
-            text.contains("content.position_alignment: same-source"),
+            text.contains(&format!("schema: {READER_BLOCK_SCHEMA}")),
             "{text}"
         );
-        assert!(text.contains("Window \"Notes\""), "{text}");
-        assert!(text.contains("Button \"Save\""), "{text}");
-        assert!(!text.contains(STALE_NOTE), "{text}");
+        assert!(text.contains("kind: screen-text"), "{text}");
+        assert!(text.contains("position.channel: uia-document"), "{text}");
+        assert!(text.contains("position.window: Untitled"), "{text}");
+        assert!(text.contains("content.freshness: live"), "{text}");
+        assert!(text.contains("content.origin: app-live"), "{text}");
+        assert!(text.contains("Page body"), "{text}");
+        assert!(!text.contains("Button"), "{text}");
         assert_eq!(evidence.provenance.tool, SCREEN_TEXT_TOOL);
+        assert_eq!(driver.tree_calls(), 0);
     }
 
     #[test]
-    fn a_window_name_falls_back_to_the_context_title() {
-        let mut empty = tree();
-        empty.name = None;
-        let report = reader(Ok(empty))
-            .read(&context(), Budget::default(), &Cancel::default())
+    fn a_selection_inside_the_body_rides_along_redacted() {
+        let report = reader(text(
+            Some("sk-1234567890abcdef"),
+            "Page sk-1234567890abcdef body",
+        ))
+        .read(&context(), Budget::default(), &Cancel::default())
+        .expect("a report");
+        let text = report.render();
+        assert!(
+            text.contains("attention.selection: [redacted token]"),
+            "{text}"
+        );
+        assert!(!text.contains("sk-1234567890abcdef"), "{text}");
+        let evidence = report.into_evidence(EvidenceHandle("h".into()), Duration::ZERO);
+        assert!(matches!(
+            evidence.redaction.status,
+            RedactionStatus::Applied { .. }
+        ));
+    }
+
+    #[test]
+    fn a_password_focus_refuses_the_read_and_never_falls_back_to_com() {
+        let driver = Arc::new(FakeDriver::new(Ok(Some(password()))));
+        let wps = FakeWps::new(Some(wps_snapshot()));
+        let reader = LiveTextReader::with_wps(driver, wps.reader());
+        let failure = reader
+            .read(&wps_context(), Budget::default(), &Cancel::default())
+            .expect_err("a password field is not evidence");
+        assert_eq!(failure.issue.kind, IssueKind::Unsupported);
+        assert!(failure.issue.message.contains("password"), "{failure:?}");
+        assert_eq!(wps.calls(), 0);
+    }
+
+    #[test]
+    fn a_wps_writer_page_is_read_through_com_when_uia_has_no_document() {
+        let driver = Arc::new(FakeDriver::new(Ok(Some(no_pattern()))));
+        let wps = FakeWps::new(Some(wps_snapshot()));
+        let reader = LiveTextReader::with_wps(driver, wps.reader());
+        let report = reader
+            .read(&wps_context(), Budget::default(), &Cancel::default())
             .expect("a report");
         let text = report.render();
-        assert!(text.contains("position.window: Untitled"), "{text}");
+        assert!(text.contains("position.channel: wps-com"), "{text}");
+        assert!(text.contains("wps page body"), "{text}");
+        assert!(text.contains("content.freshness: live"), "{text}");
+        assert_eq!(wps.calls(), 1);
     }
 
     #[test]
-    fn an_empty_tree_is_a_downgraded_note() {
-        let failure = reader(Ok(UiNode::default()))
+    fn an_empty_uia_read_on_a_wps_app_falls_back_to_its_page() {
+        let driver = Arc::new(FakeDriver::new(Ok(Some(text(None, "   ")))));
+        let wps = FakeWps::new(Some(wps_snapshot()));
+        let reader = LiveTextReader::with_wps(driver, wps.reader());
+        let report = reader
+            .read(&wps_context(), Budget::default(), &Cancel::default())
+            .expect("a report");
+        assert!(report.render().contains("position.channel: wps-com"));
+        assert_eq!(wps.calls(), 1);
+    }
+
+    #[test]
+    fn a_wps_app_without_a_document_is_an_issue() {
+        let driver = Arc::new(FakeDriver::new(Ok(Some(no_pattern()))));
+        let wps = FakeWps::new(None);
+        let reader = LiveTextReader::with_wps(driver, wps.reader());
+        let failure = reader
+            .read(&wps_context(), Budget::default(), &Cancel::default())
+            .expect_err("nothing to publish");
+        assert_eq!(failure.issue.kind, IssueKind::Downgraded);
+        assert!(
+            failure.issue.message.contains("no document open"),
+            "{failure:?}"
+        );
+    }
+
+    #[test]
+    fn a_non_wps_empty_read_is_a_downgraded_note() {
+        let failure = reader(no_pattern())
             .read(&context(), Budget::default(), &Cancel::default())
             .expect_err("an empty read is not evidence");
         assert_eq!(failure.issue.kind, IssueKind::Downgraded);
-        assert!(failure.issue.message.contains("no accessible text"));
+        assert!(
+            failure.issue.message.contains("no document text"),
+            "{failure:?}"
+        );
         assert!(failure.spent.time.is_some());
     }
 
     #[test]
-    fn a_truncated_walk_marks_the_block_and_lowers_confidence() {
-        let mut cut = tree();
-        cut.children[0].truncated = true;
-        let report = reader(Ok(cut))
+    fn a_truncated_read_marks_the_block_and_lowers_confidence() {
+        let mut cut = text(None, "body");
+        cut.document_truncated = true;
+        let report = reader(cut)
             .read(&context(), Budget::default(), &Cancel::default())
             .expect("a report");
         assert!(report.render().contains("content.truncated: true"));
         let evidence = report.into_evidence(EvidenceHandle("h".into()), Duration::ZERO);
         assert_eq!(evidence.provenance.confidence, Confidence::Low);
-        let EvidenceContent::Text(text) = &evidence.content else {
-            panic!("expected text evidence");
-        };
-        assert!(text.contains("content.truncated: true"), "{text}");
     }
 
     #[test]
     fn a_driver_error_is_a_reader_issue() {
-        let failure = reader(Err(DriverError::unsupported("ui_tree", Platform::MacOs)))
+        let failure = reader_err(DriverError::unsupported("document_text", Platform::Windows))
             .read(&context(), Budget::default(), &Cancel::default())
             .expect_err("no report");
         assert_eq!(failure.issue.kind, IssueKind::Unsupported);
-        assert!(failure.issue.message.contains("ui_tree"), "{:?}", failure);
+        assert!(
+            failure.issue.message.contains("document_text"),
+            "{failure:?}"
+        );
         assert!(failure.spent.time.is_some());
     }
 
     #[test]
-    fn the_read_is_bound_to_the_context_app() {
-        let driver = Arc::new(FakeDriver {
-            tree: Mutex::new(Ok(tree())),
-            request: Mutex::new(None),
-        });
-        AccessibleTextReader::new(driver.clone())
+    fn the_read_is_bound_to_the_context_app_and_window() {
+        let driver = Arc::new(FakeDriver::new(Ok(Some(text(None, "body")))));
+        LiveTextReader::new(driver.clone())
             .read(&context(), Budget::default(), &Cancel::default())
             .expect("a report");
         let request = driver.request.lock().unwrap().expect("a request");
-        assert_eq!(request.expected_pid, Some(42));
+        assert_eq!(request.expected_pid, 42);
         // #418: the capture binding rides along, so the driver can read the captured window
         // while Tweakie's own panel is frontmost and revalidate it first.
         assert_eq!(request.expected_window, Some(driver::WindowId(7)));
         assert_eq!(request.expected_started_at, Some(900));
+        assert_eq!(request.max_chars, MAX_TEXT_CHARS as u32);
     }
 
     #[test]
     fn an_app_without_a_pid_is_not_read() {
-        // No pid in the app and no capture binding either: nothing names a process to read.
+        let driver = Arc::new(FakeDriver::new(Ok(Some(text(None, "body")))));
         let mut context = context();
         context.app.as_mut().unwrap().pid = None;
         context.live = None;
-        let failure = reader(Ok(tree()))
+        let failure = LiveTextReader::new(driver.clone())
             .read(&context, Budget::default(), &Cancel::default())
             .expect_err("an unbound read is refused");
         assert_eq!(failure.issue.kind, IssueKind::Downgraded);
-        assert!(failure.spent.time.is_some());
+        assert!(failure.issue.message.contains("process id"), "{failure:?}");
+        assert!(driver.request.lock().unwrap().is_none());
     }
 
     #[test]
     fn a_permission_error_keeps_its_kind() {
-        let failure = reader(Err(DriverError::PermissionDenied(
-            Permission::Accessibility,
-        )))
-        .read(&context(), Budget::default(), &Cancel::default())
-        .expect_err("no report");
-        assert_eq!(failure.issue.kind, IssueKind::PermissionDenied);
-    }
-
-    #[test]
-    fn the_registry_runs_the_fallback_only_without_specific_evidence() {
-        let fallback = Arc::new(reader(Ok(tree())));
-        let registry = ReaderRegistry::new(vec![fallback]);
-        let context = context();
-        let captured =
-            registry.capture(&context, Budget::default(), &Cancel::default(), true, None);
-        assert_eq!(captured.evidence.len(), 1);
-
-        // With a specific reader that succeeds, the generic read is skipped with a note.
-        let specific = Arc::new(FixedReader {
-            name: "pdf_reader",
-            kind: ReaderKind::Pdf,
-            fallback: false,
-            outcome: Ok(report()),
-        });
-        let fallback = Arc::new(reader(Ok(tree())));
-        let registry = ReaderRegistry::new(vec![fallback, specific]);
-        let captured =
-            registry.capture(&context, Budget::default(), &Cancel::default(), true, None);
-        assert_eq!(captured.evidence.len(), 1);
-        assert!(
-            captured
-                .issues
-                .iter()
-                .any(|issue| issue.kind == IssueKind::Downgraded
-                    && issue.message.contains("a document reader produced content")),
-            "{:?}",
-            captured.issues
-        );
-
-        // A failing specific reader does not suppress the fallback.
-        let specific = Arc::new(FixedReader {
-            name: "pdf_reader",
-            kind: ReaderKind::Pdf,
-            fallback: false,
-            outcome: Err(Issue::new(IssueKind::Failed, "specific failed")),
-        });
-        let fallback = Arc::new(reader(Ok(tree())));
-        let registry = ReaderRegistry::new(vec![fallback, specific]);
-        let captured =
-            registry.capture(&context, Budget::default(), &Cancel::default(), true, None);
-        assert_eq!(captured.evidence.len(), 1);
-        assert!(captured.evidence[0].provenance.tool == SCREEN_TEXT_TOOL);
-    }
-
-    #[test]
-    fn the_capability_view_keeps_the_linux_refusal() {
-        use crate::readers::capabilities::{ManifestPlatform, SupportStatus};
-
-        let registry = ReaderRegistry::new(vec![Arc::new(reader(Ok(tree())))]);
-        let view = registry.capabilities(ManifestPlatform::Linux).unwrap();
-        assert_eq!(view.readers.len(), 1);
-        assert_eq!(view.readers[0].tool, SCREEN_TEXT_TOOL);
-        assert_eq!(view.readers[0].statuses, vec![SupportStatus::Unsupported]);
-    }
-
-    #[test]
-    fn the_reader_takes_the_context_live_handle() {
-        let report = reader(Ok(tree()))
+        let failure = reader_err(DriverError::PermissionDenied(Permission::Accessibility))
             .read(&context(), Budget::default(), &Cancel::default())
-            .expect("a report");
-        let text = report.live_from_context(&context()).render();
-        assert!(text.contains("handle.live.pid: 42"), "{text}");
+            .expect_err("no report");
+        assert_eq!(failure.issue.kind, IssueKind::PermissionDenied);
     }
 
     fn context() -> ReaderContext {
         ReaderContext {
-            app: Some(crate::readers::context::ReaderApp {
+            app: Some(ReaderApp {
                 id: Some("test.exe".into()),
                 name: Some("Test".into()),
                 pid: Some(42),
@@ -410,42 +568,98 @@ mod tests {
         }
     }
 
-    fn tree() -> UiNode {
-        let mut root = UiNode {
-            role: UiRole::Window,
-            platform_role: "Window".into(),
-            name: Some("Notes".into()),
-            enabled: true,
-            ..UiNode::default()
-        };
-        root.children.push(UiNode {
-            role: UiRole::Button,
-            platform_role: "Button".into(),
-            name: Some("Save".into()),
-            enabled: true,
-            ..UiNode::default()
-        });
-        root
+    fn wps_context() -> ReaderContext {
+        ReaderContext {
+            app: Some(ReaderApp {
+                id: Some(r"C:\Program Files\Kingsoft\WPS Office\wps.exe".into()),
+                name: Some("WPS Writer".into()),
+                pid: Some(43),
+                window_title: Some("Untitled".into()),
+            }),
+            live: Some(LiveHandle {
+                app_id: Some("wps.exe".into()),
+                pid: 43,
+                window: Some(driver::WindowId(8)),
+                process_started_at: Some(901),
+            }),
+            ..ReaderContext::default()
+        }
     }
 
-    fn report() -> ReaderReport {
-        // A body over the fallback threshold (#418), so the generic read is skipped.
-        ReaderReport::new(ReaderKind::Pdf, ReaderLocator::file("C:\\docs\\paper.pdf"))
-            .origin(ContentOrigin::File)
-            .source_state(Some(true), "test.Saved")
-            .content_window("saved bytes".repeat(40), 1024)
+    fn text(selection: Option<&str>, document: &str) -> DocumentText {
+        DocumentText {
+            mode: DocumentTextMode::Text,
+            selection: selection.map(str::to_owned),
+            selection_truncated: false,
+            document: Some(document.to_owned()),
+            document_truncated: false,
+        }
     }
 
-    fn reader(result: DriverResult<UiNode>) -> AccessibleTextReader {
-        AccessibleTextReader::new(Arc::new(FakeDriver {
-            tree: Mutex::new(result),
-            request: Mutex::new(None),
-        }))
+    fn no_pattern() -> DocumentText {
+        DocumentText {
+            mode: DocumentTextMode::NoPattern,
+            selection: None,
+            selection_truncated: false,
+            document: None,
+            document_truncated: false,
+        }
+    }
+
+    fn password() -> DocumentText {
+        DocumentText {
+            mode: DocumentTextMode::Password,
+            selection: None,
+            selection_truncated: false,
+            document: None,
+            document_truncated: false,
+        }
+    }
+
+    fn wps_snapshot() -> WordContentSnapshot {
+        WordContentSnapshot {
+            full_name: r"C:\Users\example\notes.wps".into(),
+            path_hint: r"C:\Users\example".into(),
+            name: "notes.wps".into(),
+            saved: Some(true),
+            start: 0,
+            end: 120,
+            from: 0,
+            text: "wps page body".into(),
+            before: String::new(),
+            before_story_start: true,
+            story: 1,
+            protected: false,
+            read_only: true,
+        }
+    }
+
+    fn reader(text: DocumentText) -> LiveTextReader {
+        LiveTextReader::new(Arc::new(FakeDriver::new(Ok(Some(text)))))
+    }
+
+    fn reader_err(error: DriverError) -> LiveTextReader {
+        LiveTextReader::new(Arc::new(FakeDriver::new(Err(error))))
     }
 
     struct FakeDriver {
-        tree: Mutex<DriverResult<UiNode>>,
-        request: Mutex<Option<UiTreeRequest>>,
+        text: Mutex<DriverResult<Option<DocumentText>>>,
+        request: Mutex<Option<DocumentTextRequest>>,
+        tree_calls: AtomicUsize,
+    }
+
+    impl FakeDriver {
+        fn new(text: DriverResult<Option<DocumentText>>) -> Self {
+            Self {
+                text: Mutex::new(text),
+                request: Mutex::new(None),
+                tree_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn tree_calls(&self) -> usize {
+            self.tree_calls.load(Ordering::SeqCst)
+        }
     }
 
     impl OsDriver for FakeDriver {
@@ -477,9 +691,17 @@ mod tests {
         fn screenshot(&self, _: &ScreenshotRequest) -> DriverResult<Screenshot> {
             Err(DriverError::unsupported("screenshot", Platform::Windows))
         }
-        fn ui_tree(&self, request: &UiTreeRequest) -> DriverResult<UiNode> {
+        fn document_text(
+            &self,
+            request: &DocumentTextRequest,
+        ) -> DriverResult<Option<DocumentText>> {
             *self.request.lock().unwrap() = Some(*request);
-            self.tree.lock().unwrap().clone()
+            self.text.lock().unwrap().clone()
+        }
+        fn ui_tree(&self, _: &UiTreeRequest) -> DriverResult<UiNode> {
+            // Reading the body must never walk the window tree (#577).
+            self.tree_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(UiNode::default())
         }
         fn perform(&self, _: &InputAction) -> DriverResult<()> {
             Ok(())
@@ -504,36 +726,41 @@ mod tests {
         }
     }
 
-    struct FixedReader {
-        name: &'static str,
-        kind: ReaderKind,
-        fallback: bool,
-        outcome: Result<ReaderReport, Issue>,
+    struct FakeWps {
+        snapshot: Mutex<Option<WordContentSnapshot>>,
+        calls: AtomicUsize,
     }
 
-    impl Reader for FixedReader {
-        fn manifest(&self) -> ToolManifest {
-            ToolManifest {
-                name: self.name.into(),
-                description: "a test reader".into(),
-                input_schema: serde_json::json!({"type": "object"}),
-                tier: Tier::Text,
-                side_effect: SideEffect::ReadsUserState,
-            }
+    impl FakeWps {
+        fn new(snapshot: Option<WordContentSnapshot>) -> Arc<Self> {
+            Arc::new(Self {
+                snapshot: Mutex::new(snapshot),
+                calls: AtomicUsize::new(0),
+            })
         }
-        fn kind(&self) -> ReaderKind {
-            self.kind
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
         }
-        fn fallback(&self) -> bool {
-            self.fallback
+
+        fn reader(self: &Arc<Self>) -> Arc<WordContentReader> {
+            Arc::new(WordContentReader::with_channel(
+                WordChannel::WpsWriter,
+                Arc::clone(self) as Arc<dyn WordContentBackend>,
+            ))
         }
+    }
+
+    impl WordContentBackend for FakeWps {
         fn read(
             &self,
-            _: &ReaderContext,
-            _: Budget,
+            _: WordTarget,
+            _: Option<u32>,
+            _: Option<Instant>,
             _: &Cancel,
-        ) -> Result<ReaderReport, ReaderFailure> {
-            self.outcome.clone().map_err(ReaderFailure::new)
+        ) -> Result<Option<WordContentSnapshot>, Issue> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.snapshot.lock().unwrap().clone())
         }
     }
 }

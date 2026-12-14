@@ -878,7 +878,8 @@ fn targets_spell_their_kind_and_opaque_values() {
     );
     assert_eq!(WordTarget::Page.kind(), contracts::ContentKind::Page);
     let reference = word_ref("doc", WordTarget::Page, 7);
-    let (digest, target, start) = parse_word_ref(&reference).expect("a well-formed ref");
+    let (digest, target, start) =
+        parse_word_ref(&reference, WordChannel::Word).expect("a well-formed ref");
     assert_eq!(digest, document_digest("doc"));
     assert_eq!(target, WordTarget::Page);
     assert_eq!(start, 7);
@@ -886,6 +887,56 @@ fn targets_spell_their_kind_and_opaque_values() {
         parse_word_cursor(&word_cursor(WordTarget::Paragraph, 9)),
         Some((WordTarget::Paragraph, 9))
     );
+}
+
+#[test]
+fn a_ref_cannot_cross_channels() {
+    let word = word_ref("doc", WordTarget::Page, 7);
+    let wps = wps_ref("doc", WordTarget::Page, 7);
+    assert!(wps.starts_with("wps:"));
+    assert!(parse_word_ref(&word, WordChannel::Word).is_some());
+    assert!(parse_word_ref(&wps, WordChannel::WpsWriter).is_some());
+    assert!(parse_word_ref(&wps, WordChannel::Word).is_none());
+    assert!(parse_word_ref(&word, WordChannel::WpsWriter).is_none());
+}
+
+#[test]
+fn a_wps_channel_reads_the_page_read_only() {
+    let backend = FakeContentBackend::with("wps body text");
+    let reader = WordContentReader::with_channel(WordChannel::WpsWriter, backend.clone());
+    let context = ReaderContext {
+        app: Some(ReaderApp {
+            id: Some("wps.exe".into()),
+            name: Some("WPS Writer".into()),
+            ..ReaderApp::default()
+        }),
+        ..ReaderContext::default()
+    };
+    let WordContentRead::Slice(slice) = reader
+        .read(
+            &context,
+            Some(WordTarget::Page),
+            None,
+            None,
+            None,
+            &common::Cancel::default(),
+        )
+        .expect("the fake backend reads")
+    else {
+        panic!("a slice");
+    };
+    assert_eq!(slice.text, "wps body text");
+    assert!(!slice.editable, "WPS Writer is read-only");
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+
+    // The Word channel does not claim a WPS Writer window, so no COM call is made.
+    let word = WordContentReader::with_backend(backend.clone());
+    assert_eq!(
+        word.read(&context, None, None, None, None, &common::Cancel::default())
+            .expect("not this channel"),
+        WordContentRead::NotWord
+    );
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
 }
 
 #[cfg(not(windows))]

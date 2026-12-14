@@ -22,12 +22,12 @@ mod screen;
 use std::time::Duration;
 
 use driver::{
-    CapturePolicy, CursorPosition, DisplayId, DriverError, Exclusion, FocusCallback, FocusedApp,
-    GeometryCallback, HotKey, HotKeyCallback, HotKeyId, InputAction, InputEventCallback,
-    MotionCallback, NodeActionRequest, NodeActionResult, OsDriver, PauseReason, Permission,
-    PermissionState, PermissionStatus, Platform, ReadSource, Result, RunningApp, Screenshot,
-    ScreenshotRequest, SystemProxy, UiNode, UiTreeRequest, VisibleWindow, WatchId, WindowId,
-    read_source,
+    CapturePolicy, CursorPosition, DisplayId, DocumentText, DocumentTextRequest, DriverError,
+    Exclusion, FocusCallback, FocusedApp, GeometryCallback, HotKey, HotKeyCallback, HotKeyId,
+    InputAction, InputEventCallback, MotionCallback, NodeActionRequest, NodeActionResult, OsDriver,
+    PauseReason, Permission, PermissionState, PermissionStatus, Platform, ReadSource, Result,
+    RunningApp, Screenshot, ScreenshotRequest, SystemProxy, UiNode, UiTreeRequest, VisibleWindow,
+    WatchId, WindowId, read_source,
 };
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
@@ -216,6 +216,20 @@ impl OsDriver for MacDriver {
             Some(id) => browser::current(id),
             None => Ok(None),
         }
+    }
+
+    // AX document text of the expected app: the selection and up to `max_chars` of the document
+    // body (a web area's static text, or a focused native text area's value), never the UI tree.
+    // The read is bound to the pid, so another app coming forward mid-read cannot return its
+    // text, and a focused password field refuses the whole read (#577).
+    fn document_text(&self, request: &DocumentTextRequest) -> Result<Option<DocumentText>> {
+        if !ax::trusted() {
+            return Err(DriverError::PermissionDenied(Permission::Accessibility));
+        }
+        let Some(pid) = i32::try_from(request.expected_pid).ok() else {
+            return Ok(None);
+        };
+        ax::document_text(pid, request)
     }
 
     fn cursor(&self) -> Result<CursorPosition> {

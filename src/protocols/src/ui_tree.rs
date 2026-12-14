@@ -107,14 +107,7 @@ pub(crate) fn issue_from(error: DriverError) -> Issue {
     Issue::new(kind, error.to_string())
 }
 
-/// Render a tree for the generic accessible-text reader (#240): the same bounded text
-/// [`ui_tree_evidence`] uses, plus whether the character cap cut it.
-pub(crate) fn render_text(root: &UiNode) -> (String, bool) {
-    let rendered = render(root);
-    (rendered.text, rendered.truncated)
-}
-
-/// Render a tree for `desktop.snapshot` (P5): the reader's bounded text plus each node's stable
+/// Render a tree for `desktop.snapshot` (P5): the bounded text plus each node's stable
 /// identity, so the model can name a node in `desktop.read`. A node with no stable identity is
 /// printed `(unaddressable)` and must not be referenced. The identity is escaped and capped like
 /// any other provider-supplied string.

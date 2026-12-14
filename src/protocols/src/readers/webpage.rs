@@ -139,6 +139,11 @@ impl Reader for WebPageReader {
         detect(context).is_some()
     }
 
+    /// The HTTP fallback: live document text is primary (#577).
+    fn fallback(&self) -> bool {
+        true
+    }
+
     fn read(
         &self,
         context: &ReaderContext,

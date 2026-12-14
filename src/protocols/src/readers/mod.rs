@@ -23,7 +23,7 @@ pub(crate) mod url;
 mod video;
 mod webpage;
 
-pub use accessible::{AccessibleTextReader, SCREEN_TEXT_TOOL};
+pub use accessible::{LiveTextReader, SCREEN_TEXT_TOOL};
 pub use audio::{
     AUDIO_EXTRACTION_TIMEOUT, AUDIO_TOOL, AudioExtractionPort, AudioReader, FfmpegAudio,
     MAX_AUDIO_TRACK_BYTES, MAX_TRANSCRIPT_SEGMENT_CHARS, MAX_TRANSCRIPT_SEGMENTS,

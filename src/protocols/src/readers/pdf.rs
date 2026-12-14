@@ -190,6 +190,11 @@ impl Reader for PdfReader {
                 .is_some_and(|provider| provider.applies(context))
     }
 
+    /// The saved-file fallback: live document text is primary (#577).
+    fn fallback(&self) -> bool {
+        true
+    }
+
     fn read(
         &self,
         context: &ReaderContext,

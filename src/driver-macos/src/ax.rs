@@ -10,8 +10,9 @@ use std::ptr::{self, NonNull};
 use std::time::{Duration, Instant};
 
 use driver::{
-    DisplayId, DriverError, NodeAction, NodeActionResult, NodeId, NodeObservation, NodeState,
-    Permission, Platform, Rect, Result, UiNode, UiRole, UiTreeRequest,
+    DisplayId, DocumentText, DocumentTextMode, DocumentTextRequest, DriverError, NodeAction,
+    NodeActionResult, NodeId, NodeObservation, NodeState, Permission, Platform, Rect, Result,
+    UiNode, UiRole, UiTreeRequest,
 };
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{
@@ -36,6 +37,13 @@ const MAX_ID_CHARS: usize = 160;
 
 /// The subrole macOS gives a password field; its AXValue must never be read.
 const SECURE_TEXT_FIELD_SUBROLE: &str = "AXSecureTextField";
+
+/// The most characters one document-text read returns, matching the Windows UIA bound.
+const MAX_DOCUMENT_CHARS: usize = 65_536;
+/// The web-area text walk's bounds; a huge or slow page yields a partial text, never a stall.
+const MAX_DOCUMENT_DEPTH: u32 = 16;
+const MAX_DOCUMENT_NODES: u32 = 4_000;
+const DOCUMENT_WALK_BUDGET: Duration = Duration::from_secs(8);
 
 pub fn trusted() -> bool {
     // SAFETY: no arguments; reads this process's TCC state.
@@ -210,6 +218,309 @@ pub fn selected_text(root: &AXUIElement) -> Result<Option<String>> {
         return Ok(None);
     };
     Ok(string(&focused, "AXSelectedText")?.filter(|t| !t.is_empty()))
+}
+
+/// A bounded AX read of the captured app's focused window document.
+///
+/// Unlike [`ui_tree`], this returns document text only: the focused `AXWebArea`/`AXDocument`
+/// (its `AXStaticText` leaves, never buttons or groups), or a focused native text area's
+/// `AXValue`. A secure text field with focus refuses the whole read; the caller must not fall
+/// back to a tree walk in that case. The search prefers a web/document ancestor of the focused
+/// element, so an address bar or a page input is not returned as the page.
+pub fn document_text(pid: i32, request: &DocumentTextRequest) -> Result<Option<DocumentText>> {
+    let app = application(pid);
+    let Some(window) = focused_window(&app)? else {
+        return Ok(None);
+    };
+    let max_chars = (request.max_chars as usize).clamp(1, MAX_DOCUMENT_CHARS);
+    let focused = element(&app, "AXFocusedUIElement")?;
+    if let Some(focused) = &focused
+        && let Ok(Some(role)) = string(focused, "AXRole")
+        && is_text_role(&role)
+        && secure_field(focused, &role)
+    {
+        return Ok(Some(password_document()));
+    }
+    let selection = focused
+        .as_deref()
+        .and_then(|element| selection_text(element, max_chars));
+    if let Some(focused) = &focused
+        && let Some(document) = web_document_ancestor(focused, max_chars)
+    {
+        return Ok(Some(with_selection(document, selection)));
+    }
+    if let Some(document) = window_web_document(&window, max_chars) {
+        return Ok(Some(with_selection(document, selection)));
+    }
+    if let Some(focused) = &focused
+        && let Some(document) = text_area_document(focused, max_chars)
+    {
+        return Ok(Some(with_selection(document, selection)));
+    }
+    Ok(Some(no_document_text()))
+}
+
+/// The first web/document ancestor of `element`, including the element itself.
+fn web_document_ancestor(element: &AXUIElement, max_chars: usize) -> Option<DocumentText> {
+    if let Some(document) = direct_web_document(element, max_chars) {
+        return Some(document);
+    }
+    let mut current = self::element(element, "AXParent").ok().flatten();
+    for _ in 0..MAX_DOCUMENT_DEPTH {
+        let element = current?;
+        if let Some(document) = direct_web_document(&element, max_chars) {
+            return Some(document);
+        }
+        current = self::element(&element, "AXParent").ok().flatten();
+    }
+    None
+}
+
+/// The roles whose `AXValue` holds user-entered text rather than page body.
+fn is_text_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXTextArea" | "AXTextField" | "AXComboBox" | "AXSearchField" | "AXSecureTextField"
+    )
+}
+
+/// A field whose text is refused: a secure role, or one whose subrole cannot be read.
+fn secure_field(element: &AXUIElement, role: &str) -> bool {
+    role == "AXSecureTextField" || secure_text_field(element) != Some(false)
+}
+
+/// The element itself when it is a web area or document, read as text.
+fn direct_web_document(element: &AXUIElement, max_chars: usize) -> Option<DocumentText> {
+    let role = string(element, "AXRole").ok().flatten()?;
+    if !matches!(role.as_str(), "AXWebArea" | "AXDocument") {
+        return None;
+    }
+    web_document(element, max_chars)
+}
+
+/// The focused element's own text area or field, when it is one.
+fn text_area_document(element: &AXUIElement, max_chars: usize) -> Option<DocumentText> {
+    let role = string(element, "AXRole").ok().flatten()?;
+    if !is_text_role(&role) || secure_field(element, &role) {
+        return None;
+    }
+    let value = string(element, "AXValue").ok().flatten()?;
+    if value.trim().is_empty() {
+        return None;
+    }
+    let (text, truncated) = bounded(&value, max_chars);
+    Some(text_document(text, truncated))
+}
+
+/// The first web area or document in the focused window, found with a bounded depth-first walk.
+fn window_web_document(window: &AXUIElement, max_chars: usize) -> Option<DocumentText> {
+    let mut walk = FindDocument {
+        nodes: 0,
+        deadline: Instant::now() + DOCUMENT_WALK_BUDGET,
+        max_chars,
+    };
+    find_document(window, 0, &mut walk)
+}
+
+struct FindDocument {
+    nodes: u32,
+    deadline: Instant,
+    max_chars: usize,
+}
+
+fn find_document(
+    element: &AXUIElement,
+    depth: u32,
+    walk: &mut FindDocument,
+) -> Option<DocumentText> {
+    if walk.nodes >= MAX_DOCUMENT_NODES || Instant::now() >= walk.deadline {
+        return None;
+    }
+    walk.nodes += 1;
+    if let Some(document) = direct_web_document(element, walk.max_chars) {
+        return Some(document);
+    }
+    if depth >= MAX_DOCUMENT_DEPTH {
+        return None;
+    }
+    let children = children(element)?;
+    for index in 0..children.count() {
+        let raw = unsafe { children.value_at_index(index) };
+        let Some(raw) = NonNull::new(raw.cast_mut().cast::<CFType>()) else {
+            continue;
+        };
+        let value = unsafe { CFRetained::retain(raw) };
+        let Ok(child) = value.downcast::<AXUIElement>() else {
+            continue;
+        };
+        if let Some(document) = find_document(&child, depth + 1, walk) {
+            return Some(document);
+        }
+    }
+    None
+}
+
+/// The text of a web area or document: its static-text leaves joined by newlines, bounded.
+fn web_document(element: &AXUIElement, max_chars: usize) -> Option<DocumentText> {
+    let mut walk = TextWalk {
+        text: String::new(),
+        chars: 0,
+        max: max_chars,
+        nodes: 0,
+        deadline: Instant::now() + DOCUMENT_WALK_BUDGET,
+        truncated: false,
+    };
+    collect_static_text(element, 0, &mut walk);
+    if walk.text.trim().is_empty() {
+        return None;
+    }
+    Some(text_document(walk.text, walk.truncated))
+}
+
+struct TextWalk {
+    text: String,
+    chars: usize,
+    max: usize,
+    nodes: u32,
+    deadline: Instant,
+    truncated: bool,
+}
+
+impl TextWalk {
+    fn done(&self) -> bool {
+        self.chars >= self.max
+            || self.nodes >= MAX_DOCUMENT_NODES
+            || Instant::now() >= self.deadline
+    }
+}
+
+fn collect_static_text(element: &AXUIElement, depth: u32, walk: &mut TextWalk) {
+    if walk.done() {
+        walk.truncated = true;
+        return;
+    }
+    walk.nodes += 1;
+    let role = string(element, "AXRole").ok().flatten().unwrap_or_default();
+    if role == "AXStaticText" {
+        if let Ok(Some(value)) = string(element, "AXValue") {
+            append(walk, &value);
+        }
+        return;
+    }
+    // Inputs are not the page body; a focused field is handled separately.
+    if is_text_role(&role) {
+        return;
+    }
+    if depth >= MAX_DOCUMENT_DEPTH {
+        walk.truncated = true;
+        return;
+    }
+    let Some(children) = children(element) else {
+        return;
+    };
+    for index in 0..children.count() {
+        if walk.done() {
+            walk.truncated = true;
+            return;
+        }
+        let raw = unsafe { children.value_at_index(index) };
+        let Some(raw) = NonNull::new(raw.cast_mut().cast::<CFType>()) else {
+            continue;
+        };
+        let value = unsafe { CFRetained::retain(raw) };
+        let Ok(child) = value.downcast::<AXUIElement>() else {
+            continue;
+        };
+        collect_static_text(&child, depth + 1, walk);
+    }
+}
+
+fn append(walk: &mut TextWalk, value: &str) {
+    if value.trim().is_empty() {
+        return;
+    }
+    if walk.chars >= walk.max {
+        walk.truncated = true;
+        return;
+    }
+    if !walk.text.is_empty() {
+        walk.text.push('\n');
+        walk.chars += 1;
+    }
+    for character in value.chars() {
+        if walk.chars >= walk.max {
+            walk.truncated = true;
+            break;
+        }
+        walk.text.push(character);
+        walk.chars += 1;
+    }
+}
+
+/// `AXSelectedText` on the element or its nearest ancestor that has one, bounded.
+fn selection_text(element: &AXUIElement, max_chars: usize) -> Option<(String, bool)> {
+    if let Ok(Some(text)) = string(element, "AXSelectedText")
+        && !text.trim().is_empty()
+    {
+        return Some(bounded(&text, max_chars));
+    }
+    let mut current = self::element(element, "AXParent").ok().flatten();
+    for _ in 0..MAX_DOCUMENT_DEPTH {
+        let element = current?;
+        if let Ok(Some(text)) = string(&element, "AXSelectedText")
+            && !text.trim().is_empty()
+        {
+            return Some(bounded(&text, max_chars));
+        }
+        current = self::element(&element, "AXParent").ok().flatten();
+    }
+    None
+}
+
+fn bounded(text: &str, max_chars: usize) -> (String, bool) {
+    let mut out = String::new();
+    for character in text.chars().take(max_chars) {
+        out.push(character);
+    }
+    (out, text.chars().count() > max_chars)
+}
+
+fn text_document(text: String, truncated: bool) -> DocumentText {
+    DocumentText {
+        mode: DocumentTextMode::Text,
+        selection: None,
+        selection_truncated: false,
+        document: Some(text),
+        document_truncated: truncated,
+    }
+}
+
+fn with_selection(mut document: DocumentText, selection: Option<(String, bool)>) -> DocumentText {
+    if let Some((text, truncated)) = selection {
+        document.selection = Some(text);
+        document.selection_truncated = truncated;
+    }
+    document
+}
+
+fn no_document_text() -> DocumentText {
+    DocumentText {
+        mode: DocumentTextMode::NoPattern,
+        selection: None,
+        selection_truncated: false,
+        document: None,
+        document_truncated: false,
+    }
+}
+
+fn password_document() -> DocumentText {
+    DocumentText {
+        mode: DocumentTextMode::Password,
+        selection: None,
+        selection_truncated: false,
+        document: None,
+        document_truncated: false,
+    }
 }
 
 /// A bounded AX read of the app's focused window for the generic accessible-text reader (#240).

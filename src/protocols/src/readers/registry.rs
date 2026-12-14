@@ -53,20 +53,22 @@ fn body_chars(evidence: &Evidence) -> usize {
     }
 }
 
-/// The body a specific reader must produce before the generic fallback is skipped (#418): a
-/// locator-only or short body (a login wall, a JS-only page) is not a substitute for the visible
-/// text the generic reader can read.
+/// The body a non-live specific reader must produce before the HTTP/file fallbacks are skipped
+/// (#418): a locator-only or short body (a login wall, a JS-only page) is not a substitute for
+/// the visible text. Live document text has no threshold: any non-empty body suppresses the
+/// fallbacks, because it is the screen the user is actually looking at (#577).
 const FALLBACK_BODY_CHARS: usize = 200;
 
-/// The order specific readers run in (#418): the content kind the user is most likely reading
-/// first, generic screen text last. Readers of the same rank keep their registration order.
+/// The order readers run in. Live document text is the primary read; saved-file and HTTP
+/// readers are fallbacks, and media stay last. Readers of the same rank keep their registration
+/// order.
 const fn rank(kind: ReaderKind) -> u8 {
     match kind {
-        ReaderKind::Pdf | ReaderKind::Document => 0,
-        ReaderKind::WebPage => 1,
-        ReaderKind::Video => 2,
-        ReaderKind::Audio => 3,
-        ReaderKind::ScreenText => 4,
+        ReaderKind::ScreenText => 0,
+        ReaderKind::Pdf | ReaderKind::Document => 1,
+        ReaderKind::WebPage => 2,
+        ReaderKind::Video => 3,
+        ReaderKind::Audio => 4,
     }
 }
 
@@ -153,10 +155,11 @@ pub trait Reader: Send + Sync {
         context.has_source()
     }
 
-    /// Whether this is a generic fallback. `capture` runs fallback readers unless a specific
-    /// reader produced a PDF/document body, or a body of at least
-    /// [`FALLBACK_BODY_CHARS`] characters (#418; #240's rule was "any content"). An explicit
-    /// `invoke` still runs it, because the caller named it directly.
+    /// Whether this is a fallback for when live document text is unavailable. `capture` runs
+    /// fallback readers unless live text produced any non-empty body, or another specific reader
+    /// produced at least [`FALLBACK_BODY_CHARS`] characters (#577; #418's document/HTTP target
+    /// and #240's "any content" rule are superseded). An explicit `invoke` still runs it, because
+    /// the caller named it directly.
     fn fallback(&self) -> bool {
         false
     }
@@ -472,12 +475,13 @@ impl ReaderRegistry {
                 "the capture's budget was already spent; no reader was tried",
             ));
         }
-        // Specific readers run first. A fallback reader (the generic accessibility read) only
-        // runs when the specific ones did not produce a substantial body (#418: a document
-        // body, or one of at least `FALLBACK_BODY_CHARS`; #240 skipped it on any content).
+        // Live document text runs first. A fallback reader (HTTP/file parsing) only runs when
+        // live text did not produce any body, or another specific reader produced at least
+        // `FALLBACK_BODY_CHARS` (#577: live text is the screen the user is reading, so even a
+        // short body is authoritative and a login wall never reaches the HTTP path).
         //
-        // #418: only 70% of the remaining time goes to the specific pass, so a slow specific
-        // reader cannot leave the fallback without time to read the visible text.
+        // #418: only 70% of the remaining time goes to the specific pass, so a slow live read
+        // cannot leave the fallback without time to read the saved file or public URL.
         let specific_deadline = budget
             .time
             .map(|limit| split_time(limit).0)
@@ -498,16 +502,16 @@ impl ReaderRegistry {
                 {
                     break;
                 }
-                // A locator-only or short specific report is still useful evidence, but it is
-                // not a replacement for the visible text the fallback can read (a login wall, a
-                // JS-only page or a failed fetch all return that shape). The fallback runs in
-                // that case and the specific report stays in the capture.
-                let document = produced.iter().any(|(kind, chars)| {
-                    matches!(kind, ReaderKind::Pdf | ReaderKind::Document) && *chars > 0
-                });
+                // A locator-only or failed live report is still useful evidence, but it is not a
+                // replacement for the saved file or public URL the fallback can parse (a login
+                // wall, a JS-only page or a failed fetch all return that shape). The fallback runs
+                // in that case and the live report stays in the capture.
+                let live = produced
+                    .iter()
+                    .any(|(kind, chars)| *kind == ReaderKind::ScreenText && *chars > 0);
                 let longest = produced.iter().map(|(_, chars)| *chars).max().unwrap_or(0);
-                let skip = if document {
-                    Some("a document reader produced content".to_owned())
+                let skip = if live {
+                    Some("live document text was read".to_owned())
                 } else if longest >= FALLBACK_BODY_CHARS {
                     Some(format!(
                         "a specific reader produced at least {FALLBACK_BODY_CHARS} characters"
@@ -683,7 +687,11 @@ mod tests {
         File,
         Live,
         Long,
+        /// A non-empty body below [`FALLBACK_BODY_CHARS`].
+        Short,
         LocatorOnly,
+        /// A public URL the server answers with a 404 and no body.
+        NotFound,
         Fail,
         Panic,
         CancelInternally,
@@ -791,6 +799,11 @@ mod tests {
                     crate::readers::report::ReaderLocator::url("https://example.test"),
                 )
                 .content_window("x".repeat(2_000), 4_096)),
+                Behaviour::Short => Ok(ReaderReport::new(
+                    self.kind,
+                    crate::readers::report::ReaderLocator::url("https://example.test"),
+                )
+                .content_window("short body", 1024)),
                 Behaviour::LocatorOnly => Ok(ReaderReport::new(
                     self.kind,
                     crate::readers::report::ReaderLocator::url("https://example.test/private"),
@@ -798,6 +811,15 @@ mod tests {
                 .issue(Issue::new(
                     IssueKind::Downgraded,
                     "the page needs a login; no content was read",
+                ))),
+                Behaviour::NotFound => Ok(ReaderReport::new(
+                    self.kind,
+                    crate::readers::report::ReaderLocator::url("https://example.test/private"),
+                )
+                .position("http.status", "404")
+                .issue(Issue::new(
+                    IssueKind::Downgraded,
+                    "the server returned HTTP 404; no content was read",
                 ))),
                 Behaviour::Fail => Err(Issue::new(IssueKind::Failed, "fake failure").into()),
                 Behaviour::Panic => panic!("the fake reader panicked"),
@@ -971,18 +993,111 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
+    fn text_of(evidence: &Evidence) -> &str {
+        match &evidence.content {
+            EvidenceContent::Text(text) => text,
+            other => panic!("expected text evidence, got {other:?}"),
+        }
+    }
+
     #[test]
-    fn a_locator_only_specific_report_does_not_suppress_the_fallback() {
-        let specific = Arc::new(FakeReader {
-            behaviour: Behaviour::LocatorOnly,
-            ..FakeReader::new("webpage_reader", ReaderKind::WebPage)
-        });
-        let fallback = Arc::new(FakeReader {
-            fallback: true,
+    fn a_short_live_body_suppresses_the_http_fallback_and_keeps_its_status_out() {
+        // Live text is the screen the user is reading (#577): even a body below the old
+        // 200-character threshold suppresses the HTTP read, so a login wall or 404 never
+        // enters the evidence.
+        let live = Arc::new(FakeReader {
+            behaviour: Behaviour::Short,
             ..FakeReader::new("screen_text_reader", ReaderKind::ScreenText)
         });
-        let fallback_calls = fallback.calls.clone();
-        let registry = ReaderRegistry::new(vec![specific, fallback]);
+        let http = Arc::new(FakeReader {
+            fallback: true,
+            behaviour: Behaviour::NotFound,
+            ..FakeReader::new("webpage_reader", ReaderKind::WebPage)
+        });
+        let http_calls = http.calls.clone();
+        // Registered first on purpose: the HTTP fallback must not run before live text.
+        let registry = ReaderRegistry::new(vec![http, live]);
+        let captured = registry.capture(
+            &context(),
+            Budget::default(),
+            &Cancel::default(),
+            true,
+            None,
+        );
+        assert_eq!(captured.evidence.len(), 1, "{:?}", captured.issues);
+        assert_eq!(http_calls.load(Ordering::SeqCst), 0);
+        let text = text_of(&captured.evidence[0]);
+        assert!(text.contains("short body"), "{text}");
+        assert!(!text.contains("404"), "{text}");
+        assert!(!text.contains("http.status"), "{text}");
+        assert!(
+            captured.issues.iter().any(|issue| issue
+                .message
+                .contains("webpage_reader skipped: live document text was read")),
+            "{:?}",
+            captured.issues
+        );
+    }
+
+    #[test]
+    fn a_live_body_suppresses_every_file_and_http_fallback() {
+        let live = Arc::new(FakeReader::new(
+            "screen_text_reader",
+            ReaderKind::ScreenText,
+        ));
+        let pdf = Arc::new(FakeReader {
+            fallback: true,
+            ..FakeReader::new("pdf_reader", ReaderKind::Pdf)
+        });
+        let document = Arc::new(FakeReader {
+            fallback: true,
+            ..FakeReader::new("document_reader", ReaderKind::Document)
+        });
+        let http = Arc::new(FakeReader {
+            fallback: true,
+            ..FakeReader::new("webpage_reader", ReaderKind::WebPage)
+        });
+        let pdf_calls = pdf.calls.clone();
+        let document_calls = document.calls.clone();
+        let http_calls = http.calls.clone();
+        let registry = ReaderRegistry::new(vec![pdf, document, http, live]);
+        let captured = registry.capture(
+            &context(),
+            Budget::default(),
+            &Cancel::default(),
+            true,
+            None,
+        );
+        assert_eq!(captured.evidence.len(), 1, "{:?}", captured.issues);
+        assert_eq!(pdf_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(document_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(http_calls.load(Ordering::SeqCst), 0);
+        for name in ["pdf_reader", "document_reader", "webpage_reader"] {
+            assert!(
+                captured.issues.iter().any(|issue| issue
+                    .message
+                    .contains(&format!("{name} skipped: live document text was read"))),
+                "{name}: {:?}",
+                captured.issues
+            );
+        }
+    }
+
+    #[test]
+    fn a_live_report_without_a_body_runs_the_http_fallback() {
+        // A login wall returns a locator and a note, no body: that is a live miss, so the HTTP
+        // reader runs and both reports stay in the capture.
+        let live = Arc::new(FakeReader {
+            behaviour: Behaviour::LocatorOnly,
+            ..FakeReader::new("screen_text_reader", ReaderKind::ScreenText)
+        });
+        let http = Arc::new(FakeReader {
+            fallback: true,
+            behaviour: Behaviour::NotFound,
+            ..FakeReader::new("webpage_reader", ReaderKind::WebPage)
+        });
+        let http_calls = http.calls.clone();
+        let registry = ReaderRegistry::new(vec![live, http]);
         let captured = registry.capture(
             &context(),
             Budget::default(),
@@ -991,12 +1106,58 @@ mod tests {
             None,
         );
         assert_eq!(captured.evidence.len(), 2, "{:?}", captured.issues);
-        assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
-        let fallback_text = match &captured.evidence[1].content {
-            EvidenceContent::Text(text) => text,
-            other => panic!("expected text evidence, got {other:?}"),
-        };
-        assert!(fallback_text.contains("body"), "{fallback_text}");
+        assert_eq!(http_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(block_kind(&captured.evidence[0]), "screen-text");
+        assert_eq!(block_kind(&captured.evidence[1]), "webpage");
+        let http_text = text_of(&captured.evidence[1]);
+        assert!(http_text.contains("http.status: 404"), "{http_text}");
+        // The live miss keeps its own note inside its block, next to the fallback's answer.
+        let live_text = text_of(&captured.evidence[0]);
+        assert!(
+            live_text.contains("the page needs a login; no content was read"),
+            "{live_text}"
+        );
+    }
+
+    #[test]
+    fn a_live_failure_and_an_http_404_keep_the_honest_note() {
+        let live = Arc::new(FakeReader {
+            behaviour: Behaviour::Fail,
+            ..FakeReader::new("screen_text_reader", ReaderKind::ScreenText)
+        });
+        let http = Arc::new(FakeReader {
+            fallback: true,
+            behaviour: Behaviour::NotFound,
+            ..FakeReader::new("webpage_reader", ReaderKind::WebPage)
+        });
+        let registry = ReaderRegistry::new(vec![live, http]);
+        let captured = registry.capture(
+            &context(),
+            Budget::default(),
+            &Cancel::default(),
+            true,
+            None,
+        );
+        assert_eq!(captured.evidence.len(), 1, "{:?}", captured.issues);
+        let text = text_of(&captured.evidence[0]);
+        assert!(text.contains("http.status: 404"), "{text}");
+        assert!(
+            text.contains("content.chars: 0"),
+            "no body was read: {text}"
+        );
+        assert!(
+            text.contains("the server returned HTTP 404; no content was read"),
+            "{text}"
+        );
+        assert!(
+            captured
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Failed
+                    && issue.message.contains("fake failure")),
+            "{:?}",
+            captured.issues
+        );
     }
 
     fn block_kind(evidence: &Evidence) -> String {
@@ -1010,9 +1171,9 @@ mod tests {
     }
 
     #[test]
-    fn specific_readers_run_in_content_priority_order() {
-        // Registered audio-first on purpose: the capture must still read the document, then the
-        // page, then the media, whichever order Settings built the registry in (#418).
+    fn readers_run_in_content_priority_order() {
+        // Registered media-first on purpose: live text must run first, then the PDF and page
+        // fallbacks, then the media, whichever order Settings built the registry in (#418, #577).
         let readers: Vec<Arc<dyn Reader>> = vec![
             Arc::new(FakeReader::new("audio_analyzer", ReaderKind::Audio)),
             Arc::new(FakeReader::new("webpage_reader", ReaderKind::WebPage)),
@@ -1020,6 +1181,10 @@ mod tests {
                 behaviour: Behaviour::Long,
                 ..FakeReader::new("pdf_reader", ReaderKind::Pdf)
             }),
+            Arc::new(FakeReader::new(
+                "screen_text_reader",
+                ReaderKind::ScreenText,
+            )),
         ];
         let registry = ReaderRegistry::new(readers);
         let captured = registry.capture(
@@ -1030,11 +1195,11 @@ mod tests {
             None,
         );
         let kinds: Vec<String> = captured.evidence.iter().map(block_kind).collect();
-        assert_eq!(kinds, ["pdf", "webpage", "audio"]);
+        assert_eq!(kinds, ["screen-text", "pdf", "webpage", "audio"]);
     }
 
     #[test]
-    fn a_short_specific_body_still_runs_the_fallback() {
+    fn a_short_non_live_body_still_runs_the_fallback() {
         let specific = Arc::new(FakeReader::new("webpage_reader", ReaderKind::WebPage));
         let fallback = Arc::new(FakeReader {
             fallback: true,
@@ -1054,7 +1219,9 @@ mod tests {
     }
 
     #[test]
-    fn a_long_specific_body_suppresses_the_fallback() {
+    fn a_long_non_live_body_suppresses_the_fallback() {
+        // A non-live specific reader (media or an injected source) still needs the 200-character
+        // threshold; only live text is authoritative at any length.
         let specific = Arc::new(FakeReader {
             behaviour: Behaviour::Long,
             ..FakeReader::new("webpage_reader", ReaderKind::WebPage)
@@ -1078,36 +1245,6 @@ mod tests {
             captured.issues.iter().any(|issue| issue
                 .message
                 .contains("a specific reader produced at least 200 characters")),
-            "{:?}",
-            captured.issues
-        );
-    }
-
-    #[test]
-    fn a_short_document_body_suppresses_the_fallback() {
-        // A document body is the content itself even when short; the visible screen would only
-        // repeat it (#418).
-        let specific = Arc::new(FakeReader::new("document_reader", ReaderKind::Document));
-        let fallback = Arc::new(FakeReader {
-            fallback: true,
-            ..FakeReader::new("screen_text_reader", ReaderKind::ScreenText)
-        });
-        let fallback_calls = fallback.calls.clone();
-        let registry = ReaderRegistry::new(vec![specific, fallback]);
-        let captured = registry.capture(
-            &context(),
-            Budget::default(),
-            &Cancel::default(),
-            true,
-            None,
-        );
-        assert_eq!(captured.evidence.len(), 1);
-        assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
-        assert!(
-            captured
-                .issues
-                .iter()
-                .any(|issue| issue.message.contains("a document reader produced content")),
             "{:?}",
             captured.issues
         );

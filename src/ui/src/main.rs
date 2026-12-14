@@ -38,9 +38,9 @@ use media_manager::api::{
 use model_call::api::{AgentChoice, AgentProvider, ProxySettings, ToolSupport};
 use probe::api::{SensePort, TextSampler, TextSamplerHandle};
 use protocols::api::{
-    AccessibleTextReader, AudioReader, DocumentReader, LivePositionProviders,
-    NotepadPositionProvider, OfficePositionProvider, PdfReader, ReaderRegistry, VideoReader,
-    WebPageReader, WpsPositionProvider,
+    AudioReader, DocumentReader, LivePositionProviders, LiveTextReader, NotepadPositionProvider,
+    OfficePositionProvider, PdfReader, ReaderRegistry, VideoReader, WebPageReader,
+    WpsPositionProvider,
 };
 use recorder::api::Recorder;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -106,7 +106,7 @@ fn build_readers(driver: Arc<dyn OsDriver>) -> Arc<ReaderRegistry> {
                 Arc::new(NotepadPositionProvider::new(driver.clone())),
             ]),
         ))),
-        Arc::new(AccessibleTextReader::new(driver)),
+        Arc::new(LiveTextReader::new(driver)),
     ]))
 }
 

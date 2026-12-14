@@ -90,6 +90,7 @@ Family `ask-modes` · floor `nightly` · status `active` · guards #425
 | [`spreadsheet-edit-apply`](ask-modes/cases/spreadsheet-edit-apply/case.toml) |  | An accepted ask fills the selected spreadsheet cells and one undo restores them | weekly | documented | windows | no |
 | [`spreadsheet-edit-propose`](ask-modes/cases/spreadsheet-edit-propose/case.toml) |  | An ask proposes a bounded cell edit and shows a diff without changing the workbook | weekly | documented | windows | no |
 | [`workspace-current-metadata`](ask-modes/cases/workspace-current-metadata/case.toml) |  | An ask identifies the document it is working in without reading its text | weekly | documented | windows | no |
+| [`wps-document-read`](ask-modes/cases/wps-document-read/case.toml) |  | An ask reads a WPS Writer document through its read-only channel | weekly | documented | windows | no |
 
 ### `compiled-context` · The compiled context answers what the screen alone cannot
 

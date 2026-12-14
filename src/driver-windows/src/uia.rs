@@ -20,7 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use driver::{
-    BrowserText, BrowserTextMode, BrowserTextRequest, CaretField, CaretRequest, DriverError,
+    CaretField, CaretRequest, DocumentText, DocumentTextMode, DocumentTextRequest, DriverError,
     ExpandedState, NodeAction, NodeActionKind, NodeActionResult, NodeExpectation, NodeId,
     NodeObservation, NodeRef, NodeState, PopupTree, PopupTreeRequest, Rect, Result,
     ScrollDirection, TextCaret, ToggleState, UiNode, UiRole, UiTreeRequest, snapshot_name_matches,
@@ -175,11 +175,11 @@ enum Request {
         window: isize,
         reply: Sender<Result<Option<TextCaret>>>,
     },
-    BrowserText {
-        request: BrowserTextRequest,
+    DocumentText {
+        request: DocumentTextRequest,
         /// The window the policy check resolved; the focused element must still sit inside it.
         window: isize,
-        reply: Sender<Result<Option<BrowserText>>>,
+        reply: Sender<Result<Option<DocumentText>>>,
     },
     ElementAt {
         point: POINT,
@@ -273,19 +273,19 @@ impl Uia {
 
     /// The focused document's selection and bounded document text, through the accessibility text
     /// pattern. Nothing is focused, typed, scrolled or copied (#562).
-    pub(crate) fn browser_text(
+    pub(crate) fn document_text(
         &self,
-        request: BrowserTextRequest,
+        request: DocumentTextRequest,
         window: isize,
-    ) -> Result<Option<BrowserText>> {
+    ) -> Result<Option<DocumentText>> {
         self.request(
-            |reply| Request::BrowserText {
+            |reply| Request::DocumentText {
                 request,
                 window,
                 reply,
             },
             BROWSER_TEXT_TIMEOUT,
-            "browser_text",
+            "document_text",
         )
     }
 
@@ -573,15 +573,15 @@ fn serve(automation: &IUIAutomation, request: Request) {
                 .unwrap_or_else(|_| Err(os("text_caret", "UI Automation panicked".into())));
             let _ = reply.send(result);
         }
-        Request::BrowserText {
+        Request::DocumentText {
             request,
             window,
             reply,
         } => {
             let result = catch_unwind(AssertUnwindSafe(|| {
-                browser_text(automation, &request, window)
+                document_text(automation, &request, window)
             }))
-            .unwrap_or_else(|_| Err(os("browser_text", "UI Automation panicked".into())));
+            .unwrap_or_else(|_| Err(os("document_text", "UI Automation panicked".into())));
             let _ = reply.send(result);
         }
         Request::ElementAt {
@@ -786,11 +786,11 @@ fn text_selection(pattern: &IUIAutomationTextPattern) -> Result<Option<String>> 
 /// page input is never returned as the page. A password field with keyboard focus inside the
 /// captured window refuses the read, as before: nothing is returned from that window. Only reads
 /// run; focus, scroll and selection are untouched.
-fn browser_text(
+fn document_text(
     automation: &IUIAutomation,
-    request: &BrowserTextRequest,
+    request: &DocumentTextRequest,
     window: isize,
-) -> Result<Option<BrowserText>> {
+) -> Result<Option<DocumentText>> {
     let max_chars = (request.max_chars as usize).clamp(1, MAX_BROWSER_DOCUMENT_CHARS);
     if focused_password(automation, request.expected_pid, window) {
         return Ok(Some(password_text()));
@@ -799,7 +799,7 @@ fn browser_text(
     // SAFETY: opens the captured window's element from a live client; no state is changed.
     let root = unsafe { automation.ElementFromHandle(window) }.map_err(|error| {
         os(
-            "browser_text",
+            "document_text",
             format!("could not open the browser window: {error}"),
         )
     })?;
@@ -827,14 +827,14 @@ fn browser_text(
     }
     .map_err(|error| {
         os(
-            "browser_text",
+            "document_text",
             format!("could not build a UIA condition: {error}"),
         )
     })?;
     let documents =
         unsafe { root.FindAll(TreeScope_Descendants, &condition) }.map_err(|error| {
             os(
-                "browser_text",
+                "document_text",
                 format!("could not search the browser window: {error}"),
             )
         })?;
@@ -918,7 +918,7 @@ fn visible_area(control: browser::Rect, window: browser::Rect) -> i64 {
 
 /// Reads an element through its text pattern, preferring the first and falling back to the second;
 /// a provider may expose only one of the two. `None` when the element has no text pattern.
-fn element_text(element: &IUIAutomationElement, max_chars: usize) -> Option<Result<BrowserText>> {
+fn element_text(element: &IUIAutomationElement, max_chars: usize) -> Option<Result<DocumentText>> {
     // SAFETY: pattern lookups on a live element; no state is changed.
     if let Ok(pattern) =
         unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
@@ -934,9 +934,9 @@ fn element_text(element: &IUIAutomationElement, max_chars: usize) -> Option<Resu
     None
 }
 
-fn no_text() -> BrowserText {
-    BrowserText {
-        mode: BrowserTextMode::NoPattern,
+fn no_text() -> DocumentText {
+    DocumentText {
+        mode: DocumentTextMode::NoPattern,
         selection: None,
         selection_truncated: false,
         document: None,
@@ -944,9 +944,9 @@ fn no_text() -> BrowserText {
     }
 }
 
-fn password_text() -> BrowserText {
-    BrowserText {
-        mode: BrowserTextMode::Password,
+fn password_text() -> DocumentText {
+    DocumentText {
+        mode: DocumentTextMode::Password,
         selection: None,
         selection_truncated: false,
         document: None,
@@ -966,11 +966,11 @@ fn focused_password(automation: &IUIAutomation, pid: u32, window: isize) -> bool
         && is_password(&focused)
 }
 
-fn pattern_read(pattern: &IUIAutomationTextPattern, max_chars: usize) -> Result<BrowserText> {
+fn pattern_read(pattern: &IUIAutomationTextPattern, max_chars: usize) -> Result<DocumentText> {
     let (selection, selection_truncated) = text_selection_bounded(pattern, max_chars);
     let (document, document_truncated) = text_document(pattern, max_chars);
-    Ok(BrowserText {
-        mode: BrowserTextMode::Text,
+    Ok(DocumentText {
+        mode: DocumentTextMode::Text,
         selection,
         selection_truncated,
         document,
@@ -4391,7 +4391,7 @@ mod tests {
     /// works while another window (the panel or the test console) is frontmost. Prints counts only.
     #[test]
     #[ignore = "needs a supported browser window; set TWEAKIE_TEST_BROWSER_PID or focus one"]
-    fn browser_text_live() {
+    fn document_text_live() {
         let driver = crate::WindowsDriver::new();
         let pid = std::env::var("TWEAKIE_TEST_BROWSER_PID")
             .ok()
@@ -4412,7 +4412,7 @@ mod tests {
             .and_then(|identity| identity.started_at);
         let foreground = driver.focused_app().ok().and_then(|app| app.pid);
         println!("browser pid {pid}, foreground pid {foreground:?}");
-        let request = BrowserTextRequest {
+        let request = DocumentTextRequest {
             expected_pid: pid,
             expected_window: Some(driver::WindowId(window.0 as usize as u64)),
             expected_started_at: started_at,
@@ -4420,7 +4420,7 @@ mod tests {
         };
         let text = driver
             .uia
-            .browser_text(request, window.0 as isize)
+            .document_text(request, window.0 as isize)
             .expect("browser text");
         let Some(text) = text else {
             panic!("the browser window should be bound and readable");
@@ -4436,6 +4436,6 @@ mod tests {
                 .map_or(0, |value| value.chars().count()),
             text.document_truncated
         );
-        assert_eq!(text.mode, BrowserTextMode::Text);
+        assert_eq!(text.mode, DocumentTextMode::Text);
     }
 }
