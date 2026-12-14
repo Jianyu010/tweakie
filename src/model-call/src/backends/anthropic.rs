@@ -606,9 +606,12 @@ impl MessagePump {
             sink.tool_call(call);
         }
         if self.guard_text && self.guard.is_markup() && !self.native {
-            match self.guard.call() {
-                Some(call) => sink.tool_call(call),
-                None => return Err(AgentError::Protocol(TOOL_MARKUP_MESSAGE.into())),
+            let calls = self.guard.calls();
+            if calls.is_empty() {
+                return Err(AgentError::Protocol(TOOL_MARKUP_MESSAGE.into()));
+            }
+            for call in calls {
+                sink.tool_call(call);
             }
         }
         if let (Some(input), Some(output)) = (self.input_tokens, self.output_tokens) {

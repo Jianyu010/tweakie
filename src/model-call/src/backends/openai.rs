@@ -4,7 +4,6 @@
 //! part when the configured model accepts images; text-only models get the same context without
 //! it, so they still answer from the app, window title, URL, selection and cursor.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -422,9 +421,12 @@ async fn stream(mut api: ApiRequest, sink: Sink, tools_offered: bool) -> Result<
         }
     }
     if tools_offered && guard.is_markup() && !native {
-        match guard.call() {
-            Some(call) => sink.tool_call(call),
-            None => return Err(AgentError::Protocol(TOOL_MARKUP_MESSAGE.into())),
+        let parsed = guard.calls();
+        if parsed.is_empty() {
+            return Err(AgentError::Protocol(TOOL_MARKUP_MESSAGE.into()));
+        }
+        for call in parsed {
+            sink.tool_call(call);
         }
     }
     if let Some((input_tokens, output_tokens)) = usage {
@@ -433,15 +435,17 @@ async fn stream(mut api: ApiRequest, sink: Sink, tools_offered: bool) -> Result<
     Ok(())
 }
 
-/// Streamed `tool_calls` deltas, assembled by index: the first chunk carries the id and name,
-/// and arguments arrive as fragments across later chunks (#573).
+/// Streamed `tool_calls` deltas, assembled per call: the first chunk carries the index, id and
+/// name, and arguments arrive as fragments across later chunks (#573). An endpoint that omits
+/// the index is keyed by id instead, so parallel calls still stay apart.
 #[derive(Default)]
 struct ToolCalls {
-    parts: BTreeMap<u64, PartialCall>,
+    parts: Vec<PartialCall>,
 }
 
 #[derive(Default)]
 struct PartialCall {
+    index: Option<u64>,
     id: String,
     name: String,
     arguments: String,
@@ -449,8 +453,22 @@ struct PartialCall {
 
 impl ToolCalls {
     fn on_delta(&mut self, delta: &sse::ToolCallDelta) {
-        let call = self.parts.entry(delta.index).or_default();
-        if let Some(id) = delta.id.as_deref().filter(|id| !id.is_empty()) {
+        let id = delta.id.as_deref().filter(|id| !id.is_empty());
+        let slot = match (delta.index, id) {
+            (Some(index), _) => self.parts.iter().position(|part| part.index == Some(index)),
+            (None, Some(id)) => self.parts.iter().position(|part| part.id == id),
+            // A fragment with no index and no id continues the call most recently started.
+            (None, None) => self.parts.len().checked_sub(1),
+        };
+        let slot = slot.unwrap_or_else(|| {
+            self.parts.push(PartialCall {
+                index: delta.index,
+                ..PartialCall::default()
+            });
+            self.parts.len() - 1
+        });
+        let call = &mut self.parts[slot];
+        if let Some(id) = id {
             call.id = id.to_owned();
         }
         if let Some(name) = delta.name.as_deref().filter(|name| !name.is_empty()) {
@@ -461,10 +479,11 @@ impl ToolCalls {
         }
     }
 
-    /// Complete calls in index order. An endpoint that omits the id gets a generated one.
+    /// Complete calls in the order the endpoint started them. An endpoint that omits the id
+    /// gets a generated one.
     fn finish(&mut self) -> Vec<ToolCall> {
         std::mem::take(&mut self.parts)
-            .into_values()
+            .into_iter()
             .map(|part| {
                 let input = serde_json::from_str(&part.arguments).unwrap_or(Value::Null);
                 let id = if part.id.is_empty() {
@@ -498,7 +517,7 @@ pub(crate) mod sse {
     /// One entry of `delta.tool_calls`: `index` groups fragments of the same call.
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
     pub struct ToolCallDelta {
-        pub index: u64,
+        pub index: Option<u64>,
         pub id: Option<String>,
         pub name: Option<String>,
         pub arguments: Option<String>,
@@ -576,7 +595,7 @@ pub(crate) mod sse {
             .unwrap_or_default()
             .into_iter()
             .map(|call| ToolCallDelta {
-                index: call.index.unwrap_or(0),
+                index: call.index,
                 id: call.id,
                 name: call.function.as_ref().and_then(|f| f.name.clone()),
                 arguments: call.function.and_then(|f| f.arguments),
@@ -1012,6 +1031,25 @@ mod tests {
             calls[0].tool,
             contracts::TweakieTool::ContentRead { .. }
         ));
+    }
+
+    #[test]
+    fn deltas_without_an_index_are_keyed_by_id() {
+        let lines = [
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"call_a","function":{"name":"content.read","arguments":"{\"ref\":\"r-1\"}"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"call_b","function":{"name":"content.read","arguments":"{\"ref\":\"r-2\"}"}}]}}]}"#,
+        ];
+        let mut calls = ToolCalls::default();
+        for line in lines {
+            let event = parse(line).expect("a tool delta");
+            for delta in &event.tool_calls {
+                calls.on_delta(delta);
+            }
+        }
+        let calls = calls.finish();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id.0, "call_a");
+        assert_eq!(calls[1].id.0, "call_b");
     }
 
     #[test]

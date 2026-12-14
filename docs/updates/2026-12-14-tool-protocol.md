@@ -5,28 +5,31 @@
   answers in one text round, which ends normally.
 
   A text-shaped first call no longer ends the round. The shared guard holds the text tail, detects
-  DeepSeek DSML markup, and parses the first complete call into the typed surface; the round
-  continues with its result. The prose before the marker is still answered, and the closing
-  `invoke` tag is required, so an opener alone is a truncated stream. A malformed or incomplete
-  call still ends in the protocol error, so markup is never shown or saved as an answer. DSML
-  carries no call id, so one is generated; an unknown name or argument is `Unknown`, answered
-  with an error result and never executed.
+  DeepSeek DSML markup, and parses every complete call in the block into the typed surface; the
+  round continues with their results. The prose before the marker is still answered, a string
+  parameter keeps its own edge whitespace, and the closing `invoke` tag is required, so an opener
+  alone is a truncated stream. A malformed or incomplete call still ends in the protocol error,
+  so markup is never shown or saved as an answer. DSML carries no call id, so one is generated;
+  an unknown name or argument is `Unknown`, answered with an error result and never executed.
 
   The OpenAI adapter declares tools as function schemas, replays one assistant message carrying
   every `tool_calls` entry of a turn plus one `tool` message per result, and appends the turn's
   result images as a user message once the turn ends, because a `tool` message is text-only and
   results of a turn stay contiguous. Streamed `tool_calls` deltas are assembled by index, with
-  the id, name and arguments split across chunks; a call that arrives without an id gets a
-  generated one. A provider that writes markup instead of `tool_calls` uses the same parse as the
-  Messages API.
+  the id, name and arguments split across chunks; an endpoint that omits the index is keyed by
+  id, and a call that arrives without an id gets a generated one. A provider that writes markup
+  instead of `tool_calls` uses the same parse as the Messages API. An endpoint that refuses the
+  `tools` field answers with its API error, which the panel shows; the round fails closed rather
+  than silently dropping the user's step-by-step choice.
 
   Local gates pass: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets --locked
-  -- -D warnings`; `cargo test --workspace --locked` (2,570 passed); and, with
+  -- -D warnings`; `cargo test --workspace --locked` (2,573 passed); and, with
   `PYTHONUTF8=1 py -3.12`, `scripts/ci_layers.py` (19 crates), `scripts/ci_i18n.py` (630 keys),
   `scripts/ci_usecases.py` (7 scenarios, 62 cases) and the script tests (382 passed). Unit tests
   cover the capability, a complete call split across deltas, an ASCII-bar opener, the prose
-  before a marker, a truncated call, malformed markup, a non-string parameter, the round request
-  and replay shape, parallel calls with their images, delta assembly and a missing id. Both ignored live tests completed a read, a failed result and a round-two answer
+  before a marker, a truncated call, malformed markup, a non-string parameter, every invoke of a
+  block, edge whitespace in a string value, the round request and replay shape, parallel calls
+  with their images, delta assembly by index or id, and a missing id. Both ignored live tests completed a read, a failed result and a round-two answer
   against the configured relay, one over the Messages API and one over Chat Completions.
   `capability-disabled` now names Claude Code only, since both URL backends run the loop.
   Closes [#573](https://github.com/Jianyu010/tweakie/issues/573).
