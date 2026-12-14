@@ -340,18 +340,20 @@ fn window_web_document(
         found: Vec::new(),
     };
     find_documents(window, 0, &mut walk);
-    let mut candidates = walk.found;
-    if candidates.len() > 1 {
-        candidates.retain(|element| visible_area(element).is_some());
-        if candidates.is_empty() {
+    let candidates = if walk.found.len() > 1 {
+        let mut visible: Vec<(f64, CFRetained<AXUIElement>)> = walk
+            .found
+            .into_iter()
+            .filter_map(|element| visible_area(&element).map(|area| (area, element)))
+            .collect();
+        if visible.is_empty() {
             return None;
         }
-        candidates.sort_by(|a, b| {
-            visible_area(b)
-                .partial_cmp(&visible_area(a))
-                .unwrap_or(Ordering::Equal)
-        });
-    }
+        visible.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
+        visible.into_iter().map(|(_, element)| element).collect()
+    } else {
+        walk.found
+    };
     candidates.into_iter().find_map(|element| {
         web_document(&element, max_chars)
             .map(|document| (document, selection_text(&element, max_chars)))
