@@ -20,7 +20,7 @@ use contracts::{
 use driver::{DocumentText, DocumentTextMode, DocumentTextRequest, OsDriver};
 
 use crate::adapters::word_live::content::{
-    WordContentRead, WordContentReader, WordContentSlice, WordTarget,
+    WordContentRead, WordContentReader, WordTarget, word_cursor,
 };
 use crate::adapters::wps::{WpsApp, wps_app};
 use crate::readers::context::ReaderContext;
@@ -55,14 +55,32 @@ impl LiveTextReader {
         Self { driver, wps }
     }
 
-    /// The WPS page, then its selection when the page is empty. A password refusal never
-    /// reaches here: it stops the whole read.
+    /// Whether the captured window still exists before a COM read follows its app's active
+    /// document. WPS exposes no UI Automation document, so this is the binding macOS-style
+    /// window checks provide; an unverifiable platform leaves the read to the reader's refs.
+    fn wps_window_issue(&self, context: &ReaderContext) -> Option<Issue> {
+        let live = context.live.as_ref()?;
+        let window = live.window?;
+        match self.driver.window_exists(window, live.pid) {
+            Ok(false) => Some(Issue::new(
+                IssueKind::Downgraded,
+                format!("{SCREEN_TEXT_TOOL} found no text: the captured window was closed"),
+            )),
+            _ => None,
+        }
+    }
+
+    /// The WPS page across its content slices, then its selection when the page is empty. A
+    /// password refusal never reaches here: it stops the whole read.
     fn read_wps(
         &self,
         context: &ReaderContext,
         started: Instant,
         cancel: &Cancel,
     ) -> Result<ReaderReport, ReaderFailure> {
+        if let Some(issue) = self.wps_window_issue(context) {
+            return Err(ReaderFailure::spent(issue, spent(started)));
+        }
         let page = self
             .wps
             .read(context, Some(WordTarget::Page), None, None, None, cancel)
@@ -93,6 +111,31 @@ impl LiveTextReader {
                 return Err(no_text(started, "the captured app exposes no document"));
             }
         };
+        // Follow the page slice by slice to the reader's bound: one COM page is at most a
+        // content node, far below the 20k the report advertises (#577 review F5).
+        let (target, mut text, mut redacted, mut next) =
+            (slice.target, slice.text, slice.redacted, slice.next);
+        while let Some(position) = next {
+            if text.chars().count() >= MAX_TEXT_CHARS || cancel.is_cancelled() {
+                break;
+            }
+            let cursor = word_cursor(target, position);
+            match self
+                .wps
+                .read(context, Some(target), None, Some(&cursor), None, cancel)
+            {
+                Ok(WordContentRead::Slice(continued)) if !continued.text.trim().is_empty() => {
+                    text.push_str(&continued.text);
+                    redacted |= continued.redacted;
+                    next = continued.next;
+                }
+                // The target ends here, so there is nothing left to truncate.
+                Ok(WordContentRead::Slice(_)) | Ok(WordContentRead::Empty) => next = None,
+                // A vanished document or a failed continuation keeps the body read so far; the
+                // remaining position marks it truncated.
+                Ok(WordContentRead::NoDocument | WordContentRead::NotWord) | Err(_) => break,
+            }
+        }
         if cancel.is_cancelled() {
             return Err(ReaderFailure::spent(
                 Issue::new(
@@ -102,25 +145,26 @@ impl LiveTextReader {
                 spent(started),
             ));
         }
-        Ok(self.report(context, "wps-com", slice))
+        Ok(self.report(context, "wps-com", text, redacted, next.is_some()))
     }
 
     fn report(
         &self,
         context: &ReaderContext,
         channel: &str,
-        slice: WordContentSlice,
+        text: String,
+        redacted: bool,
+        truncated: bool,
     ) -> ReaderReport {
-        let truncated = slice.next.is_some();
         let mut report = base_report(context, channel)
-            .content_window(slice.text, MAX_TEXT_CHARS)
+            .content_window(text, MAX_TEXT_CHARS)
             .content_already_truncated(truncated)
             .confidence(if truncated {
                 Confidence::Low
             } else {
                 Confidence::High
             });
-        if slice.redacted {
+        if redacted {
             report = report.redaction(RedactionStatus::Applied {
                 rule: redact::RULE.into(),
             });
@@ -461,6 +505,35 @@ mod tests {
     }
 
     #[test]
+    fn a_long_wps_page_is_followed_to_the_reader_bound() {
+        let mut snapshot = wps_snapshot();
+        snapshot.text = format!("{}{}", "A".repeat(FAKE_WPS_NODE), "B".repeat(FAKE_WPS_NODE));
+        let driver = Arc::new(FakeDriver::new(Ok(Some(no_pattern()))));
+        let wps = FakeWps::new(Some(snapshot));
+        let reader = LiveTextReader::with_wps(driver, wps.reader());
+        let report = reader
+            .read(&wps_context(), Budget::default(), &Cancel::default())
+            .expect("a report");
+        assert_eq!(report.content().chars().count(), 2 * FAKE_WPS_NODE);
+        assert!(report.content().ends_with('B'));
+        assert!(!report.render().contains("content.truncated: true"));
+        assert_eq!(wps.calls(), 2);
+    }
+
+    #[test]
+    fn a_wps_read_after_its_captured_window_closed_is_refused() {
+        let driver = Arc::new(FakeDriver::new(Ok(Some(no_pattern()))).with_window_alive(Ok(false)));
+        let wps = FakeWps::new(Some(wps_snapshot()));
+        let reader = LiveTextReader::with_wps(driver, wps.reader());
+        let failure = reader
+            .read(&wps_context(), Budget::default(), &Cancel::default())
+            .expect_err("a closed window is not read");
+        assert_eq!(failure.issue.kind, IssueKind::Downgraded);
+        assert!(failure.issue.message.contains("closed"), "{failure:?}");
+        assert_eq!(wps.calls(), 0);
+    }
+
+    #[test]
     fn a_wps_app_without_a_document_is_an_issue() {
         let driver = Arc::new(FakeDriver::new(Ok(Some(no_pattern()))));
         let wps = FakeWps::new(None);
@@ -645,6 +718,7 @@ mod tests {
     struct FakeDriver {
         text: Mutex<DriverResult<Option<DocumentText>>>,
         request: Mutex<Option<DocumentTextRequest>>,
+        window_alive: Mutex<DriverResult<bool>>,
         tree_calls: AtomicUsize,
     }
 
@@ -653,8 +727,17 @@ mod tests {
             Self {
                 text: Mutex::new(text),
                 request: Mutex::new(None),
+                window_alive: Mutex::new(Err(DriverError::unsupported(
+                    "window_exists",
+                    Platform::Windows,
+                ))),
                 tree_calls: AtomicUsize::new(0),
             }
+        }
+
+        fn with_window_alive(self, result: DriverResult<bool>) -> Self {
+            *self.window_alive.lock().unwrap() = result;
+            self
         }
 
         fn tree_calls(&self) -> usize {
@@ -697,6 +780,9 @@ mod tests {
         ) -> DriverResult<Option<DocumentText>> {
             *self.request.lock().unwrap() = Some(*request);
             self.text.lock().unwrap().clone()
+        }
+        fn window_exists(&self, _: driver::WindowId, _: u32) -> DriverResult<bool> {
+            self.window_alive.lock().unwrap().clone()
         }
         fn ui_tree(&self, _: &UiTreeRequest) -> DriverResult<UiNode> {
             // Reading the body must never walk the window tree (#577).
@@ -751,16 +837,32 @@ mod tests {
         }
     }
 
+    /// One content node, like the COM backend: a read continues at `from` and yields at most
+    /// 1500 characters, so a longer page exercises the reader's cursor loop.
+    const FAKE_WPS_NODE: usize = 1_500;
+
     impl WordContentBackend for FakeWps {
         fn read(
             &self,
             _: WordTarget,
-            _: Option<u32>,
+            from: Option<u32>,
             _: Option<Instant>,
             _: &Cancel,
         ) -> Result<Option<WordContentSnapshot>, Issue> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(self.snapshot.lock().unwrap().clone())
+            let Some(mut snapshot) = self.snapshot.lock().unwrap().clone() else {
+                return Ok(None);
+            };
+            let body = snapshot.text.clone();
+            let units = body.encode_utf16().count() as u32;
+            let end = snapshot.start.saturating_add(units);
+            let from = from.unwrap_or(snapshot.start).clamp(snapshot.start, end);
+            let lo = from as usize;
+            let hi = (from as usize + FAKE_WPS_NODE).min(end as usize);
+            snapshot.text = body[lo..hi].to_owned();
+            snapshot.end = end;
+            snapshot.from = from;
+            Ok(Some(snapshot))
         }
     }
 }
