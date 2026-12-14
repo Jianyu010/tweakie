@@ -10,8 +10,8 @@
   parameter keeps its own edge whitespace, and the closing `invoke` tag is required, so an opener
   alone is a truncated stream; a truncated call anywhere in the block fails the whole block.
   Parameters are read one closing tag at a time, so a value that mentions `parameter>`, `invoke>`
-  or another tag is kept whole, while a value that is missing its closer and would swallow the
-  next parameter or invoke fails closed. A malformed or incomplete call still ends in the
+  or another tag, even the text `invoke name="…"`, is kept whole; a value that is missing its
+  closer and would swallow the next real parameter or invoke fails closed. A malformed or incomplete call still ends in the
   protocol error, so markup is never shown or saved as an answer. DSML carries no call id, so one is generated;
   an unknown name or argument is `Unknown`, answered with an error result and never executed.
 
@@ -30,7 +30,7 @@
   closed rather than silently dropping the user's step-by-step choice.
 
   Local gates pass: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets --locked
-  -- -D warnings`; `cargo test --workspace --locked` (2,582 passed); and, with
+  -- -D warnings`; `cargo test --workspace --locked` (2,584 passed); and, with
   `PYTHONUTF8=1 py -3.12`, `scripts/ci_layers.py` (19 crates), `scripts/ci_i18n.py` (630 keys),
   `scripts/ci_usecases.py` (7 scenarios, 62 cases) and the script tests (382 passed). Unit tests
   cover the capability, a complete call split across deltas, an ASCII-bar opener, the prose

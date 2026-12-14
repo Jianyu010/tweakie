@@ -474,16 +474,19 @@ impl ToolCalls {
                 None => self.parts.len().checked_sub(1),
             }
         };
-        // A call whose first fragment had no index is adopted by the fragment that brings one,
-        // as long as it is the only call started without an index.
+        // A call whose first fragment had no index is adopted by the fragment that brings one:
+        // the sole such call, or the one at that ordinal position when several are still open.
         let adopt = if slot.is_none() && delta.index.is_some() && id.is_none() {
-            let mut unindexed = self
+            let pending: Vec<usize> = self
                 .parts
                 .iter()
                 .enumerate()
-                .filter(|(_, part)| part.index.is_none());
-            match (unindexed.next(), unindexed.next()) {
-                (Some((at, _)), None) => Some(at),
+                .filter(|(_, part)| part.index.is_none())
+                .map(|(at, _)| at)
+                .collect();
+            match (delta.index, pending.len()) {
+                (Some(_), 1) => pending.first().copied(),
+                (Some(index), _) => pending.get(index as usize).copied(),
                 _ => None,
             }
         } else {
@@ -1140,6 +1143,41 @@ mod tests {
         assert!(matches!(
             calls[0].tool,
             contracts::TweakieTool::ContentRead { .. }
+        ));
+    }
+
+    #[test]
+    fn two_parallel_calls_started_without_an_index_are_joined_by_their_late_indexes() {
+        let lines = [
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"call_a","function":{"name":"content.read","arguments":"{\"ref\":"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"call_b","function":{"name":"content.read","arguments":"{\"ref\":"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"r-2\"}"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"r-1\"}"}}]}}]}"#,
+        ];
+        let mut calls = ToolCalls::default();
+        for line in lines {
+            let event = parse(line).expect("a tool delta");
+            for delta in &event.tool_calls {
+                calls.on_delta(delta);
+            }
+        }
+        let calls = calls.finish();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id.0, "call_a");
+        assert_eq!(calls[1].id.0, "call_b");
+        assert!(matches!(
+            &calls[0].tool,
+            contracts::TweakieTool::ContentRead {
+                reference: Some(reference),
+                ..
+            } if reference.0 == "r-1"
+        ));
+        assert!(matches!(
+            &calls[1].tool,
+            contracts::TweakieTool::ContentRead {
+                reference: Some(reference),
+                ..
+            } if reference.0 == "r-2"
         ));
     }
 

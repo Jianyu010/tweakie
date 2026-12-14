@@ -163,12 +163,26 @@ fn parse_call(text: &str) -> Option<(ToolCall, &str)> {
     }
 }
 
-/// The next parameter or invoke opener after `from`; a value must close before it.
+/// The next real parameter or invoke opener: a DSML tag prefix followed by the element name. A
+/// value may mention `invoke name="…"` as plain text without matching it.
 fn next_opener(text: &str) -> Option<usize> {
-    [text.find("parameter name=\""), text.find("invoke name=\"")]
-        .into_iter()
-        .flatten()
-        .min()
+    let mut best: Option<usize> = None;
+    for marker in ["<｜DSML", "<｜｜DSML", "<|DSML", "<||DSML"] {
+        let mut from = 0;
+        while let Some(offset) = text.get(from..)?.find(marker) {
+            let at = from + offset;
+            let after = text.get(at + marker.len()..)?;
+            let name = after
+                .trim_start_matches(['｜', '|'])
+                .trim_start_matches(char::is_whitespace);
+            if name.starts_with("parameter name=\"") || name.starts_with("invoke name=\"") {
+                best = Some(best.map_or(at, |earliest| earliest.min(at)));
+                break;
+            }
+            from = at + marker.len();
+        }
+    }
+    best
 }
 
 /// The first closing tag named `tag` after `from`: the byte range of `</… tag>`, ending after its
@@ -402,6 +416,29 @@ mod tests {
             &calls[0].tool,
             TweakieTool::ContentEdit { request }
                 if request.value == "edit <parameter> here, not </｜｜DSML｜｜ invoke>"
+        ));
+    }
+
+    #[test]
+    fn a_value_that_names_an_opener_in_plain_text_is_kept() {
+        let markup = concat!(
+            "<｜｜DSML｜｜ calls>\n",
+            "<｜｜DSML｜｜ invoke name=\"content.edit\">\n",
+            "<｜｜DSML｜｜ parameter name=\"ref\" string=\"true\">r-1</｜｜DSML｜｜ parameter>\n",
+            "<｜｜DSML｜｜ parameter name=\"op\" string=\"true\">insert</｜｜DSML｜｜ parameter>\n",
+            "<｜｜DSML｜｜ parameter name=\"position\" string=\"true\">after</｜｜DSML｜｜ parameter>\n",
+            "<｜｜DSML｜｜ parameter name=\"value\" string=\"true\">write invoke name=\"x\" and parameter name=\"y\"</｜｜DSML｜｜ parameter>\n",
+            "<｜｜DSML｜｜ parameter name=\"mode\" string=\"true\">apply</｜｜DSML｜｜ parameter>\n",
+            "</｜｜DSML｜｜ invoke>\n",
+            "</｜｜DSML｜｜ calls>"
+        );
+        let mut guard = TextGuard::default();
+        let _ = guard.push(markup);
+        let calls = guard.calls().expect("a complete block");
+        assert!(matches!(
+            &calls[0].tool,
+            TweakieTool::ContentEdit { request }
+                if request.value == "write invoke name=\"x\" and parameter name=\"y\""
         ));
     }
 
