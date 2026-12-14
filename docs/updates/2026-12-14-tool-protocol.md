@@ -23,14 +23,15 @@
   turn's result images as a user message once the turn ends, because a `tool` message is
   text-only and results of a turn stay contiguous. Streamed `tool_calls` deltas are assembled by index, with
   the id, name and arguments split across chunks; an endpoint that omits the index is keyed by
-  id, and an index that arrives on a later fragment joins the call it started, so one call is
-  never split. A call that arrives without an id gets a generated one. A provider that writes
+  id, and an index that arrives on a later fragment joins the call it started at its creation
+  ordinal, so one call is never split even when several start without an index. A call that
+  arrives without an id gets a generated one. A provider that writes
   markup instead of `tool_calls` uses the same parse as the Messages API. An endpoint that
   refuses the `tools` field answers with its API error, which the panel shows; the round fails
   closed rather than silently dropping the user's step-by-step choice.
 
   Local gates pass: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets --locked
-  -- -D warnings`; `cargo test --workspace --locked` (2,584 passed); and, with
+  -- -D warnings`; `cargo test --workspace --locked` (2,585 passed); and, with
   `PYTHONUTF8=1 py -3.12`, `scripts/ci_layers.py` (19 crates), `scripts/ci_i18n.py` (630 keys),
   `scripts/ci_usecases.py` (7 scenarios, 62 cases) and the script tests (382 passed). Unit tests
   cover the capability, a complete call split across deltas, an ASCII-bar opener, the prose

@@ -448,6 +448,8 @@ struct ToolCalls {
 #[derive(Default)]
 struct PartialCall {
     index: Option<u64>,
+    /// The call started without an index, so its creation order is its ordinal position.
+    started_unindexed: bool,
     id: String,
     name: String,
     arguments: String,
@@ -474,27 +476,24 @@ impl ToolCalls {
                 None => self.parts.len().checked_sub(1),
             }
         };
-        // A call whose first fragment had no index is adopted by the fragment that brings one:
-        // the sole such call, or the one at that ordinal position when several are still open.
+        // A call whose first fragment had no index is adopted by the index-bearing fragment at
+        // its creation ordinal. The ordinal counts every call that started without an index,
+        // including ones already adopted, so later orphans stay aligned.
         let adopt = if slot.is_none() && delta.index.is_some() && id.is_none() {
-            let pending: Vec<usize> = self
-                .parts
+            self.parts
                 .iter()
                 .enumerate()
-                .filter(|(_, part)| part.index.is_none())
+                .filter(|(_, part)| part.started_unindexed)
+                .nth(delta.index.unwrap_or_default() as usize)
                 .map(|(at, _)| at)
-                .collect();
-            match (delta.index, pending.len()) {
-                (Some(_), 1) => pending.first().copied(),
-                (Some(index), _) => pending.get(index as usize).copied(),
-                _ => None,
-            }
+                .filter(|&at| self.parts[at].index.is_none())
         } else {
             None
         };
         let slot = slot.or(adopt).unwrap_or_else(|| {
             self.parts.push(PartialCall {
                 index: delta.index,
+                started_unindexed: delta.index.is_none(),
                 ..PartialCall::default()
             });
             self.parts.len() - 1
@@ -1179,6 +1178,41 @@ mod tests {
                 ..
             } if reference.0 == "r-2"
         ));
+    }
+
+    #[test]
+    fn three_parallel_calls_started_without_an_index_keep_their_arguments() {
+        let lines = [
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"call_a","function":{"name":"content.read","arguments":"{\"ref\":"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"call_b","function":{"name":"content.read","arguments":"{\"ref\":"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"call_c","function":{"name":"content.read","arguments":"{\"ref\":"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":2,"function":{"arguments":"\"r-3\"}"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"r-1\"}"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"r-2\"}"}}]}}]}"#,
+        ];
+        let mut calls = ToolCalls::default();
+        for line in lines {
+            let event = parse(line).expect("a tool delta");
+            for delta in &event.tool_calls {
+                calls.on_delta(delta);
+            }
+        }
+        let calls = calls.finish();
+        assert_eq!(calls.len(), 3);
+        for (call, (id, reference)) in
+            calls
+                .iter()
+                .zip([("call_a", "r-1"), ("call_b", "r-2"), ("call_c", "r-3")])
+        {
+            assert_eq!(call.id.0, id);
+            assert!(matches!(
+                &call.tool,
+                contracts::TweakieTool::ContentRead {
+                    reference: Some(found),
+                    ..
+                } if found.0 == reference
+            ));
+        }
     }
 
     #[test]
