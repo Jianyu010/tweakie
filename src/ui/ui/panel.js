@@ -918,7 +918,8 @@ async function showHistory(error = null) {
             showingHistory = false;
             if (state) render(state);
             focusComposer();
-          } else {
+          } else if (showingHistory) {
+            // A concurrent open-conversation delete may already have left history.
             showHistory();
           }
         } catch (error) {
