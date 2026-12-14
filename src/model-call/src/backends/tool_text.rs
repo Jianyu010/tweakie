@@ -139,7 +139,13 @@ fn parse_call(text: &str) -> Option<(ToolCall, &str)> {
         let open = rest.find('>')?;
         let string = !rest.get(..open)?.contains("string=\"false\"");
         let value_start = rest.get(open + 1..)?;
+        // A missing closer makes the value swallow the next element; a parameter closer that
+        // appears after another opener belongs to that element, so the block fails closed.
+        let stop = next_opener(value_start);
         let (close, end) = closing_tag(value_start, "parameter")?;
+        if stop.is_some_and(|stop| close > stop) {
+            return None;
+        }
         let raw = value_start.get(..close)?;
         let value = if string {
             // Keep the value's own edge whitespace: an edit's text may start with indentation.
@@ -155,6 +161,14 @@ fn parse_call(text: &str) -> Option<(ToolCall, &str)> {
         input.insert(key.to_owned(), value);
         rest = value_start.get(end..)?;
     }
+}
+
+/// The next parameter or invoke opener after `from`; a value must close before it.
+fn next_opener(text: &str) -> Option<usize> {
+    [text.find("parameter name=\""), text.find("invoke name=\"")]
+        .into_iter()
+        .flatten()
+        .min()
 }
 
 /// The first closing tag named `tag` after `from`: the byte range of `</… tag>`, ending after its
@@ -389,6 +403,39 @@ mod tests {
             TweakieTool::ContentEdit { request }
                 if request.value == "edit <parameter> here, not </｜｜DSML｜｜ invoke>"
         ));
+    }
+
+    #[test]
+    fn a_missing_parameter_closer_fails_the_block() {
+        // The first parameter has no closer; the next invoke's closer must not end its value.
+        let markup = concat!(
+            "<｜｜DSML｜｜ calls>\n",
+            "<｜｜DSML｜｜ invoke name=\"content.read\">\n",
+            "<｜｜DSML｜｜ parameter name=\"ref\" string=\"true\">r-1\n",
+            "</｜｜DSML｜｜ invoke>\n",
+            "<｜｜DSML｜｜ invoke name=\"content.read\">\n",
+            "<｜｜DSML｜｜ parameter name=\"ref\" string=\"true\">r-2</｜｜DSML｜｜ parameter>\n",
+            "</｜｜DSML｜｜ invoke>\n",
+            "</｜｜DSML｜｜ calls>"
+        );
+        let mut guard = TextGuard::default();
+        let _ = guard.push(markup);
+        assert!(guard.calls().is_none());
+    }
+
+    #[test]
+    fn a_missing_parameter_closer_before_another_parameter_fails_the_block() {
+        let markup = concat!(
+            "<｜｜DSML｜｜ calls>\n",
+            "<｜｜DSML｜｜ invoke name=\"content.read\">\n",
+            "<｜｜DSML｜｜ parameter name=\"ref\" string=\"true\">r-1\n",
+            "<｜｜DSML｜｜ parameter name=\"target\" string=\"true\">page</｜｜DSML｜｜ parameter>\n",
+            "</｜｜DSML｜｜ invoke>\n",
+            "</｜｜DSML｜｜ calls>"
+        );
+        let mut guard = TextGuard::default();
+        let _ = guard.push(markup);
+        assert!(guard.calls().is_none());
     }
 
     #[test]
