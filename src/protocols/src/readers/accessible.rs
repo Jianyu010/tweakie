@@ -446,9 +446,13 @@ fn no_text(started: Instant, miss: Miss, message: &str) -> ReaderFailure {
 }
 
 /// A channel failure wrapped with the miss word but keeping its kind: a driver or COM error is
-/// a read that could not happen, never evidence that the document is empty.
+/// a read that could not happen, never evidence that the document is empty. A cancellation or a
+/// spent budget is the caller's stop, not a failed channel, so it keeps its own wording.
 fn unreadable(issue: Issue) -> Issue {
-    Issue::new(issue.kind, miss_message(Miss::Unreadable, &issue.message))
+    match issue.kind {
+        IssueKind::Cancelled | IssueKind::OverBudget => issue,
+        _ => Issue::new(issue.kind, miss_message(Miss::Unreadable, &issue.message)),
+    }
 }
 
 fn spent(started: Instant) -> Budget {
@@ -757,6 +761,15 @@ mod tests {
             failure.issue.message.contains("(unreadable)"),
             "{failure:?}"
         );
+    }
+
+    #[test]
+    fn a_stop_is_not_relabelled_as_an_unreadable_channel() {
+        for kind in [IssueKind::Cancelled, IssueKind::OverBudget] {
+            let issue = unreadable(Issue::new(kind, "stopped"));
+            assert_eq!(issue.kind, kind);
+            assert_eq!(issue.message, "stopped");
+        }
     }
 
     fn context() -> ReaderContext {

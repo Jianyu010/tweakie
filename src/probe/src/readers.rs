@@ -91,7 +91,14 @@ pub fn capture_readers_from(
     // Check the ceilings before the context read so an already-late capture touches no OS API.
     let budget = match budget_for(request, started, SystemTime::now()) {
         Ok(budget) => budget,
-        Err(issue) => return ReaderExtraction::issue(issue),
+        // A late capture still has a note the model may need; it is not silent either.
+        Err(issue) => {
+            return ReaderExtraction {
+                evidence: evidence_with_status(Vec::new(), std::slice::from_ref(&issue)),
+                issues: vec![issue],
+                spent: Budget::default(),
+            };
+        }
     };
 
     // The context read receives the same remaining budget and cancel token, so it stops before
@@ -119,7 +126,7 @@ pub fn capture_readers_from(
         Err(issue) => {
             issues.push(issue);
             return ReaderExtraction {
-                evidence: Vec::new(),
+                evidence: evidence_with_status(Vec::new(), &issues),
                 issues,
                 spent: Budget::default(),
             };
@@ -135,16 +142,14 @@ pub fn capture_readers_from(
             .into_iter()
             .map(|issue| optional_note(issue, capture_cancelled)),
     );
-    let mut evidence = captured.evidence;
     // The observation's bundle is model-visible too (spec §5a), so a capture that kept no item
     // carries the same status block the hunt rung adds: a miss is never silence on either path.
     // A cancelled capture is dropped instead: its observation is not published.
-    if !capture_cancelled
-        && evidence.is_empty()
-        && let Some(status) = status_item(&issues)
-    {
-        evidence.push(status);
-    }
+    let evidence = if capture_cancelled {
+        captured.evidence
+    } else {
+        evidence_with_status(captured.evidence, &issues)
+    };
     ReaderExtraction {
         evidence,
         issues,
@@ -272,6 +277,17 @@ static STATUS_HANDLE: AtomicU64 = AtomicU64::new(0);
 /// model can say whether the app had nothing to read or the read failed. The block's body is
 /// zero-length (`content.included_chars: 0`), so the fallback floor, the image reason and the
 /// hunt's stop rules still see nothing read; only the metadata and issue lines reach the model.
+/// Adds the status block to a capture that kept no evidence. A cancelled capture is not
+/// decorated: its observation is not published, so its notes need no model-visible copy.
+fn evidence_with_status(mut evidence: Vec<Evidence>, issues: &[Issue]) -> Vec<Evidence> {
+    if evidence.is_empty()
+        && let Some(status) = status_item(issues)
+    {
+        evidence.push(status);
+    }
+    evidence
+}
+
 fn status_item(notes: &[Issue]) -> Option<Evidence> {
     let mut unique: Vec<&Issue> = Vec::new();
     for note in notes {
@@ -740,7 +756,9 @@ mod tests {
             &request,
             &Cancel::default(),
         );
-        assert!(out.evidence.is_empty());
+        // No reader ran, so the capture keeps only the status block naming the over-budget note.
+        assert_eq!(out.evidence.len(), 1);
+        assert!(crate::api::first_body(&out.evidence).is_none());
         assert_eq!(out.issues[0].kind, IssueKind::OverBudget);
         assert_eq!(reader.calls.load(Ordering::SeqCst), 0);
         assert_eq!(driver.focused_calls.load(Ordering::SeqCst), 0);
