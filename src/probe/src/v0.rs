@@ -24,6 +24,7 @@
 use std::time::SystemTime;
 
 use common::one_line;
+use common::tokens::take_prefix;
 use contracts::{
     AttentionEvent, AttentionEventKind, AttentionTail, Budget, CaptureMethod, Confidence,
     ContextBundle, ContextPacket, Evidence, EvidenceContent, EvidenceHandle, Image, ImageRegion,
@@ -155,10 +156,11 @@ impl Builder {
         let Some(selection) = packet.selected_text.as_deref().filter(|t| !t.is_empty()) else {
             return;
         };
-        let clipped: String = selection
-            .chars()
-            .take(ContextPacket::MAX_SELECTED_TEXT_CHARS)
-            .collect();
+        // The selection's budget is tokens; a CJK selection must not enter at four times the
+        // Latin cost.
+        let clipped = take_prefix(selection, ContextPacket::MAX_SELECTED_TEXT.tokens())
+            .0
+            .to_owned();
         self.text(
             "selected_text",
             Some(packet.captured_at),

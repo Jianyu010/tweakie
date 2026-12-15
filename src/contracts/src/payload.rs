@@ -43,7 +43,8 @@ pub struct SensorsPart {
     pub window_title: Option<String>,
     pub document_path: Option<String>,
     pub url: Option<String>,
-    /// At most [`ContextPacket::MAX_SELECTED_TEXT_CHARS`](crate::ContextPacket::MAX_SELECTED_TEXT_CHARS).
+    /// At most [`ContextPacket::MAX_SELECTED_TEXT`](crate::ContextPacket::MAX_SELECTED_TEXT)
+    /// estimated tokens (8,000 Latin characters) when the payload is assembled.
     pub selected_text: Option<String>,
     /// Cursor position as fractions (0..=1) of the image, origin top-left. Meaningful only when
     /// an image travels with this payload.

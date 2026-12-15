@@ -1,5 +1,6 @@
 use std::time::SystemTime;
 
+use common::tokens::take_prefix;
 use common::{one_line, rfc3339_utc, url_host};
 use serde::{Deserialize, Serialize};
 
@@ -346,7 +347,9 @@ impl ContextPacket {
             ));
         }
         if let Some(text) = self.selected_text.as_deref().filter(|t| !t.is_empty()) {
-            let clipped: String = text.chars().take(Self::MAX_SELECTED_TEXT_CHARS).collect();
+            // The field's budget is tokens, not characters: a CJK selection spends a whole
+            // token per character and would otherwise enter at four times the Latin cost.
+            let clipped = take_prefix(text, Self::MAX_SELECTED_TEXT.tokens()).0;
             lines.push(format!("selected_text: |\n{clipped}"));
         }
         if let Some(activity) = self
@@ -819,17 +822,23 @@ mod tests {
         assert_eq!(ContextPacket::MAX_SELECTED_TEXT.read_chars(), 8_000);
     }
 
+    /// The selection is clipped by its token budget: 2,000 non-ASCII characters or 8,000 ASCII
+    /// characters carry the same information.
     #[test]
-    fn selected_text_is_clipped_by_chars() {
-        let packet = ContextPacket {
-            selected_text: Some("é".repeat(ContextPacket::MAX_SELECTED_TEXT_CHARS + 10)),
-            ..Default::default()
-        };
-        let text = packet.describe();
-        assert_eq!(
-            text.matches('é').count(),
-            ContextPacket::MAX_SELECTED_TEXT_CHARS
-        );
+    fn selected_text_is_clipped_by_tokens() {
+        for (unit, kept) in [("é", 2_000usize), ("a", 8_000)] {
+            let packet = ContextPacket {
+                selected_text: Some(unit.repeat(kept + 10)),
+                ..Default::default()
+            };
+            let text = packet.describe();
+            let expected = format!("selected_text: |\n{}", unit.repeat(kept));
+            assert!(text.contains(&expected), "{unit} was cut short: {text}");
+            assert!(
+                !text.contains(&format!("{expected}{unit}")),
+                "{unit} kept one character too many"
+            );
+        }
     }
 
     #[test]

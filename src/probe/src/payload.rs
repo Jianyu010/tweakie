@@ -8,6 +8,7 @@
 
 use std::time::Duration;
 
+use common::tokens::take_prefix;
 use contracts::{
     AttentionClip, BodyAnchor, ContextBundle, ContextPacket, ContextPayload, Evidence,
     EvidenceContent, Freshness, ImageConsent, ImagePart, ImageReason, ImageRegion, Issue,
@@ -54,7 +55,13 @@ pub fn assemble_payload(
             window_title: packet.window_title.clone(),
             document_path: packet.document_path.clone(),
             url: packet.url.clone(),
-            selected_text: packet.selected_text.clone(),
+            // The selection's semantic limit is its token budget, not the driver's character
+            // buffer: a CJK selection must not enter at four times the Latin cost.
+            selected_text: packet.selected_text.as_deref().map(|text| {
+                take_prefix(text, ContextPacket::MAX_SELECTED_TEXT.tokens())
+                    .0
+                    .to_owned()
+            }),
             cursor: packet.cursor_in_screenshot,
             idle_ms: packet.idle_ms,
             capture_issues: packet.capture_issues.clone(),
@@ -412,6 +419,20 @@ mod tests {
         );
         assert!(payload.reader.is_none());
         assert!(payload.image.is_none());
+    }
+
+    /// The payload's selection is clipped by its token budget, so a CJK selection cannot enter
+    /// at four times the Latin cost and crowd the quick lane.
+    #[test]
+    fn the_payload_clips_a_selection_by_tokens() {
+        let mut packet = packet();
+        for (unit, kept) in [("中", 2_000usize), ("a", 8_000)] {
+            packet.selected_text = Some(unit.repeat(kept + 1_000));
+            let payload = assemble_payload(&packet, &AttentionClip::default(), None, None);
+            let selected = payload.sensors.selected_text.expect("a selection");
+            assert_eq!(selected.chars().count(), kept, "{unit}");
+            assert_eq!(common::tokens::text_tokens(&selected), 2_000, "{unit}");
+        }
     }
 
     #[test]

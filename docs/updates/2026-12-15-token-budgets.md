@@ -28,15 +28,16 @@
   configured body budget: `contracts::MAX_BODY_BUDGET` (8,000 estimated tokens, 32,000 Latin
   characters) sizes the screen-text/document UIA window, the PDF page, the audio transcript, the
   video caption window and the live web viewport. The 64 KiB inline and web/document extraction
-  bounds stay. The selected-text field keeps its own 2,000-token budget (8,000 Latin characters)
-  rather than the body cap: it shares the quick lane with the current screen, and a body-sized
-  selection would let one field evict that screen from the bundle.
+  bounds stay. The selected-text field keeps its own 2,000-token budget rather than the body cap,
+  and the history description and the payload clip it by that budget (8,000 Latin or 2,000 CJK
+  characters): it shares the quick lane with the current screen, and a body-sized selection
+  would let one field evict that screen from the bundle.
 
   Tests cover the transparent `TextBudget` and the shared basis, the five ranges and the removed
   key load, a CJK/Latin/mixed slice and floor, boundary rounding, tail and selection anchors, and
   the reader-window coverage of the largest budget. The local gates pass: `cargo fmt --all
   --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings`; `cargo test
-  --workspace --locked` (2,630 passed, 19 ignored); and, with `PYTHONUTF8=1 py -3.12`,
+  --workspace --locked` (2,631 passed, 19 ignored); and, with `PYTHONUTF8=1 py -3.12`,
   `scripts/ci_layers.py` (19 crates), `scripts/ci_usecases.py` (7 scenarios, 63 cases) and the
   script tests (382 passed).
   - Closes [#585](https://github.com/Jianyu010/tweakie/issues/585), part of #205.

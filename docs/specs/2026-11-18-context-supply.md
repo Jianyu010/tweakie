@@ -98,7 +98,7 @@ pub struct SensorsPart {
     pub window_title: Option<String>,
     pub document_path: Option<String>,
     pub url: Option<String>,
-    pub selected_text: Option<String>,      // ≤8 000 字符（packet.rs:83）
+    pub selected_text: Option<String>,      // ≤2 000 估算 token（8 000 拉丁字符）
     pub cursor: Option<(f64, f64)>,          // 只在与 image 同时发时才有意义
     pub idle_ms: u64,                        // 新增：distance to last input
     pub capture_issues: Vec<String>,
@@ -511,7 +511,7 @@ Edge · github.com · 正文 400/3.2k · 事件 8 · 无图
 |---|---|---|
 | system | 现有 **471**（可裁到 ~300） | 300–471 |
 | 事件时间线 | `recorder.events`，≤8 行（今天渲染上限 12 行 `attention_packet.rs:19`，时间窗 120 s 在 `:17`；v2 主动收紧到 8） | ~120 |
-| 正文 | `reader.body`（≤3000 字） | 750–3 000 |
+| 正文 | `reader.body`（≤3 000 估算 token） | 750–3 000 |
 | 元数据 | `sensors` | ~40 |
 | 选区 | `sensors.selected_text`，与正文重复则省略 | 0–2 000 |
 | 图（0 或 1） | `image` | 0 / 640 / 1 980 |
@@ -980,7 +980,7 @@ price-per-m-output = 15.0
 ### 13.3 三个"看起来能省、但这次没省"的地方
 
 1. **没有重写 system prompt。** 471（另两个后端 522）看着大，裁到 300 只省 170 token/次；但 prompt 是行为契约，改它要重跑全部质量用例。放进 §9 的 S0 当独立实验，不和本方案绑定。
-2. **没有删 `selected_text`。** 最多 8 000 字符（`packet.rs:83`），看着是浪费；但它是"用户显式选中"的最强信号，且与正文重叠时会被去重成 0。删了省不了多少，还会丢掉最准的注意力锚点。
+2. **没有删 `selected_text`。** 最多 2 000 估算 token（8 000 拉丁字符），看着是浪费；但它是"用户显式选中"的最强信号，且与正文重叠时会被去重成 0。删了省不了多少，还会丢掉最准的注意力锚点。
 3. **没有先动计价就动结构。** 当年两份 `text_tokens` 说明这层没收敛——**这条已经做完**（#302 合并到 `common::tokens`）。但"改口径"这一步（真实宽高计价，§2.5）仍未动，所以"省了 30%"这句话今天依然只能靠 §9 的 A/B/C 来说。
 
 ### 13.4 和架构图对账
