@@ -88,6 +88,14 @@ Rules:
 `ReaderReport::render()` exposes the block for tests; `ReaderReport::into_evidence(handle,
 elapsed)` is the production path.
 
+When a capture keeps no evidence at all but has notes, the Probe's reader rung adds one status
+block with `kind: capture` (`provenance.tool: capture`), up to three deduplicated `issue.*` lines
+and `content.included_chars: 0` (#581). The block is the model-visible copy of the notes the panel
+shows, so a miss is never silence: the live-text reader names it `empty` (the app reports no
+document content) or `unreadable` (no text channel, a failed range, a driver error). The zero
+body means it never counts as content for the fallback floor, the image reason or the hunt's stop
+rules, and `tool: capture` names no reader, so it never becomes the payload's reader part.
+
 ## 3. Freshness: a path is not the current screen
 
 `content.freshness` is `live`, `saved`, `stale` or `unknown`; **the default is `unknown`**.

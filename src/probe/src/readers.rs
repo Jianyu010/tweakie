@@ -9,15 +9,20 @@
 //! registry costs no driver call. The Connector's admission, debounce and lease lifecycle stay
 //! exactly as they were (#194); this seam only runs for a request it admitted.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime};
 
-use common::Cancel;
+use common::{Cancel, one_line};
 use contracts::{
-    Budget, Evidence, Issue, IssueKind, ObserveRequest, SideEffect, Tier, ToolManifest,
+    Budget, CaptureMethod, Confidence, Evidence, EvidenceContent, EvidenceHandle, Issue, IssueKind,
+    ObserveRequest, Provenance, Redaction, RedactionStatus, SideEffect, Tier, ToolManifest, Trust,
 };
 use driver::OsDriver;
-use protocols::api::{READER_BLOCK_SCHEMA, ReaderContext, ReaderRegistry, read_reader_context};
+use protocols::api::{
+    READER_BLOCK_SCHEMA, ReaderContext, ReaderRegistry, issue_kind_name, read_reader_context,
+};
 
 use crate::connector::HighCost;
 use crate::ports::{ToolFailure, ToolOutcome, ToolRegistryPort};
@@ -242,6 +247,68 @@ pub(crate) fn body_chars(text: &str) -> usize {
     }
 }
 
+/// The `provenance.tool` of the status item a capture with no evidence at all keeps. It names no
+/// reader, so `first_body`/`reader_part` never treat it as one.
+const STATUS_TOOL: &str = "capture";
+/// How many notes the status item carries; the panel shows them all, the model needs the reason.
+const STATUS_NOTES: usize = 3;
+/// One note in the status item, bounded like a reader block's issue line.
+const STATUS_NOTE_CHARS: usize = 200;
+
+static STATUS_HANDLE: AtomicU64 = AtomicU64::new(0);
+
+/// The model-visible answer to a capture that kept no evidence: one compact reader block with
+/// the same notes the panel shows, so the model can say whether the app had nothing to read or
+/// the read failed. The block's body is zero-length (`content.included_chars: 0`), so the
+/// fallback floor, the image reason and the hunt's stop rules still see nothing read; only the
+/// metadata and issue lines reach the model.
+fn status_item(notes: &[Issue]) -> Option<Evidence> {
+    let mut unique: Vec<&Issue> = Vec::new();
+    for note in notes {
+        if !unique.iter().any(|kept| kept.message == note.message) {
+            unique.push(note);
+        }
+    }
+    if unique.is_empty() {
+        return None;
+    }
+    let mut text =
+        format!("schema: {READER_BLOCK_SCHEMA}\nkind: {STATUS_TOOL}\ncontent.included_chars: 0\n");
+    for (index, note) in unique.iter().take(STATUS_NOTES).enumerate() {
+        let _ = writeln!(
+            text,
+            "issue.{index}.{}: {}",
+            issue_kind_name(note.kind),
+            one_line(&note.message, STATUS_NOTE_CHARS)
+        );
+    }
+    if unique.len() > STATUS_NOTES {
+        let _ = writeln!(text, "issues.more: {}", unique.len() - STATUS_NOTES);
+    }
+    text.push_str("---\n");
+    Some(Evidence {
+        handle: EvidenceHandle(format!(
+            "reader-status-{}",
+            STATUS_HANDLE.fetch_add(1, Ordering::Relaxed)
+        )),
+        tier: Tier::Text,
+        content: EvidenceContent::Text(text),
+        provenance: Provenance {
+            tool: STATUS_TOOL.into(),
+            source: None,
+            at: SystemTime::now(),
+            method: CaptureMethod::Adapter,
+            confidence: Confidence::Low,
+        },
+        trust: Trust::Untrusted,
+        redaction: Redaction {
+            status: RedactionStatus::None,
+        },
+        cost: Budget::default(),
+        estimate_tokens: None,
+    })
+}
+
 /// The one hunt rung that runs every reader (spec §2.4.1①).
 ///
 /// Every reader declares `Tier::Text`, and the ladder takes only the first tool on a rung, so
@@ -383,8 +450,18 @@ impl ToolRegistryPort for ReaderToolPort {
                 .into_iter()
                 .map(|issue| optional_note(issue, capture_cancelled)),
         );
+        let mut evidence = captured.evidence;
+        // A capture that kept no item is not silence: the panel already shows the notes, and
+        // without a model-visible item the model cannot tell an empty document from a failed
+        // read. The status block has a zero-length body, so the stored evidence is unchanged
+        // for every body measurement above.
+        if evidence.is_empty()
+            && let Some(status) = status_item(&notes)
+        {
+            evidence.push(status);
+        }
         Ok(ToolOutcome {
-            evidence: captured.evidence,
+            evidence,
             issues: notes,
             // What failed readers spent still counts against the hunt, as a failed step's own
             // spend does (`ToolFailure::spent`).
@@ -802,6 +879,70 @@ mod tests {
                 .any(|issue| issue.message == note.message),
             "the pre-read's note survives the ladder walk: {:?}",
             outcome.issues
+        );
+    }
+
+    #[test]
+    fn a_capture_with_no_evidence_keeps_one_model_visible_status_item() {
+        // The panel already shows the note; without this item the model sees an empty capture
+        // and cannot tell an empty document from a failed read (issue #581).
+        let reader = Arc::new(FakeReader::new("pdf_reader", Behavior::Fail));
+        let port = ReaderToolPort::new(Arc::new(registry(reader)), ReaderContext::default());
+        let outcome = port
+            .invoke(
+                READERS_TOOL,
+                &serde_json::json!({}),
+                Budget::default(),
+                &Cancel::default(),
+            )
+            .unwrap();
+        assert_eq!(outcome.evidence.len(), 1, "{:?}", outcome.issues);
+        let EvidenceContent::Text(text) = &outcome.evidence[0].content else {
+            panic!("the status item is text");
+        };
+        assert!(
+            text.starts_with(&format!("schema: {READER_BLOCK_SCHEMA}")),
+            "{text}"
+        );
+        assert!(text.contains("kind: capture"), "{text}");
+        assert!(
+            text.contains("issue.0.downgraded: fake reader failed"),
+            "the model reads the same note as the panel: {text}"
+        );
+        assert!(
+            text.contains("content.included_chars: 0"),
+            "the block declares no body: {text}"
+        );
+        assert_eq!(body_chars(text), 0, "it never counts as a body: {text}");
+        assert!(
+            crate::api::first_body(&outcome.evidence).is_none(),
+            "it never becomes the payload's reader part"
+        );
+    }
+
+    #[test]
+    fn the_status_item_caps_and_dedupes_its_notes() {
+        let note = |kind, message: &str| Issue::new(kind, message);
+        let notes = vec![
+            note(IssueKind::Downgraded, "empty (unreadable): first"),
+            note(IssueKind::Downgraded, "empty (unreadable): first"),
+            note(IssueKind::Failed, "second"),
+            note(IssueKind::OverBudget, "third"),
+            note(IssueKind::Cancelled, "fourth"),
+        ];
+        let item = status_item(&notes).expect("a status item");
+        let EvidenceContent::Text(text) = &item.content else {
+            panic!("text");
+        };
+        assert_eq!(text.matches("issue.").count(), 3, "three notes: {text}");
+        assert!(
+            text.contains("issues.more: 1"),
+            "the rest is counted: {text}"
+        );
+        assert_eq!(
+            text.matches("empty (unreadable): first").count(),
+            1,
+            "a repeated note is kept once: {text}"
         );
     }
 

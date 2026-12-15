@@ -33,6 +33,25 @@ use crate::ui_tree::{MAX_TEXT_CHARS, issue_from};
 /// The reader and `provenance.tool` name for the generic live-text read.
 pub const SCREEN_TEXT_TOOL: &str = "screen_text_reader";
 
+/// Why a read found no text, in the word the panel and the model both read: the app has nothing
+/// to give, or the read could not happen. The two must not be reported as the same miss.
+#[derive(Clone, Copy)]
+enum Miss {
+    /// The app reports no content: a zero-length document, an empty page, no open document.
+    Empty,
+    /// The read channel failed or does not exist: no text pattern, no range, a driver error.
+    Unreadable,
+}
+
+impl Miss {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::Unreadable => "unreadable",
+        }
+    }
+}
+
 /// Reads the captured window's live document text through the driver it was constructed with,
 /// falling back to WPS Writer's COM object model when UI Automation exposes no document.
 pub struct LiveTextReader {
@@ -64,7 +83,7 @@ impl LiveTextReader {
         match self.driver.window_exists(window, live.pid) {
             Ok(false) => Some(Issue::new(
                 IssueKind::Downgraded,
-                format!("{SCREEN_TEXT_TOOL} found no text: the captured window was closed"),
+                miss_message(Miss::Unreadable, "the captured window was closed"),
             )),
             _ => None,
         }
@@ -101,14 +120,31 @@ impl LiveTextReader {
                     .map_err(|issue| ReaderFailure::spent(issue, spent(started)))?;
                 match selection {
                     WordContentRead::Slice(slice) if !slice.text.trim().is_empty() => slice,
-                    _ => return Err(no_text(started, "WPS Writer returned no document text")),
+                    // Both the page and the selection are empty: WPS answered, and the answer
+                    // is an empty document, not a failed read.
+                    _ => {
+                        return Err(no_text(
+                            started,
+                            Miss::Empty,
+                            "WPS Writer's document is empty",
+                        ));
+                    }
                 }
             }
+            // No open document is nothing to read, not a read that failed.
             WordContentRead::NoDocument => {
-                return Err(no_text(started, "WPS Writer has no document open"));
+                return Err(no_text(
+                    started,
+                    Miss::Empty,
+                    "WPS Writer has no document open",
+                ));
             }
             WordContentRead::NotWord => {
-                return Err(no_text(started, "the captured app exposes no document"));
+                return Err(no_text(
+                    started,
+                    Miss::Unreadable,
+                    "the captured app exposes no document",
+                ));
             }
         };
         // Follow the page slice by slice to the reader's bound: one COM page is at most a
@@ -214,6 +250,7 @@ impl LiveTextReader {
     fn read_wps_or(
         &self,
         context: &ReaderContext,
+        miss: Miss,
         message: &str,
         started: Instant,
         cancel: &Cancel,
@@ -221,7 +258,7 @@ impl LiveTextReader {
         if matches!(wps_app(context), Some(WpsApp::Writer)) {
             self.read_wps(context, started, cancel)
         } else {
-            Err(no_text(started, message))
+            Err(no_text(started, miss, message))
         }
     }
 }
@@ -277,6 +314,7 @@ impl Reader for LiveTextReader {
         else {
             return Err(no_text(
                 started,
+                Miss::Unreadable,
                 "the captured app has no process id, so the read cannot be bound",
             ));
         };
@@ -315,7 +353,13 @@ impl Reader for LiveTextReader {
             ));
         }
         let Some(text) = document else {
-            return self.read_wps_or(context, "the captured window is gone", started, cancel);
+            return self.read_wps_or(
+                context,
+                Miss::Unreadable,
+                "the driver returned no document",
+                started,
+                cancel,
+            );
         };
         match text.mode {
             DocumentTextMode::Password => Err(ReaderFailure::spent(
@@ -327,25 +371,36 @@ impl Reader for LiveTextReader {
                 ),
                 spent(started),
             )),
+            // No text pattern anywhere in the window: the channel itself is missing.
             DocumentTextMode::NoPattern => self.read_wps_or(
                 context,
-                "the captured window exposes no document text",
+                Miss::Unreadable,
+                "the window exposes no document text channel",
                 started,
                 cancel,
             ),
-            DocumentTextMode::Text => {
-                let body = text.document.clone().unwrap_or_default();
-                if body.trim().is_empty() {
-                    self.read_wps_or(
-                        context,
-                        "the captured window exposes no document text",
-                        started,
-                        cancel,
-                    )
-                } else {
-                    Ok(self.uia_report(context, &text, body))
+            // A text pattern answered. A range that exists but is empty is the app reporting an
+            // empty document; a range that does not exist is a read that did not happen, and the
+            // two must not share one message.
+            DocumentTextMode::Text => match text.document.as_deref() {
+                Some(body) if !body.trim().is_empty() => {
+                    Ok(self.uia_report(context, &text, body.to_owned()))
                 }
-            }
+                Some(_) => self.read_wps_or(
+                    context,
+                    Miss::Empty,
+                    "the document is empty",
+                    started,
+                    cancel,
+                ),
+                None => self.read_wps_or(
+                    context,
+                    Miss::Unreadable,
+                    "the document text channel returned no range",
+                    started,
+                    cancel,
+                ),
+            },
         }
     }
 }
@@ -371,12 +426,18 @@ fn window_name(context: &ReaderContext) -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-fn no_text(started: Instant, message: &str) -> ReaderFailure {
+/// The one wording of a miss: the panel shows it and the model reads it, so the status word is
+/// part of the message rather than a separate field no consumer joins.
+fn miss_message(miss: Miss, message: &str) -> String {
+    format!(
+        "{SCREEN_TEXT_TOOL} found no text ({}): {message}",
+        miss.label()
+    )
+}
+
+fn no_text(started: Instant, miss: Miss, message: &str) -> ReaderFailure {
     ReaderFailure::spent(
-        Issue::new(
-            IssueKind::Downgraded,
-            format!("{SCREEN_TEXT_TOOL} found no text: {message}"),
-        ),
+        Issue::new(IssueKind::Downgraded, miss_message(miss, message)),
         spent(started),
     )
 }
@@ -566,6 +627,10 @@ mod tests {
             failure.issue.message.contains("no document open"),
             "{failure:?}"
         );
+        assert!(
+            failure.issue.message.contains("(empty)"),
+            "no open document is nothing to read: {failure:?}"
+        );
     }
 
     #[test]
@@ -578,7 +643,40 @@ mod tests {
             failure.issue.message.contains("no document text"),
             "{failure:?}"
         );
+        assert!(
+            failure.issue.message.contains("(unreadable)"),
+            "a missing text channel is not an empty document: {failure:?}"
+        );
         assert!(failure.spent.time.is_some());
+    }
+
+    #[test]
+    fn an_empty_uia_document_is_reported_as_empty_not_unreadable() {
+        // The driver found a text pattern and its range is zero-length: the app answered, and
+        // the answer is "nothing here". A reader that called this unreadable would send the
+        // model looking for a failure that did not happen.
+        let failure = reader(text(None, "   "))
+            .read(&context(), Budget::default(), &Cancel::default())
+            .expect_err("an empty read is not evidence");
+        assert!(failure.issue.message.contains("(empty)"), "{failure:?}");
+        assert!(
+            !failure.issue.message.contains("(unreadable)"),
+            "{failure:?}"
+        );
+    }
+
+    #[test]
+    fn a_uia_range_that_does_not_exist_is_unreadable() {
+        // The text pattern exists but `DocumentRange`/`GetText` failed: no range was read at
+        // all, which is a failed read rather than an empty document.
+        let failure = reader(text_without_range())
+            .read(&context(), Budget::default(), &Cancel::default())
+            .expect_err("a missing range is not evidence");
+        assert!(
+            failure.issue.message.contains("(unreadable)"),
+            "{failure:?}"
+        );
+        assert!(!failure.issue.message.contains("(empty)"), "{failure:?}");
     }
 
     #[test]
@@ -692,6 +790,16 @@ mod tests {
     fn no_pattern() -> DocumentText {
         DocumentText {
             mode: DocumentTextMode::NoPattern,
+            selection: None,
+            selection_truncated: false,
+            document: None,
+            document_truncated: false,
+        }
+    }
+
+    fn text_without_range() -> DocumentText {
+        DocumentText {
+            mode: DocumentTextMode::Text,
             selection: None,
             selection_truncated: false,
             document: None,

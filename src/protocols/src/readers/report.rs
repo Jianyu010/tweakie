@@ -989,7 +989,9 @@ fn confidence_name(confidence: Confidence) -> &'static str {
     }
 }
 
-fn issue_kind_name(kind: IssueKind) -> &'static str {
+/// The kebab-case name of an issue kind in the block's `issue.<n>.<kind>` lines. Public so a
+/// producer outside this module (the Probe's status item) uses the same names.
+pub fn issue_kind_name(kind: IssueKind) -> &'static str {
     match kind {
         IssueKind::Unsupported => "unsupported",
         IssueKind::PermissionDenied => "permission-denied",
