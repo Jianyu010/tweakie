@@ -417,9 +417,9 @@ fn find_documents(element: &CFRetained<AXUIElement>, depth: u32, walk: &mut Find
 /// The text of a web area or document: its static-text leaves joined by newlines, bounded.
 ///
 /// A head read stops as soon as it has `max_chars`. A tail read walks to the document's end and
-/// keeps only the last `max_chars`, so a long page keeps its newest text; if the walk itself hits
-/// a node, depth or time cap it did not reach the end, so the window is not reported as a tail and
-/// the caller never labels a middle chunk as the newest text.
+/// keeps the last `max_chars`, so a long page keeps its newest text, while also keeping the true
+/// head window: if the walk hits a node, depth or time cap it did not reach the end, the head is
+/// returned as a truncated non-tail window and the model never receives a middle chunk.
 fn web_document(element: &AXUIElement, max_chars: usize, from_end: bool) -> Option<DocumentText> {
     let mut walk = TextWalk {
         text: String::new(),
@@ -434,16 +434,21 @@ fn web_document(element: &AXUIElement, max_chars: usize, from_end: bool) -> Opti
     };
     collect_static_text(element, 0, &mut walk);
     if walk.from_end {
-        let text: String = walk.tail.into_iter().collect();
-        if text.trim().is_empty() {
+        let incomplete = walk.incomplete;
+        let tail: String = walk.tail.into_iter().collect();
+        if !incomplete && !tail.trim().is_empty() {
+            return Some(text_document(tail, walk.truncated, true));
+        }
+        // The walk stopped before the end, so the tail buffer holds a middle chunk, not the
+        // newest text; or the tail is only whitespace while earlier text exists. Hand back the
+        // true head window, marked truncated, rather than a middle chunk labelled as the head.
+        if walk.text.trim().is_empty() {
             return None;
         }
-        // A walk that stopped at a cap did not reach the end, so this is not the document's
-        // tail; it is reported as truncated and the report keeps its anchor at the head.
         return Some(text_document(
-            text,
-            walk.truncated || walk.incomplete,
-            !walk.incomplete,
+            walk.text,
+            walk.truncated || incomplete,
+            false,
         ));
     }
     if walk.text.trim().is_empty() {
@@ -454,7 +459,7 @@ fn web_document(element: &AXUIElement, max_chars: usize, from_end: bool) -> Opti
 
 struct TextWalk {
     text: String,
-    /// The last `max_chars` characters in a tail read; the head text is unused then.
+    /// The last `max_chars` characters in a tail read.
     tail: VecDeque<char>,
     chars: usize,
     max: usize,
@@ -525,6 +530,9 @@ fn append(walk: &mut TextWalk, value: &str) {
     if value.trim().is_empty() {
         return;
     }
+    // A tail read keeps both windows: the head is the fallback when the walk cannot reach the
+    // document's end, the tail is the usual result.
+    append_head(walk, value);
     if walk.from_end {
         if !walk.tail.is_empty() {
             push_tail(walk, '\n');
@@ -532,8 +540,11 @@ fn append(walk: &mut TextWalk, value: &str) {
         for character in value.chars() {
             push_tail(walk, character);
         }
-        return;
     }
+}
+
+/// Append to the head window, capped at `max`; a character left out marks the window truncated.
+fn append_head(walk: &mut TextWalk, value: &str) {
     if walk.chars >= walk.max {
         walk.truncated = true;
         return;

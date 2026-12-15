@@ -1084,15 +1084,27 @@ fn text_document_tail(range: &IUIAutomationTextRange, max_chars: usize) -> Optio
         return None;
     }
     let ask = i32::try_from(max_chars).unwrap_or(i32::MAX);
-    // Walk the start back toward the document start; a shorter document stops at that start.
+    // Walk the start back toward the document start; a shorter document stops at that start. A
+    // provider that reports success without moving leaves the range collapsed at the end: there
+    // is no tail to return, and the caller must read the head instead of an empty document.
     // SAFETY: moves an endpoint of the private range; no state is changed.
-    unsafe { tail.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -ask) }
-        .ok()?;
+    let moved = unsafe {
+        tail.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -ask)
+    }
+    .ok()?;
+    if moved <= 0 {
+        return None;
+    }
     // SAFETY: reads text from the private range; the fetch is capped.
     let Ok(text) = (unsafe { tail.GetText(ask_units(max_chars)) }) else {
         return None;
     };
     let (out, cut) = bounded_prefix(&text.to_string(), max_chars);
+    // A whitespace-only tail says nothing; the token-bearing text is before it, so the head read
+    // is the honest window.
+    if out.trim().is_empty() {
+        return None;
+    }
     // A start past the document start means earlier text was left out. An unreadable comparison
     // cannot prove the window reaches the document start, so it is reported as truncated.
     let truncated = cut

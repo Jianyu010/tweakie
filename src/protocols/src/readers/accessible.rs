@@ -218,28 +218,40 @@ impl LiveTextReader {
         text: &DocumentText,
         body: String,
     ) -> ReaderReport {
-        let (body, redacted) = redact::redact_secrets(&body);
+        let (body, mut redacted) = redact::redact_secrets(&body);
         let selection = text
             .selection
             .as_deref()
             .map(redact::redact_secrets)
-            .filter(|(selection, _)| {
-                let selection = selection.trim();
-                !selection.is_empty() && body.contains(selection)
-            });
-        let truncated = text.document_truncated;
+            .filter(|(selection, _)| !selection.trim().is_empty());
+        // A window read from the document end cannot contain a passage above it. The highlighted
+        // text is what the user pointed at, so it becomes the body and keeps the selection anchor
+        // instead of the tail silently winning; the passage still travels in full when its own
+        // read was not truncated.
+        let selection_outside = selection
+            .as_ref()
+            .is_some_and(|(selection, _)| !body.contains(selection.as_str()));
+        let (body, truncated, from_end) = match selection.as_ref() {
+            Some((selection, _)) if selection_outside => {
+                (selection.clone(), text.selection_truncated, false)
+            }
+            _ => (body, text.document_truncated, text.document_from_end),
+        };
+        if let Some((_, masked)) = &selection {
+            redacted |= *masked;
+        }
         let mut report = base_report(context, "uia-document")
             .content_window(body, MAX_TEXT_CHARS)
             .content_already_truncated(truncated)
             // Only a window the driver really read from the document end may claim the tail; a
             // provider that ignored the direction returns a head prefix.
-            .content_from_end(text.document_from_end)
+            .content_from_end(from_end)
             .confidence(if truncated {
                 Confidence::Low
             } else {
                 Confidence::High
             });
-        if redacted || selection.as_ref().is_some_and(|(_, masked)| *masked) {
+        if redacted {
             report = report.redaction(RedactionStatus::Applied {
                 rule: redact::RULE.into(),
             });
@@ -545,6 +557,26 @@ mod tests {
             evidence.redaction.status,
             RedactionStatus::Applied { .. }
         ));
+    }
+
+    #[test]
+    fn a_selection_above_the_tail_window_becomes_the_body() {
+        // The driver read only the document end; the highlighted passage is earlier. The
+        // selection is what the user pointed at, so it wins instead of the tail.
+        let mut document = text(Some("older highlighted line"), "newest tail text");
+        document.document_from_end = true;
+        document.document_truncated = true;
+        let mut report = reader(document)
+            .read(&context(), Budget::default(), &Cancel::default())
+            .expect("a report");
+        assert_eq!(report.preferred_anchor(), BodyAnchor::Selection);
+        assert_eq!(report.content(), "older highlighted line");
+        let (body, anchor) = report.slice_body(BodyAnchor::Selection, 100);
+        assert_eq!(anchor, BodyAnchor::Selection);
+        assert_eq!(body, "older highlighted line");
+        let rendered = report.render();
+        assert!(rendered.contains("content.anchor: selection"), "{rendered}");
+        assert!(!rendered.contains("newest tail text"), "{rendered}");
     }
 
     #[test]

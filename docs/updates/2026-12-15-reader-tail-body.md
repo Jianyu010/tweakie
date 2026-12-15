@@ -17,13 +17,18 @@
   therefore keeps its newest characters instead of its oldest. A read that can only page forward
   (WPS COM, or a provider that cannot move a range) returns a head window, and the report then
   stays at the head instead of mislabelling a head prefix as `tail`; a `tail` slice requested for
-  any other kind or for a head-prefixed report degrades to `head` with a note.
+  any other kind or for a head-prefixed report degrades to `head` with a note. A Windows tail read
+  that moves zero units, or whose window is only whitespace, falls back to the prefix; a macOS
+  tail walk that stops at a node, depth or time cap returns its true head window rather than a
+  middle chunk, and a selection outside the read window becomes the body and keeps the selection
+  anchor instead of losing to the tail.
 
   Unit tests cover the tail slice over a longer window, a short screen-text body kept whole, the
   screen-text anchor preference, a driver tail read versus a head-prefixed read, the WPS
-  forward-only page, the kind and direction gates, and the `tail` label round-tripping through the
-  reader block. The local gates pass: `cargo fmt --all --check`; `cargo clippy --workspace
-  --all-targets --locked -- -D warnings`; `cargo test --workspace --locked` (2,615 passed, 19
-  ignored); and, with `PYTHONUTF8=1 py -3.12`, `scripts/ci_layers.py` (19 crates),
-  `scripts/ci_usecases.py` (7 scenarios, 63 cases) and the script tests (382 passed).
+  forward-only page, an out-of-window selection keeping its anchor, the kind and direction gates,
+  and the `tail` label round-tripping through the reader block. The local gates pass: `cargo fmt
+  --all --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings`; `cargo test
+  --workspace --locked` (2,616 passed, 19 ignored); and, with `PYTHONUTF8=1 py -3.12`,
+  `scripts/ci_layers.py` (19 crates), `scripts/ci_usecases.py` (7 scenarios, 63 cases) and the
+  script tests (382 passed).
   - Closes [#583](https://github.com/Jianyu010/tweakie/issues/583), part of #205.
