@@ -231,6 +231,9 @@ impl LiveTextReader {
         let mut report = base_report(context, "uia-document")
             .content_window(body, MAX_TEXT_CHARS)
             .content_already_truncated(truncated)
+            // Only a window the driver really read from the document end may claim the tail; a
+            // provider that ignored the direction returns a head prefix.
+            .content_from_end(text.document_from_end)
             .confidence(if truncated {
                 Confidence::Low
             } else {
@@ -329,6 +332,9 @@ impl Reader for LiveTextReader {
                 .as_ref()
                 .and_then(|live| live.process_started_at),
             max_chars: MAX_TEXT_CHARS as u32,
+            // Screen text reads top to bottom, so the newest part of a chat, log or editor is at
+            // the end; a long document must keep that end rather than its oldest characters.
+            from_end: true,
         };
         // One blocking driver call; the registry checks the budget and cancel before and after.
         let document = match self.driver.document_text(&request) {
@@ -468,7 +474,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use contracts::EvidenceContent;
+    use contracts::{BodyAnchor, EvidenceContent};
     use driver::{
         CursorPosition, DisplayId, DriverError, FocusedApp, HotKey, HotKeyCallback, HotKeyId,
         InputAction, Permission, PermissionStatus, Platform, Result as DriverResult, Screenshot,
@@ -735,6 +741,34 @@ mod tests {
         assert_eq!(request.expected_window, Some(driver::WindowId(7)));
         assert_eq!(request.expected_started_at, Some(900));
         assert_eq!(request.max_chars, MAX_TEXT_CHARS as u32);
+        // The newest screen text is at the document end, so the read asks for it.
+        assert!(request.from_end);
+    }
+
+    #[test]
+    fn a_driver_tail_read_prefers_the_tail_and_a_head_read_does_not() {
+        let tail = reader(text(None, "newest body"))
+            .read(&context(), Budget::default(), &Cancel::default())
+            .expect("a report");
+        assert_eq!(tail.preferred_anchor(), BodyAnchor::Tail);
+
+        let mut head = text(None, "oldest body");
+        head.document_from_end = false;
+        let head = reader(head)
+            .read(&context(), Budget::default(), &Cancel::default())
+            .expect("a report");
+        assert_eq!(head.preferred_anchor(), BodyAnchor::Head);
+    }
+
+    #[test]
+    fn a_wps_page_read_stays_at_the_head() {
+        let driver = Arc::new(FakeDriver::new(Ok(Some(no_pattern()))));
+        let wps = FakeWps::new(Some(wps_snapshot()));
+        let reader = LiveTextReader::with_wps(driver, wps.reader());
+        let report = reader
+            .read(&wps_context(), Budget::default(), &Cancel::default())
+            .expect("a report");
+        assert_eq!(report.preferred_anchor(), BodyAnchor::Head);
     }
 
     #[test]
@@ -815,6 +849,8 @@ mod tests {
             selection_truncated: false,
             document: Some(document.to_owned()),
             document_truncated: false,
+            // The screen-text read asks the driver for the document's end.
+            document_from_end: true,
         }
     }
 
@@ -825,6 +861,7 @@ mod tests {
             selection_truncated: false,
             document: None,
             document_truncated: false,
+            document_from_end: false,
         }
     }
 
@@ -835,6 +872,7 @@ mod tests {
             selection_truncated: false,
             document: None,
             document_truncated: false,
+            document_from_end: false,
         }
     }
 
@@ -845,6 +883,7 @@ mod tests {
             selection_truncated: false,
             document: None,
             document_truncated: false,
+            document_from_end: false,
         }
     }
 

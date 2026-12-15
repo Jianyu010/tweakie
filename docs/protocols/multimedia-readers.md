@@ -205,7 +205,10 @@ registry records one `Downgraded` note per skipped fallback instead of running i
 the context title), `content.origin=app-live`, `content.freshness=live` and
 `content.position_alignment=same-source`; truncation lowers confidence. The dialogue body window
 slices screen text from the tail (`content.anchor: tail`) because the newest part of a chat, log
-or editor is at the end; a selection still takes its own anchor. Windows reads through
+or editor is at the end. The driver reads the document from its end, so a long document keeps its
+newest characters rather than its oldest; a read that can only page forward from the start (WPS
+COM, or a provider that cannot move a range) is labelled `head` instead of claiming a tail it
+does not have. A selection still takes its own anchor. Windows reads through
 UIA and macOS through the Accessibility tree; a platform without either returns an unsupported
 issue. The read is bound to the context app's process id: a foreground change between context
 capture and the tree read is refused rather than returning another app's text. A secure text

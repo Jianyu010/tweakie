@@ -1065,6 +1065,10 @@ pub struct DocumentTextRequest {
     pub expected_started_at: Option<u64>,
     /// The most characters of the document to return; a driver clamps it to its own bound.
     pub max_chars: u32,
+    /// Read the document's end instead of its start: a screen read's newest text is at the end,
+    /// so a long document keeps its last characters rather than its first. The result's
+    /// `document_from_end` says whether the driver could honour it.
+    pub from_end: bool,
 }
 
 /// One bounded accessibility read of a captured window's focused document.
@@ -1076,10 +1080,17 @@ pub struct DocumentText {
     pub selection: Option<String>,
     /// The selection continued past the requested bound; `selection` is its prefix.
     pub selection_truncated: bool,
-    /// Up to the requested characters of the document from its start.
+    /// Up to the requested characters of the document from its start, or its end when
+    /// `document_from_end` is set.
     pub document: Option<String>,
-    /// The document continued past the requested bound; `document` is its prefix.
+    /// More of the document lies beyond the window: after it for a head read, before it for a
+    /// tail read.
     pub document_truncated: bool,
+    /// `document` is the document's end rather than its start. False when the driver read from
+    /// the head or could not prove the window reaches the end, including when it could not
+    /// honour a `from_end` request; the caller must only report a tail anchor for a window that
+    /// really came from the end.
+    pub document_from_end: bool,
 }
 
 /// What the accessibility read found on the focused element.

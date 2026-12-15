@@ -234,7 +234,7 @@ pub enum BodyAnchor {
     Page { page: u32 },             // position.page
     Line { line: u64 },             // position.line
     Timecode { anchor_s: f64 },     // position.*_anchor_s（视频/音频窗口已按时间居中）
-    Tail,                           // screen-text：正文末尾 N 字（聊天/日志/编辑器的新内容在底部）
+    Tail,                           // screen-text：正文末尾 N 字（聊天/日志/编辑器的新内容在底部；窗口必须真的来自文档末尾）
     Head,                           // 以上都无 / 锚点缺失时的退路
 }
 ```
@@ -246,7 +246,8 @@ pub enum BodyAnchor {
 2. position.viewport_scroll_pct 存在     → Viewport
 3. position.page / line / *_anchor_s 存在 → 该位置往后 N 字
    （视频/音频的窗口本身已按时间居中，取前 N 字）
-4. screen-text                          → Tail，正文末尾 N 字
+4. screen-text 且窗口来自文档末尾       → Tail，正文末尾 N 字
+   （只能从头部前向读的通道——如 WPS COM——退回 Head，不冒充 tail）
 5. 以上都无                             → Head，正文开头 N 字
 6. content 为空                         → reader = None → 走图兜底（§2.4.1②）
 ```
@@ -342,7 +343,7 @@ v1 稿的 `jpeg: Vec<u8>` 与 §6"字节走 `FetchMedia`"直接矛盾（内联�
 | 判读总开关 `enabled` | 关 | — | 是否把正文发到云端 |
 | 判读间隔 `look-every-secs` | 900 | 60–3600 | 频率、费用 |
 | 判读正文 `body-chars` | 400 | 200–2000 | 每次输入量 |
-| 对话正文 `dialogue-body-chars` | 3000 | 400–4000 | 对话输入量 |
+| 对话正文 `dialogue-body-chars` | 3000 | 300–6000 | 对话输入量 |
 | 正文环 `text-span-chars` | 400 | 200–800 | 环内每份上限 |
 | 正文环 `text-span-keep` | 6 | 3–12 | 环份数（盖住一个判读间隔） |
 | 正文环 `text-span-settle-secs` | 5 | 2–30 | 稳定窗口 |

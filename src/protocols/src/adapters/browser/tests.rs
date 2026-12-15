@@ -44,6 +44,7 @@ fn text(selection: Option<&str>, document: &str) -> DocumentText {
         selection_truncated: false,
         document: Some(document.to_owned()),
         document_truncated: false,
+        document_from_end: false,
     }
 }
 
@@ -522,6 +523,7 @@ fn an_absent_text_pattern_is_unsupported() {
         selection_truncated: false,
         document: None,
         document_truncated: false,
+        document_from_end: false,
     });
     let issue = reader
         .read(&chrome(), None, None, None, None, &Cancel::default())
@@ -538,6 +540,7 @@ fn a_password_field_is_refused() {
         selection_truncated: false,
         document: None,
         document_truncated: false,
+        document_from_end: false,
     });
     let issue = reader
         .read(&chrome(), None, None, None, None, &Cancel::default())
