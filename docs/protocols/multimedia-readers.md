@@ -203,7 +203,9 @@ when no specific reader produced evidence. When a specific reader did produce ev
 registry records one `Downgraded` note per skipped fallback instead of running it. A
 `screen-text` report has `locator.type=none`, `position.window=<window title>` (falling back to
 the context title), `content.origin=app-live`, `content.freshness=live` and
-`content.position_alignment=same-source`; truncation lowers confidence. Windows reads through
+`content.position_alignment=same-source`; truncation lowers confidence. The dialogue body window
+slices screen text from the tail (`content.anchor: tail`) because the newest part of a chat, log
+or editor is at the end; a selection still takes its own anchor. Windows reads through
 UIA and macOS through the Accessibility tree; a platform without either returns an unsupported
 issue. The read is bound to the context app's process id: a foreground change between context
 capture and the tree read is refused rather than returning another app's text. A secure text

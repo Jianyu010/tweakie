@@ -405,6 +405,7 @@ fn anchor_label(anchor: BodyAnchor) -> String {
         BodyAnchor::Page { page } => format!("page {page}"),
         BodyAnchor::Line { line } => format!("line {line}"),
         BodyAnchor::Timecode { anchor_s } => format!("at {anchor_s:.0}s"),
+        BodyAnchor::Tail => "end".into(),
         BodyAnchor::Head => "start".into(),
     }
 }

@@ -451,6 +451,8 @@ impl ReaderReport {
     /// The anchor this report most plausibly means (spec §2.4): selection, then viewport, then
     /// page, then line, then timecode, else the head. Each anchor is gated by its reader kind, so
     /// a PDF is never sliced by a `line` key and a web page is never sliced by a `page` key.
+    /// Screen text is read top to bottom and its newest part is at the end, so it prefers the
+    /// tail.
     ///
     /// A web page whose ratio is missing or not finite (a page that cannot scroll reports NaN)
     /// still has a viewport when the live marker is present; it is offered as
@@ -493,7 +495,7 @@ impl ReaderReport {
                     return BodyAnchor::Timecode { anchor_s };
                 }
             }
-            ReaderKind::ScreenText => {}
+            ReaderKind::ScreenText => return BodyAnchor::Tail,
         }
         BodyAnchor::Head
     }
@@ -661,6 +663,9 @@ impl ReaderReport {
                 // The caption/transcript window is already centered on the moment.
                 Some((0, BodyAnchor::Timecode { anchor_s: reported }))
             }
+            // Screen text runs top to bottom, so the newest part of a chat, log or editor is the
+            // tail; keep a full window there and leave the earlier text behind.
+            BodyAnchor::Tail => Some((len.saturating_sub(cap), BodyAnchor::Tail)),
             BodyAnchor::Head => Some((0, BodyAnchor::Head)),
         }
     }
@@ -940,6 +945,7 @@ pub fn anchor_label(anchor: BodyAnchor) -> String {
         BodyAnchor::Page { page } => format!("page:{page}"),
         BodyAnchor::Line { line } => format!("line:{line}"),
         BodyAnchor::Timecode { anchor_s } => format!("timecode:{anchor_s}"),
+        BodyAnchor::Tail => "tail".into(),
         BodyAnchor::Head => "head".into(),
     }
 }
@@ -1402,6 +1408,32 @@ mod tests {
     }
 
     #[test]
+    fn a_screen_text_body_keeps_the_end_of_the_window() {
+        // Chat, log and editor text runs top to bottom; the newest part is the tail, not the
+        // oldest part the head window would return.
+        let mut report = ReaderReport::new(ReaderKind::ScreenText, ReaderLocator::none())
+            .position("window", "Terminal")
+            .content_window(format!("oldest {} newest", "middle ".repeat(40)), 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Tail, 20);
+        assert_eq!(anchor, BodyAnchor::Tail);
+        assert_eq!(body.chars().count(), 20);
+        assert!(body.ends_with("newest"), "{body}");
+        assert_eq!(report.content_total_chars, 294);
+        assert_eq!(report.content_included_chars, 20);
+        assert!(report.content_truncated);
+    }
+
+    #[test]
+    fn a_short_screen_text_body_is_kept_whole_from_the_tail() {
+        let mut report = ReaderReport::new(ReaderKind::ScreenText, ReaderLocator::none())
+            .content_window("short text", 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Tail, 100);
+        assert_eq!(anchor, BodyAnchor::Tail);
+        assert_eq!(body, "short text");
+        assert!(!report.content_truncated);
+    }
+
+    #[test]
     fn slicing_reuses_the_content_accounting() {
         let mut report = ReaderReport::new(
             ReaderKind::Document,
@@ -1508,7 +1540,7 @@ mod tests {
         let screen = ReaderReport::new(ReaderKind::ScreenText, ReaderLocator::none())
             .position("window", "Notepad")
             .content_window("text", 100);
-        assert_eq!(screen.preferred_anchor(), BodyAnchor::Head);
+        assert_eq!(screen.preferred_anchor(), BodyAnchor::Tail);
     }
 
     #[test]

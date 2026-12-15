@@ -132,7 +132,7 @@ pub struct ReaderPart {
     #[serde(default)]
     pub attention: Vec<(String, String)>,
     pub freshness: Freshness,
-    /// At most `body-chars` (default 400 for a look, 1 500 for a dialogue turn); already sliced.
+    /// At most `body-chars` (default 400 for a look, 3 000 for a dialogue turn); already sliced.
     pub body: String,
     /// Total characters in the source, carried from `content_total_chars`; never re-derived.
     pub total_chars: usize,
@@ -155,6 +155,9 @@ pub enum BodyAnchor {
     Line { line: u64 },
     /// `position.*_anchor_s`; the video/audio window is already centred on the time.
     Timecode { anchor_s: f64 },
+    /// The end of the content, where a chat, log or editor keeps its newest text. Used by
+    /// `screen-text`, whose reading order runs top to bottom.
+    Tail,
     /// None of the above, or the anchor was missing: the front of the content.
     #[default]
     Head,
