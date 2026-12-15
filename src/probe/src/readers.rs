@@ -135,8 +135,18 @@ pub fn capture_readers_from(
             .into_iter()
             .map(|issue| optional_note(issue, capture_cancelled)),
     );
+    let mut evidence = captured.evidence;
+    // The observation's bundle is model-visible too (spec §5a), so a capture that kept no item
+    // carries the same status block the hunt rung adds: a miss is never silence on either path.
+    // A cancelled capture is dropped instead: its observation is not published.
+    if !capture_cancelled
+        && evidence.is_empty()
+        && let Some(status) = status_item(&issues)
+    {
+        evidence.push(status);
+    }
     ReaderExtraction {
-        evidence: captured.evidence,
+        evidence,
         issues,
         spent: captured.spent,
     }
@@ -257,11 +267,11 @@ const STATUS_NOTE_CHARS: usize = 200;
 
 static STATUS_HANDLE: AtomicU64 = AtomicU64::new(0);
 
-/// The model-visible answer to a capture that kept no evidence: one compact reader block with
-/// the same notes the panel shows, so the model can say whether the app had nothing to read or
-/// the read failed. The block's body is zero-length (`content.included_chars: 0`), so the
-/// fallback floor, the image reason and the hunt's stop rules still see nothing read; only the
-/// metadata and issue lines reach the model.
+/// The model-visible answer to a capture that kept no evidence, added by both the observation
+/// seam and the hunt rung: one compact reader block with the same notes the panel shows, so the
+/// model can say whether the app had nothing to read or the read failed. The block's body is
+/// zero-length (`content.included_chars: 0`), so the fallback floor, the image reason and the
+/// hunt's stop rules still see nothing read; only the metadata and issue lines reach the model.
 fn status_item(notes: &[Issue]) -> Option<Evidence> {
     let mut unique: Vec<&Issue> = Vec::new();
     for note in notes {
@@ -272,8 +282,25 @@ fn status_item(notes: &[Issue]) -> Option<Evidence> {
     if unique.is_empty() {
         return None;
     }
-    let mut text =
-        format!("schema: {READER_BLOCK_SCHEMA}\nkind: {STATUS_TOOL}\ncontent.included_chars: 0\n");
+    // The documented fixed fields are all present with neutral defaults, so a consumer that
+    // parses the block by contract sees its usual shape; only the body is empty.
+    let mut text = format!(
+        "schema: {READER_BLOCK_SCHEMA}\n\
+         kind: {STATUS_TOOL}\n\
+         source.saved: unknown\n\
+         source.dirty_source: none\n\
+         locator.type: none\n\
+         locator.value: \n\
+         locator.confidence: low\n\
+         position: unknown\n\
+         attention: unknown\n\
+         content.freshness: unknown\n\
+         content.origin: none\n\
+         content.position_alignment: unknown\n\
+         content.chars: 0\n\
+         content.included_chars: 0\n\
+         content.truncated: false\n"
+    );
     for (index, note) in unique.iter().take(STATUS_NOTES).enumerate() {
         let _ = writeln!(
             text,
@@ -729,7 +756,9 @@ mod tests {
         let mut request = request();
         request.budget.time = Some(Duration::from_millis(5));
         let out = capture_readers(&registry(reader), &driver, &request, &Cancel::default());
-        assert!(out.evidence.is_empty());
+        // No reader body survives, so the capture keeps only its status block.
+        assert_eq!(out.evidence.len(), 1);
+        assert!(crate::api::first_body(&out.evidence).is_none());
         // The same 5 ms bounds the context read and the reader, so the note is `OverBudget`
         // whether the budget ran out before the reader or while it slept; the call count would be
         // timing-dependent and is covered deterministically by the registry's own late-reader
@@ -744,11 +773,22 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_reader_only_adds_an_issue() {
+    fn a_failed_reader_only_adds_an_issue_and_a_status_item() {
         let reader = Arc::new(FakeReader::new("pdf_reader", Behavior::Fail));
         let driver = FakeDriver::default();
         let out = capture_readers(&registry(reader), &driver, &request(), &Cancel::default());
-        assert!(out.evidence.is_empty());
+        // The observation bundle is model-visible, so the failure is not silence: the one kept
+        // item is the zero-body status block naming the note.
+        assert_eq!(out.evidence.len(), 1);
+        let EvidenceContent::Text(text) = &out.evidence[0].content else {
+            panic!("a text status block: {:?}", out.evidence[0].content);
+        };
+        assert!(text.contains("kind: capture"), "{text}");
+        assert!(
+            text.contains("issue.0.downgraded: fake reader failed"),
+            "{text}"
+        );
+        assert!(crate::api::first_body(&out.evidence).is_none());
         assert_eq!(out.issues.len(), 1);
         assert_eq!(
             out.issues[0].kind,
@@ -763,7 +803,8 @@ mod tests {
         let reader = Arc::new(FakeReader::new("pdf_reader", Behavior::Expire));
         let driver = FakeDriver::default();
         let out = capture_readers(&registry(reader), &driver, &request(), &Cancel::default());
-        assert!(out.evidence.is_empty());
+        assert_eq!(out.evidence.len(), 1);
+        assert!(crate::api::first_body(&out.evidence).is_none());
         assert_eq!(out.issues.len(), 1);
         assert_eq!(out.issues[0].kind, IssueKind::Downgraded);
     }

@@ -103,7 +103,7 @@ impl LiveTextReader {
         let page = self
             .wps
             .read(context, Some(WordTarget::Page), None, None, None, cancel)
-            .map_err(|issue| ReaderFailure::spent(issue, spent(started)))?;
+            .map_err(|issue| ReaderFailure::spent(unreadable(issue), spent(started)))?;
         let slice = match page {
             WordContentRead::Slice(slice) if !slice.text.trim().is_empty() => slice,
             WordContentRead::Slice(_) | WordContentRead::Empty => {
@@ -117,7 +117,7 @@ impl LiveTextReader {
                         None,
                         cancel,
                     )
-                    .map_err(|issue| ReaderFailure::spent(issue, spent(started)))?;
+                    .map_err(|issue| ReaderFailure::spent(unreadable(issue), spent(started)))?;
                 match selection {
                     WordContentRead::Slice(slice) if !slice.text.trim().is_empty() => slice,
                     // Both the page and the selection are empty: WPS answered, and the answer
@@ -340,7 +340,10 @@ impl Reader for LiveTextReader {
                 {
                     return self.read_wps(context, started, cancel);
                 }
-                return Err(ReaderFailure::spent(issue_from(error), spent(started)));
+                return Err(ReaderFailure::spent(
+                    unreadable(issue_from(error)),
+                    spent(started),
+                ));
             }
         };
         if cancel.is_cancelled() {
@@ -440,6 +443,12 @@ fn no_text(started: Instant, miss: Miss, message: &str) -> ReaderFailure {
         Issue::new(IssueKind::Downgraded, miss_message(miss, message)),
         spent(started),
     )
+}
+
+/// A channel failure wrapped with the miss word but keeping its kind: a driver or COM error is
+/// a read that could not happen, never evidence that the document is empty.
+fn unreadable(issue: Issue) -> Issue {
+    Issue::new(issue.kind, miss_message(Miss::Unreadable, &issue.message))
 }
 
 fn spent(started: Instant) -> Budget {
@@ -701,6 +710,11 @@ mod tests {
             failure.issue.message.contains("document_text"),
             "{failure:?}"
         );
+        // A channel that failed is `unreadable`, never an empty document (#581).
+        assert!(
+            failure.issue.message.contains("(unreadable)"),
+            "{failure:?}"
+        );
         assert!(failure.spent.time.is_some());
     }
 
@@ -739,6 +753,10 @@ mod tests {
             .read(&context(), Budget::default(), &Cancel::default())
             .expect_err("no report");
         assert_eq!(failure.issue.kind, IssueKind::PermissionDenied);
+        assert!(
+            failure.issue.message.contains("(unreadable)"),
+            "{failure:?}"
+        );
     }
 
     fn context() -> ReaderContext {
