@@ -361,9 +361,14 @@ fn window_web_document(
     from_end: bool,
     deadline: Instant,
 ) -> Option<(DocumentText, Option<(String, bool)>)> {
+    // Locating the document is only the first half of the read: reserve half of the caller's
+    // remaining time for the text walk, or a slow window scan can leave every candidate with an
+    // expired deadline and turn a promised head fallback into no document at all.
+    let now = Instant::now();
+    let scan_deadline = now + deadline.saturating_duration_since(now) / 2;
     let mut walk = FindDocuments {
         nodes: 0,
-        deadline,
+        deadline: scan_deadline,
         found: Vec::new(),
     };
     find_documents(window, 0, &mut walk);
