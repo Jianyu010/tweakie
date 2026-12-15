@@ -121,7 +121,7 @@ pub struct RecorderPart {
 pub struct TextSpan {
     pub at: SystemTime,
     pub target: TargetKey,     // app_id + (host | document)
-    pub text: String,          // ≤ text-span-chars（默认 400）；只在内存，随下面的清空策略走
+    pub text: String,          // ≤ text-span-tokens（默认 400）；只在内存，随下面的清空策略走
     pub total_chars: usize,    // 原文总长，"这里还有更多"
     pub anchor: BodyAnchor,    // 这份正文是按什么锚点切的
     pub hash: u64,             // 去重判据（同 target 未变则不新增）；不是替代正文的存储
@@ -149,7 +149,7 @@ pub struct TextSpan {
 - 去重：同 target 且正文 hash 相同则不新增；
 - 可关：`text-ring = false` 时退化为"只有事件"，代价是"刚才那页写了什么"丢失。
 
-**采样器（#384，2026-11-26）**：生产写入端落在 `probe::text_sampler`，UI 进程启动一个写自己的 Recorder；Probe daemon 在启动参数允许时（`--remember-text` / `TWEAKIE_PROBE_REMEMBER_TEXT`，默认关——它读不到 `settings.json`）才启动，写 daemon 自己的 Recorder。判定用三条同时成立的静默——前台窗口、事件环（focus/click/scroll）无新事件、`driver.idle_time()` ≥ `text-span-settle-secs`——然后走与捕获相同的 `read_reader_context` + `ReaderRegistry::capture(..., chars = text-span-chars)`；`TargetKey` 从 reader 的 locator 取（URL 取 host、文件/未保存文档取 path/名字；kind 为 `url` 但解析不出 host 时两项都留空）。同一段静默只读一次（`SampleGate` 记已处理的最新事件时刻），新的焦点/点击/滚动才开启下一段；环在没有新事件的情况下被清空（切换会话、`remember_text` 开关）时 Recorder 的清空计数前进，采样器据此重读当前页。Tweakie 自己的窗口不读，也不消耗这段静默——录制器不为自己的窗口记焦点事件，关掉面板回到同一页时不会有新事件。读取前后都核对 `capture_policy_revision`，期间变了就丢弃正文；pause 不可读、app 被排除、Tweakie 自己的窗口都不读；`remember_text` 关闭时不读。排除判定跟随 driver 的实时 allowlist（设置页已把 never-captured 并进去），不另存一份快照。循环挂在 Recorder 的 focus source 上（事件立刻唤醒，1 s 兜底只查开关与静默时钟），不做内容轮询。`text-span-settle-secs` 在每次等待前从 Recorder 的原子量读取，设置保存即刻生效。
+**采样器（#384，2026-11-26）**：生产写入端落在 `probe::text_sampler`，UI 进程启动一个写自己的 Recorder；Probe daemon 在启动参数允许时（`--remember-text` / `TWEAKIE_PROBE_REMEMBER_TEXT`，默认关——它读不到 `settings.json`）才启动，写 daemon 自己的 Recorder。判定用三条同时成立的静默——前台窗口、事件环（focus/click/scroll）无新事件、`driver.idle_time()` ≥ `text-span-settle-secs`——然后走与捕获相同的 `read_reader_context` + `ReaderRegistry::capture(..., chars = text-span-tokens)`；`TargetKey` 从 reader 的 locator 取（URL 取 host、文件/未保存文档取 path/名字；kind 为 `url` 但解析不出 host 时两项都留空）。同一段静默只读一次（`SampleGate` 记已处理的最新事件时刻），新的焦点/点击/滚动才开启下一段；环在没有新事件的情况下被清空（切换会话、`remember_text` 开关）时 Recorder 的清空计数前进，采样器据此重读当前页。Tweakie 自己的窗口不读，也不消耗这段静默——录制器不为自己的窗口记焦点事件，关掉面板回到同一页时不会有新事件。读取前后都核对 `capture_policy_revision`，期间变了就丢弃正文；pause 不可读、app 被排除、Tweakie 自己的窗口都不读；`remember_text` 关闭时不读。排除判定跟随 driver 的实时 allowlist（设置页已把 never-captured 并进去），不另存一份快照。循环挂在 Recorder 的 focus source 上（事件立刻唤醒，1 s 兜底只查开关与静默时钟），不做内容轮询。`text-span-settle-secs` 在每次等待前从 Recorder 的原子量读取，设置保存即刻生效。
 - **环的份数要盖住一个判读间隔**：K=3 是按 30 秒级切换写的；判读间隔 900 s 时，一个间隔内可能有 3–6 个不同页面，所以 `text-span-keep` 默认 **6**（§11 已不再待定此项）。
 
 **清空时机**（任一发生即整环清空；D6 在 v2 的 pause/allowlist/策略 revision 之外补全了后两条）：
@@ -180,7 +180,7 @@ pub struct ReaderPart {
     pub position: Vec<(String, String)>,   // reader 的真实 key（viewport_scroll_pct / page / line…）
     pub attention: Vec<(String, String)>,  // 现只有 selection
     pub freshness: Freshness,              // live / saved / stale / unknown
-    pub body: String,                      // ≤ body-chars；registry 内已切（§2.7③）
+    pub body: String,                      // ≤ body-tokens；registry 内已切（§2.7③）
     pub total_chars: usize,                // = content_total_chars（report.rs:294），沿用不新造
     pub truncated: bool,                   // = content_truncated 语义
     pub anchor: BodyAnchor,                // 切片实际用的锚点（枚举，见 §2.4）
@@ -214,16 +214,16 @@ pub struct ReaderPart {
 
 **多个 reader 之间是 fallback 链，不是并列**（这条决定载荷里的 `reader` 是怎么来的，原稿漏了）：`ReaderRegistry::capture()`（`registry.rs:309`）先跑所有 `applies()` 为真的具体 reader，**只有当它们都没产出正文时**才跑通用的 `AccessibleTextReader`（它在注册表里排最后，`probe-cli/src/main.rs:334-352` 的注册顺序就是这个用意），跳过时写一条 `Downgraded`（`registry.rs:382-388`）。所以"一个 reader"= **跑一串、取第一个有内容的**，不是"先分类再挑一个"——不需要分类器。
 
-### 2.4 正文切片：把 8–64 KiB 切成 N 字
+### 2.4 正文切片：把 8–64 KiB 切成 N 个估算 token
 
 **真缺口只剩一个**（切片原语），其余今天都有：
 
 | 项 | 现状 | 补法 |
 |---|---|---|
-| 切片原语 | 只有 `content_window(text, max_chars)`，采集时一次截断 | 加 `ReaderReport::slice_body(anchor, chars) -> (String, BodyAnchor)`，返回**实际使用的锚点**（缺失时退 Head 并留痕） |
+| 切片原语 | 只有 `content_window(text, max_chars)`，采集时一次截断 | 加 `ReaderReport::slice_body(anchor, TextBudget) -> (String, BodyAnchor)`，返回**实际使用的锚点**（缺失时退 Head 并留痕）；预算按 `common::tokens` 的估算花，没有按字符切的同类实现 |
 | 只读访问器 | **已有**：`ReaderReport::content()`（`report.rs:440`，随 #302 落地），返回的正是 `render()` 在分隔符之后追加的那段窗口，并有 `content_is_the_window_render_appends` 测试锁定 | 不需要再补 |
 | 锚点不止选区 | `attention` 的 key 只有 `selection` | 切片时同时读 `position`（key 见 §2.3） |
-| 两级上限 | 每 reader 一个：8 KiB（video/audio `:50`）、16 KiB（pdf `:40`）、64 KiB（webpage `:35` / document `:47`）、20 000 字符（ui_tree `:19`）。**没有 4 KiB 这一档** | reader 内部上限不动（还要服务 `expand` 全文）；**载荷层再切** |
+| 两级上限 | reader 的原始窗口是物理上限，按字符计：PDF 页 32 000、web 正文 64 KiB、transcript/captions 32 000、ui_tree 32 000（均从 `MAX_BODY_BUDGET` = 8 000 估算 token 推出）；载荷层再按用户的 token 预算切 | 原始窗口只保证覆盖最大的配置预算（6000 token ≈ 24 000 Latin 字符），读者仍要服务 `expand` 全文；**语义上限只在载荷层用 token** |
 
 锚点是**枚举**，不是 v1 稿的 struct：
 
@@ -234,7 +234,7 @@ pub enum BodyAnchor {
     Page { page: u32 },             // position.page
     Line { line: u64 },             // position.line
     Timecode { anchor_s: f64 },     // position.*_anchor_s（视频/音频窗口已按时间居中）
-    Tail,                           // screen-text：正文末尾 N 字（聊天/日志/编辑器的新内容在底部；窗口必须真的来自文档末尾）
+    Tail,                           // screen-text：正文末尾 N 个估算 token（聊天/日志/编辑器的新内容在底部；窗口必须真的来自文档末尾）
     Head,                           // 以上都无 / 锚点缺失时的退路
 }
 ```
@@ -244,15 +244,15 @@ pub enum BodyAnchor {
 ```
 1. attention.selection 非空             → Selection（天然就是"注意力"）
 2. position.viewport_scroll_pct 存在     → Viewport
-3. position.page / line / *_anchor_s 存在 → 该位置往后 N 字
-   （视频/音频的窗口本身已按时间居中，取前 N 字）
-4. screen-text 且窗口来自文档末尾       → Tail，正文末尾 N 字
+3. position.page / line / *_anchor_s 存在 → 该位置往后 N 个估算 token
+   （视频/音频的窗口本身已按时间居中，取前 N 个估算 token）
+4. screen-text 且窗口来自文档末尾       → Tail，正文末尾 N 个估算 token
    （只能从头部前向读的通道——如 WPS COM——退回 Head，不冒充 tail）
-5. 以上都无                             → Head，正文开头 N 字
+5. 以上都无                             → Head，正文开头 N 个估算 token
 6. content 为空                         → reader = None → 走图兜底（§2.4.1②）
 ```
 
-**长度要分两个数报，而且今天已经做了一半**：`content_total_chars` 与 `content_included_chars`（`report.rs:294-295`，渲染在 `:509-515`）都已经存在，切片后继续沿用，**不要新造字段**。"reader 只拿到 0 字"和"读到 20 万字只给你 400"是两件完全不同的事：前者要落图，后者只要说"这里还有更多"。摘要显示 `正文 400/3.2k`。
+**长度要分三个数报**：`content_total_chars` 与 `content_included_chars`（`report.rs:294-295`，渲染在 `:509-515`）都是事实，切片后继续沿用，**不要新造字符字段**；#585 另加 `content.tokens`，是切完的正文按 `common::tokens` 估算出的 token 数，给正文下限比较、reader 排序、用量记录和 digest 摘录共用。"reader 只拿到 0 字"和"读到 20 万字只给你 400 token"是两件完全不同的事：前者要落图，后者只要说"这里还有更多"。摘要显示 `正文 400/3.2k`（字符，事实）。
 
 #### 2.4.1 四条实现约束（由现有代码决定，不是可选项）
 
@@ -278,7 +278,7 @@ let manifest = on_tier.iter().copied().find(|m| m.side_effect <= MutatesShadowVi
 - **（v1 已修）空正文不出 Low。** `into_evidence`（`report.rs:603-630`）调 `render()`，而 `render()` **永远**输出元数据块 + `---` + 正文窗口，所以即使正文为空，`EvidenceContent::Text` 也非空；`assembler::is_empty`（`assembler.rs:158`）判的是 `text.trim().is_empty()` → **false**；executor 于是走 "answered at the text tier" 分支并 `return`（`executor.rs:214-223`），**截图 rung 不再执行**。
 - **（v3 补）Low 只保证"继续"，不保证"到达"。** executor 对 Low 的定义是"保留该项 + 继续下一层"（`executor.rs:202-213`），但**遇到 Medium/High 就直接返回**（`executor.rs:214-223`）——登录墙网页恰恰是 UiTree 容易给出中置信的场景：正文空的页面 + 一棵有文字的 UI 树，阶梯在 UiTree 就停了，**永远走不到 Screenshot**，"地址和图同时在载荷里"不成立。
 
-所以修法必须是**显式保证**，不能只靠置信度：正文 < `text-floor` 时，executor 在阶梯结束后**强制补跑 Screenshot rung**（无论中间层给过什么置信度；`VisualApp` 场景本来就该出图，不受影响）。落点在 `probe/src/executor.rs`（装配器没有截图能力，`assembler.rs:15-27` 的 imports 里没有任何 capture/media 依赖，改它是改不动的）。**验收断言"最终载荷含图"，而不是只看 `ImagePart.reason`**——这正是 §9 的 D 组要守的。
+所以修法必须是**显式保证**，不能只靠置信度：正文 < `text-floor-tokens` 时，executor 在阶梯结束后**强制补跑 Screenshot rung**（无论中间层给过什么置信度；`VisualApp` 场景本来就该出图，不受影响）。落点在 `probe/src/executor.rs`（装配器没有截图能力，`assembler.rs:15-27` 的 imports 里没有任何 capture/media 依赖，改它是改不动的）。**验收断言"最终载荷含图"，而不是只看 `ImagePart.reason`**——这正是 §9 的 D 组要守的。
 
 净效果对照：登录墙网页、JS-only 页面、无文本层 PDF 会从"有图"退化成"只有一行地址"——正好是 §10 风险 1 那类应用；强制兜底把这个退化堵死。
 
@@ -315,10 +315,10 @@ v1 稿的 `jpeg: Vec<u8>` 与 §6"字节走 `FetchMedia`"直接矛盾（内联�
 | 决定 | 时机 | 判据 | 默认 |
 |---|---|---|---|
 | **拍不拍** | 热键、UI 出现前（不可延后） | 用户图片授权 | `Fallback`：拍 |
-| **发不发** | 装配时（已知正文量） | `body` 为空或 < `text-floor`；或属视觉类应用 | 正文够就不发 |
+| **发不发** | 装配时（已知正文量） | `body` 为空或 < `text-floor-tokens`；或属视觉类应用 | 正文够就不发 |
 | **发哪块** | 装配时 | 前台窗口 rect vs 光标区 | 裁切优先 |
 
-**2026-11-26 落地（P0 / #385）**：一次提问最多带一张图，且只带用户此刻所在的屏幕；Recorder 的更早帧与上一轮的 return tail 帧不随提问发送（它们的事件与文字仍在）。决定点以最终 `ContextBundle` 为准（提问由 hunt bundle 构建，`ImagePart` 只是面板载荷的镜像），所以 reader 的最终正文已经知道；预读已经拿到正文时，hunt 在装配前就用它决定，避免先为一张随后要丢弃的图挤掉文字：`never` 一张不发；`fallback` 只在正文缺失、为空、低于 `text-floor` 或应用属视觉类时发当前屏；`always` 在有图片能力时发当前屏；`supports_images=false` 恒优先。面板的 `ImagePart` 跟随过滤后的请求里**实际保留**的那张图：保留时从 Session 另存的 look `ImagePart` 恢复同一 `MediaRef`（策略清掉镜像后若后续提交改为发图，仍能放回），未保留时清空；最终守卫在放行时也只保留最新一张图（当前屏），用量计数按过滤后的请求统计，因此与实际发送一致。`never` 只承诺"不发"，不承诺"不拍"：UI 出现前的共享抓取路径仍会生成内存快照，把抓取本身也关掉需要 Probe/协议上的开关，另作后续项；界面的选项名也应写成"Never send"，而不是"Never capture"。`dialogue-body-chars` 现在真正传给 reader，替换了原先硬编码的 1500。这三项在设置 → 模型 →“提问时发送的内容”卡片里，与它们的效果同页；主动页不再显示它们。
+**2026-11-26 落地（P0 / #385）**：一次提问最多带一张图，且只带用户此刻所在的屏幕；Recorder 的更早帧与上一轮的 return tail 帧不随提问发送（它们的事件与文字仍在）。决定点以最终 `ContextBundle` 为准（提问由 hunt bundle 构建，`ImagePart` 只是面板载荷的镜像），所以 reader 的最终正文已经知道；预读已经拿到正文时，hunt 在装配前就用它决定，避免先为一张随后要丢弃的图挤掉文字：`never` 一张不发；`fallback` 只在正文缺失、为空、低于 `text-floor-tokens` 或应用属视觉类时发当前屏；`always` 在有图片能力时发当前屏；`supports_images=false` 恒优先。面板的 `ImagePart` 跟随过滤后的请求里**实际保留**的那张图：保留时从 Session 另存的 look `ImagePart` 恢复同一 `MediaRef`（策略清掉镜像后若后续提交改为发图，仍能放回），未保留时清空；最终守卫在放行时也只保留最新一张图（当前屏），用量计数按过滤后的请求统计，因此与实际发送一致。`never` 只承诺"不发"，不承诺"不拍"：UI 出现前的共享抓取路径仍会生成内存快照，把抓取本身也关掉需要 Probe/协议上的开关，另作后续项；界面的选项名也应写成"Never send"，而不是"Never capture"。`dialogue-body-tokens` 现在真正传给 reader，替换了原先硬编码的 1500。这三项在设置 → 模型 →“提问时发送的内容”卡片里，与它们的效果同页；主动页不再显示它们。
 
 判据必须诚实：**driver 没有窗口类名**（`FocusedApp` 只有 name/id/pid/title/document/display/window，`driver/src/lib.rs:361-378`）。所以"视觉类"先用三个现成信号拼：SMTC 正在播放、app_id 名单（放 `rules` 当数据，`AppClass::Visual` 是 v2 要新建的分类，今天 `rules` 里没有）、全屏。注意**全屏不能写成 `VisibleWindow.rect == display`**：`rect` 是 0..=1 的分数矩形（`driver/src/lib.rs:417-418`）、`display` 是 `DisplayId`，两者不可比，要另取显示器尺寸换算。
 
@@ -336,32 +336,34 @@ v1 稿的 `jpeg: Vec<u8>` 与 §6"字节走 `FetchMedia`"直接矛盾（内联�
 
 正文长度、判读间隔、历史深度这类"成本 × 体验"的权衡，进设置由用户调。**本表是 `[proactive]` 的 16 个键**（§7.1 的 `[usage]` 另有 6 键），S0-2 按此冻结、S1-3 按此落地，后面三个 PR 不再改字段名。S6-6 按 #338（2026-11-24 修订）曾把 §4.1 的三个提前触发阈值定名入表（`dwell-first-mins` / `dwell-second-mins` / `idle-return-mins`），扩到 19 键；**#417（2026-11-30）删除全部提前触发，这三个键随之出表，回到 16 键**（旧 `rules.toml` 里的它们由迁移逻辑剥离，不报错）。
 
-**可调（软请求）**：
+**可调（软请求）**。正文相关的五个键是**估算 token 数**（`contracts::TextBudget`），用 `common::tokens` 的同一基准计量：Latin 约 4 字符/token，CJK 约 1 字/token，所以同一个数对两种文字携带的信息量相当；字符只用作物理安全上限。
 
 | 项 | 默认 | 范围 | 影响 |
 |---|---|---|---|
 | 判读总开关 `enabled` | 关 | — | 是否把正文发到云端 |
 | 判读间隔 `look-every-secs` | 900 | 60–3600 | 频率、费用 |
-| 判读正文 `body-chars` | 400 | 200–2000 | 每次输入量 |
-| 对话正文 `dialogue-body-chars` | 3000 | 300–6000 | 对话输入量 |
-| 正文环 `text-span-chars` | 400 | 200–800 | 环内每份上限 |
+| 判读正文 `body-tokens` | 400 | 200–2000 | 每次输入量 |
+| 对话正文 `dialogue-body-tokens` | 3000 | 300–6000 | 对话输入量 |
+| 正文环 `text-span-tokens` | 400 | 200–800 | 环内每份上限 |
 | 正文环 `text-span-keep` | 6 | 3–12 | 环份数（盖住一个判读间隔） |
 | 正文环 `text-span-settle-secs` | 5 | 2–30 | 稳定窗口 |
-| 判读片段 `digest-span-chars` | 250 | 100–500 | 每段发的字数 |
+| 判读片段 `digest-span-tokens` | 250 | 100–500 | 每段发的估算 token 数 |
 | 判读片段 `digest-spans-per-call` | 2 | 0–4 | 每次发几段 |
 | 判读历史 `history-looks` | 6 | 0–12 | "这半小时在干什么"的粒度 |
 | 判读节奏 `max-calls-per-hour` | 6 | 0–10 | 成本门 |
 | 气泡上限 `max-bubbles-per-day` | 5 | 0–20 | 打扰度 |
 | 去重窗口 `dedup-topic-mins` | 10 | 0–60 | 同一话题不重复 |
 | token 桶 `max-tokens-per-hour` | 20000 | — | 滚动小时硬上限（典型流量见 §4.2：6 次 ×1.7k ≈ 10k） |
-| 发图阈值 `text-floor` | 200 | 0–600 | 正文低于此值带兜底图（§2.4.1②） |
+| 发图阈值 `text-floor-tokens` | 200 | 0–600 | 正文低于此值带兜底图（§2.4.1②） |
 | 对话发图 `image-consent` | fallback | never / fallback / always | 费用与隐私 |
 
 **#417（2026-11-30）**：`Dwell` / `SwitchBurst` / `ContentChanged` / `IdleReturn` 四种提前触发已全部删除，§4.1 只剩固定间隔一种触发；原先与它们一起入表的三个阈值键不再存在，设置面也不再有"提前查看"一组。间隔仍是 60–3600 s 可调，但运行时另有 **600 s 的两次查看最小间隔**（`MIN_LOOK_GAP`），所以"频繁"预设改为 600 s（10 分钟），页面注明这条硬下限。
 
-其中 `dialogue-body-chars`、`text-floor`、`image-consent` 自 2026-11-26（#385）起真正影响提问链路：正文上限进入 reader，后两者在最终请求上决定是否随图。其余判读项仍只落盘，等宿主循环接入后才生效；设置界面必须把"已保存"和"正在运行"分开说。
+**#585（2026-12-15）**：五个正文键从字符改成估算 token，默认值与范围数字不变：`body-tokens`(400, 200–2000)、`dialogue-body-tokens`(3000, 300–6000)、`text-span-tokens`(400, 200–800)、`digest-span-tokens`(250, 100–500)、`text-floor-tokens`(200, 0–600)。范围由 `TEXT_LIMITS` 一张表给出。旧键（`body-chars` / `dialogue-body-chars` / `text-span-chars` / `digest-span-chars` / `text-floor`）加入 `REMOVED_KEYS`：加载时剥离并采用新默认值，**不做别名、不做换算**——旧值是字符数，直接搬成 token 会静默改变实际大小。`estimated_tokens_per_call` 不变，因为 §4.2 的估算本来就把这些数当 token。设置卡片的标签写"estimated tokens"。
 
-**2026-11-27 落地（#396 / #398，属 #383）**：设置面按"值归谁"重排后，不再有一页代存另一页的值：活动页的"页面文本"卡片是 Recorder 内存的唯一入口，模型页的"提问时发送的内容"拥有 `dialogue-body-chars` / `text-floor` / `image-consent`，主动页只留频率、判读载荷与限制。每次保存都是本卡片的局部补丁，未显示的键原样保留，`enabled` 仍只由闸门与主动开关写。主动页用 Rust 返回的 `looksActive`（本版本恒为 `false`）把"已保存"和"正在运行"分开：开关开着而未运行时显示"已开启，但尚未运行"，循环接入后这段副本自行消失。每个有界数字下的一行说明默认值、范围与"随本卡片保存"，价格以 USD 标注，最近调用列表注明"显示 X 条，共保留 Y 条"。
+其中 `dialogue-body-tokens`、`text-floor-tokens`、`image-consent` 自 2026-11-26（#385）起真正影响提问链路：正文上限进入 reader，后两者在最终请求上决定是否随图。其余判读项仍只落盘，等宿主循环接入后才生效；设置界面必须把"已保存"和"正在运行"分开说。
+
+**2026-11-27 落地（#396 / #398，属 #383）**：设置面按"值归谁"重排后，不再有一页代存另一页的值：活动页的"页面文本"卡片是 Recorder 内存的唯一入口，模型页的"提问时发送的内容"拥有 `dialogue-body-tokens` / `text-floor-tokens` / `image-consent`，主动页只留频率、判读载荷与限制。每次保存都是本卡片的局部补丁，未显示的键原样保留，`enabled` 仍只由闸门与主动开关写。主动页用 Rust 返回的 `looksActive`（本版本恒为 `false`）把"已保存"和"正在运行"分开：开关开着而未运行时显示"已开启，但尚未运行"，循环接入后这段副本自行消失。每个有界数字下的一行说明默认值、范围与"随本卡片保存"，价格以 USD 标注，最近调用列表注明"显示 X 条，共保留 Y 条"。
 
 **不可调（不变量）**：
 
@@ -383,15 +385,15 @@ v1 稿的 `jpeg: Vec<u8>` 与 §6"字节走 `FetchMedia`"直接矛盾（内联�
 [proactive]
 enabled = false
 look-every-secs = 900
-body-chars = 400
+body-tokens = 400
 history-looks = 6
 max-calls-per-hour = 6
 max-tokens-per-hour = 20000
 ```
 
 ```
-每次 ≈ system(150) + 摘要(40) + 情节(250) + 正文(body-chars)
-       + 片段(digest-spans-per-call × digest-span-chars)
+每次 ≈ system(150) + 摘要(40) + 情节(250) + 正文(body-tokens)
+       + 片段(digest-spans-per-call × digest-span-tokens)
        + delta(60) + 历史(33 × history-looks) + 已说(60)          ← §4.2 的逐项
 每小时 ≤ max-calls-per-hour × 每次 ≤ max-tokens-per-hour
 ```
@@ -409,7 +411,7 @@ N=900、body=400、片段 2×250、history=6 → 每次 ≈1.66k（预算按 1.7
 
 放 `rules` 的 `[proactive]` 表。**加载路径已补（S6-6 / #338）**：启动时读应用配置目录的 `rules.toml`（解析或校验失败时回退到默认值，并在设置里明确标注缺了哪张表，而不是静默放宽），设置页保存时先 `validate()` 再写回文件（临时文件 + rename）并立刻替换内存表的同一份数据，所以"改完设置立刻生效"成立；手改文件后由设置页的 Reload 走同一条校验与替换路径。文件里的其他表（`[apps]`、`[privacy]` 等）走同一条加载与保存路径。界面的数字（每次/每小时/占比）由 Rust 的 `preview_proactive_patch` 返回，错误按字段 key 高亮，不在 JS 里复制 §4.2 公式。总开关的权威是 `BubbleGate`：首次开启先问一次，拒绝后开关不能绕过；保存数值不会回答或绕过这个问句。
 
-`text-span-keep` / `text-span-chars` / `text-span-settle-secs` 与事件窗口只有 `[proactive]` 一个来源：`RecorderConfig` 从 `RuleSet` 派生，不另留一份默认值；保存或 Reload 时把新值直接推给运行中的 Recorder（关小正文上限会立刻截断已存正文；判读间隔变长时事件窗口按 `max(30 分钟, 1.5 × look-every-secs)` 跟着变长）。活动页另有 `remember_text`（`settings.json`，默认开）决定正文环是否记录；关闭时立即清空。这三项只在活动页的“页面文本”卡片有一个入口，也是它们唯一的保存路径（一次卡片保存同时写三项）；主动页不再显示、也不在补丁里携带这些值，因此已保存的值会被保留，不会被重写。活动页的事件保留时长只读，由 Rust 返回派生值。
+`text-span-keep` / `text-span-tokens` / `text-span-settle-secs` 与事件窗口只有 `[proactive]` 一个来源：`RecorderConfig` 从 `RuleSet` 派生，不另留一份默认值；保存或 Reload 时把新值直接推给运行中的 Recorder（关小正文上限会立刻截断已存正文；判读间隔变长时事件窗口按 `max(30 分钟, 1.5 × look-every-secs)` 跟着变长）。活动页另有 `remember_text`（`settings.json`，默认开）决定正文环是否记录；关闭时立即清空。这三项只在活动页的“页面文本”卡片有一个入口，也是它们唯一的保存路径（一次卡片保存同时写三项）；主动页不再显示、也不在补丁里携带这些值，因此已保存的值会被保留，不会被重写。活动页的事件保留时长只读，由 Rust 返回派生值。
 
 没有专属页面的表（`[budgets]`、`[debounce]`、`[persona]`、`[activation]` 的开关、`[apps] visual`）集中在设置 → Advanced（S6-6 第 3 片 / #367）：分组折叠，每行显示默认值与范围（改过的行 Reset），每个数值组可整组恢复默认；行、默认值和范围由 Rust 的 `advanced_state` 生成，页面不复制。车道预算、allowlist、`capture_pause`、降温等不变量不出现。`[privacy] denied-apps` 不再属于 Advanced：它归设置 → Access 的“永不捕获”卡片（`save_privacy_rules`），与它所覆盖的应用开关同页，Advanced 只保留 `[apps] visual`。`denied-apps` 不是只落盘的清单：驱动与 Recorder 的实际允许集合是 allowlist 减去它（匹配忽略大小写与空白，Windows 路径分隔符归一），所以命中项无论 allowlist 开关如何都不进画面、焦点事件、点击/滚轮热度、reader 上下文或截图存储；保存或 Reload 后立即重算。设置页打开（以及切到 Advanced）时比对 `rules.toml` 的 mtime：与上次加载或保存不同即在 Access 与 Advanced 提示 Reload；在 Reload 之前，所有会写该文件的保存（主动/用量/模型提问/活动页面文本/Access 永不捕获/Advanced/主动开关）都直接拒绝并说明原因，不再静默覆盖手改。
 
@@ -589,8 +591,8 @@ Edge · github.com · 正文 400/3.2k · 事件 8 · 无图
 | `system`（判读专用短提示） | ~150 | §4.3，估算 |
 | `sensors` 摘要 | ~40 | 焦点、host/文档、`idle_ms` |
 | **`episodes`：区间情节时间线**（覆盖**整个间隔**，不是最后 2 分钟） | ~250 | 事件环按 `FocusChanged`（自带 `app` + `window_title`）合成"从–到 / 目标 / 动作计数"；滚动按 `SCROLL_RUN` 5 s 合并（`probe/src/attention_packet.rs:96,108`）。典型 15 min → 3–8 个情节 |
-| `body` | ~400 | `reader.body`（`body-chars`，当前页） |
-| **`spans`：正文环 `digest-spans-per-call`(2) 段 × ≤`digest-span-chars`(250) 字**（各带 `at` 与 anchor） | 0–500 | §2.2 的正文环；**只发与 `body` 不同、且本间隔内新出现的** |
+| `body` | ~400 | `reader.body`（`body-tokens`，当前页） |
+| **`spans`：正文环 `digest-spans-per-call`(2) 段 × ≤`digest-span-tokens`(250) 字**（各带 `at` 与 anchor） | 0–500 | §2.2 的正文环；**只发与 `body` 不同、且本间隔内新出现的** |
 | **`delta`：与上次判读相比新增/变化的条目** | ~60 | 上次的 target 集合 + 正文 hash |
 | `history`：最近 `history-looks`(6) 次判读的 `(target, dwell, spoke)` | ~200 | 内存 6 条 |
 | `said_recently`：最近 3 句 | ~60 | 内存 |
@@ -598,7 +600,7 @@ Edge · github.com · 正文 400/3.2k · 事件 8 · 无图
 
 `history` 是关键：间隔 900 s 时 6 条 ≈ 1.5 小时；它给的是"刚才聊到哪"的粗线，不是精确时间轴。
 
-> 与 v2 更正表的对账：v1/v2 曾并存"1.5k/次、≤9k/h"与 §2.6 公式算出的 1.94k/次（片段按 2×400 计）。错在两处——片段长度该用 `digest-span-chars`(250) 而不是环存储上限 400，system 该按 §4.3 的 150 而不是 60。统一后就是本表。
+> 与 v2 更正表的对账：v1/v2 曾并存"1.5k/次、≤9k/h"与 §2.6 公式算出的 1.94k/次（片段按 2×400 计）。错在两处——片段长度该用 `digest-span-tokens`(250) 而不是环存储上限 400，system 该按 §4.3 的 150 而不是 60。统一后就是本表。
 
 ### 4.3 输出与抑制
 
@@ -914,7 +916,7 @@ price-per-m-output = 15.0
 |---|---|---|---|
 | 1 | **正文读取时机**（§3.0） | **freeze 后并行读 + 提交时 join 在途读，阶梯只兜底**；#240 的前台门保持不变。这是 S1b（施工 S3）开工的前置（D2） | §3.0、施工 S3-5a |
 | 2 | `Dwell` 提前触发档位 | **20 / 60 分钟两档**（`SwitchBurst` / `IdleReturn` 的阈值在 S6-1 落地时定名入表）；**#417 已删除全部提前触发，本项作废** | 施工 S6-1 |
-| 3 | `text-floor` 默认 | **200 字符** | §2.6、施工 S1-3 |
+| 3 | `text-floor-tokens` 默认 | **200 估算 token** | §2.6、施工 S1-3 |
 | 4 | 三源摘要折叠态 | **`app · host · 正文 N/total · 事件数 · 有无图`** | §3.1 |
 | 5 | ADR-0003 第三次修订的写法 | **新 ADR-0010 修订 0003**：0003 标 `amended by 0010`，保留滚动缓冲/内存/pause/默认拒绝等仍然有效的条款，只把证据载体从"帧"换成"事件环 + 正文环" | `docs/adr/0010-*.md`（施工 S0-1） |
 
@@ -944,7 +946,7 @@ price-per-m-output = 15.0
 | 缓存命中率 | **暂不可观测** | — | `cached_tokens` 恒 0（ADR-0009：等 provider 上报） | — |
 | 切片锚点分布（selection / viewport / page / line / tail / head） | 可观测 | — | — | `ReaderPart.anchor` |
 
-> 目标与推翻线之间的空档（正文可得率 60–80%、点击率 10–25%）是**刻意的**：落在空档里先调参（间隔、`text-floor`、降温阈值），只有跌破推翻线才动结构。
+> 目标与推翻线之间的空档（正文可得率 60–80%、点击率 10–25%）是**刻意的**：落在空档里先调参（间隔、`text-floor-tokens`、降温阈值），只有跌破推翻线才动结构。
 
 ---
 
@@ -1049,7 +1051,7 @@ price-per-m-output = 15.0
 | `UsageRecord`、`usage.sqlite3` 第三域、`UsageStore`（**已落地，#299**） | 类型在 `src/contracts/src/usage.rs:60`；存储在 `src/media-manager/src/database/schema.rs:18`（`apply_usage` `:124-145`）+ `src/media-manager/src/usage.rs:16` | `code-placement.md:24`；ADR-0007「一域一文件、独立 `user_version`」。**v1 稿把 `UsageRecord` 画进 media-manager 是错的——它是跨 crate 值，本就在 `contracts`** |
 | `ledger`（小时桶 + 预算裁决，**已落地** #299）；判读调度（固定 `Interval` + 一次性 deadline + `Digest` 类型，**已落地**；#417 删除四种提前触发） | `src/ambient-rt/src/ledger.rs`、`src/ambient-rt/src/judge_schedule.rs` | `code-placement.md:32` |
 | 判读 prompt + `Verdict` schema + 一次调用封装 | `src/inference/src/judge.rs`（新；crate 已存在，现有 api/clients/schema 模块） | `code-placement.md:27` + 原则 1「Prompts live with the caller」（`:43`） |
-| 载荷装配（正文/图裁剪、`ImageReason`、`text-floor` 兜底断言） | `src/probe/src/assembler.rs` + `executor.rs`；`harness/context_engine.rs` 的重复实现择一转调 | `code-placement.md:29` |
+| 载荷装配（正文/图裁剪、`ImageReason`、`text-floor-tokens` 兜底断言） | `src/probe/src/assembler.rs` + `executor.rs`；`harness/context_engine.rs` 的重复实现择一转调 | `code-placement.md:29` |
 | `[proactive]`、`[usage]` 两张表 + 跨字段 `validate()` + 热加载 | `src/rules/src/tables.rs` | `code-placement.md:18` |
 | 三源摘要（折叠一行 + 分组明细） | `src/ui/ui/panel.js`（`updateStatus:156`、`buildDetails:189`）、`panel.html`；推送走既有 `panel-state` | `code-placement.md:33` |
 | 用量界面（今天/本周/最近调用/清除按钮） | `src/ui/ui/settings.html` + `settings.js`（都已存在）、后端 `src/ui/src/settings.rs` | 同上 |

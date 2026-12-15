@@ -16,7 +16,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::Cancel;
-use contracts::{Budget, Confidence, Issue, IssueKind, SideEffect, Tier, ToolManifest};
+use contracts::{
+    Budget, Confidence, Issue, IssueKind, MAX_BODY_BUDGET, SideEffect, Tier, ToolManifest,
+};
 
 use crate::cdp::PageSnapshot;
 use crate::fetchers::{HttpFetcher, WebFetcher, decode_body, read_local};
@@ -37,8 +39,9 @@ pub const WEBPAGE_BODY_CHARS: usize = 64 * 1024;
 /// The largest number of links reported.
 pub const WEBPAGE_LINKS: usize = 20;
 
-/// The largest viewport text window, in characters.
-pub const WEBPAGE_VIEWPORT_CHARS: usize = 2 * 1024;
+/// The largest viewport text window, in characters. It covers the largest configured body budget
+/// for all-Latin text, so a viewport-anchored slice is not cut short.
+pub const WEBPAGE_VIEWPORT_CHARS: usize = MAX_BODY_BUDGET.read_chars();
 
 const LINK_SECTION_CHARS: usize = 4 * 1024;
 const MAX_LINK_TEXT_CHARS: usize = 160;
@@ -1489,7 +1492,7 @@ mod tests {
                 scroll_y: 180.0,
             },
             text: "Body from the tab".into(),
-            viewport_text: "视".repeat(3_000),
+            viewport_text: "视".repeat(WEBPAGE_VIEWPORT_CHARS + 1),
             text_chars: 17,
             truncated: false,
             links,

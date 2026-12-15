@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use common::Cancel;
 use contracts::{
     AttentionClip, AttentionEvent, AttentionEventKind, AttentionTail, CursorCrop, FocusTarget,
-    Frame, FrameTier, Issue, IssueKind, TailKind, TextSpan,
+    Frame, FrameTier, Issue, IssueKind, TailKind, TextBudget, TextSpan,
 };
 use driver::{
     CapturePolicy, CursorCropRequest, DisplayId, DriverError, FocusEvents, FocusedApp, InputEvent,
@@ -60,8 +60,9 @@ pub struct RecorderConfig {
     /// How many of the newest spans a snapshot carries (`text-span-keep`, default 6): enough to
     /// cover the pages read in one judging interval.
     pub text_span_keep: usize,
-    /// Per-span body cap (`text-span-chars`, default 400): what the ring stores of each read.
-    pub text_span_chars: usize,
+    /// Per-span body budget (`text-span-tokens`, default 400): what the ring stores of each
+    /// read, in estimated tokens.
+    pub text_span_tokens: TextBudget,
     /// How long a page must stay still before the Probe reads it (`text-span-settle-secs`,
     /// default 5). The Probe's sampler reads the live value through
     /// [`crate::api::Recorder::text_span_settle_secs`], so a rule save applies without a restart.
@@ -94,7 +95,7 @@ impl Default for RecorderConfig {
             cursor_crop_size: Some((800, 600)),
             text_ring: true,
             text_span_keep: proactive.text_span_keep,
-            text_span_chars: proactive.text_span_chars,
+            text_span_tokens: proactive.text_span_tokens,
             text_span_settle_secs: proactive.text_span_settle_secs,
             frame_policy: FramePolicy::default(),
             // One second is the scroll-settle window (frames.rs ties a run of scrolls 1 s after
@@ -166,7 +167,7 @@ impl Buffer {
         Self {
             frames: Frames::new(config.dense, config.sparse),
             events: EventTrack::new(config.events),
-            spans: TextRing::new(config.text_span_chars),
+            spans: TextRing::new(config.text_span_tokens),
             policy_revision,
             paused: None,
             blind: false,
@@ -220,9 +221,10 @@ pub(crate) struct Recording {
     /// `text-span-keep` as Settings has it now; the constructor's copy can be stale once the
     /// loaded `rules.toml` differs from the built-in defaults.
     text_span_keep: AtomicUsize,
-    /// `text-span-chars` as Settings has it now. The ring itself is re-capped under the buffer
-    /// lock; this copy lets the Probe slice its next read without taking that lock.
-    text_span_chars: AtomicUsize,
+    /// `text-span-tokens` as Settings has it now, in estimated tokens. The ring itself is
+    /// re-capped under the buffer lock; this copy lets the Probe slice its next read without
+    /// taking that lock.
+    text_span_tokens: AtomicUsize,
     /// `text-span-settle-secs` as Settings has it now. The constructor's copy can be stale once
     /// the loaded `rules.toml` differs from the built-in defaults.
     text_span_settle_secs: AtomicU64,
@@ -472,7 +474,7 @@ impl Recording {
             ))),
             driver,
             text_span_keep: AtomicUsize::new(config.text_span_keep),
-            text_span_chars: AtomicUsize::new(config.text_span_chars),
+            text_span_tokens: AtomicUsize::new(config.text_span_tokens.tokens()),
             text_span_settle_secs: AtomicU64::new(config.text_span_settle_secs),
             text_ring: AtomicBool::new(config.text_ring),
             text_ring_clears: AtomicU64::new(0),
@@ -536,14 +538,15 @@ impl Recording {
         }
     }
 
-    /// Applies `text-span-keep` / `text-span-chars` from the live rule table: a shorter cap
+    /// Applies `text-span-keep` / `text-span-tokens` from the live rule table: a smaller budget
     /// truncates the bodies already held, and the next snapshot carries the new count. The ring
     /// is memory only, so this needs no restart (spec §2.6).
-    pub(crate) fn set_text_ring(&self, keep: usize, chars: usize) {
+    pub(crate) fn set_text_ring(&self, keep: usize, tokens: TextBudget) {
         self.text_span_keep.store(keep, Ordering::Relaxed);
-        self.text_span_chars.store(chars, Ordering::Relaxed);
+        self.text_span_tokens
+            .store(tokens.tokens(), Ordering::Relaxed);
         let mut b = lock(&self.buffer);
-        b.spans.set_max_chars(chars);
+        b.spans.set_max_tokens(tokens);
     }
 
     /// Applies `text-span-settle-secs` from the live rule table. The Probe's sampler reads it
@@ -557,8 +560,8 @@ impl Recording {
         self.text_ring.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn text_span_chars(&self) -> usize {
-        self.text_span_chars.load(Ordering::Relaxed)
+    pub(crate) fn text_span_tokens(&self) -> TextBudget {
+        TextBudget::from_tokens(self.text_span_tokens.load(Ordering::Relaxed))
     }
 
     pub(crate) fn text_span_settle_secs(&self) -> u64 {
@@ -1728,7 +1731,7 @@ mod tests {
         // copy: whatever that table defaults to is what the recorder starts with (revised #338).
         let proactive = rules::ProactiveRules::default();
         assert_eq!(config.text_span_keep, proactive.text_span_keep);
-        assert_eq!(config.text_span_chars, proactive.text_span_chars);
+        assert_eq!(config.text_span_tokens, proactive.text_span_tokens);
         assert_eq!(
             config.text_span_settle_secs,
             proactive.text_span_settle_secs
@@ -1738,7 +1741,7 @@ mod tests {
             Duration::from_secs(proactive.event_window_secs())
         );
         assert_eq!(config.text_span_keep, 6, "enough for one judging interval");
-        assert_eq!(config.text_span_chars, 400);
+        assert_eq!(config.text_span_tokens.tokens(), 400);
         assert_eq!(config.text_span_settle_secs, 5);
         assert_eq!(
             config.frame_policy,

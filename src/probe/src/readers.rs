@@ -14,10 +14,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime};
 
+use common::tokens::text_tokens;
 use common::{Cancel, one_line};
 use contracts::{
     Budget, CaptureMethod, Confidence, Evidence, EvidenceContent, EvidenceHandle, Issue, IssueKind,
-    ObserveRequest, Provenance, Redaction, RedactionStatus, SideEffect, Tier, ToolManifest, Trust,
+    ObserveRequest, Provenance, Redaction, RedactionStatus, SideEffect, TextBudget, Tier,
+    ToolManifest, Trust,
 };
 use driver::OsDriver;
 use protocols::api::{
@@ -245,20 +247,20 @@ pub(crate) fn reader_block(text: &str) -> Option<(&str, &str)> {
     Some((metadata, &text[boundary + "\n---\n".len()..]))
 }
 
-/// The readable body a text item carries, in characters (spec §2.4.1②).
+/// The readable body a text item costs, in estimated tokens (spec §2.4.1②).
 ///
-/// A reader block reports its body length as `content.included_chars`, the same number the
-/// summary shows as "正文 N/M"; the metadata block is not body, so an empty page cannot pass the
-/// floor on its own. A plain text item's body is all of its text. The reader report's own
-/// accounting is reused rather than a second count being invented (spec §2.4.1③).
-pub(crate) fn body_chars(text: &str) -> usize {
+/// A reader block reports its own estimate as `content.tokens`; the metadata block is not body,
+/// so an empty page cannot pass the floor on its own. A plain text item's body is all of its
+/// text, estimated with the shared `common::tokens` basis. The reader report's own accounting is
+/// reused rather than a second count being invented (spec §2.4.1③).
+pub fn body_tokens(text: &str) -> u64 {
     match reader_block(text) {
         Some((metadata, body)) => metadata
             .lines()
-            .find_map(|line| line.strip_prefix("content.included_chars: "))
+            .find_map(|line| line.strip_prefix("content.tokens: "))
             .and_then(|value| value.trim().parse().ok())
-            .unwrap_or_else(|| body.chars().count()),
-        None => text.trim().chars().count(),
+            .unwrap_or_else(|| text_tokens(body)),
+        None => text_tokens(text.trim()),
     }
 }
 
@@ -368,7 +370,7 @@ pub struct ReaderToolPort {
     registry: Arc<ReaderRegistry>,
     context: ReaderContext,
     allow_high_cost: bool,
-    chars: Option<usize>,
+    body: Option<TextBudget>,
     /// A read that already ran before the panel appeared (spec §3.0). The rung serves it as-is
     /// instead of reading again: at submit the panel is frontmost, and a second read would be
     /// refused by the foreground gate. `None` means the rung reads now (the ladder fallback).
@@ -388,7 +390,7 @@ impl ReaderToolPort {
             registry,
             context,
             allow_high_cost: false,
-            chars: None,
+            body: None,
             preloaded: None,
             preloaded_issues: Vec::new(),
         }
@@ -396,9 +398,9 @@ impl ReaderToolPort {
 
     /// The capture's admission verdict and requested body length, when the caller has them. The
     /// rung applies both to every reader it runs.
-    pub fn with_limits(mut self, allow_high_cost: bool, chars: Option<usize>) -> Self {
+    pub fn with_limits(mut self, allow_high_cost: bool, body: Option<TextBudget>) -> Self {
         self.allow_high_cost = allow_high_cost;
-        self.chars = chars;
+        self.body = body;
         self
     }
 
@@ -463,7 +465,7 @@ impl ToolRegistryPort for ReaderToolPort {
             budget,
             cancel,
             self.allow_high_cost,
-            self.chars,
+            self.body,
         );
         // A cancelled hunt stops mid-rung: partial evidence is dropped and the step fails with
         // `Cancelled`, so a cancelled capture is never presented as an answered step (the same
@@ -972,7 +974,7 @@ mod tests {
             text.contains("content.included_chars: 0"),
             "the block declares no body: {text}"
         );
-        assert_eq!(body_chars(text), 0, "it never counts as a body: {text}");
+        assert_eq!(body_tokens(text), 0, "it never counts as a body: {text}");
         assert!(
             crate::api::first_body(&outcome.evidence).is_none(),
             "it never becomes the payload's reader part"

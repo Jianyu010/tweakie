@@ -41,10 +41,11 @@ pub struct HuntInput<'a> {
     /// The previous finished turn's baseline, captured when the ask began. When it is still a
     /// valid base, the description-backed text becomes a diff of what changed (#4, slice F).
     pub previous: Option<DiffBaseline>,
-    /// The `proactive.text-floor` rule for this hunt (spec §2.4.1②). The ask and the proactive
-    /// look share it: a caller that has loaded the rule table passes its value, and until the UI
-    /// does (S6-1) callers pass [`contracts::DEFAULT_TEXT_FLOOR`], the rule's own default.
-    pub text_floor: usize,
+    /// The `proactive.text-floor-tokens` rule for this hunt (spec §2.4.1②). The ask and the
+    /// proactive look share it: a caller that has loaded the rule table passes its value, and
+    /// until the UI does (S6-1) callers pass [`contracts::DEFAULT_TEXT_FLOOR`], the rule's own
+    /// default.
+    pub text_floor: contracts::TextBudget,
     /// The reader rung (spec §3.0): the ask's pre-read, served as-is, or the ladder fallback
     /// bound to the context sampled before the UI appeared. `None` leaves the catalog with the
     /// screen only.

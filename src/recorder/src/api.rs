@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use common::Cancel;
-use contracts::{AttentionClip, AttentionTail, TailKind, TextSpan};
+use contracts::{AttentionClip, AttentionTail, TailKind, TextBudget, TextSpan};
 use driver::{FocusEvents, OsDriver};
 
 pub use crate::frames::FramePolicy;
@@ -69,11 +69,11 @@ impl Recorder {
         self.recording.record_span(span)
     }
 
-    /// Applies `text-span-keep` / `text-span-chars` from the live rule table, without a restart:
-    /// a shorter cap truncates the bodies already held, and the next clip carries the new count
-    /// (spec §2.6). The app calls this at startup and after every rules save or reload.
-    pub fn set_text_ring(&self, keep: usize, chars: usize) {
-        self.recording.set_text_ring(keep, chars);
+    /// Applies `text-span-keep` / `text-span-tokens` from the live rule table, without a restart:
+    /// a smaller budget truncates the bodies already held, and the next clip carries the new
+    /// count (spec §2.6). The app calls this at startup and after every rules save or reload.
+    pub fn set_text_ring(&self, keep: usize, tokens: TextBudget) {
+        self.recording.set_text_ring(keep, tokens);
     }
 
     /// Turns page-text memory on or off without a restart (`remember_text`, default on). Off
@@ -96,9 +96,9 @@ impl Recorder {
         self.recording.text_ring_enabled()
     }
 
-    /// Per-span body cap (`text-span-chars`) in force. The sampler slices each read to it.
-    pub fn text_span_chars(&self) -> usize {
-        self.recording.text_span_chars()
+    /// Per-span body budget (`text-span-tokens`) in force. The sampler slices each read to it.
+    pub fn text_span_tokens(&self) -> TextBudget {
+        self.recording.text_span_tokens()
     }
 
     /// How long a page must stay still before it is read (`text-span-settle-secs`).
@@ -2277,7 +2277,7 @@ mod tests {
                 SpanOutcome::Entered
             );
         }
-        r.set_text_ring(2, 4);
+        r.set_text_ring(2, TextBudget::from_tokens(1));
         let clip = r.snapshot(window());
         assert_eq!(
             clip.spans.len(),
@@ -2286,7 +2286,7 @@ mod tests {
         );
         assert!(
             clip.spans.iter().all(|span| span.text.chars().count() <= 4),
-            "a shorter cap truncates the bodies already held: {:?}",
+            "a smaller budget truncates the bodies already held: {:?}",
             clip.spans
                 .iter()
                 .map(|span| span.text.clone())
@@ -2301,9 +2301,9 @@ mod tests {
         let r = Recorder::with_config(driver, fast());
         r.start();
         assert!(r.text_ring_enabled());
-        r.set_text_ring(3, 120);
+        r.set_text_ring(3, TextBudget::from_tokens(120));
         r.set_text_span_settle(9);
-        assert_eq!(r.text_span_chars(), 120);
+        assert_eq!(r.text_span_tokens().tokens(), 120);
         assert_eq!(r.text_span_settle_secs(), 9);
         r.set_text_ring_enabled(false);
         assert!(!r.text_ring_enabled());

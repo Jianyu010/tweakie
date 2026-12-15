@@ -4,7 +4,7 @@ use common::{one_line, rfc3339_utc, url_host};
 use serde::{Deserialize, Serialize};
 
 use crate::payload::{ContextPayload, Freshness, ReaderPart, RecorderPart};
-use crate::{AttentionEvent, AttentionEventKind, AttentionTail};
+use crate::{AttentionEvent, AttentionEventKind, AttentionTail, TextBudget};
 
 /// Everything Tweakie knows about "what the user is looking at" at the moment they asked.
 /// Port of `ContextPacket.swift`; `describe` and `chip_summary` produce the same text.
@@ -188,7 +188,14 @@ fn pairs(entries: &[(String, String)]) -> Vec<(String, String)> {
 }
 
 impl ContextPacket {
-    pub const MAX_SELECTED_TEXT_CHARS: usize = 8_000;
+    /// The selected-text field's own budget: 2,000 estimated tokens, the same information a
+    /// 2,000-character CJK selection carries. It is deliberately below the reader body cap: a
+    /// selection shares the quick lane with the current screen, and a body-sized selection would
+    /// let the text item evict that screen from the bundle.
+    pub const MAX_SELECTED_TEXT: TextBudget = TextBudget::from_tokens(2_000);
+    /// The hardest physical cap on selected text, in characters, from
+    /// [`Self::MAX_SELECTED_TEXT`] at the all-Latin rate.
+    pub const MAX_SELECTED_TEXT_CHARS: usize = Self::MAX_SELECTED_TEXT.read_chars();
 
     /// The panel's status capsule and details. Every free-text value is reduced to one sanitized
     /// line, so a window title or an issue cannot forge another context row. This is display
@@ -804,6 +811,12 @@ mod tests {
             packet.chip_summary(),
             "Acrobat · paper.pdf · no screenshot (Screen Recording off)"
         );
+    }
+
+    #[test]
+    fn selected_text_has_its_own_token_budget() {
+        assert_eq!(ContextPacket::MAX_SELECTED_TEXT.tokens(), 2_000);
+        assert_eq!(ContextPacket::MAX_SELECTED_TEXT.read_chars(), 8_000);
     }
 
     #[test]

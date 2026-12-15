@@ -20,7 +20,7 @@ pub use crate::connector::{
 };
 pub use crate::context_extractor::{Extraction, extract as extract_context};
 pub use crate::payload::{
-    DIALOGUE_BODY_CHARS, LOOK_BODY_CHARS, SCREENSHOT_TTL, ask_sends_image, assemble_payload,
+    DIALOGUE_BODY_TOKENS, LOOK_BODY_TOKENS, SCREENSHOT_TTL, ask_sends_image, assemble_payload,
     dialogue_image_reason, first_body, image_part, limit_ask_images, reader_part,
 };
 pub use crate::ports::{
@@ -28,7 +28,8 @@ pub use crate::ports::{
     ModelPort, Ports, RecorderPort, ToolFailure, ToolOutcome, ToolRegistryPort,
 };
 pub use crate::readers::{
-    READERS_TOOL, ReaderExtraction, ReaderToolPort, capture_readers, capture_readers_from,
+    READERS_TOOL, ReaderExtraction, ReaderToolPort, body_tokens, capture_readers,
+    capture_readers_from,
 };
 pub use crate::sensing::{
     FREEZE_DEADLINE, LocalSense, ProbeSense, Scene, SensePort, capture_scene, capture_scene_traced,

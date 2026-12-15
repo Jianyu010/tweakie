@@ -21,7 +21,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use common::Cancel;
-use contracts::{Budget, Confidence, Issue, IssueKind, SideEffect, Tier, ToolManifest};
+use contracts::{
+    Budget, Confidence, Issue, IssueKind, MAX_BODY_BUDGET, SideEffect, Tier, ToolManifest,
+};
 use encoding_rs::WINDOWS_1252;
 
 use crate::cdp::{MediaElement, MediaState, TextTrack};
@@ -47,7 +49,7 @@ pub const CAPTION_WINDOW_SECONDS: f64 = 30.0;
 pub const CAPTION_WINDOW_CUES: usize = 40;
 
 /// The largest rendered caption window, in characters.
-pub const CAPTION_WINDOW_CHARS: usize = 8 * 1024;
+pub const CAPTION_WINDOW_CHARS: usize = MAX_BODY_BUDGET.read_chars();
 
 /// The largest caption file or track body read, in bytes.
 pub const MAX_CAPTION_FILE_BYTES: u64 = 1024 * 1024;
@@ -1873,7 +1875,7 @@ mod tests {
             vtt.push_str(&format!(
                 "00:00:{start:06.3} --> 00:00:{:06.3}\ncue {index} {}\n\n",
                 start + 0.5,
-                "x".repeat(300)
+                "x".repeat(1_000)
             ));
         }
         write(&sidecar, &vtt);

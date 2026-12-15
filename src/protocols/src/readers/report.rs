@@ -25,6 +25,7 @@
 //! content.position_alignment: unknown
 //! content.chars: 182341
 //! content.included_chars: 16384
+//! content.tokens: 4096
 //! content.truncated: true
 //! ---
 //! <bounded page text>
@@ -42,9 +43,10 @@ use std::fmt::Write as _;
 use std::time::{Duration, SystemTime};
 
 use common::one_line;
+use common::tokens::{text_tokens, window_around, window_backward, window_forward};
 use contracts::{
     BodyAnchor, Budget, CaptureMethod, Confidence, Evidence, EvidenceContent, EvidenceHandle,
-    Issue, IssueKind, Provenance, Redaction, RedactionStatus, Tier, Trust,
+    Issue, IssueKind, Provenance, Redaction, RedactionStatus, TextBudget, Tier, Trust,
 };
 use serde::{Deserialize, Serialize};
 
@@ -517,20 +519,23 @@ impl ReaderReport {
 
     /// Slice the kept window around `anchor`, returning the body and the anchor actually used.
     ///
+    /// `budget` is an estimated-token budget, spent with the shared `common::tokens` basis:
+    /// forward from the anchor for head, page, line and timecode; backwards from the document
+    /// end for the screen-text tail; with half the budget before and after a selection.
+    ///
     /// `content_total_chars` stays the original document length; only `content_included_chars`
     /// and `content_truncated` change, exactly as `bound_content` would have set them (spec
     /// §2.4.1③). A missing, unlocatable or out-of-window anchor falls back to
     /// [`BodyAnchor::Head`] and records a `Downgraded` issue, so the summary can show why the
-    /// body starts at the top. A zero `chars` clears the body and its accounting rather than
+    /// body starts at the top. A zero budget clears the body and its accounting rather than
     /// leaving the previous window in place.
     ///
     /// This consumes the window once: call it before `into_evidence` and do not slice again, or
     /// offsets would be relative to the already-sliced text.
-    pub fn slice_body(&mut self, anchor: BodyAnchor, chars: usize) -> (String, BodyAnchor) {
-        let cap = chars.min(MAX_INLINE_CONTENT_CHARS);
+    pub fn slice_body(&mut self, anchor: BodyAnchor, budget: TextBudget) -> (String, BodyAnchor) {
         let body: Vec<char> = self.content.chars().collect();
         let len = body.len();
-        let (start, used) = match self.locate_anchor(anchor, cap, len) {
+        let (at, used) = match self.locate_anchor(anchor, &body, budget) {
             Some(located) => located,
             None => {
                 if anchor != BodyAnchor::Head {
@@ -543,11 +548,14 @@ impl ReaderReport {
                 (0, BodyAnchor::Head)
             }
         };
-        let start = start.min(len);
-        let end = (start + cap).min(len);
+        let (start, end) = match used {
+            BodyAnchor::Selection => window_around(&body, at, budget.tokens()),
+            BodyAnchor::Tail => window_backward(&body, at, budget.tokens()),
+            _ => window_forward(&body, at, budget.tokens()),
+        };
         let text: String = body[start..end].iter().collect();
         self.content = text.clone();
-        self.content_included_chars = text.chars().count();
+        self.content_included_chars = end.saturating_sub(start);
         self.content_truncated |= start > 0 || end < len;
         self.body_anchor = Some(used);
         (text, used)
@@ -558,9 +566,10 @@ impl ReaderReport {
     fn locate_anchor(
         &self,
         anchor: BodyAnchor,
-        cap: usize,
-        len: usize,
+        body: &[char],
+        budget: TextBudget,
     ) -> Option<(usize, BodyAnchor)> {
+        let len = body.len();
         match anchor {
             BodyAnchor::Selection => {
                 let selection = self.attention_value("selection")?.trim();
@@ -597,12 +606,9 @@ impl ReaderReport {
                         self.content[..byte].chars().count()
                     }
                 };
-                // Centre the selection, but keep a full window at the tail and never start past
-                // the head when the whole window fits: a selection near the end must not halve
-                // the requested context or claim truncation it did not apply.
-                let start = at.saturating_sub(cap / 2);
-                let start = if cap < len { start.min(len - cap) } else { 0 };
-                Some((start, BodyAnchor::Selection))
+                // `slice_body` spends half the token budget before the selection and the rest
+                // after it, so a selection near the end still gets a full window.
+                Some((at, BodyAnchor::Selection))
             }
             BodyAnchor::Viewport { scroll_pct } => {
                 if self.kind != ReaderKind::WebPage || !scroll_pct.is_finite() {
@@ -626,8 +632,10 @@ impl ReaderReport {
                             return None;
                         }
                         // Keep a full window at the tail: a bottom-of-page ratio would
-                        // otherwise land on the last few characters, or past the end.
-                        if cap < len { target.min(len - cap) } else { 0 }
+                        // otherwise land on the last few characters, or past the end. Backward
+                        // from the end spends the budget by script, so the same window moving
+                        // forward from there ends exactly at the end.
+                        target.min(window_backward(body, len, budget.tokens()).0)
                     }
                 };
                 Some((start, BodyAnchor::Viewport { scroll_pct: pct }))
@@ -686,7 +694,7 @@ impl ReaderReport {
                 if self.kind != ReaderKind::ScreenText || !self.content_from_end {
                     return None;
                 }
-                Some((len.saturating_sub(cap), BodyAnchor::Tail))
+                Some((len, BodyAnchor::Tail))
             }
             BodyAnchor::Head => Some((0, BodyAnchor::Head)),
         }
@@ -797,6 +805,7 @@ impl ReaderReport {
             "content.included_chars: {}",
             self.content_included_chars
         );
+        let _ = writeln!(out, "content.tokens: {}", text_tokens(&self.content));
         let _ = writeln!(out, "content.truncated: {}", self.content_truncated);
         // The anchor the slice used, not the one it asked for: a payload assembler that only
         // sees this block must be able to report where the body starts (spec §2.4).
@@ -1036,6 +1045,12 @@ pub fn issue_kind_name(kind: IssueKind) -> &'static str {
 mod tests {
     use super::*;
 
+    /// A budget that keeps `chars` ASCII characters at the shared quarter-token rate, so the
+    /// anchor cases below read as their old character windows.
+    fn ascii_budget(chars: usize) -> TextBudget {
+        TextBudget::from_tokens(chars.div_ceil(4))
+    }
+
     fn report() -> ReaderReport {
         ReaderReport::new(
             ReaderKind::Pdf,
@@ -1078,7 +1093,8 @@ mod tests {
         )
         .position("viewport_scroll_pct", "0.4")
         .content_window("first second third fourth", 16 * 1024);
-        let (_, used) = report.slice_body(BodyAnchor::Viewport { scroll_pct: 0.4 }, 100);
+        let (_, used) =
+            report.slice_body(BodyAnchor::Viewport { scroll_pct: 0.4 }, ascii_budget(100));
         assert_eq!(used, BodyAnchor::Viewport { scroll_pct: 0.4 });
         let text = report.render();
         assert!(
@@ -1095,7 +1111,7 @@ mod tests {
         )
         .attention("selection", "tail")
         .content_window(format!("{}tail", "x".repeat(100)), 4_096);
-        let (body, anchor) = report.slice_body(BodyAnchor::Selection, 40);
+        let (body, anchor) = report.slice_body(BodyAnchor::Selection, ascii_budget(40));
         assert_eq!(anchor, BodyAnchor::Selection);
         assert_eq!(body.chars().count(), 40);
         assert!(body.ends_with("tail"), "{body}");
@@ -1109,7 +1125,7 @@ mod tests {
         )
         .attention("selection", "mid")
         .content_window("aaa mid bbb", 4_096);
-        let (body, anchor) = report.slice_body(BodyAnchor::Selection, 100);
+        let (body, anchor) = report.slice_body(BodyAnchor::Selection, ascii_budget(100));
         assert_eq!(anchor, BodyAnchor::Selection);
         assert_eq!(body, "aaa mid bbb");
         assert_eq!(report.content_included_chars, 11);
@@ -1124,7 +1140,7 @@ mod tests {
         )
         .attention("selection", "the cat")
         .content_window("the cat sat on the cat mat", 4_096);
-        let (_, anchor) = report.slice_body(BodyAnchor::Selection, 10);
+        let (_, anchor) = report.slice_body(BodyAnchor::Selection, ascii_budget(10));
         assert_eq!(anchor, BodyAnchor::Head);
         assert!(
             report
@@ -1152,7 +1168,7 @@ mod tests {
         )
         .attention("selection", "target")
         .content_window(text, 4_096);
-        let (body, anchor) = report.slice_body(BodyAnchor::Selection, 20);
+        let (body, anchor) = report.slice_body(BodyAnchor::Selection, ascii_budget(20));
         assert_eq!(anchor, BodyAnchor::Selection);
         assert!(body.contains("target"), "{body}");
         assert!(!body.contains('p') && !body.contains('q'), "{body}");
@@ -1175,7 +1191,7 @@ mod tests {
         )
         .attention("selection", "target")
         .content_window(text, 4_096);
-        let (body, anchor) = report.slice_body(BodyAnchor::Selection, 20);
+        let (body, anchor) = report.slice_body(BodyAnchor::Selection, ascii_budget(20));
         assert_eq!(anchor, BodyAnchor::Selection);
         assert!(body.contains("target"), "{body}");
     }
@@ -1195,7 +1211,7 @@ mod tests {
             ),
             4_096,
         );
-        let (body, anchor) = report.slice_body(BodyAnchor::Selection, 80);
+        let (body, anchor) = report.slice_body(BodyAnchor::Selection, ascii_budget(80));
         assert_eq!(anchor, BodyAnchor::Selection);
         assert_eq!(body.chars().count(), 80);
         assert!(body.contains("highlighted sentence"), "{body}");
@@ -1213,7 +1229,8 @@ mod tests {
         )
         .position("viewport_scroll_pct", "0.4000")
         .content_window(text, 4_096);
-        let (body, anchor) = report.slice_body(BodyAnchor::Viewport { scroll_pct: 0.4 }, 100);
+        let (body, anchor) =
+            report.slice_body(BodyAnchor::Viewport { scroll_pct: 0.4 }, ascii_budget(100));
         assert_eq!(anchor, BodyAnchor::Viewport { scroll_pct: 0.4 });
         assert!(body.starts_with("MIDDLE"), "{body}");
     }
@@ -1230,7 +1247,8 @@ mod tests {
         .position("viewport_scroll_pct", "0.0500")
         .content_window(text, 1_000);
         assert_eq!(report.content_total_chars, 10_000);
-        let (body, anchor) = report.slice_body(BodyAnchor::Viewport { scroll_pct: 0.05 }, 40);
+        let (body, anchor) =
+            report.slice_body(BodyAnchor::Viewport { scroll_pct: 0.05 }, ascii_budget(40));
         assert_eq!(anchor, BodyAnchor::Viewport { scroll_pct: 0.05 });
         assert!(body.starts_with("MARK"), "{body}");
     }
@@ -1245,7 +1263,8 @@ mod tests {
         )
         .position("viewport_scroll_pct", "0.8000")
         .content_window(text, 1_000);
-        let (body, anchor) = report.slice_body(BodyAnchor::Viewport { scroll_pct: 0.8 }, 100);
+        let (body, anchor) =
+            report.slice_body(BodyAnchor::Viewport { scroll_pct: 0.8 }, ascii_budget(100));
         assert_eq!(anchor, BodyAnchor::Head);
         assert_eq!(body.chars().count(), 100);
         assert!(
@@ -1266,7 +1285,10 @@ mod tests {
         )
         .position("viewport_scroll_pct", "0.0999")
         .content_window("a".repeat(10_000), 1_000);
-        let (_, anchor) = report.slice_body(BodyAnchor::Viewport { scroll_pct: 0.0999 }, 10);
+        let (_, anchor) = report.slice_body(
+            BodyAnchor::Viewport { scroll_pct: 0.0999 },
+            ascii_budget(10),
+        );
         assert_eq!(anchor, BodyAnchor::Head);
         assert!(
             report
@@ -1284,10 +1306,29 @@ mod tests {
         )
         .position("viewport_scroll_pct", "1.0000")
         .content_window(format!("{}END", "a".repeat(100)), 4_096);
-        let (body, anchor) = report.slice_body(BodyAnchor::Viewport { scroll_pct: 1.0 }, 10);
+        let (body, anchor) =
+            report.slice_body(BodyAnchor::Viewport { scroll_pct: 1.0 }, ascii_budget(12));
         assert_eq!(anchor, BodyAnchor::Viewport { scroll_pct: 1.0 });
-        assert_eq!(body.chars().count(), 10);
+        assert_eq!(body.chars().count(), 12);
         assert!(body.ends_with("END"), "{body}");
+    }
+
+    /// The tail clamp spends the budget by script: a bottom-of-page anchor on CJK text lands on
+    /// the same number of tokens, not four times the characters, and still ends at the bottom.
+    #[test]
+    fn a_cjk_viewport_at_the_bottom_keeps_its_full_token_window() {
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .position("viewport_scroll_pct", "1.0000")
+        .content_window(format!("{}结尾", "中".repeat(100)), 4_096);
+        let (body, anchor) = report.slice_body(
+            BodyAnchor::Viewport { scroll_pct: 1.0 },
+            TextBudget::from_tokens(10),
+        );
+        assert_eq!(anchor, BodyAnchor::Viewport { scroll_pct: 1.0 });
+        assert_eq!(body, format!("{}结尾", "中".repeat(8)));
     }
 
     #[test]
@@ -1298,7 +1339,8 @@ mod tests {
         )
         .position("viewport_scroll_pct", "0.9000")
         .content_window("body text\n--- viewport ---\nVISIBLE TEXT", 4_096);
-        let (body, anchor) = report.slice_body(BodyAnchor::Viewport { scroll_pct: 0.9 }, 100);
+        let (body, anchor) =
+            report.slice_body(BodyAnchor::Viewport { scroll_pct: 0.9 }, ascii_budget(100));
         assert_eq!(anchor, BodyAnchor::Viewport { scroll_pct: 0.9 });
         assert!(body.starts_with("VISIBLE TEXT"), "{body}");
     }
@@ -1314,7 +1356,7 @@ mod tests {
         .content_window("body\n--- viewport ---\nVISIBLE", 4_096);
         let anchor = report.preferred_anchor();
         assert_eq!(anchor, BodyAnchor::Viewport { scroll_pct: 0.0 });
-        let (body, used) = report.slice_body(anchor, 100);
+        let (body, used) = report.slice_body(anchor, ascii_budget(100));
         assert_eq!(used, BodyAnchor::Viewport { scroll_pct: 0.0 });
         assert_eq!(body, "VISIBLE");
     }
@@ -1322,7 +1364,7 @@ mod tests {
     #[test]
     fn a_page_anchor_uses_the_page_the_report_already_holds() {
         let mut report = report();
-        let (body, anchor) = report.slice_body(BodyAnchor::Page { page: 3 }, 16);
+        let (body, anchor) = report.slice_body(BodyAnchor::Page { page: 3 }, ascii_budget(16));
         assert_eq!(body, "page three text");
         assert_eq!(anchor, BodyAnchor::Page { page: 3 });
         assert!(!report.content_truncated);
@@ -1331,7 +1373,7 @@ mod tests {
     #[test]
     fn an_unknown_page_falls_back_to_head_with_an_issue() {
         let mut report = report();
-        let (body, anchor) = report.slice_body(BodyAnchor::Page { page: 2 }, 16);
+        let (body, anchor) = report.slice_body(BodyAnchor::Page { page: 2 }, ascii_budget(16));
         assert_eq!(body, "page three text");
         assert_eq!(anchor, BodyAnchor::Head);
         assert!(
@@ -1352,7 +1394,7 @@ mod tests {
         .position("line", "3")
         .position("line_text", "dup")
         .content_window("dup\ndup\ndup", 4_096);
-        let (body, anchor) = report.slice_body(BodyAnchor::Line { line: 3 }, 3);
+        let (body, anchor) = report.slice_body(BodyAnchor::Line { line: 3 }, ascii_budget(3));
         assert_eq!(anchor, BodyAnchor::Line { line: 3 });
         assert_eq!(report.content_included_chars, 3);
         assert!(body.ends_with("dup"), "{body}");
@@ -1367,7 +1409,7 @@ mod tests {
         .position("line", "7")
         .position("line_text", "line seven")
         .content_window("line one\nline two\nline three", 4_096);
-        let (body, anchor) = report.slice_body(BodyAnchor::Line { line: 5 }, 8);
+        let (body, anchor) = report.slice_body(BodyAnchor::Line { line: 5 }, ascii_budget(8));
         assert_eq!(anchor, BodyAnchor::Head);
         assert_eq!(body, "line one");
         assert!(
@@ -1386,7 +1428,7 @@ mod tests {
         )
         .position("line", "3")
         .content_window("line one\nline two\nline three", 4_096);
-        let (body, anchor) = report.slice_body(BodyAnchor::Line { line: 3 }, 10);
+        let (body, anchor) = report.slice_body(BodyAnchor::Line { line: 3 }, ascii_budget(10));
         assert_eq!(anchor, BodyAnchor::Line { line: 3 });
         assert_eq!(body, "line three");
     }
@@ -1396,9 +1438,10 @@ mod tests {
         let mut report = ReaderReport::new(ReaderKind::Video, ReaderLocator::url("https://v/a"))
             .position("caption.anchor_s", "42.000")
             .content_window("[00:00:12.000 - 00:00:42.000] words", 4_096);
-        let (body, anchor) = report.slice_body(BodyAnchor::Timecode { anchor_s: 42.0 }, 9);
+        let (body, anchor) =
+            report.slice_body(BodyAnchor::Timecode { anchor_s: 42.0 }, ascii_budget(12));
         assert_eq!(anchor, BodyAnchor::Timecode { anchor_s: 42.0 });
-        assert_eq!(body, "[00:00:12");
+        assert_eq!(body, "[00:00:12.00");
     }
 
     #[test]
@@ -1418,9 +1461,10 @@ mod tests {
         let mut report = ReaderReport::new(ReaderKind::Video, ReaderLocator::url("https://v/a"))
             .position("caption.anchor_s", "42.000")
             .content_window("caption words", 4_096);
-        let (body, anchor) = report.slice_body(BodyAnchor::Timecode { anchor_s: f64::NAN }, 7);
+        let (body, anchor) =
+            report.slice_body(BodyAnchor::Timecode { anchor_s: f64::NAN }, ascii_budget(8));
         assert_eq!(anchor, BodyAnchor::Head);
-        assert_eq!(body, "caption");
+        assert_eq!(body, "caption ");
         assert!(
             report
                 .issues
@@ -1437,7 +1481,7 @@ mod tests {
             .position("window", "Terminal")
             .content_window(format!("oldest {} newest", "middle ".repeat(40)), 4_096)
             .content_from_end(true);
-        let (body, anchor) = report.slice_body(BodyAnchor::Tail, 20);
+        let (body, anchor) = report.slice_body(BodyAnchor::Tail, ascii_budget(20));
         assert_eq!(anchor, BodyAnchor::Tail);
         assert_eq!(body.chars().count(), 20);
         assert!(body.ends_with("newest"), "{body}");
@@ -1451,7 +1495,7 @@ mod tests {
         let mut report = ReaderReport::new(ReaderKind::ScreenText, ReaderLocator::none())
             .content_window("short text", 4_096)
             .content_from_end(true);
-        let (body, anchor) = report.slice_body(BodyAnchor::Tail, 100);
+        let (body, anchor) = report.slice_body(BodyAnchor::Tail, ascii_budget(100));
         assert_eq!(anchor, BodyAnchor::Tail);
         assert_eq!(body, "short text");
         assert!(!report.content_truncated);
@@ -1464,7 +1508,7 @@ mod tests {
             ReaderLocator::file("file:///tmp/a.txt"),
         )
         .content_window("a".repeat(1_000), 2_000);
-        let (body, anchor) = report.slice_body(BodyAnchor::Head, 100);
+        let (body, anchor) = report.slice_body(BodyAnchor::Head, ascii_budget(100));
         assert_eq!(anchor, BodyAnchor::Head);
         assert_eq!(body.chars().count(), 100);
         assert_eq!(report.content_total_chars, 1_000);
@@ -1479,7 +1523,7 @@ mod tests {
             ReaderLocator::file("file:///tmp/a.txt"),
         )
         .content_window("hello world", 4_096);
-        let (body, anchor) = report.slice_body(BodyAnchor::Head, 0);
+        let (body, anchor) = report.slice_body(BodyAnchor::Head, ascii_budget(0));
         assert!(body.is_empty());
         assert_eq!(anchor, BodyAnchor::Head);
         assert!(report.content.is_empty());
@@ -1494,7 +1538,7 @@ mod tests {
             ReaderReport::new(ReaderKind::Pdf, ReaderLocator::file("file:///tmp/a.pdf"))
                 .position("page", "3")
                 .content_window("page three", 4_096);
-        let (body, anchor) = report.slice_body(BodyAnchor::Page { page: 2 }, 0);
+        let (body, anchor) = report.slice_body(BodyAnchor::Page { page: 2 }, ascii_budget(0));
         assert!(body.is_empty());
         assert_eq!(anchor, BodyAnchor::Head);
         assert!(
@@ -1505,6 +1549,22 @@ mod tests {
         );
     }
 
+    /// One budget is one amount of information by script: a CJK character spends a whole token,
+    /// a Latin one a quarter, and the rendered block prices the sliced body the same way.
+    #[test]
+    fn a_mixed_script_body_spends_one_shared_budget() {
+        let mut report = ReaderReport::new(
+            ReaderKind::Document,
+            ReaderLocator::file("file:///tmp/a.txt"),
+        )
+        .content_window("中文abcdef", 4_096);
+        let (body, _) = report.slice_body(BodyAnchor::Head, TextBudget::from_tokens(3));
+        assert_eq!(body, "中文abcd");
+        let text = report.render();
+        assert!(text.contains("content.tokens: 3"), "{text}");
+        assert!(text.contains("content.included_chars: 6"), "{text}");
+    }
+
     #[test]
     fn slicing_never_splits_a_character() {
         let mut report = ReaderReport::new(
@@ -1512,9 +1572,10 @@ mod tests {
             ReaderLocator::file("file:///tmp/a.txt"),
         )
         .content_window("日本語のテキスト".repeat(10), 4_096);
-        let (body, _) = report.slice_body(BodyAnchor::Head, 7);
-        assert_eq!(body.chars().count(), 7);
-        assert_eq!(report.content_included_chars, 7);
+        // Three estimated tokens: each non-ASCII character costs one whole token.
+        let (body, _) = report.slice_body(BodyAnchor::Head, TextBudget::from_tokens(3));
+        assert_eq!(body.chars().count(), 3);
+        assert_eq!(report.content_included_chars, 3);
     }
 
     #[test]
@@ -1579,7 +1640,7 @@ mod tests {
     fn a_tail_slice_of_a_head_prefixed_window_degrades_to_the_head() {
         let mut report = ReaderReport::new(ReaderKind::ScreenText, ReaderLocator::none())
             .content_window("oldest text", 4_096);
-        let (body, anchor) = report.slice_body(BodyAnchor::Tail, 4);
+        let (body, anchor) = report.slice_body(BodyAnchor::Tail, ascii_budget(4));
         assert_eq!(anchor, BodyAnchor::Head);
         assert_eq!(body, "olde");
         assert!(
@@ -1595,9 +1656,9 @@ mod tests {
         let mut report = ReaderReport::new(ReaderKind::Document, ReaderLocator::none())
             .content_window("document text", 4_096)
             .content_from_end(true);
-        let (body, anchor) = report.slice_body(BodyAnchor::Tail, 5);
+        let (body, anchor) = report.slice_body(BodyAnchor::Tail, ascii_budget(8));
         assert_eq!(anchor, BodyAnchor::Head);
-        assert_eq!(body, "docum");
+        assert_eq!(body, "document");
         assert!(
             report
                 .issues

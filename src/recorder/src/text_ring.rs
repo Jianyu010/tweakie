@@ -11,7 +11,8 @@
 
 use std::collections::VecDeque;
 
-use contracts::TextSpan;
+use common::tokens::take_prefix;
+use contracts::{TextBudget, TextSpan};
 
 /// A hard cap on the ring, so a page of churn cannot grow it without bound. The number of spans
 /// a consumer sends is a separate, smaller limit (`text-span-keep`, S5-2); this is the ring's own
@@ -28,24 +29,26 @@ pub(crate) fn recent(spans: &VecDeque<TextSpan>, keep: usize) -> Vec<TextSpan> {
 pub(crate) struct TextRing {
     /// Oldest first, as the event track keeps its events.
     spans: VecDeque<TextSpan>,
-    max_chars: usize,
+    max_tokens: TextBudget,
 }
 
 impl TextRing {
-    pub(crate) fn new(max_chars: usize) -> Self {
+    pub(crate) fn new(max_tokens: TextBudget) -> Self {
         Self {
             spans: VecDeque::new(),
-            max_chars,
+            max_tokens,
         }
     }
 
-    /// Re-caps stored bodies (`text-span-chars` changed in Settings). Shrinking truncates the
-    /// bodies already held, so the next snapshot honours the new promise.
-    pub(crate) fn set_max_chars(&mut self, max_chars: usize) {
-        self.max_chars = max_chars;
-        let max = self.max_chars;
+    /// Re-caps stored bodies (`text-span-tokens` changed in Settings). A smaller budget
+    /// truncates the bodies already held, so the next snapshot honours the new promise.
+    pub(crate) fn set_max_tokens(&mut self, max_tokens: TextBudget) {
+        self.max_tokens = max_tokens;
+        let max = self.max_tokens.tokens();
         for span in &mut self.spans {
-            span.text = truncate_chars(std::mem::take(&mut span.text), max);
+            span.text = take_prefix(&std::mem::take(&mut span.text), max)
+                .0
+                .to_owned();
         }
     }
 
@@ -55,7 +58,9 @@ impl TextRing {
     /// page the user came back to is the newest one, even though it was first seen earlier.
     /// Returns whether the ring now holds a new body.
     pub(crate) fn record(&mut self, mut span: TextSpan) -> bool {
-        span.text = truncate_chars(span.text, self.max_chars);
+        span.text = take_prefix(&span.text, self.max_tokens.tokens())
+            .0
+            .to_owned();
         if let Some(index) = self
             .spans
             .iter()
@@ -88,20 +93,6 @@ impl TextRing {
     }
 }
 
-/// Truncates to at most `max_chars` characters, keeping whole characters (no byte slicing).
-fn truncate_chars(mut text: String, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text;
-    }
-    let cut = text
-        .char_indices()
-        .nth(max_chars)
-        .map(|(index, _)| index)
-        .unwrap_or(text.len());
-    text.truncate(cut);
-    text
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -131,7 +122,7 @@ mod tests {
 
     #[test]
     fn a_recorded_span_is_in_the_ring() {
-        let mut ring = TextRing::new(400);
+        let mut ring = TextRing::new(TextBudget::from_tokens(400));
         assert!(ring.record(span("example.com", "first", 1)));
         assert_eq!(ring.len(), 1);
         assert_eq!(ring.spans()[0].text, "first");
@@ -139,7 +130,7 @@ mod tests {
 
     #[test]
     fn the_same_target_and_body_refreshes_instead_of_duplicating() {
-        let mut ring = TextRing::new(400);
+        let mut ring = TextRing::new(TextBudget::from_tokens(400));
         ring.record(span("example.com", "same", 7));
         let mut again = span("example.com", "same", 7);
         again.at = at(9);
@@ -150,7 +141,7 @@ mod tests {
 
     #[test]
     fn a_page_the_user_came_back_to_becomes_the_newest_entry() {
-        let mut ring = TextRing::new(400);
+        let mut ring = TextRing::new(TextBudget::from_tokens(400));
         ring.record(span("a.example", "page a", 1));
         ring.record(span("b.example", "page b", 2));
         // The body is unchanged, so this is one entry — but its position is now the newest.
@@ -166,7 +157,7 @@ mod tests {
 
     #[test]
     fn a_changed_body_on_the_same_target_is_a_new_entry() {
-        let mut ring = TextRing::new(400);
+        let mut ring = TextRing::new(TextBudget::from_tokens(400));
         ring.record(span("example.com", "before", 1));
         assert!(ring.record(span("example.com", "after", 2)));
         assert_eq!(ring.len(), 2);
@@ -174,7 +165,7 @@ mod tests {
 
     #[test]
     fn the_ring_drops_the_oldest_span_at_its_capacity() {
-        let mut ring = TextRing::new(400);
+        let mut ring = TextRing::new(TextBudget::from_tokens(400));
         for index in 0..=MAX_SPANS {
             ring.record(span("example.com", &format!("page {index}"), index as u64));
         }
@@ -188,7 +179,7 @@ mod tests {
 
     #[test]
     fn a_body_longer_than_the_cap_is_truncated_without_splitting_a_character() {
-        let mut ring = TextRing::new(4);
+        let mut ring = TextRing::new(TextBudget::from_tokens(4));
         let body = "汉".repeat(10);
         ring.record(span("example.com", &body, 1));
         assert_eq!(ring.spans()[0].text, "汉汉汉汉");
@@ -201,7 +192,7 @@ mod tests {
 
     #[test]
     fn recent_returns_the_newest_spans_oldest_first() {
-        let mut ring = TextRing::new(400);
+        let mut ring = TextRing::new(TextBudget::from_tokens(400));
         for index in 0..5 {
             ring.record(span("example.com", &format!("page {index}"), index as u64));
         }
@@ -215,7 +206,7 @@ mod tests {
 
     #[test]
     fn clear_empties_the_ring() {
-        let mut ring = TextRing::new(400);
+        let mut ring = TextRing::new(TextBudget::from_tokens(400));
         ring.record(span("example.com", "first", 1));
         ring.clear();
         assert_eq!(ring.len(), 0);

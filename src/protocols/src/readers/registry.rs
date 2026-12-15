@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use common::Cancel;
 use contracts::{
-    Budget, Evidence, EvidenceContent, EvidenceHandle, Issue, IssueKind, SideEffect, Tier,
-    ToolManifest,
+    Budget, Evidence, EvidenceContent, EvidenceHandle, Issue, IssueKind, SideEffect, TextBudget,
+    Tier, ToolManifest,
 };
 
 use crate::readers::capabilities::{ContentCapability, ManifestPlatform, capability_manifest};
@@ -250,7 +250,7 @@ impl ReaderRegistry {
     /// is a [`ReaderFailure`], never a panic. The reader's own `budget.time` is a hard limit: a
     /// call that returns later is discarded and reported as `OverBudget`.
     ///
-    /// `chars` is how much body the caller wants for this round, applied here and not later: this
+    /// `body` is how much body the caller wants for this round, applied here and not later: this
     /// is the reversal of the 11-18 conclusion, because `into_evidence` consumes the report and
     /// positions like a scroll ratio cannot be mapped to characters afterwards (spec §2.7③).
     /// `None` keeps the reader's own window.
@@ -260,14 +260,14 @@ impl ReaderRegistry {
         context: &ReaderContext,
         budget: Budget,
         cancel: &Cancel,
-        chars: Option<usize>,
+        body: Option<TextBudget>,
     ) -> Result<Evidence, ReaderFailure> {
         let reader = match self.reader(tool) {
             Ok(Some(reader)) => reader,
             Ok(None) => return Err(ReaderFailure::new(Issue::unsupported(tool))),
             Err(issue) => return Err(ReaderFailure::new(issue)),
         };
-        self.invoke_reader(reader, tool, context, budget, cancel, chars)
+        self.invoke_reader(reader, tool, context, budget, cancel, body)
     }
 
     /// Invoke this exact registered reader. `capture` uses it so two readers that share a
@@ -279,7 +279,7 @@ impl ReaderRegistry {
         context: &ReaderContext,
         budget: Budget,
         cancel: &Cancel,
-        chars: Option<usize>,
+        body: Option<TextBudget>,
     ) -> Result<Evidence, ReaderFailure> {
         let manifest = match guarded(tool, || reader.manifest()) {
             Ok(manifest) => manifest,
@@ -379,9 +379,9 @@ impl ReaderRegistry {
                 // Slice before `into_evidence`, while the report still owns its body and the
                 // anchor labels that name a position in it.
                 let mut report = report;
-                if let Some(chars) = chars {
+                if let Some(body) = body {
                     let anchor = report.preferred_anchor();
-                    let _ = report.slice_body(anchor, chars);
+                    let _ = report.slice_body(anchor, body);
                 }
                 Ok(report.into_evidence(handle, elapsed))
             }
@@ -391,7 +391,7 @@ impl ReaderRegistry {
 
     /// Run every applicable read-only reader once, stopping at cancellation or the overall time
     /// budget. A failed reader contributes only its issue; the others still run.
-    /// `chars` is passed to every reader invocation (see [`Self::invoke`]); a capture that wants
+    /// `body` is passed to every reader invocation (see [`Self::invoke`]); a capture that wants
     /// each body windowed to one budget for the round passes it here.
     pub fn capture(
         &self,
@@ -399,7 +399,7 @@ impl ReaderRegistry {
         budget: Budget,
         cancel: &Cancel,
         allow_high_cost: bool,
-        chars: Option<usize>,
+        body: Option<TextBudget>,
     ) -> ReaderCapture {
         let mut out = ReaderCapture::default();
         let started = Instant::now();
@@ -581,7 +581,7 @@ impl ReaderRegistry {
                         .map(|deadline| deadline.saturating_duration_since(Instant::now())),
                     ..left
                 };
-                match self.invoke_reader(reader, &manifest.name, context, narrowed, cancel, chars) {
+                match self.invoke_reader(reader, &manifest.name, context, narrowed, cancel, body) {
                     Ok(evidence) => {
                         take_left(&mut left, &evidence.cost);
                         produced.push((candidate.kind, body_chars(&evidence)));
@@ -949,7 +949,7 @@ mod tests {
     }
 
     #[test]
-    fn a_requested_char_count_slices_the_body_before_into_evidence() {
+    fn a_requested_token_budget_slices_the_body_before_into_evidence() {
         let mut reader = FakeReader::new("document_reader", ReaderKind::Document);
         reader.behaviour = Behaviour::Long;
         let registry = ReaderRegistry::new(vec![Arc::new(reader)]);
@@ -959,7 +959,7 @@ mod tests {
                 &context(),
                 Budget::default(),
                 &Cancel::default(),
-                Some(400),
+                Some(TextBudget::from_tokens(100)),
             )
             .unwrap();
         let EvidenceContent::Text(text) = evidence.content else {

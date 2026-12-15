@@ -17,6 +17,7 @@ mod payload;
 mod presentation;
 mod probe;
 mod router;
+mod text;
 mod tool;
 mod trace;
 mod usage;
@@ -71,6 +72,7 @@ pub use probe::{
 pub use router::{
     ModelCallOrigin, ModelMode, ModelRouteKind, RouteDecision, RoutingEvidence, ThemeSessionId,
 };
+pub use text::{MAX_BODY_BUDGET, TextBudget};
 pub use tool::{
     CONTENT_EDIT, CONTENT_READ, DESKTOP_ACT, DESKTOP_READ, DESKTOP_SNAPSHOT, DESKTOP_WINDOWS,
     SideEffect, SnapshotScope, ToolCall, ToolCallId, ToolManifest, ToolName, ToolResult,

@@ -13,12 +13,13 @@ use ambient_rt::api::{
     WorkspaceRead, WorkspaceReadPort, encode_loop, encode_timeline, fallback, hour_start, hunt,
     tool_specs,
 };
+use common::tokens::text_tokens;
 use contracts::{
     ActMode, ActionBatchReport, ActionOutcome, ActionPolicy, ActionReport, ActionRequest,
     ActionTarget, Budget, ConfirmTicket, ContentAction, ContentNode, ContentRef, ContentSource,
     ContextBundle, DocumentId, EvidenceContent, ImageConsent, Issue, IssueKind, NodeVerb,
-    TargetAnchor, TargetHash, TargetModel, TargetVersion, ToolCall, ToolName, ToolResult,
-    UsageMode, UsageOutcome, UsageTrigger, WorkspaceId,
+    TargetAnchor, TargetHash, TargetModel, TargetVersion, TextBudget, ToolCall, ToolName,
+    ToolResult, UsageMode, UsageOutcome, UsageTrigger, WorkspaceId,
 };
 use driver::{Permission, PermissionState};
 use engines::api::Engines;
@@ -1812,7 +1813,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         let cache = Arc::clone(&state.evidence_cache);
         // The loaded rules decide the text floor and the image consent for this ask.
         let rules = lock(&state.rules).clone();
-        let text_floor = rules.proactive.text_floor;
+        let text_floor = rules.proactive.text_floor_tokens;
         let image_consent = rules.proactive.image_consent;
         // No built-in Visual class remains after #417; the screen follows the text floor.
         let visual_app = false;
@@ -1831,7 +1832,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 && probe::api::ask_sends_image(
                     image_consent,
                     rung.as_ref()
-                        .and_then(crate::reader_job::ReaderRung::body_chars),
+                        .and_then(crate::reader_job::ReaderRung::body_tokens),
                     text_floor,
                     visual_app,
                 );
@@ -1996,12 +1997,12 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         // reader's final body is known. `Never` and a text-only model send none; `Fallback` keeps
         // the one screen only when the body is missing, empty or short, or the app is Visual.
         let reader_body =
-            probe::api::first_body(&request.bundle.evidence).map(|part| part.body.chars().count());
+            probe::api::first_body(&request.bundle.evidence).map(|part| text_tokens(&part.body));
         let send_images = supports_images
             && probe::api::ask_sends_image(
                 payload_rules.proactive.image_consent,
                 reader_body,
-                payload_rules.proactive.text_floor,
+                payload_rules.proactive.text_floor_tokens,
                 visual_app,
             );
         probe::api::limit_ask_images(&mut request.bundle, send_images);
@@ -3246,19 +3247,19 @@ pub fn clear_usage(state: State<'_, App>) -> UsageClearView {
 pub struct ProactiveView {
     enabled: bool,
     look_every_secs: u64,
-    body_chars: usize,
-    dialogue_body_chars: usize,
-    text_span_chars: usize,
+    body_tokens: usize,
+    dialogue_body_tokens: usize,
+    text_span_tokens: usize,
     text_span_keep: usize,
     text_span_settle_secs: u64,
-    digest_span_chars: usize,
+    digest_span_tokens: usize,
     digest_spans_per_call: usize,
     history_looks: usize,
     max_calls_per_hour: usize,
     max_bubbles_per_day: usize,
     dedup_topic_mins: u64,
     max_tokens_per_hour: usize,
-    text_floor: usize,
+    text_floor_tokens: usize,
     image_consent: ImageConsent,
     tokens_per_call: usize,
     looks_per_hour: usize,
@@ -3271,19 +3272,19 @@ impl ProactiveView {
         Self {
             enabled: rules.enabled,
             look_every_secs: rules.look_every_secs,
-            body_chars: rules.body_chars,
-            dialogue_body_chars: rules.dialogue_body_chars,
-            text_span_chars: rules.text_span_chars,
+            body_tokens: rules.body_tokens.tokens(),
+            dialogue_body_tokens: rules.dialogue_body_tokens.tokens(),
+            text_span_tokens: rules.text_span_tokens.tokens(),
             text_span_keep: rules.text_span_keep,
             text_span_settle_secs: rules.text_span_settle_secs,
-            digest_span_chars: rules.digest_span_chars,
+            digest_span_tokens: rules.digest_span_tokens.tokens(),
             digest_spans_per_call: rules.digest_spans_per_call,
             history_looks: rules.history_looks,
             max_calls_per_hour: rules.max_calls_per_hour,
             max_bubbles_per_day: rules.max_bubbles_per_day,
             dedup_topic_mins: rules.dedup_topic_mins,
             max_tokens_per_hour: rules.max_tokens_per_hour,
-            text_floor: rules.text_floor,
+            text_floor_tokens: rules.text_floor_tokens.tokens(),
             image_consent: rules.image_consent,
             tokens_per_call: rules.estimated_tokens_per_call(),
             looks_per_hour: rules.looks_per_hour(),
@@ -3298,8 +3299,8 @@ impl ProactiveView {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AskContentInput {
-    dialogue_body_chars: Option<usize>,
-    text_floor: Option<usize>,
+    dialogue_body_tokens: Option<usize>,
+    text_floor_tokens: Option<usize>,
     image_consent: Option<ImageConsent>,
 }
 
@@ -3308,7 +3309,7 @@ pub struct AskContentInput {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RecorderMemoryInput {
-    text_span_chars: Option<usize>,
+    text_span_tokens: Option<usize>,
     text_span_keep: Option<usize>,
     text_span_settle_secs: Option<u64>,
 }
@@ -3322,8 +3323,8 @@ pub struct RhythmInput {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PayloadInput {
-    body_chars: Option<usize>,
-    digest_span_chars: Option<usize>,
+    body_tokens: Option<usize>,
+    digest_span_tokens: Option<usize>,
     digest_spans_per_call: Option<usize>,
     history_looks: Option<usize>,
 }
@@ -3354,19 +3355,19 @@ pub struct ProactivePatch {
 impl ProactivePatch {
     fn apply(self, proactive: &mut rules::ProactiveRules) {
         if let Some(ask) = self.ask {
-            if let Some(value) = ask.dialogue_body_chars {
-                proactive.dialogue_body_chars = value;
+            if let Some(value) = ask.dialogue_body_tokens {
+                proactive.dialogue_body_tokens = TextBudget::from_tokens(value);
             }
-            if let Some(value) = ask.text_floor {
-                proactive.text_floor = value;
+            if let Some(value) = ask.text_floor_tokens {
+                proactive.text_floor_tokens = TextBudget::from_tokens(value);
             }
             if let Some(value) = ask.image_consent {
                 proactive.image_consent = value;
             }
         }
         if let Some(memory) = self.memory {
-            if let Some(value) = memory.text_span_chars {
-                proactive.text_span_chars = value;
+            if let Some(value) = memory.text_span_tokens {
+                proactive.text_span_tokens = TextBudget::from_tokens(value);
             }
             if let Some(value) = memory.text_span_keep {
                 proactive.text_span_keep = value;
@@ -3379,11 +3380,11 @@ impl ProactivePatch {
             proactive.look_every_secs = value;
         }
         if let Some(payload) = self.payload {
-            if let Some(value) = payload.body_chars {
-                proactive.body_chars = value;
+            if let Some(value) = payload.body_tokens {
+                proactive.body_tokens = TextBudget::from_tokens(value);
             }
-            if let Some(value) = payload.digest_span_chars {
-                proactive.digest_span_chars = value;
+            if let Some(value) = payload.digest_span_tokens {
+                proactive.digest_span_tokens = TextBudget::from_tokens(value);
             }
             if let Some(value) = payload.digest_spans_per_call {
                 proactive.digest_spans_per_call = value;
@@ -3499,7 +3500,7 @@ impl std::fmt::Display for RuleSaveError {
 fn apply_recorder_rules(state: &App, proactive: &rules::ProactiveRules) {
     state
         .recorder
-        .set_text_ring(proactive.text_span_keep, proactive.text_span_chars);
+        .set_text_ring(proactive.text_span_keep, proactive.text_span_tokens);
     // The Probe's sampler reads the settle interval before every wait, so a save applies
     // without restarting it (spec §2.2, #384).
     state
@@ -5511,18 +5512,21 @@ mod tests {
     fn a_proactive_patch_leaves_omitted_groups_and_the_switch_alone() {
         let mut set = rules::RuleSet::default();
         set.proactive.enabled = true;
-        set.proactive.text_span_chars = 777;
-        set.proactive.body_chars = 999;
-        patch_json(r#"{"ask":{"dialogueBodyChars":1200,"textFloor":40,"imageConsent":"always"}}"#)
-            .apply(&mut set.proactive);
-        assert_eq!(set.proactive.dialogue_body_chars, 1200);
-        assert_eq!(set.proactive.text_floor, 40);
+        set.proactive.text_span_tokens = TextBudget::from_tokens(777);
+        set.proactive.body_tokens = TextBudget::from_tokens(999);
+        patch_json(
+            r#"{"ask":{"dialogueBodyTokens":1200,"textFloorTokens":40,"imageConsent":"always"}}"#,
+        )
+        .apply(&mut set.proactive);
+        assert_eq!(set.proactive.dialogue_body_tokens.tokens(), 1200);
+        assert_eq!(set.proactive.text_floor_tokens.tokens(), 40);
         assert_eq!(set.proactive.image_consent, ImageConsent::Always);
         assert_eq!(
-            set.proactive.text_span_chars, 777,
+            set.proactive.text_span_tokens.tokens(),
+            777,
             "a card that does not show this value must not overwrite it"
         );
-        assert_eq!(set.proactive.body_chars, 999);
+        assert_eq!(set.proactive.body_tokens.tokens(), 999);
         assert!(
             set.proactive.enabled,
             "the gate owns the switch; no patch carries it"
@@ -5534,8 +5538,8 @@ mod tests {
         let mut set = rules::RuleSet::default();
         set.proactive.text_span_settle_secs = 7;
         set.proactive.text_span_keep = 4;
-        patch_json(r#"{"memory":{"textSpanChars":1200}}"#).apply(&mut set.proactive);
-        assert_eq!(set.proactive.text_span_chars, 1200);
+        patch_json(r#"{"memory":{"textSpanTokens":1200}}"#).apply(&mut set.proactive);
+        assert_eq!(set.proactive.text_span_tokens.tokens(), 1200);
         assert_eq!(
             set.proactive.text_span_keep, 4,
             "a field the page does not carry is preserved, not re-sent as a default"
@@ -5549,11 +5553,12 @@ mod tests {
     #[test]
     fn a_partial_group_applies_only_the_fields_it_carries() {
         let mut set = rules::RuleSet::default();
-        set.proactive.dialogue_body_chars = 2000;
-        patch_json(r#"{"ask":{"textFloor":40}}"#).apply(&mut set.proactive);
-        assert_eq!(set.proactive.text_floor, 40);
+        set.proactive.dialogue_body_tokens = TextBudget::from_tokens(2000);
+        patch_json(r#"{"ask":{"textFloorTokens":40}}"#).apply(&mut set.proactive);
+        assert_eq!(set.proactive.text_floor_tokens.tokens(), 40);
         assert_eq!(
-            set.proactive.dialogue_body_chars, 2000,
+            set.proactive.dialogue_body_tokens.tokens(),
+            2000,
             "an absent field keeps its saved value"
         );
         assert_eq!(
@@ -5606,7 +5611,7 @@ mod tests {
     #[test]
     fn a_preview_estimates_the_saved_rules_with_the_patch_applied() {
         let mut set = rules::RuleSet::default();
-        let saved_body = set.proactive.body_chars;
+        let saved_body = set.proactive.body_tokens;
         patch_json(
             r#"{"limits":{"maxCallsPerHour":2,"maxBubblesPerDay":3,"dedupTopicMins":10,"maxTokensPerHour":500}}"#,
         )
@@ -5622,7 +5627,7 @@ mod tests {
             "the omitted groups' values are the saved ones, the patched group is the draft's"
         );
         assert_eq!(
-            set.proactive.body_chars, saved_body,
+            set.proactive.body_tokens, saved_body,
             "a group the patch omits keeps the saved value"
         );
     }

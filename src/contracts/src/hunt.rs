@@ -2,11 +2,12 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AttentionClip, AttentionTail, Budget, Evidence, Issue, Tier, TraceEvent};
+use crate::{AttentionClip, AttentionTail, Budget, Evidence, Issue, TextBudget, Tier, TraceEvent};
 
-/// The default `proactive.text-floor` rule (spec §2.4.1②, §2.6): below this many body characters
-/// the hunt still takes the fallback screenshot, whatever confidence the earlier rungs gave.
-pub const DEFAULT_TEXT_FLOOR: usize = 200;
+/// The default `proactive.text-floor-tokens` rule (spec §2.4.1②, §2.6): below this estimated
+/// token amount the hunt still takes the fallback screenshot, whatever confidence the earlier
+/// rungs gave.
+pub const DEFAULT_TEXT_FLOOR: TextBudget = TextBudget::from_tokens(200);
 
 /// What the Runtime asks the Hunter for: the question, the clip taken before any Tweakie UI
 /// appeared, and what the model that receives the bundle can take.
@@ -23,11 +24,11 @@ pub struct HuntRequest {
     /// a rung that replaces the screen (a UI tree) does not remove what was always sent.
     #[serde(default)]
     pub seed: Vec<Evidence>,
-    /// The `proactive.text-floor` rule for this hunt: when the reader body is shorter than this,
-    /// the executor forces the screenshot rung even if a later tier already answered (spec
-    /// §2.4.1②). Zero turns the floor off. The ask and the proactive look share the rule.
+    /// The `proactive.text-floor-tokens` rule for this hunt: when the reader body costs less
+    /// than this, the executor forces the screenshot rung even if a later tier already answered
+    /// (spec §2.4.1②). Zero turns the floor off. The ask and the proactive look share the rule.
     #[serde(default = "text_floor_default")]
-    pub text_floor: usize,
+    pub text_floor: TextBudget,
     /// Keep the screen when a text tier answers first. A rung that finds a richer read normally
     /// replaces the screenshot, but the ask path serves its pre-read as a text rung and still
     /// sends the screen it was on, as it did before the pre-read existed. When true, the executor
@@ -51,7 +52,7 @@ impl Default for HuntRequest {
 }
 
 /// `serde` needs a function, and the deserialized default must match [`HuntRequest::default`].
-fn text_floor_default() -> usize {
+fn text_floor_default() -> TextBudget {
     DEFAULT_TEXT_FLOOR
 }
 
@@ -137,7 +138,7 @@ mod tests {
 
     #[test]
     fn the_text_floor_defaults_to_the_rule_value() {
-        assert_eq!(DEFAULT_TEXT_FLOOR, 200);
+        assert_eq!(DEFAULT_TEXT_FLOOR.tokens(), 200);
         assert_eq!(HuntRequest::default().text_floor, DEFAULT_TEXT_FLOOR);
         // A request serialized before the field existed keeps the rule default.
         let mut value = serde_json::to_value(HuntRequest::default()).unwrap();
@@ -152,7 +153,7 @@ mod tests {
             "text_floor": 0,
         });
         let explicit: HuntRequest = serde_json::from_value(value).unwrap();
-        assert_eq!(explicit.text_floor, 0);
+        assert_eq!(explicit.text_floor.tokens(), 0);
         assert!(!explicit.keep_screen, "the screen is kept only when asked");
     }
 }

@@ -23,7 +23,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use common::Cancel;
-use contracts::{Budget, Confidence, Issue, IssueKind, SideEffect, Tier, ToolManifest};
+use contracts::{
+    Budget, Confidence, Issue, IssueKind, MAX_BODY_BUDGET, SideEffect, Tier, ToolManifest,
+};
 use lopdf::{Document, LoadOptions, Object};
 
 use crate::readers::context::ReaderContext;
@@ -36,8 +38,9 @@ use crate::readers::url::{file_url_path, is_http_url, url_ends_with_extension};
 /// The reader and `provenance.tool` name.
 pub const PDF_TOOL: &str = "pdf_reader";
 
-/// The largest inline current-page window, in characters.
-pub const PDF_PAGE_CHARS: usize = 16 * 1024;
+/// The largest inline current-page window, in characters. It covers the largest configured body
+/// budget for all-Latin text instead of binding before it.
+pub const PDF_PAGE_CHARS: usize = MAX_BODY_BUDGET.read_chars();
 
 /// The largest number of outline entries reported.
 pub const PDF_OUTLINE_ENTRIES: usize = 200;

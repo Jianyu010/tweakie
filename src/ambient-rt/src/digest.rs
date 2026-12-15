@@ -15,13 +15,14 @@
 //! single marked episode, so the line cap never drops the interval's beginning.
 //!
 //! Spans are the text ring's newly appeared bodies that differ from the current body, at most
-//! [`MAX_SPANS`] of [`SPAN_CHARS`] characters each; the body itself is the digest's separate
-//! field (added with the judge's payload in S6-3).
+//! [`MAX_SPANS`] of [`SPAN_TOKENS`] estimated tokens each; the body itself is the digest's
+//! separate field (added with the judge's payload in S6-3).
 
 use std::time::{Duration, SystemTime};
 
+use common::tokens::take_prefix;
 use common::{one_line, rfc3339_utc};
-use contracts::{AttentionEvent, AttentionEventKind, BodyAnchor, TextSpan};
+use contracts::{AttentionEvent, AttentionEventKind, BodyAnchor, TextBudget, TextSpan};
 
 use crate::judge_schedule::Digest;
 
@@ -29,8 +30,8 @@ use crate::judge_schedule::Digest;
 pub const MAX_EPISODES: usize = 20;
 /// The text ring contributes at most this many excerpts per look (§4.2 `digest-spans-per-call`).
 pub const MAX_SPANS: usize = 2;
-/// Each excerpt is at most this many characters (§4.2 `digest-span-chars`).
-pub const SPAN_CHARS: usize = 250;
+/// Each excerpt costs at most this many estimated tokens (§4.2 `digest-span-tokens`).
+pub const SPAN_TOKENS: TextBudget = TextBudget::from_tokens(250);
 /// Longest window name rendered from an untrusted source.
 const MAX_UNTRUSTED_CHARS: usize = 200;
 /// Scrolls this close together on one display are one line (spec §4.2, same as the ask timeline).
@@ -76,7 +77,7 @@ pub struct SpanExcerpt {
     pub text: String,
     /// Characters in the source document, so "there is more here" survives the cut.
     pub total_chars: usize,
-    /// Whether the excerpt was cut to [`SPAN_CHARS`].
+    /// Whether the excerpt was cut to [`SPAN_TOKENS`].
     pub truncated: bool,
 }
 
@@ -375,13 +376,19 @@ fn excerpts(
         .filter(|span| span.at > since && span.at <= at)
         .filter(|span| body_hash != Some(span.hash))
         .map(|span| {
-            let length = span.text.chars().count();
+            let line = one_line(&span.text, usize::MAX);
+            let (text, truncated) = take_prefix(&line, SPAN_TOKENS.tokens());
+            let text = if truncated {
+                format!("{text}…")
+            } else {
+                text.to_owned()
+            };
             SpanExcerpt {
                 at: span.at,
                 anchor: span.anchor,
-                text: one_line(&span.text, SPAN_CHARS),
+                text,
                 total_chars: span.total_chars,
-                truncated: length > SPAN_CHARS,
+                truncated,
             }
         })
         .collect();
@@ -663,7 +670,7 @@ mod tests {
 
     #[test]
     fn excerpts_are_new_bodies_different_from_the_current_one_capped_and_sanitized() {
-        let long = "x".repeat(SPAN_CHARS + 50);
+        let long = "x".repeat(SPAN_TOKENS.read_chars() + 50);
         let spans = vec![
             span(10, "before the interval", 1),
             span(100, "the page the user left", 2),

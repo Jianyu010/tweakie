@@ -13,9 +13,10 @@
 //!   its own `OverBudget` note, and the last tier has nowhere to fall, so it earns no note.
 //! - **Low confidence**: keep the item *and* try the next rung; the assembler ranks both.
 //! - **A short body still gets pixels**: when a rung answered early but the reader body the walk
-//!   kept is shorter than the hunt's `text-floor`, the screenshot rung is forced even though the
-//!   answer was confident (spec §2.4.1②). A login wall is the case: the page body is empty, the
-//!   UI tree is medium confidence, and without this the image never comes back. The forced step
+//!   kept is shorter than the hunt's `text-floor-tokens`, the screenshot rung is forced even
+//!   though the answer was confident (spec §2.4.1②). A login wall is the case: the page body is
+//!   empty, the UI tree is medium confidence, and without this the image never comes back. The
+//!   forced step
 //!   is budgeted like any other; confidence is deliberately not consulted. A ladder with no
 //!   reader rung has only the UI tree as text, so that text is what the floor measures: a thin
 //!   tree gets the pixels too, while a text-rich tree needs no image.
@@ -43,13 +44,13 @@ use std::time::{Instant, SystemTime};
 use common::Cancel;
 use contracts::{
     Budget, Confidence, Evidence, EvidenceContent, HuntPlan, HuntStep, Issue, IssueKind,
-    TargetModel, Tier, TraceEvent,
+    TargetModel, TextBudget, Tier, TraceEvent,
 };
 
 use crate::assembler;
 use crate::plan::tier_label;
 use crate::ports::{ToolFailure, ToolRegistryPort};
-use crate::readers::body_chars;
+use crate::readers::body_tokens;
 
 /// What the walk produced: the items to assemble, what it could not do, and the trail.
 #[derive(Default)]
@@ -94,17 +95,17 @@ enum Stop {
 
 /// Runs `plan`'s steps in order and returns what they found.
 ///
-/// `text_floor` is the hunt's `proactive.text-floor` (spec §2.4.1②): a reader body shorter than
-/// this forces the screenshot rung after an early answer, whatever confidence answered. Zero
-/// turns the floor off. `keep_screen` forces that rung after an early text answer regardless of
-/// the body, for a caller whose request always carries the screen.
+/// `text_floor` is the hunt's `proactive.text-floor-tokens` (spec §2.4.1②): a reader body
+/// costing less than this forces the screenshot rung after an early answer, whatever confidence
+/// answered. Zero turns the floor off. `keep_screen` forces that rung after an early text answer
+/// regardless of the body, for a caller whose request always carries the screen.
 pub(crate) fn run(
     plan: &HuntPlan,
     tools: &dyn ToolRegistryPort,
     target: TargetModel,
     budget: Budget,
     cancel: &Cancel,
-    text_floor: usize,
+    text_floor: TextBudget,
     keep_screen: bool,
 ) -> Execution {
     let mut execution = Execution::default();
@@ -481,7 +482,7 @@ fn force_screenshot(
     plan: &HuntPlan,
     tools: &dyn ToolRegistryPort,
     target: TargetModel,
-    text_floor: usize,
+    text_floor: TextBudget,
     keep_screen: bool,
     answered_at: usize,
     left_tokens: &mut Option<u64>,
@@ -491,12 +492,13 @@ fn force_screenshot(
     cancel: &Cancel,
     execution: &mut Execution,
 ) -> Option<usize> {
-    if (text_floor == 0 && !keep_screen) || !target.supports_images || cancel.is_cancelled() {
+    let floor = text_floor.tokens() as u64;
+    if (floor == 0 && !keep_screen) || !target.supports_images || cancel.is_cancelled() {
         return None;
     }
     let reader = plan.steps.iter().any(|step| step.tier == Tier::Text);
     let body = best_body(&execution.evidence, reader);
-    if body >= text_floor && !keep_screen {
+    if body >= floor && !keep_screen {
         return None;
     }
     let index = plan
@@ -537,7 +539,7 @@ fn force_screenshot(
         ));
     } else {
         execution.note(format!(
-            "the body is {body} chars, below the floor of {text_floor}; forcing the {} tier",
+            "the body is ≈{body} tokens, below the floor of {floor}; forcing the {} tier",
             tier_label(Tier::Screenshot)
         ));
     }
@@ -593,17 +595,17 @@ fn force_screenshot(
     Some(index)
 }
 
-/// The longest body the walk kept, in characters; zero when it kept no text. `reader` is whether
-/// the ladder has a reader rung: then only its body counts, because a JS-only page's UI tree can
-/// be full of chrome while the page body is empty — exactly what the floor exists to catch. A
-/// ladder without a reader rung has no page body, so its UI tree's text is what the bundle
-/// carries and what the floor measures.
-fn best_body(evidence: &[Evidence], reader: bool) -> usize {
+/// The costliest body the walk kept, in estimated tokens; zero when it kept no text. `reader` is
+/// whether the ladder has a reader rung: then only its body counts, because a JS-only page's UI
+/// tree can be full of chrome while the page body is empty — exactly what the floor exists to
+/// catch. A ladder without a reader rung has no page body, so its UI tree's text is what the
+/// bundle carries and what the floor measures.
+fn best_body(evidence: &[Evidence], reader: bool) -> u64 {
     evidence
         .iter()
         .filter(|item| !reader || item.tier == Tier::Text)
         .filter_map(|item| match &item.content {
-            EvidenceContent::Text(text) => Some(body_chars(text)),
+            EvidenceContent::Text(text) => Some(body_tokens(text)),
             EvidenceContent::Image(_) => None,
         })
         .max()
@@ -821,7 +823,7 @@ mod tests {
             TargetModel::default(),
             budget,
             cancel,
-            0,
+            TextBudget::from_tokens(0),
             false,
         )
     }
@@ -902,7 +904,7 @@ mod tests {
             TargetModel::default(),
             Budget::default(),
             &Cancel::default(),
-            0,
+            TextBudget::from_tokens(0),
             false,
         );
         assert_eq!(execution.evidence.len(), 2, "every reader's item is kept");
@@ -937,7 +939,7 @@ mod tests {
             TargetModel::default(),
             budget,
             &Cancel::default(),
-            0,
+            TextBudget::from_tokens(0),
             false,
         );
         assert!(execution.evidence.is_empty());
@@ -983,7 +985,7 @@ mod tests {
             TargetModel::default(),
             Budget::default(),
             &Cancel::default(),
-            0,
+            TextBudget::from_tokens(0),
             false,
         );
         assert_eq!(execution.evidence.len(), 2);
@@ -1013,7 +1015,7 @@ mod tests {
             TargetModel::default(),
             Budget::default(),
             &Cancel::default(),
-            0,
+            TextBudget::from_tokens(0),
             false,
         );
         assert_eq!(execution.evidence.len(), 2, "the low items are kept too");
@@ -1058,7 +1060,7 @@ mod tests {
             TargetModel::default(),
             Budget::default(),
             &Cancel::default(),
-            0,
+            TextBudget::from_tokens(0),
             false,
         );
         assert!(
@@ -1106,7 +1108,7 @@ mod tests {
                 ..Budget::default()
             },
             &Cancel::default(),
-            0,
+            TextBudget::from_tokens(0),
             false,
         );
         assert!(
@@ -1143,7 +1145,7 @@ mod tests {
             TargetModel::default(),
             Budget::default(),
             &Cancel::default(),
-            0,
+            TextBudget::from_tokens(0),
             false,
         );
         let notes = execution
@@ -1172,7 +1174,7 @@ mod tests {
             TargetModel::default(),
             Budget::default(),
             &Cancel::default(),
-            0,
+            TextBudget::from_tokens(0),
             false,
         );
         assert!(
@@ -1212,7 +1214,7 @@ mod tests {
             TargetModel::default(),
             Budget::default(),
             &Cancel::default(),
-            0,
+            TextBudget::from_tokens(0),
             false,
         );
         assert!(
@@ -1243,7 +1245,7 @@ mod tests {
                 ..Budget::default()
             },
             &Cancel::default(),
-            0,
+            TextBudget::from_tokens(0),
             false,
         );
         let messages: Vec<&str> = execution
@@ -2030,14 +2032,14 @@ mod tests {
             TargetModel::default(),
             Budget::default(),
             &Cancel::default(),
-            200,
+            TextBudget::from_tokens(200),
             false,
         );
         assert_eq!(registry.calls(), ["readers", "ui_tree", "screenshot"]);
         assert!(has_image(&execution), "{:?}", execution.evidence);
         assert!(
             execution.trace.iter().any(|event| event.message.contains(
-                "the body is 0 chars, below the floor of 200; forcing the screenshot tier"
+                "the body is ≈0 tokens, below the floor of 200; forcing the screenshot tier"
             )),
             "{:?}",
             execution.trace
@@ -2079,7 +2081,7 @@ mod tests {
             TargetModel::default(),
             Budget::default(),
             &Cancel::default(),
-            200,
+            TextBudget::from_tokens(200),
             false,
         );
         assert_eq!(registry.calls(), ["readers", "ui_tree", "screenshot"]);
@@ -2093,7 +2095,8 @@ mod tests {
 
     #[test]
     fn a_body_at_the_floor_does_not_force_a_screenshot() {
-        let long = "a".repeat(200);
+        // 200 estimated tokens at the all-Latin rate.
+        let long = "a".repeat(800);
         let registry = Registry::new(move |tool| match tool {
             "readers" => Ok(block(&long, Confidence::High)),
             other => panic!("{other} must not run"),
@@ -2108,7 +2111,7 @@ mod tests {
             TargetModel::default(),
             Budget::default(),
             &Cancel::default(),
-            200,
+            TextBudget::from_tokens(200),
             false,
         );
         assert_eq!(registry.calls(), ["readers"]);
@@ -2136,7 +2139,7 @@ mod tests {
             TargetModel::default(),
             Budget::default(),
             &Cancel::default(),
-            200,
+            TextBudget::from_tokens(200),
             false,
         );
         assert_eq!(registry.calls(), ["readers", "ui_tree", "screenshot"]);
@@ -2167,7 +2170,7 @@ mod tests {
             TargetModel::default(),
             Budget::default(),
             &Cancel::default(),
-            200,
+            TextBudget::from_tokens(200),
             false,
         );
         assert_eq!(registry.calls(), ["ui_tree", "screenshot"]);
@@ -2177,7 +2180,8 @@ mod tests {
     #[test]
     fn a_readerless_ladder_with_a_full_tree_needs_no_image() {
         // A native app's tree is its text: when it is rich enough, the image is not forced.
-        let full = "t".repeat(200);
+        // 200 estimated tokens at the all-Latin rate.
+        let full = "t".repeat(800);
         let registry = Registry::new(move |tool| match tool {
             "ui_tree" => Ok(evidence(Tier::UiTree, "ui_tree", Confidence::High, &full)),
             other => panic!("{other} must not run"),
@@ -2192,7 +2196,7 @@ mod tests {
             TargetModel::default(),
             Budget::default(),
             &Cancel::default(),
-            200,
+            TextBudget::from_tokens(200),
             false,
         );
         assert_eq!(registry.calls(), ["ui_tree"]);
@@ -2218,7 +2222,7 @@ mod tests {
             TargetModel::default(),
             Budget::default(),
             &Cancel::default(),
-            200,
+            TextBudget::from_tokens(200),
             false,
         );
         assert_eq!(registry.calls(), ["readers", "screenshot"]);
@@ -2251,7 +2255,7 @@ mod tests {
             TargetModel::default(),
             budget,
             &Cancel::default(),
-            200,
+            TextBudget::from_tokens(200),
             false,
         );
         assert_eq!(registry.calls(), ["readers", "ui_tree"]);

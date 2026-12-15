@@ -629,11 +629,11 @@ mod tests {
     fn a_rules_file_loads_and_a_broken_one_falls_back_to_the_defaults() {
         let dir = std::env::temp_dir().join(format!("tweakie-rules-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("rules.toml"), "[proactive]\nbody-chars = 300\n").unwrap();
+        std::fs::write(dir.join("rules.toml"), "[proactive]\nbody-tokens = 300\n").unwrap();
         let (loaded, note) = load_rules(&dir);
-        assert_eq!(loaded.proactive.body_chars, 300);
+        assert_eq!(loaded.proactive.body_tokens.tokens(), 300);
         assert!(note.is_none(), "a readable file needs no note");
-        std::fs::write(dir.join("rules.toml"), "[proactive]\nbody-chars = 199\n").unwrap();
+        std::fs::write(dir.join("rules.toml"), "[proactive]\nbody-tokens = 199\n").unwrap();
         let (broken, note) = load_rules(&dir);
         assert_eq!(broken, rules::RuleSet::default());
         assert!(
@@ -710,7 +710,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tweakie-rules-save-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut set = rules::RuleSet::default();
-        set.proactive.body_chars = 500;
+        set.proactive.body_tokens = contracts::TextBudget::from_tokens(500);
         set.proactive.enabled = true;
         save_rules(&dir.join("rules.toml"), &set).unwrap();
         assert!(
@@ -719,7 +719,7 @@ mod tests {
         );
         let (loaded, note) = load_rules(&dir);
         assert!(note.is_none(), "a written file must load back cleanly");
-        assert_eq!(loaded.proactive.body_chars, 500);
+        assert_eq!(loaded.proactive.body_tokens.tokens(), 500);
         assert!(loaded.proactive.enabled);
         assert_eq!(loaded.usage, rules::UsageRules::default());
         let _ = std::fs::remove_dir_all(&dir);

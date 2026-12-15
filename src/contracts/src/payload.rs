@@ -98,7 +98,7 @@ pub struct RecorderPart {
 pub struct TextSpan {
     pub at: SystemTime,
     pub target: TargetKey,
-    /// At most `text-span-chars` (default 400).
+    /// At most `text-span-tokens` (default 400 estimated tokens).
     pub text: String,
     /// Total characters in the source document, for "there is more here".
     pub total_chars: usize,
@@ -132,7 +132,7 @@ pub struct ReaderPart {
     #[serde(default)]
     pub attention: Vec<(String, String)>,
     pub freshness: Freshness,
-    /// At most `body-chars` (default 400 for a look, 3 000 for a dialogue turn); already sliced.
+    /// At most `body-tokens` (default 400 for a look, 3 000 for a dialogue turn); already sliced.
     pub body: String,
     /// Total characters in the source, carried from `content_total_chars`; never re-derived.
     pub total_chars: usize,
@@ -187,7 +187,7 @@ pub struct ImagePart {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ImageReason {
-    /// The body is empty or below `text-floor`.
+    /// The body is empty or below `text-floor-tokens`.
     TextTooShort,
     /// Readers failed or degraded; the issues stay in the payload.
     ReaderFailed,
