@@ -450,8 +450,8 @@
         <section class="card" id="question-sends-card" data-form="question-sends">
           <div class="card-head"><h2 data-i18n="settings.model.question-sends.title">What a question sends</h2></div>
           <div class="field">
-            <label for="q-dialogue-body" data-i18n="settings.model.question-sends.body">Screen text per question (characters)</label>
-            <div class="field-input"><input id="q-dialogue-body" type="number" min="300" max="6000" step="100" data-default="3000" data-field="dialogueBodyChars" data-group="ask" data-rule-key="proactive.dialogue-body-chars"></div>
+            <label for="q-dialogue-body" data-i18n="settings.model.question-sends.body">Screen text per question (estimated tokens)</label>
+            <div class="field-input"><input id="q-dialogue-body" type="number" min="300" max="6000" step="100" data-default="3000" data-field="dialogueBodyTokens" data-group="ask" data-rule-key="proactive.dialogue-body-tokens"></div>
           </div>
           <div class="row">
             <span class="row-text">
@@ -465,8 +465,8 @@
             </select>
           </div>
           <div class="field">
-            <label for="q-text-floor" data-i18n="settings.model.question-sends.floor">Count the text as thin below (characters)</label>
-            <div class="field-input"><input id="q-text-floor" type="number" min="0" max="600" step="50" data-default="200" data-field="textFloor" data-group="ask" data-rule-key="proactive.text-floor"></div>
+            <label for="q-text-floor" data-i18n="settings.model.question-sends.floor">Count the text as thin below (estimated tokens)</label>
+            <div class="field-input"><input id="q-text-floor" type="number" min="0" max="600" step="50" data-default="200" data-field="textFloorTokens" data-group="ask" data-rule-key="proactive.text-floor-tokens"></div>
             <div class="field-note" data-i18n="settings.model.question-sends.floor-note">Only used with “When the text is thin”.</div>
           </div>
           <div class="card-note" data-i18n="settings.model.question-sends.note">A question carries at most one screenshot: the current screen. Earlier screens travel as text. “Never send” means no screenshot is attached to the question, not that nothing was captured for it.</div>
@@ -581,8 +581,8 @@
             <div class="field-input"><input id="a-span-settle" type="number" min="2" max="30" data-default="5" data-field="textSpanSettleSecs" data-group="memory" data-rule-key="proactive.text-span-settle-secs"></div>
           </div>
           <div class="field">
-            <label for="a-span-chars" data-i18n="settings.activity.page-text.chars">Characters per page span</label>
-            <div class="field-input"><input id="a-span-chars" type="number" min="200" max="800" step="50" data-default="400" data-field="textSpanChars" data-group="memory" data-rule-key="proactive.text-span-chars"></div>
+            <label for="a-span-tokens" data-i18n="settings.activity.page-text.tokens">Estimated tokens per page span</label>
+            <div class="field-input"><input id="a-span-tokens" type="number" min="200" max="800" step="50" data-default="400" data-field="textSpanTokens" data-group="memory" data-rule-key="proactive.text-span-tokens"></div>
           </div>
           <div class="field">
             <label for="a-span-keep" data-i18n="settings.activity.page-text.keep">Page spans kept</label>
@@ -787,14 +787,14 @@
             <div class="field-input"><input id="p-look-every" type="number" min="60" max="3600" step="60" data-default="900" data-field="lookEverySecs" data-group="rhythm" data-rule-key="proactive.look-every-secs"></div>
           </div>
           <div class="field">
-            <label for="p-body-chars" data-i18n="settings.proactive.p-body-chars.screen-text-per-look-200">Screen text per look (characters)</label>
-            <div class="field-input"><input id="p-body-chars" type="number" min="200" max="2000" step="50" data-default="400" data-field="bodyChars" data-group="payload" data-rule-key="proactive.body-chars"></div>
+            <label for="p-body-tokens" data-i18n="settings.proactive.p-body-tokens.screen-text-per-look-200">Screen text per look (estimated tokens)</label>
+            <div class="field-input"><input id="p-body-tokens" type="number" min="200" max="2000" step="50" data-default="400" data-field="bodyTokens" data-group="payload" data-rule-key="proactive.body-tokens"></div>
           </div>
 
           <h3 class="group-title" data-i18n="settings.proactive.h2.what-it-sends">What it sends</h3>
           <div class="field">
-            <label for="p-digest-chars" data-i18n="settings.proactive.p-digest-chars.characters-per-digest-span-100">Characters per digest span</label>
-            <div class="field-input"><input id="p-digest-chars" type="number" min="100" max="500" step="50" data-default="250" data-field="digestSpanChars" data-group="payload" data-rule-key="proactive.digest-span-chars"></div>
+            <label for="p-digest-tokens" data-i18n="settings.proactive.p-digest-tokens.estimated-tokens-per-digest-span-100">Estimated tokens per digest span</label>
+            <div class="field-input"><input id="p-digest-tokens" type="number" min="100" max="500" step="50" data-default="250" data-field="digestSpanTokens" data-group="payload" data-rule-key="proactive.digest-span-tokens"></div>
           </div>
           <div class="field">
             <label for="p-digest-spans" data-i18n="settings.proactive.p-digest-spans.digest-spans-per-look-0">Digest spans per look</label>

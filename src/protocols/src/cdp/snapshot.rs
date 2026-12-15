@@ -5,6 +5,7 @@
 //! panic, and page text is clipped to the reader's window cap.
 
 use common::one_line;
+use contracts::{ContextPacket, MAX_BODY_BUDGET};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -12,10 +13,14 @@ use super::error::CdpError;
 
 /// The web body window a reader may publish as L3 content.
 pub const MAX_PAGE_TEXT_CHARS: usize = 64 * 1024;
-pub const MAX_VIEWPORT_TEXT_CHARS: usize = 4 * 1024;
+/// The visible section kept after the live viewport marker; it covers the largest configured body
+/// budget for all-Latin text so a viewport-anchored slice is not cut short.
+pub const MAX_VIEWPORT_TEXT_CHARS: usize = MAX_BODY_BUDGET.read_chars();
 pub const MAX_TITLE_CHARS: usize = 300;
 pub const MAX_URL_CHARS: usize = 8 * 1024;
-pub const MAX_SELECTION_CHARS: usize = 2_000;
+/// The selection field's own semantic limit at the all-Latin rate, so a Latin selection is not
+/// cut before the payload's selected-text budget is reached.
+pub const MAX_SELECTION_CHARS: usize = ContextPacket::MAX_SELECTED_TEXT.read_chars();
 pub const MAX_LINKS: usize = 50;
 pub const MAX_LINK_TEXT_CHARS: usize = 160;
 pub const MAX_LINK_HREF_CHARS: usize = 2_048;

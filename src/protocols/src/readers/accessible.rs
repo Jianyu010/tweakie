@@ -503,6 +503,7 @@ mod tests {
     use crate::readers::freshness::LiveHandle;
     use crate::readers::report::READER_BLOCK_SCHEMA;
     use contracts::EvidenceHandle;
+    use contracts::TextBudget;
 
     #[test]
     fn the_manifest_is_the_primary_read_only_text_reader() {
@@ -573,7 +574,7 @@ mod tests {
             .expect("a report");
         assert_eq!(report.preferred_anchor(), BodyAnchor::Selection);
         assert_eq!(report.content(), "older highlighted line");
-        let (body, anchor) = report.slice_body(BodyAnchor::Selection, 100);
+        let (body, anchor) = report.slice_body(BodyAnchor::Selection, TextBudget::from_tokens(25));
         assert_eq!(anchor, BodyAnchor::Selection);
         assert_eq!(body, "older highlighted line");
         let rendered = report.render();

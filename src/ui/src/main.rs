@@ -1162,7 +1162,11 @@ fn open_ask(app: AppHandle, open: AskOpen) {
                         &context,
                         &*media,
                         &capture,
-                        probe::api::dialogue_image_reason(None, rules.proactive.text_floor, false),
+                        probe::api::dialogue_image_reason(
+                            None,
+                            rules.proactive.text_floor_tokens,
+                            false,
+                        ),
                         rules.proactive.image_consent,
                         probe::api::SCREENSHOT_TTL,
                     )
@@ -1210,12 +1214,12 @@ fn open_ask(app: AppHandle, open: AskOpen) {
         // The readers are started now, before the panel appears: at submit the panel is
         // frontmost and a second look would be refused (spec §3.0).
         if !refused && !state.readers.is_empty() {
-            let dialogue_body_chars = lock(&state.rules).proactive.dialogue_body_chars;
+            let dialogue_body = lock(&state.rules).proactive.dialogue_body_tokens;
             let job = ReaderJob::start(
                 Arc::clone(&state.readers),
                 reader_context,
                 reader_context_issues,
-                dialogue_body_chars,
+                dialogue_body,
             );
             *lock(&state.reader_job) = Some(Arc::clone(&job));
             // A read that outlives the completion task's wait still has to end `reading…`, and
@@ -3993,7 +3997,7 @@ fn main() {
             // second copy in the Recorder: apply the loaded file at startup (spec §2.6, §5.1).
             recorder.set_text_ring(
                 rules.proactive.text_span_keep,
-                rules.proactive.text_span_chars,
+                rules.proactive.text_span_tokens,
             );
             recorder.set_event_window(Duration::from_secs(rules.proactive.event_window_secs()));
             recorder.set_text_span_settle(rules.proactive.text_span_settle_secs);

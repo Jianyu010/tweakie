@@ -10,7 +10,7 @@ pub use crate::core::{Core, CoreDecision, CoreOutcome};
 pub use crate::delivery::{DRAFT_TTL, Draft, DraftLane, DraftSource, Route, route};
 pub use crate::diff::DiffBaseline;
 pub use crate::digest::{
-    Coverage, Episode, IntervalDigest, MAX_EPISODES, MAX_SPANS, SPAN_CHARS, SpanExcerpt, digest,
+    Coverage, Episode, IntervalDigest, MAX_EPISODES, MAX_SPANS, SPAN_TOKENS, SpanExcerpt, digest,
 };
 pub use crate::harness::act::{ActTools, ActionOffer, ActionRenewal, desktop_act_spec};
 pub use crate::harness::agent_run::{

@@ -52,6 +52,7 @@ content.origin: file
 content.position_alignment: same-source
 content.chars: 182341
 content.included_chars: 16384
+content.tokens: 4096
 content.truncated: true
 ---
 <page three text, bounded>
@@ -75,9 +76,12 @@ Rules:
 - `locator.type` is `url`, `file`, `unsaved` or `none`. `unsaved` carries a display name only;
   it is not a path the agent can open.
 - The `---` delimiter ends the metadata and starts untrusted, possibly multiline content. The
-  content window keeps a per-kind cap (PDF page 16 KiB, web body 64 KiB, transcript 8 KiB) and
-  the helper enforces a hard 64 Ki-character ceiling. `content.chars` is the full window length;
-  `content.included_chars` is what was emitted. Truncation is explicit.
+  reader windows are physical character caps sized from `contracts::MAX_BODY_BUDGET` (8,000
+  estimated tokens, 32,000 all-Latin characters), so none binds before the largest configured
+  body budget; the helper still enforces a hard 64 Ki-character ceiling. The body itself is
+  sliced to the caller's `TextBudget` with `common::tokens`. `content.chars` is the full window
+  length, `content.included_chars` is what was emitted, and `content.tokens` is the emitted
+  body's estimated-token cost. Truncation is explicit.
 - Issue lines are `issue.<index>.<kind>: <message>`, so repeated kinds stay distinct and a
   line-oriented parser does not overwrite one with another.
 - Content is truncated when the reader calls `content_window`, not at render time: the report

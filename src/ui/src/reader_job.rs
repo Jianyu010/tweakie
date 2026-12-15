@@ -10,7 +10,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use ambient_rt::api::Cancel;
-use contracts::{Budget, ContextPayload, Evidence, Issue, ToolManifest};
+use common::tokens::text_tokens;
+use contracts::{Budget, ContextPayload, Evidence, Issue, TextBudget, ToolManifest};
 use probe::api::{ToolFailure, ToolOutcome, ToolRegistryPort};
 use protocols::api::{ReaderContext, ReaderRegistry};
 
@@ -44,9 +45,9 @@ pub struct ReaderJob {
     /// The notes the pre-UI context sample produced. Kept here, not only in the thread's result,
     /// so the fallback after a join timeout still carries them (F11).
     context_issues: Vec<Issue>,
-    /// The `proactive.dialogue-body-chars` rule this ask read: the pool and the ladder fallback
+    /// The `proactive.dialogue-body-tokens` rule this ask read: the pool and the ladder fallback
     /// both window every reader body to it (spec §2.6).
-    body_chars: usize,
+    body: TextBudget,
     cancel: Cancel,
     /// When the read must be finished by. A submit that arrives later gets whatever it found;
     /// the reader itself was bounded by the same budget and is exiting.
@@ -67,13 +68,13 @@ impl ReaderJob {
         registry: Arc<ReaderRegistry>,
         context: ReaderContext,
         context_issues: Vec<Issue>,
-        body_chars: usize,
+        body: TextBudget,
     ) -> Arc<Self> {
         let job = Arc::new(Self {
             registry,
             context,
             context_issues: context_issues.clone(),
-            body_chars,
+            body,
             cancel: Cancel::default(),
             deadline: Instant::now() + READER_BUDGET,
             done: Mutex::new(Done {
@@ -105,7 +106,7 @@ impl ReaderJob {
                     // The ask path has no admission lease, so the high-cost video and audio
                     // readers stay off, as they do for a port built without one (spec §2.4.1).
                     false,
-                    Some(worker.body_chars),
+                    Some(worker.body),
                 )
             }));
             let read = match captured {
@@ -243,21 +244,18 @@ pub fn apply_bundle(
     supports_images: bool,
 ) {
     payload.reader = probe::api::first_body(evidence);
-    let chars = payload
-        .reader
-        .as_ref()
-        .map(|part| part.body.chars().count());
+    let tokens = payload.reader.as_ref().map(|part| text_tokens(&part.body));
     if supports_images
         && probe::api::ask_sends_image(
             rules.proactive.image_consent,
-            chars,
-            rules.proactive.text_floor,
+            tokens,
+            rules.proactive.text_floor_tokens,
             false,
         )
     {
         if let Some(image) = &mut payload.image {
             image.reason =
-                probe::api::dialogue_image_reason(chars, rules.proactive.text_floor, false);
+                probe::api::dialogue_image_reason(tokens, rules.proactive.text_floor_tokens, false);
         }
     } else {
         // The panel and the request must agree: a body the fallback does not need (or a `never`
@@ -287,14 +285,14 @@ pub fn reader_port(job: Arc<ReaderJob>) -> Option<ReaderRung> {
 /// is still visible (F11).
 fn rung_from(job: &ReaderJob, read: Option<ReaderRead>) -> ReaderRung {
     let port = probe::api::ReaderToolPort::new(Arc::clone(&job.registry), job.context().clone())
-        .with_limits(false, Some(job.body_chars));
+        .with_limits(false, Some(job.body));
     // The pre-read's body lets the hunt skip a screen the fallback would strip anyway. A ladder
     // body is not known before the hunt runs, so that case still gathers the image and relies on
     // the final request filter.
-    let body_chars = read
+    let body_tokens = read
         .as_ref()
         .and_then(|read| probe::api::first_body(&read.evidence))
-        .map(|part| part.body.chars().count());
+        .map(|part| text_tokens(&part.body));
     let port: Arc<dyn ToolRegistryPort> = match read {
         Some(read) => {
             // Decide on a body, not on whether evidence came back: a reader that ran and found
@@ -315,16 +313,17 @@ fn rung_from(job: &ReaderJob, read: Option<ReaderRead>) -> ReaderRung {
             reported: Arc::clone(&reported),
         }),
         reported,
-        body_chars,
+        body_tokens,
     }
 }
 
 /// The reader rung and what it reported. `port` goes to the hunt; `reported` decides whether the
-/// payload may be updated at all; `body_chars` is the pre-read's body length when it found one.
+/// payload may be updated at all; `body_tokens` is the pre-read's estimated body cost when it
+/// found one.
 pub struct ReaderRung {
     port: Arc<dyn ToolRegistryPort>,
     reported: Arc<Mutex<Option<Vec<Issue>>>>,
-    body_chars: Option<usize>,
+    body_tokens: Option<u64>,
 }
 
 impl ReaderRung {
@@ -333,9 +332,10 @@ impl ReaderRung {
         Arc::clone(&self.port)
     }
 
-    /// The pre-read's body length, or `None` when it found no body or did not finish in time.
-    pub fn body_chars(&self) -> Option<usize> {
-        self.body_chars
+    /// The pre-read's estimated body cost, or `None` when it found no body or did not finish in
+    /// time.
+    pub fn body_tokens(&self) -> Option<u64> {
+        self.body_tokens
     }
 
     /// The notes of the rung's invocation, or `None` when the hunt never called it. Only an
@@ -396,13 +396,29 @@ mod tests {
 
     use super::*;
 
-    /// Longer than `DEFAULT_TEXT_FLOOR` (200), so carrying it is the user's own text rather than
-    /// a reason to look at the screenshot.
+    /// Above `DEFAULT_TEXT_FLOOR` (200 estimated tokens, 800 Latin characters), so carrying it
+    /// is the user's own text rather than a reason to look at the screenshot.
     const LONG_BODY: &str = "This page explains the fold in enough detail that the text floor \
         is met without the screenshot. The paragraph keeps going so the body is comfortably \
-        over two hundred characters: the reader reports what the page said, the payload shows \
+        over eight hundred characters: the reader reports what the page said, the payload shows \
         how much of it survived the slice, and the image stays only as the user's own dialogue \
-        turn rather than as a fallback for a read that found nothing at all.";
+        turn rather than as a fallback for a read that found nothing at all. A long article \
+        would normally continue with several sections, footnotes and references, and the reader \
+        would keep the part nearest the user's attention; the rest stays in the document and is \
+        available through an expand. The point of the long body is not to fill space but to make \
+        the token estimate and the floor agree: two hundred estimated tokens are about eight \
+        hundred Latin characters, so a body this length must count as enough text, whatever \
+        slice the reader chose and however the payload records how it was measured. The same \
+        rule holds for a page whose text is mostly prose, for a note whose paragraphs are short, \
+        and for a terminal or chat log where every line is a separate piece of the same screen. \
+        Keeping the estimate in one place means the reader, the payload and the settings card all \
+        agree about what enough text means; a change to the estimate would be made once and the \
+        comparisons would follow it without another conversion. That is why the body is stated \
+        here as a plain Latin paragraph long enough to cross the floor, and why the tests below \
+        ask only that its estimated token count clears the default rather than that it has some \
+        particular number of characters. The paragraph therefore ends with a sentence that is \
+        still ordinary prose, so the last word is not a sentinel and the slice can cut it at a \
+        token boundary without changing the meaning of the case being tested here.";
 
     struct FakeReader {
         body: &'static str,
@@ -484,7 +500,7 @@ mod tests {
             Arc::new(ReaderRegistry::new(vec![reader.clone()])),
             ReaderContext::default(),
             Vec::new(),
-            probe::api::DIALOGUE_BODY_CHARS,
+            probe::api::DIALOGUE_BODY_TOKENS,
         );
         let read = job.join().expect("the read finished inside its budget");
         assert_eq!(reader.calls.load(Ordering::SeqCst), 1);
@@ -517,7 +533,7 @@ mod tests {
             Arc::new(ReaderRegistry::new(vec![reader])),
             ReaderContext::default(),
             Vec::new(),
-            probe::api::DIALOGUE_BODY_CHARS,
+            probe::api::DIALOGUE_BODY_TOKENS,
         );
         let read = job.join().expect("the read finished inside its budget");
         let mut payload = image_payload();
@@ -558,7 +574,7 @@ mod tests {
             Arc::new(ReaderRegistry::new(vec![reader])),
             ReaderContext::default(),
             Vec::new(),
-            40,
+            TextBudget::from_tokens(10),
         );
         let read = job.join().expect("the read finished inside its budget");
         let body = probe::api::first_body(&read.evidence)
@@ -578,10 +594,10 @@ mod tests {
             Arc::new(ReaderRegistry::new(vec![reader])),
             ReaderContext::default(),
             Vec::new(),
-            probe::api::DIALOGUE_BODY_CHARS,
+            probe::api::DIALOGUE_BODY_TOKENS,
         );
         let rung = reader_port(job).expect("the pre-read supplies a rung");
-        assert_eq!(rung.body_chars(), Some(LONG_BODY.chars().count()));
+        assert_eq!(rung.body_tokens(), Some(text_tokens(LONG_BODY)));
     }
 
     #[test]
@@ -595,7 +611,7 @@ mod tests {
             Arc::new(ReaderRegistry::new(vec![reader])),
             ReaderContext::default(),
             Vec::new(),
-            probe::api::DIALOGUE_BODY_CHARS,
+            probe::api::DIALOGUE_BODY_TOKENS,
         );
         let joined = job.join().expect("the read finished inside its budget");
         assert!(job.is_finished(), "the panel can leave `reading…`");
@@ -627,7 +643,7 @@ mod tests {
             Arc::new(ReaderRegistry::new(vec![reader])),
             ReaderContext::default(),
             Vec::new(),
-            probe::api::DIALOGUE_BODY_CHARS,
+            probe::api::DIALOGUE_BODY_TOKENS,
         );
         // Registered while the reader still runs: the worker fires it after storing, not before.
         // `join` can return before the notice runs, so the channel is what waits for it.
@@ -665,7 +681,7 @@ mod tests {
             Arc::new(ReaderRegistry::new(vec![reader])),
             ReaderContext::default(),
             Vec::new(),
-            probe::api::DIALOGUE_BODY_CHARS,
+            probe::api::DIALOGUE_BODY_TOKENS,
         );
         let joined = job.join().expect("the read finished inside its budget");
         let fired = Arc::new(AtomicUsize::new(0));
@@ -702,7 +718,7 @@ mod tests {
                 contracts::IssueKind::Failed,
                 "the identity read failed",
             )],
-            probe::api::DIALOGUE_BODY_CHARS,
+            probe::api::DIALOGUE_BODY_TOKENS,
         );
         // The read itself is not waited on: `None` is what a join timeout hands the rung.
         let rung = rung_from(&job, None);
@@ -739,7 +755,7 @@ mod tests {
                 contracts::IssueKind::Failed,
                 "the identity read failed",
             )],
-            probe::api::DIALOGUE_BODY_CHARS,
+            probe::api::DIALOGUE_BODY_TOKENS,
         );
         let pre = job.join().expect("the pre-read finished");
         assert_eq!(

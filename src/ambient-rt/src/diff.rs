@@ -55,10 +55,9 @@ impl DiffBaseline {
             url: packet.url.clone(),
             at: packet.captured_at,
             text: packet.describe_for_history(),
-            truncated: packet
-                .selected_text
-                .as_deref()
-                .is_some_and(|text| text.chars().count() > ContextPacket::MAX_SELECTED_TEXT_CHARS),
+            truncated: packet.selected_text.as_deref().is_some_and(|text| {
+                text_tokens(text) > ContextPacket::MAX_SELECTED_TEXT.tokens() as u64
+            }),
         }
     }
 }

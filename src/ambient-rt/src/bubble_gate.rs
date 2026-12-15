@@ -371,10 +371,10 @@ mod tests {
         let mut gate = granted(enabled());
         gate.show(at(0), "docs");
         let mut rules = enabled();
-        rules.body_chars = 500;
+        rules.body_tokens = contracts::TextBudget::from_tokens(500);
         gate.set_rules(rules);
         assert_eq!(gate.consent(), Consent::Granted);
-        assert_eq!(gate.rules().body_chars, 500);
+        assert_eq!(gate.rules().body_tokens.tokens(), 500);
         assert_eq!(
             gate.allow(at(60), "other"),
             GateDecision::Allow,
@@ -393,7 +393,7 @@ mod tests {
         let mut off = granted(enabled());
         off.set_enabled(false);
         let mut rules = enabled();
-        rules.body_chars = 600;
+        rules.body_tokens = contracts::TextBudget::from_tokens(600);
         off.set_rules(rules);
         assert!(!off.rules().enabled, "the switch stays off across a save");
     }

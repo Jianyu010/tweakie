@@ -5,7 +5,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use contracts::{DEFAULT_TEXT_FLOOR, ImageConsent, ProbeTrigger};
+use contracts::{DEFAULT_TEXT_FLOOR, ImageConsent, ProbeTrigger, TextBudget};
 
 /// The whole `Rules (Data)` configuration: one table per concern.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -35,6 +35,14 @@ const REMOVED_KEYS: &[(&str, &str)] = &[
     ("proactive", "dwell-first-mins"),
     ("proactive", "dwell-second-mins"),
     ("proactive", "idle-return-mins"),
+    // #585 replaced the character-unit settings with estimated-token budgets. The old keys are
+    // ignored, not converted: the document setting now means tokens, so carrying a character
+    // number across would silently change its size.
+    ("proactive", "body-chars"),
+    ("proactive", "dialogue-body-chars"),
+    ("proactive", "text-span-chars"),
+    ("proactive", "digest-span-chars"),
+    ("proactive", "text-floor"),
 ];
 
 fn strip_removed_tables(value: &mut toml::Value) {
@@ -220,35 +228,26 @@ impl Violations {
     }
 }
 
+/// The range of every estimated-token text setting, in field order. One row per setting, so a
+/// new text limit is a new row rather than another number in the validation code.
+const TEXT_LIMITS: &[(&str, usize, usize)] = &[
+    ("proactive.body-tokens", 200, 2000),
+    ("proactive.dialogue-body-tokens", 300, 6000),
+    ("proactive.text-span-tokens", 200, 800),
+    ("proactive.digest-span-tokens", 100, 500),
+    ("proactive.text-floor-tokens", 0, 600),
+];
+
 /// The `[proactive]` ranges and both §4.2 products: the interval's own rate and the cap.
 fn validate_proactive(p: &ProactiveRules, v: &mut Violations) {
     for (name, value, min, max) in [
         ("proactive.look-every-secs", p.look_every_secs, 60, 3600),
-        ("proactive.body-chars", p.body_chars as u64, 200, 2000),
-        (
-            "proactive.dialogue-body-chars",
-            p.dialogue_body_chars as u64,
-            300,
-            6000,
-        ),
-        (
-            "proactive.text-span-chars",
-            p.text_span_chars as u64,
-            200,
-            800,
-        ),
         ("proactive.text-span-keep", p.text_span_keep as u64, 3, 12),
         (
             "proactive.text-span-settle-secs",
             p.text_span_settle_secs,
             2,
             30,
-        ),
-        (
-            "proactive.digest-span-chars",
-            p.digest_span_chars as u64,
-            100,
-            500,
         ),
         (
             "proactive.digest-spans-per-call",
@@ -270,8 +269,20 @@ fn validate_proactive(p: &ProactiveRules, v: &mut Violations) {
             20,
         ),
         ("proactive.dedup-topic-mins", p.dedup_topic_mins, 0, 60),
-        ("proactive.text-floor", p.text_floor as u64, 0, 600),
     ] {
+        if !(min..=max).contains(&value) {
+            v.push(name, format!("must be in {min}..={max} (got {value})"));
+        }
+    }
+    let text_values = [
+        p.body_tokens.tokens() as u64,
+        p.dialogue_body_tokens.tokens() as u64,
+        p.text_span_tokens.tokens() as u64,
+        p.digest_span_tokens.tokens() as u64,
+        p.text_floor_tokens.tokens() as u64,
+    ];
+    for ((name, min, max), value) in TEXT_LIMITS.iter().zip(text_values) {
+        let (min, max) = (*min as u64, *max as u64);
         if !(min..=max).contains(&value) {
             v.push(name, format!("must be in {min}..={max} (got {value})"));
         }
@@ -292,7 +303,7 @@ fn validate_proactive(p: &ProactiveRules, v: &mut Violations) {
         } else {
             let fits = p.max_tokens_per_hour / per_call;
             let hint = if fits == 0 {
-                "lower body-chars or raise max-tokens-per-hour".to_string()
+                "lower body-tokens or raise max-tokens-per-hour".to_string()
             } else {
                 format!(
                     "raise look-every-secs to ≥{}",
@@ -513,18 +524,18 @@ pub struct ProactiveRules {
     pub enabled: bool,
     /// Seconds between routine looks. Default 900 (range 60–3600).
     pub look_every_secs: u64,
-    /// Body characters one look sends. Default 400 (range 200–2000).
-    pub body_chars: usize,
-    /// Body characters a dialogue turn sends. Default 3000 (range 300–6000).
-    pub dialogue_body_chars: usize,
-    /// Characters stored per text-ring span. Default 400 (range 200–800).
-    pub text_span_chars: usize,
+    /// Estimated tokens one look's body may cost. Default 400 (range 200–2000).
+    pub body_tokens: TextBudget,
+    /// Estimated tokens a dialogue turn's body may cost. Default 3000 (range 300–6000).
+    pub dialogue_body_tokens: TextBudget,
+    /// Estimated tokens stored per text-ring span. Default 400 (range 200–800).
+    pub text_span_tokens: TextBudget,
     /// Spans kept in the ring; must cover one look interval. Default 6 (range 3–12).
     pub text_span_keep: usize,
     /// A window must stay stable this long before its body is read. Default 5 s (range 2–30).
     pub text_span_settle_secs: u64,
-    /// Characters sent per digest span. Default 250 (range 100–500).
-    pub digest_span_chars: usize,
+    /// Estimated tokens sent per digest span. Default 250 (range 100–500).
+    pub digest_span_tokens: TextBudget,
     /// Digest spans sent per look. Default 2 (range 0–4).
     pub digest_spans_per_call: usize,
     /// Past looks kept for "what have I been up to". Default 6 (range 0–12).
@@ -537,8 +548,9 @@ pub struct ProactiveRules {
     pub dedup_topic_mins: u64,
     /// Rolling hourly token ceiling. Default 20 000.
     pub max_tokens_per_hour: usize,
-    /// Below this body length the fallback image is attached. Default 200 (range 0–600).
-    pub text_floor: usize,
+    /// Below this estimated-token body cost the fallback image is attached. Default 200 (range
+    /// 0–600).
+    pub text_floor_tokens: TextBudget,
     /// Whether an image may be sent, and when. Default fallback.
     pub image_consent: ImageConsent,
 }
@@ -548,19 +560,19 @@ impl Default for ProactiveRules {
         Self {
             enabled: false,
             look_every_secs: 900,
-            body_chars: 400,
-            dialogue_body_chars: 3000,
-            text_span_chars: 400,
+            body_tokens: TextBudget::from_tokens(400),
+            dialogue_body_tokens: TextBudget::from_tokens(3_000),
+            text_span_tokens: TextBudget::from_tokens(400),
             text_span_keep: 6,
             text_span_settle_secs: 5,
-            digest_span_chars: 250,
+            digest_span_tokens: TextBudget::from_tokens(250),
             digest_spans_per_call: 2,
             history_looks: 6,
             max_calls_per_hour: 6,
             max_bubbles_per_day: 5,
             dedup_topic_mins: 10,
             max_tokens_per_hour: 20_000,
-            text_floor: DEFAULT_TEXT_FLOOR,
+            text_floor_tokens: DEFAULT_TEXT_FLOOR,
             image_consent: ImageConsent::Fallback,
         }
     }
@@ -572,10 +584,10 @@ impl ProactiveRules {
         150usize
             .saturating_add(40)
             .saturating_add(250)
-            .saturating_add(self.body_chars)
+            .saturating_add(self.body_tokens.tokens())
             .saturating_add(
                 self.digest_spans_per_call
-                    .saturating_mul(self.digest_span_chars),
+                    .saturating_mul(self.digest_span_tokens.tokens()),
             )
             .saturating_add(60)
             .saturating_add(33usize.saturating_mul(self.history_looks))
@@ -687,6 +699,7 @@ mod tests {
     use super::*;
     use ActivationResponse::*;
     use ProbeTrigger::*;
+    use contracts::MAX_BODY_BUDGET;
 
     #[test]
     fn default_table_matches_the_documented_defaults() {
@@ -707,19 +720,19 @@ mod tests {
         let p = ProactiveRules::default();
         assert!(!p.enabled);
         assert_eq!(p.look_every_secs, 900);
-        assert_eq!(p.body_chars, 400);
-        assert_eq!(p.dialogue_body_chars, 3000);
-        assert_eq!(p.text_span_chars, 400);
+        assert_eq!(p.body_tokens.tokens(), 400);
+        assert_eq!(p.dialogue_body_tokens.tokens(), 3000);
+        assert_eq!(p.text_span_tokens.tokens(), 400);
         assert_eq!(p.text_span_keep, 6);
         assert_eq!(p.text_span_settle_secs, 5);
-        assert_eq!(p.digest_span_chars, 250);
+        assert_eq!(p.digest_span_tokens.tokens(), 250);
         assert_eq!(p.digest_spans_per_call, 2);
         assert_eq!(p.history_looks, 6);
         assert_eq!(p.max_calls_per_hour, 6);
         assert_eq!(p.max_bubbles_per_day, 5);
         assert_eq!(p.dedup_topic_mins, 10);
         assert_eq!(p.max_tokens_per_hour, 20_000);
-        assert_eq!(p.text_floor, 200);
+        assert_eq!(p.text_floor_tokens.tokens(), 200);
         assert_eq!(p.image_consent, ImageConsent::Fallback);
         assert_eq!(p.event_window_secs(), 1_800, "30 min is the floor");
         let long = ProactiveRules {
@@ -747,7 +760,7 @@ mod tests {
 
     #[test]
     fn a_sixty_second_look_with_a_large_body_is_rejected_with_a_pairing_hint() {
-        let err = RuleSet::from_toml("[proactive]\nlook-every-secs = 60\nbody-chars = 2000\n")
+        let err = RuleSet::from_toml("[proactive]\nlook-every-secs = 60\nbody-tokens = 2000\n")
             .unwrap_err();
         let text = err.to_string();
         assert!(text.contains("≈195480/h"), "{text}");
@@ -756,7 +769,7 @@ mod tests {
 
     #[test]
     fn the_hourly_cap_is_checked_independently_of_the_interval() {
-        let err = RuleSet::from_toml("[proactive]\nbody-chars = 2000\nmax-calls-per-hour = 10\n")
+        let err = RuleSet::from_toml("[proactive]\nbody-tokens = 2000\nmax-calls-per-hour = 10\n")
             .unwrap_err();
         let text = err.to_string();
         assert!(text.contains("lower max-calls-per-hour to ≤6"), "{text}");
@@ -766,10 +779,10 @@ mod tests {
     fn proactive_ranges_are_enforced() {
         for (key, value) in [
             ("look-every-secs", "59"),
-            ("body-chars", "199"),
+            ("body-tokens", "199"),
             ("text-span-keep", "2"),
             ("digest-spans-per-call", "5"),
-            ("text-floor", "601"),
+            ("text-floor-tokens", "601"),
         ] {
             let text = format!("[proactive]\n{key} = {value}\n");
             assert!(
@@ -782,16 +795,16 @@ mod tests {
     #[test]
     fn violations_name_the_field_that_is_wrong() {
         let mut set = RuleSet::default();
-        set.proactive.body_chars = 199;
+        set.proactive.body_tokens = TextBudget::from_tokens(199);
         set.usage.price_per_m_input = Some(-1.0);
         let violations = set.violations();
         assert_eq!(violations.len(), 2, "{violations:?}");
-        assert_eq!(violations[0].key, "proactive.body-chars");
+        assert_eq!(violations[0].key, "proactive.body-tokens");
         assert!(violations[0].message.contains("200..=2000"));
         assert_eq!(violations[1].key, "usage.price-per-m-input");
         assert_eq!(
             set.validate()[0].to_string(),
-            "invalid rules: proactive.body-chars: must be in 200..=2000 (got 199)"
+            "invalid rules: proactive.body-tokens: must be in 200..=2000 (got 199)"
         );
         assert!(RuleSet::default().violations().is_empty());
     }
@@ -904,6 +917,38 @@ mod tests {
     }
 
     #[test]
+    fn character_unit_settings_from_before_585_are_ignored_not_rejected() {
+        let text = "[proactive]\nbody-chars = 900\ndialogue-body-chars = 5000\n\
+                    text-span-chars = 700\ndigest-span-chars = 400\ntext-floor = 300\n\
+                    look-every-secs = 600\n";
+        let set = RuleSet::from_toml(text).expect("the removed keys are ignored, not rejected");
+        assert_eq!(set.proactive.look_every_secs, 600);
+        // No alias: the old value is a character count and must not become a token budget.
+        assert_eq!(
+            set.proactive.body_tokens,
+            ProactiveRules::default().body_tokens
+        );
+        assert_eq!(
+            set.proactive.dialogue_body_tokens,
+            ProactiveRules::default().dialogue_body_tokens
+        );
+        let rewritten = set.to_toml().unwrap();
+        assert!(!rewritten.contains("char"), "{rewritten}");
+    }
+
+    /// The shared physical reader cap is sized from this table: no configured body budget may
+    /// outgrow `MAX_BODY_BUDGET` in estimated tokens.
+    #[test]
+    fn no_text_limit_outgrows_the_shared_body_cap() {
+        for (name, _, max) in TEXT_LIMITS {
+            assert!(
+                *max <= MAX_BODY_BUDGET.tokens(),
+                "{name} allows {max}, above the shared body cap"
+            );
+        }
+    }
+
+    #[test]
     fn unknown_keys_are_rejected_not_ignored() {
         assert!(matches!(
             RuleSet::from_toml("[debounce]\nselection-stable = 900\n"),
@@ -918,7 +963,7 @@ mod tests {
             Err(RuleError::Invalid(_))
         ));
         assert!(matches!(
-            RuleSet::from_json("{\"proactive\": {\"body-chars\": 199}}"),
+            RuleSet::from_json("{\"proactive\": {\"body-tokens\": 199}}"),
             Err(RuleError::Invalid(_))
         ));
     }

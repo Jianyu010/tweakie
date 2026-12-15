@@ -22,7 +22,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{Cancel, one_line};
-use contracts::{Budget, Confidence, Issue, IssueKind, SideEffect, Tier, ToolManifest};
+use contracts::{
+    Budget, Confidence, Issue, IssueKind, MAX_BODY_BUDGET, SideEffect, Tier, ToolManifest,
+};
 
 use crate::cdp::MediaElement;
 use crate::media::{MediaSession, MediaSessions};
@@ -46,8 +48,9 @@ pub const TRANSCRIPT_WINDOW_SECONDS: f64 = 30.0;
 /// The largest number of transcript segments a window reports.
 pub const TRANSCRIPT_WINDOW_SEGMENTS: usize = 60;
 
-/// The largest rendered transcript window, in characters.
-pub const TRANSCRIPT_WINDOW_CHARS: usize = 8 * 1024;
+/// The largest rendered transcript window, in characters. It covers the largest configured body
+/// budget for all-Latin text instead of binding before it.
+pub const TRANSCRIPT_WINDOW_CHARS: usize = MAX_BODY_BUDGET.read_chars();
 
 /// The largest number of segments accepted from one transcription; more are marked truncated.
 pub const MAX_TRANSCRIPT_SEGMENTS: usize = 4_000;
@@ -2034,8 +2037,10 @@ mod tests {
     fn the_transcript_window_is_capped_by_characters() {
         let audio = scratch_path("long.wav");
         write(&audio, "RIFF");
+        // Twenty segments of 2,000 CJK characters exceed the 32,000-character window in tokens
+        // as well as characters, so the window and the block both report truncation.
         let long = "中".repeat(MAX_TRANSCRIPT_SEGMENT_CHARS);
-        let segments = (0..10)
+        let segments = (0..20)
             .map(|index| segment(index as f64, index as f64 + 0.5, &long))
             .collect();
         let reader = reader_with_state(

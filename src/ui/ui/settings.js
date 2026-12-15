@@ -35,11 +35,11 @@ const UI = SettingsUI;
  *   usageRules: UsageRules, rulesChangedOnDisk: boolean, grants: GrantView[],
  *   grantsNote: string | null,
  *   exportDir: { dir: string | null, isDefault: boolean, exists: boolean } }} SettingsState
- * @typedef {{ enabled: boolean, lookEverySecs: number, bodyChars: number,
- *   dialogueBodyChars: number, textSpanChars: number, textSpanKeep: number,
- *   textSpanSettleSecs: number, digestSpanChars: number, digestSpansPerCall: number,
+ * @typedef {{ enabled: boolean, lookEverySecs: number, bodyTokens: number,
+ *   dialogueBodyTokens: number, textSpanTokens: number, textSpanKeep: number,
+ *   textSpanSettleSecs: number, digestSpanTokens: number, digestSpansPerCall: number,
  *   historyLooks: number, maxCallsPerHour: number, maxBubblesPerDay: number,
- *   dedupTopicMins: number, maxTokensPerHour: number, textFloor: number,
+ *   dedupTopicMins: number, maxTokensPerHour: number, textFloorTokens: number,
  *   imageConsent: string, tokensPerCall: number, looksPerHour: number,
  *   estimatedTokensPerHour: number, cappedTokensPerHour: number }} ProactiveSettings
  * @typedef {{ view: ProactiveSettings, consent: string, looksActive: boolean,

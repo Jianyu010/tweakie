@@ -1,10 +1,11 @@
 use std::time::SystemTime;
 
+use common::tokens::take_prefix;
 use common::{one_line, rfc3339_utc, url_host};
 use serde::{Deserialize, Serialize};
 
 use crate::payload::{ContextPayload, Freshness, ReaderPart, RecorderPart};
-use crate::{AttentionEvent, AttentionEventKind, AttentionTail};
+use crate::{AttentionEvent, AttentionEventKind, AttentionTail, TextBudget};
 
 /// Everything Tweakie knows about "what the user is looking at" at the moment they asked.
 /// Port of `ContextPacket.swift`; `describe` and `chip_summary` produce the same text.
@@ -188,7 +189,14 @@ fn pairs(entries: &[(String, String)]) -> Vec<(String, String)> {
 }
 
 impl ContextPacket {
-    pub const MAX_SELECTED_TEXT_CHARS: usize = 8_000;
+    /// The selected-text field's own budget: 2,000 estimated tokens, the same information a
+    /// 2,000-character CJK selection carries. It is deliberately below the reader body cap: a
+    /// selection shares the quick lane with the current screen, and a body-sized selection would
+    /// let the text item evict that screen from the bundle.
+    pub const MAX_SELECTED_TEXT: TextBudget = TextBudget::from_tokens(2_000);
+    /// The hardest physical cap on selected text, in characters, from
+    /// [`Self::MAX_SELECTED_TEXT`] at the all-Latin rate.
+    pub const MAX_SELECTED_TEXT_CHARS: usize = Self::MAX_SELECTED_TEXT.read_chars();
 
     /// The panel's status capsule and details. Every free-text value is reduced to one sanitized
     /// line, so a window title or an issue cannot forge another context row. This is display
@@ -339,7 +347,9 @@ impl ContextPacket {
             ));
         }
         if let Some(text) = self.selected_text.as_deref().filter(|t| !t.is_empty()) {
-            let clipped: String = text.chars().take(Self::MAX_SELECTED_TEXT_CHARS).collect();
+            // The field's budget is tokens, not characters: a CJK selection spends a whole
+            // token per character and would otherwise enter at four times the Latin cost.
+            let clipped = take_prefix(text, Self::MAX_SELECTED_TEXT.tokens()).0;
             lines.push(format!("selected_text: |\n{clipped}"));
         }
         if let Some(activity) = self
@@ -807,16 +817,28 @@ mod tests {
     }
 
     #[test]
-    fn selected_text_is_clipped_by_chars() {
-        let packet = ContextPacket {
-            selected_text: Some("é".repeat(ContextPacket::MAX_SELECTED_TEXT_CHARS + 10)),
-            ..Default::default()
-        };
-        let text = packet.describe();
-        assert_eq!(
-            text.matches('é').count(),
-            ContextPacket::MAX_SELECTED_TEXT_CHARS
-        );
+    fn selected_text_has_its_own_token_budget() {
+        assert_eq!(ContextPacket::MAX_SELECTED_TEXT.tokens(), 2_000);
+        assert_eq!(ContextPacket::MAX_SELECTED_TEXT.read_chars(), 8_000);
+    }
+
+    /// The selection is clipped by its token budget: 2,000 non-ASCII characters or 8,000 ASCII
+    /// characters carry the same information.
+    #[test]
+    fn selected_text_is_clipped_by_tokens() {
+        for (unit, kept) in [("é", 2_000usize), ("a", 8_000)] {
+            let packet = ContextPacket {
+                selected_text: Some(unit.repeat(kept + 10)),
+                ..Default::default()
+            };
+            let text = packet.describe();
+            let expected = format!("selected_text: |\n{}", unit.repeat(kept));
+            assert!(text.contains(&expected), "{unit} was cut short: {text}");
+            assert!(
+                !text.contains(&format!("{expected}{unit}")),
+                "{unit} kept one character too many"
+            );
+        }
     }
 
     #[test]

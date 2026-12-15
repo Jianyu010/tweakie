@@ -11,13 +11,14 @@ use std::time::{Duration, Instant, SystemTime};
 
 use contracts::{
     Budget, CaptureMethod, Confidence, Evidence, EvidenceContent, EvidenceHandle, Issue, IssueKind,
-    Provenance, Redaction, RedactionStatus, Tier, Trust,
+    MAX_BODY_BUDGET, Provenance, Redaction, RedactionStatus, Tier, Trust,
 };
 use driver::{DriverError, NodeActionKind, OsDriver, UiNode, UiRole, UiTreeRequest};
 
-/// The hardened upper bound on one block. The caller's token budget is the assembler's job; this
-/// only keeps one huge tree from producing an unbounded string.
-pub(crate) const MAX_TEXT_CHARS: usize = 20_000;
+/// The hardened upper bound on one block in characters. The caller's token budget is the
+/// semantic limit; this only keeps one huge tree from producing an unbounded string, and it
+/// covers the largest configured budget for all-Latin text.
+pub(crate) const MAX_TEXT_CHARS: usize = MAX_BODY_BUDGET.read_chars();
 
 /// Per-name and per-value caps: a provider-supplied string never fills the block on its own. The
 /// name cap is shared with the scroll-to verbs, which match names in the same rendered form.

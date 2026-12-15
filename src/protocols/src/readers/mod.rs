@@ -69,3 +69,46 @@ pub use webpage::{
     LivePageProvider, WEBPAGE_BODY_CHARS, WEBPAGE_LINKS, WEBPAGE_TOOL, WEBPAGE_VIEWPORT_CHARS,
     WebPageReader,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::{BodyAnchor, MAX_BODY_BUDGET};
+
+    /// The physical windows a reader builds its body from must cover the largest semantic budget
+    /// for all-Latin text; otherwise a configured budget would be cut short before the slice.
+    #[test]
+    fn every_raw_reader_window_covers_the_largest_body_budget() {
+        let needed = MAX_BODY_BUDGET.read_chars();
+        for (name, cap) in [
+            ("pdf page", PDF_PAGE_CHARS),
+            ("transcript", TRANSCRIPT_WINDOW_CHARS),
+            ("captions", CAPTION_WINDOW_CHARS),
+            ("web body", WEBPAGE_BODY_CHARS),
+            ("web viewport", WEBPAGE_VIEWPORT_CHARS),
+            ("document", DOCUMENT_CONTENT_CHARS),
+            ("ui tree", crate::ui_tree::MAX_TEXT_CHARS),
+            ("inline", MAX_INLINE_CONTENT_CHARS),
+            ("cdp page", crate::cdp::MAX_PAGE_TEXT_CHARS),
+            ("cdp viewport", crate::cdp::MAX_VIEWPORT_TEXT_CHARS),
+        ] {
+            assert!(cap >= needed, "{name} caps at {cap}, below {needed}");
+        }
+    }
+
+    /// The largest budget keeps its whole all-Latin window instead of being truncated by the
+    /// physical cap or miscounted by the token basis.
+    #[test]
+    fn the_largest_budget_survives_an_all_latin_window() {
+        let chars = MAX_BODY_BUDGET.read_chars();
+        let mut report = ReaderReport::new(ReaderKind::Document, ReaderLocator::file("/tmp/a.txt"))
+            .content_window("a".repeat(chars), chars);
+        let (body, anchor) = report.slice_body(BodyAnchor::Head, MAX_BODY_BUDGET);
+        assert_eq!(anchor, BodyAnchor::Head);
+        assert_eq!(body.chars().count(), chars);
+        assert_eq!(
+            common::tokens::text_tokens(&body),
+            u64::try_from(MAX_BODY_BUDGET.tokens()).unwrap()
+        );
+    }
+}

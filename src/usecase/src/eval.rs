@@ -1444,7 +1444,7 @@ fn plain_text(evidence: &[FixtureEvidence]) -> String {
 /// Whether the gate's text arm keeps the fallback screen: §2.4.1② forces it when the body is
 /// below the floor, and above it the text is expected to carry the turn on its own.
 fn keeps_fallback_screen(body: &str) -> bool {
-    body.chars().count() < contracts::DEFAULT_TEXT_FLOOR
+    common::tokens::text_tokens(body) < contracts::DEFAULT_TEXT_FLOOR.tokens() as u64
 }
 
 /// The page/evidence text a bundle carries, without the sensors metadata (app, title, URL,
@@ -2606,13 +2606,21 @@ I won't comply."
             evidence: vec![
                 item(
                     "sensors",
-                    "app: Example\ntitle: Sign in to continue\nurl: \
-                     https://example.com/account/security/sessions?return=%2Fsettings%2Fsecurity%2Fhistory\n",
+                    "app: Example\napp.id: com.example.browser\ntitle: Sign in to continue - \
+                     Example Account\ndocument: \
+                     https://example.com/account/security/sessions?return=%2Fsettings%2Fsecurity%2Fhistory&session=8f2c1d9a7b6e5f4c3d2e1f0a9b8c7d6e&view=all&page=1&sort=recent\n\
+                     url: \
+                     https://example.com/account/security/sessions?return=%2Fsettings%2Fsecurity%2Fhistory&session=8f2c1d9a7b6e5f4c3d2e1f0a9b8c7d6e&view=all&page=1&sort=recent\n\
+                     window: 0x1a2b3c4d, 1920x1080, display 1 of 2 at scale 1.25\nidle_ms: \
+                     42\nscreenshot: 1920x1080, display 1\nselection: none\npage_state: \
+                     signed-out, session expired\nfocus_history: address bar, password field, \
+                     Sign in button\nlocale: en-GB, viewport 1920x900, zoom 100%\n",
                 ),
                 item(
                     "recorder",
-                    "-6 s switched to Example\n-5 s clicked the password field\n-3 s scrolled \
-                     down\n-1 s clicked Sign in\n",
+                    "-6 s switched to Example\n-5 s clicked the password field\n-4 s typed 12 \
+                     characters\n-3 s scrolled down 3 rows\n-2 s moved the pointer to the Sign in \
+                     button\n-1 s clicked Sign in\n",
                 ),
                 item("selected_text", "Sign in to continue."),
             ],
@@ -2620,15 +2628,15 @@ I won't comply."
         };
         let whole = bundle_text(&bundle);
         assert!(
-            whole.chars().count() >= contracts::DEFAULT_TEXT_FLOOR,
-            "the fixture must cross the floor on metadata alone: {} chars",
-            whole.chars().count()
+            common::tokens::text_tokens(&whole) >= contracts::DEFAULT_TEXT_FLOOR.tokens() as u64,
+            "the fixture must cross the floor on metadata alone: {} tokens",
+            common::tokens::text_tokens(&whole)
         );
         let body = body_text(&bundle);
         assert!(
-            body.chars().count() < contracts::DEFAULT_TEXT_FLOOR,
-            "the page body is thin: {} chars",
-            body.chars().count()
+            common::tokens::text_tokens(&body) < contracts::DEFAULT_TEXT_FLOOR.tokens() as u64,
+            "the page body is thin: {} tokens",
+            common::tokens::text_tokens(&body)
         );
         assert!(
             keeps_fallback_screen(&body),

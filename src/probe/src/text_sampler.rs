@@ -20,7 +20,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
 
 use common::Cancel;
-use contracts::{Budget, PrivacyPolicy, ReaderPart, TargetKey, TextSpan};
+use common::tokens::take_prefix;
+use contracts::{Budget, PrivacyPolicy, ReaderPart, TargetKey, TextBudget, TextSpan};
 use driver::{FocusEvents, OsDriver};
 use protocols::api::{ReaderRegistry, read_reader_context};
 use recorder::api::{Recorder, SpanOutcome};
@@ -41,7 +42,7 @@ pub trait SpanSink: Send + Sync {
     fn is_recording(&self) -> bool;
     /// `remember_text`: off means no page may be read.
     fn text_ring_enabled(&self) -> bool;
-    fn text_span_chars(&self) -> usize;
+    fn text_span_tokens(&self) -> TextBudget;
     fn text_span_settle_secs(&self) -> u64;
     /// The newest focus, click or scroll. A time newer than the last read means a new stillness.
     fn last_activity_at(&self) -> Option<SystemTime>;
@@ -65,8 +66,8 @@ impl SpanSink for Recorder {
         Recorder::text_ring_enabled(self)
     }
 
-    fn text_span_chars(&self) -> usize {
-        Recorder::text_span_chars(self)
+    fn text_span_tokens(&self) -> TextBudget {
+        Recorder::text_span_tokens(self)
     }
 
     fn text_span_settle_secs(&self) -> u64 {
@@ -259,7 +260,7 @@ impl TextSampler {
             return Sampled::Denied;
         }
         let revision = self.driver.capture_policy_revision();
-        let chars = self.sink.text_span_chars().max(1);
+        let tokens = self.sink.text_span_tokens().tokens().max(1);
 
         let budget = Budget {
             time: Some(READ_BUDGET),
@@ -271,9 +272,13 @@ impl TextSampler {
             gate.handled = Some(last_event);
             return Sampled::Denied;
         }
-        let capture = self
-            .readers
-            .capture(&context, budget, &cancel, false, Some(chars));
+        let capture = self.readers.capture(
+            &context,
+            budget,
+            &cancel,
+            false,
+            Some(TextBudget::from_tokens(tokens)),
+        );
         let Some(part) = first_body(&capture.evidence) else {
             gate.handled = Some(last_event);
             return Sampled::NoBody;
@@ -291,7 +296,8 @@ impl TextSampler {
             return Sampled::Disabled;
         }
 
-        let text = truncate_chars(&part.body, chars);
+        let text = take_prefix(&part.body, tokens).0.to_owned();
+
         if text.trim().is_empty() {
             gate.handled = Some(last_event);
             return Sampled::NoBody;
@@ -319,14 +325,6 @@ impl TextSampler {
             SpanOutcome::Refused => Sampled::Refused,
         }
     }
-}
-
-/// Keep at most `chars` characters, without splitting one.
-fn truncate_chars(text: &str, chars: usize) -> String {
-    if text.chars().count() <= chars {
-        return text.to_owned();
-    }
-    text.chars().take(chars).collect()
 }
 
 /// The app plus a web host or a document path (spec §2.2 `TargetKey`). A URL's host keeps the
@@ -450,8 +448,8 @@ mod tests {
         fn text_ring_enabled(&self) -> bool {
             self.enabled.load(Ordering::Relaxed)
         }
-        fn text_span_chars(&self) -> usize {
-            self.chars.load(Ordering::Relaxed)
+        fn text_span_tokens(&self) -> TextBudget {
+            TextBudget::from_tokens(self.chars.load(Ordering::Relaxed))
         }
         fn text_span_settle_secs(&self) -> u64 {
             self.settle.load(Ordering::Relaxed)
@@ -740,9 +738,10 @@ mod tests {
     }
 
     #[test]
-    fn a_body_is_cut_to_the_live_char_setting() {
+    fn a_body_is_cut_to_the_live_token_setting() {
         let sink = Arc::new(FakeSink::new());
-        sink.chars.store(4, Ordering::Relaxed);
+        // One estimated token is four Latin characters.
+        sink.chars.store(1, Ordering::Relaxed);
         sink.event(t(10));
         let (sampler, _driver) = sampler(FakeDriver::default(), "abcdef", sink.clone());
         let mut gate = SampleGate::default();

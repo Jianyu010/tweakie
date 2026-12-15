@@ -8,20 +8,21 @@
 
 use std::time::Duration;
 
+use common::tokens::take_prefix;
 use contracts::{
     AttentionClip, BodyAnchor, ContextBundle, ContextPacket, ContextPayload, Evidence,
     EvidenceContent, Freshness, ImageConsent, ImagePart, ImageReason, ImageRegion, Issue,
-    MediaKind, ReaderPart, RecorderPart, SensorsPart,
+    MediaKind, ReaderPart, RecorderPart, SensorsPart, TextBudget,
 };
 
 use crate::ports::{CapturePolicy, MediaPort};
 use crate::readers::reader_block;
 
-/// The dialogue turn's body window (spec §2.6 `dialogue-body-chars`).
-pub const DIALOGUE_BODY_CHARS: usize = 3_000;
+/// The dialogue turn's body window (spec §2.6 `dialogue-body-tokens`).
+pub const DIALOGUE_BODY_TOKENS: TextBudget = TextBudget::from_tokens(3_000);
 
-/// The proactive look's body window (spec §2.6 `body-chars`).
-pub const LOOK_BODY_CHARS: usize = 400;
+/// The proactive look's body window (spec §2.6 `body-tokens`).
+pub const LOOK_BODY_TOKENS: TextBudget = TextBudget::from_tokens(400);
 
 /// How long the payload's image stays in the media store: long enough for one turn, never
 /// written to disk.
@@ -54,7 +55,13 @@ pub fn assemble_payload(
             window_title: packet.window_title.clone(),
             document_path: packet.document_path.clone(),
             url: packet.url.clone(),
-            selected_text: packet.selected_text.clone(),
+            // The selection's semantic limit is its token budget, not the driver's character
+            // buffer: a CJK selection must not enter at four times the Latin cost.
+            selected_text: packet.selected_text.as_deref().map(|text| {
+                take_prefix(text, ContextPacket::MAX_SELECTED_TEXT.tokens())
+                    .0
+                    .to_owned()
+            }),
             cursor: packet.cursor_in_screenshot,
             idle_ms: packet.idle_ms,
             capture_issues: packet.capture_issues.clone(),
@@ -172,15 +179,17 @@ pub fn image_part(
 /// The caller still combines this with the provider's image capability.
 pub fn ask_sends_image(
     consent: ImageConsent,
-    body_chars: Option<usize>,
-    text_floor: usize,
+    body_tokens: Option<u64>,
+    text_floor: TextBudget,
     visual_app: bool,
 ) -> bool {
     match consent {
         ImageConsent::Never => false,
         ImageConsent::Always => true,
         ImageConsent::Fallback => {
-            visual_app || !body_chars.is_some_and(|chars| chars > 0 && chars >= text_floor)
+            visual_app
+                || !body_tokens
+                    .is_some_and(|tokens| tokens > 0 && tokens >= text_floor.tokens() as u64)
         }
     }
 }
@@ -224,15 +233,17 @@ pub fn limit_ask_images(bundle: &mut ContextBundle, send_image: bool) {
 /// fallback case. A sufficient body for a `Text` app is the user's own dialogue turn rather than a
 /// failed read; `ask_sends_image` decides whether that turn carries the image at all.
 pub fn dialogue_image_reason(
-    body_chars: Option<usize>,
-    text_floor: usize,
+    body_tokens: Option<u64>,
+    text_floor: TextBudget,
     visual_app: bool,
 ) -> ImageReason {
     if visual_app {
         return ImageReason::VisualApp;
     }
-    match body_chars {
-        Some(chars) if chars > 0 && chars >= text_floor => ImageReason::UserAsked,
+    match body_tokens {
+        Some(tokens) if tokens > 0 && tokens >= text_floor.tokens() as u64 => {
+            ImageReason::UserAsked
+        }
         _ => ImageReason::TextTooShort,
     }
 }
@@ -338,7 +349,10 @@ mod tests {
         .attention("selection", "the fold")
         .freshness(ProtocolFreshness::Stale)
         .content_window("first second third fourth", 16 * 1024);
-        report.slice_body(BodyAnchor::Viewport { scroll_pct: 0.4 }, 40);
+        report.slice_body(
+            BodyAnchor::Viewport { scroll_pct: 0.4 },
+            TextBudget::from_tokens(10),
+        );
         report.into_evidence(EvidenceHandle("reader-0".into()), Duration::from_millis(1))
     }
 
@@ -405,6 +419,20 @@ mod tests {
         );
         assert!(payload.reader.is_none());
         assert!(payload.image.is_none());
+    }
+
+    /// The payload's selection is clipped by its token budget, so a CJK selection cannot enter
+    /// at four times the Latin cost and crowd the quick lane.
+    #[test]
+    fn the_payload_clips_a_selection_by_tokens() {
+        let mut packet = packet();
+        for (unit, kept) in [("中", 2_000usize), ("a", 8_000)] {
+            packet.selected_text = Some(unit.repeat(kept + 1_000));
+            let payload = assemble_payload(&packet, &AttentionClip::default(), None, None);
+            let selected = payload.sensors.selected_text.expect("a selection");
+            assert_eq!(selected.chars().count(), kept, "{unit}");
+            assert_eq!(common::tokens::text_tokens(&selected), 2_000, "{unit}");
+        }
     }
 
     #[test]
@@ -507,9 +535,30 @@ mod tests {
             (ImageConsent::Fallback, Some(0), 0, false, true),
         ] {
             assert_eq!(
-                ask_sends_image(consent, body, floor, visual),
+                ask_sends_image(consent, body, TextBudget::from_tokens(floor), visual),
                 sends,
                 "consent {consent:?}, body {body:?}, floor {floor}, visual {visual}"
+            );
+        }
+    }
+
+    /// The floor is measured in estimated tokens, so the same information clears it in either
+    /// script: 200 CJK characters and 800 Latin characters are both at 200 tokens.
+    #[test]
+    fn the_floor_compares_estimated_tokens_across_scripts() {
+        use common::tokens::text_tokens;
+
+        let floor = TextBudget::from_tokens(200);
+        for body in ["中".repeat(200), "a".repeat(800)] {
+            let tokens = text_tokens(&body);
+            assert_eq!(tokens, 200);
+            assert!(
+                !ask_sends_image(ImageConsent::Fallback, Some(tokens), floor, false),
+                "a body at the floor is not thin"
+            );
+            assert_eq!(
+                dialogue_image_reason(Some(tokens), floor, false),
+                ImageReason::UserAsked
             );
         }
     }
@@ -630,23 +679,23 @@ mod tests {
     #[test]
     fn the_dialogue_reason_follows_the_body_and_the_app_class() {
         assert_eq!(
-            dialogue_image_reason(None, 40, false),
+            dialogue_image_reason(None, TextBudget::from_tokens(40), false),
             ImageReason::TextTooShort
         );
         assert_eq!(
-            dialogue_image_reason(Some(0), 40, false),
+            dialogue_image_reason(Some(0), TextBudget::from_tokens(40), false),
             ImageReason::TextTooShort
         );
         assert_eq!(
-            dialogue_image_reason(Some(39), 40, false),
+            dialogue_image_reason(Some(39), TextBudget::from_tokens(40), false),
             ImageReason::TextTooShort
         );
         assert_eq!(
-            dialogue_image_reason(Some(40), 40, false),
+            dialogue_image_reason(Some(40), TextBudget::from_tokens(40), false),
             ImageReason::UserAsked
         );
         assert_eq!(
-            dialogue_image_reason(Some(400), 40, true),
+            dialogue_image_reason(Some(400), TextBudget::from_tokens(40), true),
             ImageReason::VisualApp,
             "a measured `Visual` app keeps the image reason whatever the body"
         );
