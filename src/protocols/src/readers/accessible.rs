@@ -314,7 +314,7 @@ impl Reader for LiveTextReader {
     fn read(
         &self,
         context: &ReaderContext,
-        _budget: Budget,
+        budget: Budget,
         cancel: &Cancel,
     ) -> Result<ReaderReport, ReaderFailure> {
         let started = Instant::now();
@@ -347,6 +347,8 @@ impl Reader for LiveTextReader {
             // Screen text reads top to bottom, so the newest part of a chat, log or editor is at
             // the end; a long document must keep that end rather than its oldest characters.
             from_end: true,
+            // A tree walk must stop before the registry would drop its result as over budget.
+            time_limit: budget.time,
         };
         // One blocking driver call; the registry checks the budget and cancel before and after.
         let document = match self.driver.document_text(&request) {
@@ -763,11 +765,21 @@ mod tests {
     #[test]
     fn the_read_is_bound_to_the_context_app_and_window() {
         let driver = Arc::new(FakeDriver::new(Ok(Some(text(None, "body")))));
+        let limit = std::time::Duration::from_millis(750);
         LiveTextReader::new(driver.clone())
-            .read(&context(), Budget::default(), &Cancel::default())
+            .read(
+                &context(),
+                Budget {
+                    time: Some(limit),
+                    ..Budget::default()
+                },
+                &Cancel::default(),
+            )
             .expect("a report");
         let request = driver.request.lock().unwrap().expect("a request");
         assert_eq!(request.expected_pid, 42);
+        // A tree-walking driver must stop before the registry would drop a late result.
+        assert_eq!(request.time_limit, Some(limit));
         // #418: the capture binding rides along, so the driver can read the captured window
         // while Tweakie's own panel is frontmost and revalidate it first.
         assert_eq!(request.expected_window, Some(driver::WindowId(7)));

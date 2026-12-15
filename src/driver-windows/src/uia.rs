@@ -4495,6 +4495,7 @@ mod tests {
             expected_started_at: started_at,
             max_chars: 4_096,
             from_end: false,
+            time_limit: None,
         };
         let text = driver
             .uia

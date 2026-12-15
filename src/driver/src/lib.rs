@@ -1069,6 +1069,9 @@ pub struct DocumentTextRequest {
     /// so a long document keeps its last characters rather than its first. The result's
     /// `document_from_end` says whether the driver could honour it.
     pub from_end: bool,
+    /// How long the caller can wait. A driver that walks a tree stops at this deadline and
+    /// returns what it has; `None` lets the driver use its own bound.
+    pub time_limit: Option<Duration>,
 }
 
 /// One bounded accessibility read of a captured window's focused document.
