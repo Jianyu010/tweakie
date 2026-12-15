@@ -42,21 +42,21 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationSelectionItemPattern, IUIAutomationTextPattern, IUIAutomationTextPattern2,
     IUIAutomationTextRange, IUIAutomationTogglePattern, IUIAutomationValuePattern,
     ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
-    TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Line,
-    ToggleState as UiaToggleState, ToggleState_Indeterminate, ToggleState_Off, ToggleState_On,
-    TreeScope_Children, TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
-    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
-    UIA_DataGridControlTypeId, UIA_DataItemControlTypeId, UIA_DocumentControlTypeId,
-    UIA_EditControlTypeId, UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId,
-    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId,
-    UIA_IsReadOnlyAttributeId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
-    UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
-    UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollItemPatternId,
-    UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_SplitButtonControlTypeId,
-    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId,
-    UIA_TextPattern2Id, UIA_TextPatternId, UIA_TogglePatternId, UIA_ToolBarControlTypeId,
-    UIA_ToolTipControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
-    UIA_WindowControlTypeId,
+    TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Character,
+    TextUnit_Line, ToggleState as UiaToggleState, ToggleState_Indeterminate, ToggleState_Off,
+    ToggleState_On, TreeScope_Children, TreeScope_Descendants, UIA_ButtonControlTypeId,
+    UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
+    UIA_CustomControlTypeId, UIA_DataGridControlTypeId, UIA_DataItemControlTypeId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ExpandCollapsePatternId,
+    UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
+    UIA_InvokePatternId, UIA_IsReadOnlyAttributeId, UIA_ListControlTypeId,
+    UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId,
+    UIA_ScrollItemPatternId, UIA_ScrollPatternId, UIA_SelectionItemPatternId,
+    UIA_SplitButtonControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TableControlTypeId, UIA_TextControlTypeId, UIA_TextPattern2Id, UIA_TextPatternId,
+    UIA_TogglePatternId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
+    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, IsWindow,
@@ -808,13 +808,13 @@ fn document_text(
     // is tried second.
     let root_is_document = unsafe { root.CurrentControlType() }
         .is_ok_and(|control| control.0 == UIA_DocumentControlTypeId.0);
-    if root_is_document && let Some(result) = element_text(&root, max_chars) {
+    if root_is_document && let Some(result) = element_text(&root, max_chars, request.from_end) {
         return result.map(Some);
     }
     // When the captured window holds keyboard focus, the focused document is the page the user is
     // on, even if its provider reports it off screen while another window covers the browser.
     if let Some(document) = focused_document(automation, window.0 as isize)
-        && let Some(result) = element_text(&document, max_chars)
+        && let Some(result) = element_text(&document, max_chars, request.from_end)
     {
         return result.map(Some);
     }
@@ -866,7 +866,7 @@ fn document_text(
     }
     candidates.sort_by_key(|(area, _)| std::cmp::Reverse(*area));
     for (_, element) in candidates.into_iter().take(MAX_BROWSER_DOCUMENTS) {
-        if let Some(result) = element_text(&element, max_chars) {
+        if let Some(result) = element_text(&element, max_chars, request.from_end) {
             return result.map(Some);
         }
     }
@@ -918,18 +918,22 @@ fn visible_area(control: browser::Rect, window: browser::Rect) -> i64 {
 
 /// Reads an element through its text pattern, preferring the first and falling back to the second;
 /// a provider may expose only one of the two. `None` when the element has no text pattern.
-fn element_text(element: &IUIAutomationElement, max_chars: usize) -> Option<Result<DocumentText>> {
+fn element_text(
+    element: &IUIAutomationElement,
+    max_chars: usize,
+    from_end: bool,
+) -> Option<Result<DocumentText>> {
     // SAFETY: pattern lookups on a live element; no state is changed.
     if let Ok(pattern) =
         unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
     {
-        return Some(pattern_read(&pattern, max_chars));
+        return Some(pattern_read(&pattern, max_chars, from_end));
     }
     // SAFETY: the same lookup with the second text pattern id.
     if let Ok(pattern) =
         unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id) }
     {
-        return Some(pattern_read(&pattern, max_chars));
+        return Some(pattern_read(&pattern, max_chars, from_end));
     }
     None
 }
@@ -941,6 +945,7 @@ fn no_text() -> DocumentText {
         selection_truncated: false,
         document: None,
         document_truncated: false,
+        document_from_end: false,
     }
 }
 
@@ -951,6 +956,7 @@ fn password_text() -> DocumentText {
         selection_truncated: false,
         document: None,
         document_truncated: false,
+        document_from_end: false,
     }
 }
 
@@ -966,15 +972,21 @@ fn focused_password(automation: &IUIAutomation, pid: u32, window: isize) -> bool
         && is_password(&focused)
 }
 
-fn pattern_read(pattern: &IUIAutomationTextPattern, max_chars: usize) -> Result<DocumentText> {
+fn pattern_read(
+    pattern: &IUIAutomationTextPattern,
+    max_chars: usize,
+    from_end: bool,
+) -> Result<DocumentText> {
     let (selection, selection_truncated) = text_selection_bounded(pattern, max_chars);
-    let (document, document_truncated) = text_document(pattern, max_chars);
+    let (document, document_truncated, document_from_end) =
+        text_document(pattern, max_chars, from_end);
     Ok(DocumentText {
         mode: DocumentTextMode::Text,
         selection,
         selection_truncated,
         document,
         document_truncated,
+        document_from_end,
     })
 }
 
@@ -1031,17 +1043,82 @@ fn text_selection_bounded(
     ((!text.trim().is_empty()).then_some(text), truncated)
 }
 
-/// The document range's prefix, up to `max_chars`, and whether it continued past that bound.
-fn text_document(pattern: &IUIAutomationTextPattern, max_chars: usize) -> (Option<String>, bool) {
+/// The document window, up to `max_chars`: its prefix, or its suffix when `from_end` is set and
+/// the provider can move a range. Returns whether more text lies beyond the window and whether
+/// the window is the document's end. A provider that cannot produce a tail falls back to the
+/// prefix and reports that, so the caller never labels a head window as the newest text.
+fn text_document(
+    pattern: &IUIAutomationTextPattern,
+    max_chars: usize,
+    from_end: bool,
+) -> (Option<String>, bool, bool) {
     // SAFETY: reads a range of a live pattern; focus, scroll and selection are untouched.
     let Ok(range) = (unsafe { pattern.DocumentRange() }) else {
-        return (None, false);
+        return (None, false, false);
     };
+    if from_end && let Some((text, truncated)) = text_document_tail(&range, max_chars) {
+        return (Some(text), truncated, true);
+    }
     let Ok(text) = (unsafe { range.GetText(ask_units(max_chars)) }) else {
-        return (None, false);
+        return (None, false, false);
     };
     let (out, truncated) = bounded_prefix(&text.to_string(), max_chars);
-    (Some(out), truncated)
+    (Some(out), truncated, false)
+}
+
+/// The document's last `max_chars` characters, and whether text remains before them. `None`
+/// when the provider fails to move a cloned range, so the caller can read the head instead of
+/// reporting an empty or wrong tail.
+fn text_document_tail(range: &IUIAutomationTextRange, max_chars: usize) -> Option<(String, bool)> {
+    let tail = clone_range(range)?;
+    // SAFETY: shrinks a private copy of the document range to end at the document end.
+    if unsafe {
+        tail.MoveEndpointByRange(
+            TextPatternRangeEndpoint_Start,
+            range,
+            TextPatternRangeEndpoint_End,
+        )
+    }
+    .is_err()
+    {
+        return None;
+    }
+    let ask = i32::try_from(max_chars).unwrap_or(i32::MAX);
+    // Walk the start back toward the document start; a shorter document stops at that start. A
+    // provider that reports success without moving leaves the range collapsed at the end: there
+    // is no tail to return, and the caller must read the head instead of an empty document.
+    // SAFETY: moves an endpoint of the private range; no state is changed.
+    let moved = unsafe {
+        tail.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -ask)
+    }
+    .ok()?;
+    if moved <= 0 {
+        return None;
+    }
+    // SAFETY: reads text from the private range; the fetch is capped.
+    let Ok(text) = (unsafe { tail.GetText(ask_units(max_chars)) }) else {
+        return None;
+    };
+    let (out, cut) = bounded_prefix(&text.to_string(), max_chars);
+    // A whitespace-only tail says nothing; the token-bearing text is before it, so the head read
+    // is the honest window.
+    if out.trim().is_empty() {
+        return None;
+    }
+    // A start past the document start means earlier text was left out. An unreadable comparison
+    // cannot prove the window reaches the document start, so it is reported as truncated.
+    let truncated = cut
+        || match unsafe {
+            tail.CompareEndpoints(
+                TextPatternRangeEndpoint_Start,
+                range,
+                TextPatternRangeEndpoint_Start,
+            )
+        } {
+            Ok(order) => order != 0,
+            Err(_) => true,
+        };
+    Some((out, truncated))
 }
 
 /// `GetText` counts UTF-16 units, not characters. Ask for enough units to hold `max_chars + 1`
@@ -4417,6 +4494,8 @@ mod tests {
             expected_window: Some(driver::WindowId(window.0 as usize as u64)),
             expected_started_at: started_at,
             max_chars: 4_096,
+            from_end: false,
+            time_limit: None,
         };
         let text = driver
             .uia

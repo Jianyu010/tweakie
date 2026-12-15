@@ -5,7 +5,7 @@
 //! timeout instead of the 6 s default, so a hung app cannot stall capture.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 use std::time::{Duration, Instant};
@@ -234,6 +234,13 @@ pub fn document_text(pid: i32, request: &DocumentTextRequest) -> Result<Option<D
         return Ok(None);
     };
     let max_chars = (request.max_chars as usize).clamp(1, MAX_DOCUMENT_CHARS);
+    // A tail read has to reach the document's end, but it must still return before the caller's
+    // budget expires: the registry drops a late result, which would lose even the head fallback.
+    let deadline = Instant::now()
+        + request
+            .time_limit
+            .unwrap_or(DOCUMENT_WALK_BUDGET)
+            .min(DOCUMENT_WALK_BUDGET);
     let focused = element(&app, "AXFocusedUIElement")?;
     if let Some(focused) = &focused
         && let Ok(Some(role)) = string(focused, "AXRole")
@@ -246,15 +253,18 @@ pub fn document_text(pid: i32, request: &DocumentTextRequest) -> Result<Option<D
     // element alone: an address bar or search field can hold a selection while the document is
     // elsewhere (#577 review F2).
     if let Some(focused) = &focused
-        && let Some((document, selection)) = web_document_ancestor(focused, max_chars)
+        && let Some((document, selection)) =
+            web_document_ancestor(focused, max_chars, request.from_end, deadline)
     {
         return Ok(Some(with_selection(document, selection)));
     }
-    if let Some((document, selection)) = window_web_document(&window, max_chars) {
+    if let Some((document, selection)) =
+        window_web_document(&window, max_chars, request.from_end, deadline)
+    {
         return Ok(Some(with_selection(document, selection)));
     }
     if let Some(focused) = &focused
-        && let Some(document) = text_area_document(focused, max_chars)
+        && let Some(document) = text_area_document(focused, max_chars, request.from_end)
     {
         return Ok(Some(with_selection(
             document,
@@ -270,15 +280,17 @@ pub fn document_text(pid: i32, request: &DocumentTextRequest) -> Result<Option<D
 fn web_document_ancestor(
     element: &AXUIElement,
     max_chars: usize,
+    from_end: bool,
+    deadline: Instant,
 ) -> Option<(DocumentText, Option<(String, bool)>)> {
     let selection = selection_text(element, max_chars);
-    if let Some(document) = direct_web_document(element, max_chars) {
+    if let Some(document) = direct_web_document(element, max_chars, from_end, deadline) {
         return Some((document, selection));
     }
     let mut current = self::element(element, "AXParent").ok().flatten();
     for _ in 0..MAX_DOCUMENT_DEPTH {
         let element = current?;
-        if let Some(document) = direct_web_document(&element, max_chars) {
+        if let Some(document) = direct_web_document(&element, max_chars, from_end, deadline) {
             return Some((document, selection));
         }
         current = self::element(&element, "AXParent").ok().flatten();
@@ -307,14 +319,23 @@ fn is_web_document(element: &AXUIElement) -> bool {
 }
 
 /// The element itself when it is a web area or document, read as text.
-fn direct_web_document(element: &AXUIElement, max_chars: usize) -> Option<DocumentText> {
+fn direct_web_document(
+    element: &AXUIElement,
+    max_chars: usize,
+    from_end: bool,
+    deadline: Instant,
+) -> Option<DocumentText> {
     is_web_document(element)
-        .then(|| web_document(element, max_chars))
+        .then(|| web_document(element, max_chars, from_end, deadline))
         .flatten()
 }
 
 /// The focused element's own text area or field, when it is one.
-fn text_area_document(element: &AXUIElement, max_chars: usize) -> Option<DocumentText> {
+fn text_area_document(
+    element: &AXUIElement,
+    max_chars: usize,
+    from_end: bool,
+) -> Option<DocumentText> {
     let role = string(element, "AXRole").ok().flatten()?;
     if !is_text_role(&role) || secure_field(element, &role) {
         return None;
@@ -323,8 +344,12 @@ fn text_area_document(element: &AXUIElement, max_chars: usize) -> Option<Documen
     if value.trim().is_empty() {
         return None;
     }
-    let (text, truncated) = bounded(&value, max_chars);
-    Some(text_document(text, truncated))
+    let (text, truncated) = if from_end {
+        bounded_tail(&value, max_chars)
+    } else {
+        bounded(&value, max_chars)
+    };
+    Some(text_document(text, truncated, from_end))
 }
 
 /// The web area or document in the focused window with the largest visible area, with its
@@ -333,10 +358,17 @@ fn text_area_document(element: &AXUIElement, max_chars: usize) -> Option<Documen
 fn window_web_document(
     window: &CFRetained<AXUIElement>,
     max_chars: usize,
+    from_end: bool,
+    deadline: Instant,
 ) -> Option<(DocumentText, Option<(String, bool)>)> {
+    // Locating the document is only the first half of the read: reserve half of the caller's
+    // remaining time for the text walk, or a slow window scan can leave every candidate with an
+    // expired deadline and turn a promised head fallback into no document at all.
+    let now = Instant::now();
+    let scan_deadline = now + deadline.saturating_duration_since(now) / 2;
     let mut walk = FindDocuments {
         nodes: 0,
-        deadline: Instant::now() + DOCUMENT_WALK_BUDGET,
+        deadline: scan_deadline,
         found: Vec::new(),
     };
     find_documents(window, 0, &mut walk);
@@ -355,7 +387,7 @@ fn window_web_document(
         walk.found
     };
     candidates.into_iter().find_map(|element| {
-        web_document(&element, max_chars)
+        web_document(&element, max_chars, from_end, deadline)
             .map(|document| (document, selection_text(&element, max_chars)))
     })
 }
@@ -400,42 +432,84 @@ fn find_documents(element: &CFRetained<AXUIElement>, depth: u32, walk: &mut Find
 }
 
 /// The text of a web area or document: its static-text leaves joined by newlines, bounded.
-fn web_document(element: &AXUIElement, max_chars: usize) -> Option<DocumentText> {
+///
+/// A head read stops as soon as it has `max_chars`. A tail read walks to the document's end and
+/// keeps the last `max_chars`, so a long page keeps its newest text, while also keeping the true
+/// head window: if the walk hits a node, depth or time cap it did not reach the end, the head is
+/// returned as a truncated non-tail window and the model never receives a middle chunk.
+fn web_document(
+    element: &AXUIElement,
+    max_chars: usize,
+    from_end: bool,
+    deadline: Instant,
+) -> Option<DocumentText> {
     let mut walk = TextWalk {
         text: String::new(),
+        tail: VecDeque::new(),
         chars: 0,
         max: max_chars,
+        from_end,
         nodes: 0,
-        deadline: Instant::now() + DOCUMENT_WALK_BUDGET,
+        deadline,
         truncated: false,
+        incomplete: false,
     };
     collect_static_text(element, 0, &mut walk);
+    if walk.from_end {
+        let incomplete = walk.incomplete;
+        let tail: String = walk.tail.into_iter().collect();
+        if !incomplete && !tail.trim().is_empty() {
+            return Some(text_document(tail, walk.truncated, true));
+        }
+        // The walk stopped before the end, so the tail buffer holds a middle chunk, not the
+        // newest text; or the tail is only whitespace while earlier text exists. Hand back the
+        // true head window, marked truncated, rather than a middle chunk labelled as the head.
+        if walk.text.trim().is_empty() {
+            return None;
+        }
+        return Some(text_document(
+            walk.text,
+            walk.truncated || incomplete,
+            false,
+        ));
+    }
     if walk.text.trim().is_empty() {
         return None;
     }
-    Some(text_document(walk.text, walk.truncated))
+    Some(text_document(walk.text, walk.truncated, false))
 }
 
 struct TextWalk {
     text: String,
+    /// The last `max_chars` characters in a tail read.
+    tail: VecDeque<char>,
     chars: usize,
     max: usize,
+    from_end: bool,
     nodes: u32,
     deadline: Instant,
     truncated: bool,
+    /// The walk stopped at a cap before the document's end.
+    incomplete: bool,
 }
 
 impl TextWalk {
     fn done(&self) -> bool {
-        self.chars >= self.max
+        (!self.from_end && self.chars >= self.max)
             || self.nodes >= MAX_DOCUMENT_NODES
             || Instant::now() >= self.deadline
+    }
+
+    /// The walk stopped at a cap; the document continues past what was read.
+    fn stop(&mut self) {
+        self.truncated = true;
+        self.incomplete = true;
     }
 }
 
 fn collect_static_text(element: &AXUIElement, depth: u32, walk: &mut TextWalk) {
     if walk.done() {
-        walk.truncated = true;
+        walk.stop();
         return;
     }
     walk.nodes += 1;
@@ -451,7 +525,7 @@ fn collect_static_text(element: &AXUIElement, depth: u32, walk: &mut TextWalk) {
         return;
     }
     if depth >= MAX_DOCUMENT_DEPTH {
-        walk.truncated = true;
+        walk.stop();
         return;
     }
     let Some(children) = children(element) else {
@@ -459,7 +533,7 @@ fn collect_static_text(element: &AXUIElement, depth: u32, walk: &mut TextWalk) {
     };
     for index in 0..children.count() {
         if walk.done() {
-            walk.truncated = true;
+            walk.stop();
             return;
         }
         let raw = unsafe { children.value_at_index(index) };
@@ -478,6 +552,21 @@ fn append(walk: &mut TextWalk, value: &str) {
     if value.trim().is_empty() {
         return;
     }
+    // A tail read keeps both windows: the head is the fallback when the walk cannot reach the
+    // document's end, the tail is the usual result.
+    append_head(walk, value);
+    if walk.from_end {
+        if !walk.tail.is_empty() {
+            push_tail(walk, '\n');
+        }
+        for character in value.chars() {
+            push_tail(walk, character);
+        }
+    }
+}
+
+/// Append to the head window, capped at `max`; a character left out marks the window truncated.
+fn append_head(walk: &mut TextWalk, value: &str) {
     if walk.chars >= walk.max {
         walk.truncated = true;
         return;
@@ -493,6 +582,16 @@ fn append(walk: &mut TextWalk, value: &str) {
         }
         walk.text.push(character);
         walk.chars += 1;
+    }
+}
+
+/// Keep only the last `max` characters; dropping an earlier one is a truncation, not a walk
+/// failure, so the window still ends at the document's end.
+fn push_tail(walk: &mut TextWalk, character: char) {
+    walk.tail.push_back(character);
+    if walk.tail.len() > walk.max {
+        walk.tail.pop_front();
+        walk.truncated = true;
     }
 }
 
@@ -524,13 +623,21 @@ fn bounded(text: &str, max_chars: usize) -> (String, bool) {
     (out, text.chars().count() > max_chars)
 }
 
-fn text_document(text: String, truncated: bool) -> DocumentText {
+/// The last `max_chars` characters of `text`, and whether earlier text was left out.
+fn bounded_tail(text: &str, max_chars: usize) -> (String, bool) {
+    let count = text.chars().count();
+    let skip = count.saturating_sub(max_chars);
+    (text.chars().skip(skip).collect(), skip > 0)
+}
+
+fn text_document(text: String, truncated: bool, from_end: bool) -> DocumentText {
     DocumentText {
         mode: DocumentTextMode::Text,
         selection: None,
         selection_truncated: false,
         document: Some(text),
         document_truncated: truncated,
+        document_from_end: from_end,
     }
 }
 
@@ -549,6 +656,7 @@ fn no_document_text() -> DocumentText {
         selection_truncated: false,
         document: None,
         document_truncated: false,
+        document_from_end: false,
     }
 }
 
@@ -559,6 +667,7 @@ fn password_document() -> DocumentText {
         selection_truncated: false,
         document: None,
         document_truncated: false,
+        document_from_end: false,
     }
 }
 
@@ -1153,6 +1262,25 @@ mod tests {
         // The ellipsis marks a clipped identifier; the result is still bounded.
         assert_eq!(id.0.chars().count(), "ax:".len() + MAX_ID_CHARS + 1);
         assert!(id.0.ends_with('…'));
+    }
+
+    #[test]
+    fn a_tail_walk_stops_at_the_callers_deadline() {
+        let walk = TextWalk {
+            text: String::new(),
+            tail: VecDeque::new(),
+            chars: 0,
+            max: 100,
+            from_end: true,
+            nodes: 0,
+            deadline: Instant::now(),
+            truncated: false,
+            incomplete: false,
+        };
+        assert!(
+            walk.done(),
+            "an expired deadline stops a tail walk before it reaches the tree end"
+        );
     }
 
     #[test]

@@ -289,6 +289,9 @@ impl LiveTextContentReader {
             expected_window: live.window,
             expected_started_at: live.process_started_at,
             max_chars: MAX_LIVE_TEXT_DOCUMENT_CHARS,
+            // The live page reader keeps the viewport marker and reads from the head.
+            from_end: false,
+            time_limit: Some(LIVE_TEXT_READ_TIMEOUT),
         };
         let backend = Arc::clone(&self.backend);
         let text = run_bounded(

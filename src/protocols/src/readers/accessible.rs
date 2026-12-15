@@ -218,25 +218,40 @@ impl LiveTextReader {
         text: &DocumentText,
         body: String,
     ) -> ReaderReport {
-        let (body, redacted) = redact::redact_secrets(&body);
+        let (body, mut redacted) = redact::redact_secrets(&body);
         let selection = text
             .selection
             .as_deref()
             .map(redact::redact_secrets)
-            .filter(|(selection, _)| {
-                let selection = selection.trim();
-                !selection.is_empty() && body.contains(selection)
-            });
-        let truncated = text.document_truncated;
+            .filter(|(selection, _)| !selection.trim().is_empty());
+        // A window read from the document end cannot contain a passage above it. The highlighted
+        // text is what the user pointed at, so it becomes the body and keeps the selection anchor
+        // instead of the tail silently winning; the passage still travels in full when its own
+        // read was not truncated.
+        let selection_outside = selection
+            .as_ref()
+            .is_some_and(|(selection, _)| !body.contains(selection.as_str()));
+        let (body, truncated, from_end) = match selection.as_ref() {
+            Some((selection, _)) if selection_outside => {
+                (selection.clone(), text.selection_truncated, false)
+            }
+            _ => (body, text.document_truncated, text.document_from_end),
+        };
+        if let Some((_, masked)) = &selection {
+            redacted |= *masked;
+        }
         let mut report = base_report(context, "uia-document")
             .content_window(body, MAX_TEXT_CHARS)
             .content_already_truncated(truncated)
+            // Only a window the driver really read from the document end may claim the tail; a
+            // provider that ignored the direction returns a head prefix.
+            .content_from_end(from_end)
             .confidence(if truncated {
                 Confidence::Low
             } else {
                 Confidence::High
             });
-        if redacted || selection.as_ref().is_some_and(|(_, masked)| *masked) {
+        if redacted {
             report = report.redaction(RedactionStatus::Applied {
                 rule: redact::RULE.into(),
             });
@@ -299,7 +314,7 @@ impl Reader for LiveTextReader {
     fn read(
         &self,
         context: &ReaderContext,
-        _budget: Budget,
+        budget: Budget,
         cancel: &Cancel,
     ) -> Result<ReaderReport, ReaderFailure> {
         let started = Instant::now();
@@ -329,6 +344,11 @@ impl Reader for LiveTextReader {
                 .as_ref()
                 .and_then(|live| live.process_started_at),
             max_chars: MAX_TEXT_CHARS as u32,
+            // Screen text reads top to bottom, so the newest part of a chat, log or editor is at
+            // the end; a long document must keep that end rather than its oldest characters.
+            from_end: true,
+            // A tree walk must stop before the registry would drop its result as over budget.
+            time_limit: budget.time,
         };
         // One blocking driver call; the registry checks the budget and cancel before and after.
         let document = match self.driver.document_text(&request) {
@@ -468,7 +488,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use contracts::EvidenceContent;
+    use contracts::{BodyAnchor, EvidenceContent};
     use driver::{
         CursorPosition, DisplayId, DriverError, FocusedApp, HotKey, HotKeyCallback, HotKeyId,
         InputAction, Permission, PermissionStatus, Platform, Result as DriverResult, Screenshot,
@@ -539,6 +559,26 @@ mod tests {
             evidence.redaction.status,
             RedactionStatus::Applied { .. }
         ));
+    }
+
+    #[test]
+    fn a_selection_above_the_tail_window_becomes_the_body() {
+        // The driver read only the document end; the highlighted passage is earlier. The
+        // selection is what the user pointed at, so it wins instead of the tail.
+        let mut document = text(Some("older highlighted line"), "newest tail text");
+        document.document_from_end = true;
+        document.document_truncated = true;
+        let mut report = reader(document)
+            .read(&context(), Budget::default(), &Cancel::default())
+            .expect("a report");
+        assert_eq!(report.preferred_anchor(), BodyAnchor::Selection);
+        assert_eq!(report.content(), "older highlighted line");
+        let (body, anchor) = report.slice_body(BodyAnchor::Selection, 100);
+        assert_eq!(anchor, BodyAnchor::Selection);
+        assert_eq!(body, "older highlighted line");
+        let rendered = report.render();
+        assert!(rendered.contains("content.anchor: selection"), "{rendered}");
+        assert!(!rendered.contains("newest tail text"), "{rendered}");
     }
 
     #[test]
@@ -725,16 +765,54 @@ mod tests {
     #[test]
     fn the_read_is_bound_to_the_context_app_and_window() {
         let driver = Arc::new(FakeDriver::new(Ok(Some(text(None, "body")))));
+        let limit = std::time::Duration::from_millis(750);
         LiveTextReader::new(driver.clone())
-            .read(&context(), Budget::default(), &Cancel::default())
+            .read(
+                &context(),
+                Budget {
+                    time: Some(limit),
+                    ..Budget::default()
+                },
+                &Cancel::default(),
+            )
             .expect("a report");
         let request = driver.request.lock().unwrap().expect("a request");
         assert_eq!(request.expected_pid, 42);
+        // A tree-walking driver must stop before the registry would drop a late result.
+        assert_eq!(request.time_limit, Some(limit));
         // #418: the capture binding rides along, so the driver can read the captured window
         // while Tweakie's own panel is frontmost and revalidate it first.
         assert_eq!(request.expected_window, Some(driver::WindowId(7)));
         assert_eq!(request.expected_started_at, Some(900));
         assert_eq!(request.max_chars, MAX_TEXT_CHARS as u32);
+        // The newest screen text is at the document end, so the read asks for it.
+        assert!(request.from_end);
+    }
+
+    #[test]
+    fn a_driver_tail_read_prefers_the_tail_and_a_head_read_does_not() {
+        let tail = reader(text(None, "newest body"))
+            .read(&context(), Budget::default(), &Cancel::default())
+            .expect("a report");
+        assert_eq!(tail.preferred_anchor(), BodyAnchor::Tail);
+
+        let mut head = text(None, "oldest body");
+        head.document_from_end = false;
+        let head = reader(head)
+            .read(&context(), Budget::default(), &Cancel::default())
+            .expect("a report");
+        assert_eq!(head.preferred_anchor(), BodyAnchor::Head);
+    }
+
+    #[test]
+    fn a_wps_page_read_stays_at_the_head() {
+        let driver = Arc::new(FakeDriver::new(Ok(Some(no_pattern()))));
+        let wps = FakeWps::new(Some(wps_snapshot()));
+        let reader = LiveTextReader::with_wps(driver, wps.reader());
+        let report = reader
+            .read(&wps_context(), Budget::default(), &Cancel::default())
+            .expect("a report");
+        assert_eq!(report.preferred_anchor(), BodyAnchor::Head);
     }
 
     #[test]
@@ -815,6 +893,8 @@ mod tests {
             selection_truncated: false,
             document: Some(document.to_owned()),
             document_truncated: false,
+            // The screen-text read asks the driver for the document's end.
+            document_from_end: true,
         }
     }
 
@@ -825,6 +905,7 @@ mod tests {
             selection_truncated: false,
             document: None,
             document_truncated: false,
+            document_from_end: false,
         }
     }
 
@@ -835,6 +916,7 @@ mod tests {
             selection_truncated: false,
             document: None,
             document_truncated: false,
+            document_from_end: false,
         }
     }
 
@@ -845,6 +927,7 @@ mod tests {
             selection_truncated: false,
             document: None,
             document_truncated: false,
+            document_from_end: false,
         }
     }
 

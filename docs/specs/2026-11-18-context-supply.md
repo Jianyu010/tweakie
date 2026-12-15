@@ -234,6 +234,7 @@ pub enum BodyAnchor {
     Page { page: u32 },             // position.page
     Line { line: u64 },             // position.line
     Timecode { anchor_s: f64 },     // position.*_anchor_s（视频/音频窗口已按时间居中）
+    Tail,                           // screen-text：正文末尾 N 字（聊天/日志/编辑器的新内容在底部；窗口必须真的来自文档末尾）
     Head,                           // 以上都无 / 锚点缺失时的退路
 }
 ```
@@ -245,8 +246,10 @@ pub enum BodyAnchor {
 2. position.viewport_scroll_pct 存在     → Viewport
 3. position.page / line / *_anchor_s 存在 → 该位置往后 N 字
    （视频/音频的窗口本身已按时间居中，取前 N 字）
-4. 以上都无                             → Head，正文开头 N 字
-5. content 为空                         → reader = None → 走图兜底（§2.4.1②）
+4. screen-text 且窗口来自文档末尾       → Tail，正文末尾 N 字
+   （只能从头部前向读的通道——如 WPS COM——退回 Head，不冒充 tail）
+5. 以上都无                             → Head，正文开头 N 字
+6. content 为空                         → reader = None → 走图兜底（§2.4.1②）
 ```
 
 **长度要分两个数报，而且今天已经做了一半**：`content_total_chars` 与 `content_included_chars`（`report.rs:294-295`，渲染在 `:509-515`）都已经存在，切片后继续沿用，**不要新造字段**。"reader 只拿到 0 字"和"读到 20 万字只给你 400"是两件完全不同的事：前者要落图，后者只要说"这里还有更多"。摘要显示 `正文 400/3.2k`。
@@ -340,7 +343,7 @@ v1 稿的 `jpeg: Vec<u8>` 与 §6"字节走 `FetchMedia`"直接矛盾（内联�
 | 判读总开关 `enabled` | 关 | — | 是否把正文发到云端 |
 | 判读间隔 `look-every-secs` | 900 | 60–3600 | 频率、费用 |
 | 判读正文 `body-chars` | 400 | 200–2000 | 每次输入量 |
-| 对话正文 `dialogue-body-chars` | 1500 | 400–4000 | 对话输入量 |
+| 对话正文 `dialogue-body-chars` | 3000 | 300–6000 | 对话输入量 |
 | 正文环 `text-span-chars` | 400 | 200–800 | 环内每份上限 |
 | 正文环 `text-span-keep` | 6 | 3–12 | 环份数（盖住一个判读间隔） |
 | 正文环 `text-span-settle-secs` | 5 | 2–30 | 稳定窗口 |
@@ -446,7 +449,7 @@ Windows 走 `WTSQuerySessionInformationW(WTSSessionInfoEx)`（`driver-windows/sr
 今天这条路径已经存在，而且 #305 起顺序有了唯一属主：`ui/src/main.rs:498-504` 在热键里 spawn_blocking 调 `probe::api::capture_scene`（`src/probe/src/sensing.rs:17`；`capture_scene_traced` 在 `:27`），后者依次跑 `Recorder::snapshot` → `protocols::capture_context` → `attach_attention` 并返回 packet + clip；`usecase/src/run.rs:349`、`probe-cli/src/main.rs:180` 走同一入口。`freeze` 目前只是 harness 的抽象端口（`ambient-rt/src/harness/workflow_management.rs:54` 的 `ScenePort::freeze`），`Payload` 类型也不存在。v2 要做的是把这个"先固定、再显示"的既有顺序沉淀成一个返回 `Payload` 的 `freeze()`。
 
 ```
-Payload{ sensors(全量) + recorder(事件 ≤8 行 + 正文环) + reader(body ≤1500 字) + image(0–1 张) }
+Payload{ sensors(全量) + recorder(事件 ≤8 行 + 正文环) + reader(body ≤3000 字) + image(0–1 张) }
 ```
 
 ### 3.0 正文读取时机（2026-11-20 裁决）
@@ -506,12 +509,12 @@ Edge · github.com · 正文 400/3.2k · 事件 8 · 无图
 |---|---|---|
 | system | 现有 **471**（可裁到 ~300） | 300–471 |
 | 事件时间线 | `recorder.events`，≤8 行（今天渲染上限 12 行 `attention_packet.rs:19`，时间窗 120 s 在 `:17`；v2 主动收紧到 8） | ~120 |
-| 正文 | `reader.body`（≤1500 字） | 375–1 500 |
+| 正文 | `reader.body`（≤3000 字） | 750–3 000 |
 | 元数据 | `sensors` | ~40 |
 | 选区 | `sensors.selected_text`，与正文重复则省略 | 0–2 000 |
 | 图（0 或 1） | `image` | 0 / 640 / 1 980 |
 | 上一轮 diff | 已有 `diff.rs` | 0–300 |
-| **典型合计** | 300 + 120 + 1 500 + 40 ≈ **2.0k**（中文正文 1 500 字 = 1 500 token） | **≈2.1k**；带一张裁切图 → **≈2.7k** |
+| **典型合计** | 300 + 120 + 3 000 + 40 ≈ **3.5k**（中文正文 3 000 字 = 3 000 token） | **≈3.5k**；带一张 640 token 裁切图 → **≈4.1k** |
 
 三条配套规则：
 
@@ -939,7 +942,7 @@ price-per-m-output = 15.0
 | 答案质量（相对 B） | C ≥ 95% 且 C token ≤ B 的 50%；D ≥ 95% | — | 判据原文见 §9 | §9 的 A/B/C/D |
 | 成本/天 | 观测项 | — | token 已可算，金额等 `price-per-m-*` 落地 | `UsageBucket` 汇总 |
 | 缓存命中率 | **暂不可观测** | — | `cached_tokens` 恒 0（ADR-0009：等 provider 上报） | — |
-| 切片锚点分布（selection / viewport / page / line / head） | 可观测 | — | — | `ReaderPart.anchor` |
+| 切片锚点分布（selection / viewport / page / line / tail / head） | 可观测 | — | — | `ReaderPart.anchor` |
 
 > 目标与推翻线之间的空档（正文可得率 60–80%、点击率 10–25%）是**刻意的**：落在空档里先调参（间隔、`text-floor`、降温阈值），只有跌破推翻线才动结构。
 

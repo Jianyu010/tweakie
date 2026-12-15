@@ -228,8 +228,8 @@ fn validate_proactive(p: &ProactiveRules, v: &mut Violations) {
         (
             "proactive.dialogue-body-chars",
             p.dialogue_body_chars as u64,
-            400,
-            4000,
+            300,
+            6000,
         ),
         (
             "proactive.text-span-chars",
@@ -515,7 +515,7 @@ pub struct ProactiveRules {
     pub look_every_secs: u64,
     /// Body characters one look sends. Default 400 (range 200–2000).
     pub body_chars: usize,
-    /// Body characters a dialogue turn sends. Default 1500 (range 400–4000).
+    /// Body characters a dialogue turn sends. Default 3000 (range 300–6000).
     pub dialogue_body_chars: usize,
     /// Characters stored per text-ring span. Default 400 (range 200–800).
     pub text_span_chars: usize,
@@ -549,7 +549,7 @@ impl Default for ProactiveRules {
             enabled: false,
             look_every_secs: 900,
             body_chars: 400,
-            dialogue_body_chars: 1500,
+            dialogue_body_chars: 3000,
             text_span_chars: 400,
             text_span_keep: 6,
             text_span_settle_secs: 5,
@@ -708,7 +708,7 @@ mod tests {
         assert!(!p.enabled);
         assert_eq!(p.look_every_secs, 900);
         assert_eq!(p.body_chars, 400);
-        assert_eq!(p.dialogue_body_chars, 1500);
+        assert_eq!(p.dialogue_body_chars, 3000);
         assert_eq!(p.text_span_chars, 400);
         assert_eq!(p.text_span_keep, 6);
         assert_eq!(p.text_span_settle_secs, 5);

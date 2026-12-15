@@ -18,7 +18,7 @@ use crate::ports::{CapturePolicy, MediaPort};
 use crate::readers::reader_block;
 
 /// The dialogue turn's body window (spec §2.6 `dialogue-body-chars`).
-pub const DIALOGUE_BODY_CHARS: usize = 1_500;
+pub const DIALOGUE_BODY_CHARS: usize = 3_000;
 
 /// The proactive look's body window (spec §2.6 `body-chars`).
 pub const LOOK_BODY_CHARS: usize = 400;
@@ -254,6 +254,9 @@ fn parse_anchor(value: &str) -> Option<BodyAnchor> {
     }
     if value == "head" {
         return Some(BodyAnchor::Head);
+    }
+    if value == "tail" {
+        return Some(BodyAnchor::Tail);
     }
     if let Some(rest) = value.strip_prefix("viewport:") {
         return rest
@@ -657,6 +660,7 @@ mod tests {
             BodyAnchor::Page { page: 3 },
             BodyAnchor::Line { line: 42 },
             BodyAnchor::Timecode { anchor_s: 12.5 },
+            BodyAnchor::Tail,
             BodyAnchor::Head,
         ] {
             let encoded = protocols::api::anchor_label(anchor);
