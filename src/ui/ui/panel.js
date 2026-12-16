@@ -102,11 +102,15 @@ let state = null;
 let showingHistory = false;
 /** Bumped whenever history is left, so a list refresh still loading cannot re-open it. */
 let historyRefresh = 0;
+/** Closes the open Clear history confirmation, if one is on screen (Escape calls it first). */
+/** @type {(() => void) | null} */
+let cancelClearConfirm = null;
 
 /** Leaves the history view and invalidates any refresh that is still loading. */
 function leaveHistory() {
   showingHistory = false;
   historyRefresh += 1;
+  cancelClearConfirm = null;
 }
 let detailsOpen = false;
 let composing = false;
@@ -881,6 +885,7 @@ async function showHistory(error = null) {
   const items = await invoke("history");
   // History was left, or another refresh started, while the list loaded.
   if (refresh !== historyRefresh) return;
+  cancelClearConfirm = null;
   if (items.length === 0) {
     historyEl.replaceChildren(Object.assign(document.createElement("div"), {
       className: "muted",
@@ -970,22 +975,31 @@ async function showHistory(error = null) {
         className: "action-btn danger",
         textContent: t("panel.history.clear-delete", "Delete all"),
       });
-      cancel.onclick = () => {
+      cancelClearConfirm = () => {
+        cancelClearConfirm = null;
         box.replaceWith(clear);
         clear.focus();
         fit();
       };
+      cancel.onclick = cancelClearConfirm;
       confirm.onclick = async () => {
         // A second click would clear an already-empty store and report a false error.
+        cancelClearConfirm = null;
         cancel.disabled = true;
         confirm.disabled = true;
+        // Disabling the focused button drops focus to the page body; return it to the history
+        // view once the list re-renders so keyboard and screen-reader users keep their place.
         try {
           await invoke("clear_history");
           // The user may have left history while the store cleared.
-          if (showingHistory) showHistory();
+          if (showingHistory) {
+            await showHistory();
+            if (showingHistory) historyEl.focus();
+          }
         } catch (error) {
           if (showingHistory) {
-            showHistory(typeof error === "string" ? error : String(error));
+            await showHistory(typeof error === "string" ? error : String(error));
+            if (showingHistory) historyEl.focus();
           }
         }
       };
@@ -998,10 +1012,12 @@ async function showHistory(error = null) {
     historyEl.replaceChildren(...rows, clear);
   }
   if (error) {
-    historyEl.append(Object.assign(document.createElement("div"), {
+    const errorEl = Object.assign(document.createElement("div"), {
       className: "error",
       textContent: error,
-    }));
+    });
+    errorEl.setAttribute("role", "alert");
+    historyEl.append(errorEl);
   }
   showingHistory = true;
   if (state) render(state);
@@ -1106,7 +1122,9 @@ sendBtn.onclick = () => {
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !e.isComposing && !composing) {
     e.preventDefault();
-    if (showingHistory) {
+    if (cancelClearConfirm) {
+      cancelClearConfirm();
+    } else if (showingHistory) {
       leaveHistory();
       if (state) render(state);
       focusComposer();
