@@ -248,9 +248,9 @@ impl ContextPacket {
     /// second copy on the packet would let the status line and the payload disagree.
     ///
     /// One display-only fact stays on the packet: how many earlier screens the frame track
-    /// captured (the payload carries no count). Every other value is read from `payload`,
-    /// including whether the request keeps an image: the app mirrors the final kept request
-    /// image into `payload.image`.
+    /// captured (the payload carries no count). Every other value is read from `payload`;
+    /// whether the request keeps an image follows `payload.image`, and a session with a kept
+    /// screenshot but no stored media ref overrides it with its own kept-image flag.
     pub fn from_payload(payload: &ContextPayload, packet: &ContextPacket) -> ContextSummary {
         ContextSummary {
             app: payload.sensors.app_name.as_deref().and_then(one_line_field),

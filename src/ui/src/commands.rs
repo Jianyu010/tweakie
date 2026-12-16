@@ -1790,10 +1790,14 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
     // which the frontmost panel would refuse. A follow-up has no look job and serves the read
     // retained from the look instead of leaving the text tier out of the bundle.
     let reader_job = lock(&state.reader_job).take();
-    let retained_read = if reader_job.is_none() {
-        lock(&state.session).retained_read().cloned()
-    } else {
-        None
+    let (retained_read, read_epoch) = {
+        let session = lock(&state.session);
+        let retained = if reader_job.is_none() {
+            session.retained_read().cloned()
+        } else {
+            None
+        };
+        (retained, session.read_epoch())
     };
     let asked = question.trim().to_owned();
     let asked_for_error = asked.clone();
@@ -1945,32 +1949,37 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 None,
             ),
         };
-        // The payload's reader part follows what the rung actually read: the pre-read served
-        // as-is, the ladder fallback when it found nothing, or the retained read on a follow-up
-        // (spec §3.0). Only a rung that ran updates it, and only with its own notes: the hunt's
-        // unrelated diagnostics are not capture problems (F8). A run that still owns the session
-        // also keeps the served evidence for the conversation's later follow-ups.
+        // The payload's reader part follows the hunt's bundle even when no rung ran, so the
+        // panel never advertises a reader the request lacks. The rung's own notes are the only
+        // capture notes merged (F8), and a run that still owns the session under the same ask
+        // policy also keeps the served evidence for later follow-ups.
         {
             let mut session = lock(&state.session);
             if session.run_id() == run {
-                if let Some(read) = rung
-                    .as_ref()
-                    .and_then(crate::reader_job::ReaderRung::retained)
-                {
-                    session.retain_read(read);
-                }
-                if let Some(payload) = session.payload_mut()
-                    && let Some(issues) = rung
+                let policy_current = session.read_epoch() == read_epoch;
+                if policy_current
+                    && let Some(read) = rung
                         .as_ref()
-                        .and_then(crate::reader_job::ReaderRung::reported)
+                        .and_then(crate::reader_job::ReaderRung::retained)
                 {
-                    crate::reader_job::apply_bundle(
-                        payload,
-                        &outcome.bundle.evidence,
-                        &issues,
-                        &payload_rules,
-                        supports_images,
-                    );
+                    session.retain_read_if(read_epoch, read);
+                }
+                if let Some(payload) = session.payload_mut() {
+                    if policy_current {
+                        let issues = rung
+                            .as_ref()
+                            .and_then(crate::reader_job::ReaderRung::reported)
+                            .unwrap_or_default();
+                        crate::reader_job::apply_bundle(
+                            payload,
+                            &outcome.bundle.evidence,
+                            &issues,
+                            &payload_rules,
+                            supports_images,
+                        );
+                    } else {
+                        payload.reader = None;
+                    }
                 }
             }
         }
@@ -2041,6 +2050,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             // superseded task would hide the next ask's image while its request still sends it.
             let mut session = lock(&state.session);
             if session.run_id() == run {
+                session.set_image_kept(kept_image);
                 let restored = kept_image
                     .then(|| session.look_image().cloned())
                     .flatten()

@@ -34,10 +34,16 @@ pub struct Session {
     /// a policy decision while the look is open; this one lets a later submit that sends the
     /// screen put the same image (a `MediaRef`, never pixels) back into the mirror.
     look_image: Option<ImagePart>,
+    /// Whether the final request kept an image, tracked apart from `payload.image`: a media-store
+    /// refusal leaves no `MediaRef` while the packet's screenshot can still be sent.
+    image_kept: bool,
     /// The look's reader read kept in memory for this conversation's follow-ups. The history
     /// stores no reader body, so a replay cannot restore it; cancel, resume, a new conversation
     /// and a dialogue policy change drop it.
     retained_read: Option<RetainedRead>,
+    /// Bumped whenever `clear_retained_read` drops the read during an ask-policy change, so an
+    /// in-flight submit cannot keep the old-policy read after the change.
+    read_epoch: u64,
     /// What the user did right after asking, once the tail settles. It is not part of the packet:
     /// it becomes `ContextBundle::return_tail` of this turn's request (#4, slice D).
     return_tail: Option<AttentionTail>,
@@ -261,7 +267,9 @@ impl Session {
             clip: Arc::new(AttentionClip::default()),
             payload: None,
             look_image: None,
+            image_kept: false,
             retained_read: None,
+            read_epoch: 0,
             return_tail: None,
             conversation: Conversation::default(),
             default_mode: ModelMode::SingleTurn,
@@ -343,6 +351,7 @@ impl Session {
         self.clip = Arc::new(clip);
         self.payload = None;
         self.look_image = None;
+        self.image_kept = false;
         self.new_conversation();
     }
 
@@ -360,6 +369,7 @@ impl Session {
         self.context = context;
         self.clip = Arc::new(clip);
         self.look_image = payload.image.clone();
+        self.image_kept = payload.image.is_some();
         self.payload = Some(payload);
         self.new_conversation();
     }
@@ -374,6 +384,7 @@ impl Session {
         payload.tail = self.context.return_tail.clone().map(events_only);
         payload.recorder.tail = self.context.post_tail.clone().map(events_only);
         self.look_image = payload.image.clone();
+        self.image_kept = payload.image.is_some();
         self.payload = Some(payload);
     }
 
@@ -392,9 +403,54 @@ impl Session {
         self.retained_read.as_ref()
     }
 
-    /// Drops the retained read after a reader or image policy change.
+    /// The ask-policy epoch an in-flight submit compares before keeping a read.
+    pub fn read_epoch(&self) -> u64 {
+        self.read_epoch
+    }
+
+    /// Keeps `read` only while the ask policy is still the one the submit started under.
+    pub fn retain_read_if(&mut self, epoch: u64, read: RetainedRead) -> bool {
+        if epoch != self.read_epoch {
+            return false;
+        }
+        self.retained_read = Some(read);
+        true
+    }
+
+    /// Drops the retained read and the payload's reader mirror after a reader or image policy
+    /// change; the next request will carry neither.
     pub fn clear_retained_read(&mut self) {
-        self.retained_read = None;
+        self.read_epoch = self.read_epoch.wrapping_add(1);
+        self.forget_retained_read(true);
+    }
+
+    fn forget_retained_read(&mut self, clear_mirror: bool) {
+        let notes = self.retained_read.take().map(|read| read.issues);
+        if let Some(notes) = &notes {
+            self.drop_reader_mirror(notes);
+        } else if clear_mirror && let Some(payload) = self.payload.as_mut() {
+            payload.reader = None;
+        }
+    }
+
+    /// Records whether the final request kept an image, even when no `MediaRef` exists.
+    pub fn set_image_kept(&mut self, kept: bool) {
+        self.image_kept = kept;
+    }
+
+    fn drop_reader_mirror(&mut self, notes: &[Issue]) {
+        let Some(payload) = self.payload.as_mut() else {
+            return;
+        };
+        payload.reader = None;
+        if !notes.is_empty() {
+            let messages: HashSet<&str> =
+                notes.iter().map(|issue| issue.message.as_str()).collect();
+            payload
+                .sensors
+                .capture_issues
+                .retain(|message| !messages.contains(message.as_str()));
+        }
     }
 
     /// The payload for this ask, when one was assembled.
@@ -576,7 +632,11 @@ impl Session {
 
     /// Abandons the running answer, if any.
     pub fn cancel(&mut self) {
-        self.retained_read = None;
+        self.read_epoch = self.read_epoch.wrapping_add(1);
+        // A reset installs its payload before `new_conversation` cancels again; only an active
+        // turn or a retained read clears the payload's reader mirror.
+        let was_busy = self.busy;
+        self.forget_retained_read(was_busy);
         self.run += 1;
         if self.busy {
             self.clear_pending();
@@ -851,12 +911,18 @@ impl Session {
     }
 
     pub fn snapshot(&self, notes: Vec<String>) -> PanelState {
+        let context = match &self.payload {
+            Some(payload) => {
+                let mut summary = ContextPacket::from_payload(payload, &self.context);
+                // A kept screenshot without a stored `MediaRef` is still sent with the request.
+                summary.screenshot = self.image_kept;
+                summary
+            }
+            None => self.context.summary(),
+        };
         PanelState {
             chip: self.context.chip_summary(),
-            context: match &self.payload {
-                Some(payload) => ContextPacket::from_payload(payload, &self.context),
-                None => self.context.summary(),
-            },
+            context,
             notes,
             turns: self
                 .conversation
@@ -2211,6 +2277,7 @@ mod tests {
         );
 
         s.payload_mut().unwrap().image = None;
+        s.set_image_kept(false);
         let shown = s.snapshot(Vec::new());
         assert!(
             !shown.context.screenshot,
@@ -2228,5 +2295,82 @@ mod tests {
             shown.context.reader.is_none(),
             "a request without a reader body clears the reader summary"
         );
+    }
+
+    #[test]
+    fn a_kept_image_without_a_media_ref_still_shows_on_the_panel() {
+        let mut s = Session::default();
+        s.reset_with_payload(
+            ContextPacket {
+                screenshot_jpeg: Some(vec![1, 2, 3]),
+                ..Default::default()
+            },
+            AttentionClip::default(),
+            ContextPayload::default(),
+        );
+        assert!(!s.snapshot(Vec::new()).context.screenshot);
+
+        s.set_image_kept(true);
+        assert!(
+            s.snapshot(Vec::new()).context.screenshot,
+            "the request kept the packet's screenshot even without a media ref"
+        );
+        s.set_image_kept(false);
+        assert!(!s.snapshot(Vec::new()).context.screenshot);
+    }
+
+    #[test]
+    fn clearing_the_retained_read_clears_the_payload_reader_mirror_and_its_notes() {
+        let mut s = Session::default();
+        let read = retained_read("the body");
+        let note = read.issues[0].message.clone();
+        s.reset_with_payload(
+            ContextPacket::default(),
+            AttentionClip::default(),
+            ContextPayload {
+                sensors: contracts::SensorsPart {
+                    capture_issues: vec![note.clone(), "screen permission denied".into()],
+                    ..Default::default()
+                },
+                reader: Some(reader_part("the body")),
+                ..ContextPayload::default()
+            },
+        );
+        assert!(s.snapshot(Vec::new()).context.reader.is_some());
+
+        s.retain_read(read.clone());
+        s.clear_retained_read();
+        let shown = s.snapshot(Vec::new());
+        assert!(
+            shown.context.reader.is_none(),
+            "the next request carries no reader, so the panel shows none"
+        );
+        assert_eq!(
+            shown.context.issues,
+            vec!["screen permission denied".to_string()]
+        );
+
+        s.retain_read(read);
+        s.cancel();
+        let shown = s.snapshot(Vec::new());
+        assert!(
+            shown.context.reader.is_none(),
+            "cancel drops the mirror too"
+        );
+    }
+
+    #[test]
+    fn an_in_flight_submit_cannot_retain_a_read_after_a_policy_change() {
+        let mut s = session();
+        let epoch = s.read_epoch();
+        let read = retained_read("old-policy body");
+        assert!(s.retain_read_if(epoch, read.clone()));
+
+        s.clear_retained_read();
+        assert!(
+            !s.retain_read_if(epoch, read),
+            "the old-policy epoch is stale after the change"
+        );
+        assert!(s.retained_read().is_none());
     }
 }
