@@ -249,10 +249,9 @@ pub(crate) fn reader_block(text: &str) -> Option<(&str, &str)> {
 
 /// The readable body a text item costs, in estimated tokens (spec §2.4.1②).
 ///
-/// A reader block reports its own estimate as `content.tokens`; the metadata block is not body,
-/// so an empty page cannot pass the floor on its own. A plain text item's body is all of its
-/// text, estimated with the shared `common::tokens` basis. The reader report's own accounting is
-/// reused rather than a second count being invented (spec §2.4.1③).
+/// A reader block no longer emits `content.tokens` (#589); the older field is still honoured
+/// when present, otherwise the body is estimated with the shared `common::tokens` basis. The
+/// metadata block is not body, so an empty page cannot pass the floor on its own.
 pub fn body_tokens(text: &str) -> u64 {
     match reader_block(text) {
         Some((metadata, body)) => metadata
@@ -277,9 +276,8 @@ static STATUS_HANDLE: AtomicU64 = AtomicU64::new(0);
 /// The model-visible answer to a capture that kept no evidence, added by both the observation
 /// seam and the hunt rung: one compact reader block with the same notes the panel shows, so the
 /// model can say whether the app had nothing to read or the read failed. The block's body is
-/// zero-length (`content.included_chars: 0`), so the fallback floor, the image reason and the
-/// hunt's stop rules still see nothing read; only the metadata and issue lines reach the model.
-/// Adds the status block to a capture that kept no evidence. A cancelled capture is not
+/// zero-length, so the fallback floor, the image reason and the hunt's stop rules still see
+/// nothing read; only the schema and issue lines reach the model. A cancelled capture is not
 /// decorated: its observation is not published, so its notes need no model-visible copy.
 fn evidence_with_status(mut evidence: Vec<Evidence>, issues: &[Issue]) -> Vec<Evidence> {
     if evidence.is_empty()
@@ -300,25 +298,9 @@ fn status_item(notes: &[Issue]) -> Option<Evidence> {
     if unique.is_empty() {
         return None;
     }
-    // The documented fixed fields are all present with neutral defaults, so a consumer that
-    // parses the block by contract sees its usual shape; only the body is empty.
-    let mut text = format!(
-        "schema: {READER_BLOCK_SCHEMA}\n\
-         kind: {STATUS_TOOL}\n\
-         source.saved: unknown\n\
-         source.dirty_source: none\n\
-         locator.type: none\n\
-         locator.value: \n\
-         locator.confidence: low\n\
-         position: unknown\n\
-         attention: unknown\n\
-         content.freshness: unknown\n\
-         content.origin: none\n\
-         content.position_alignment: unknown\n\
-         content.chars: 0\n\
-         content.included_chars: 0\n\
-         content.truncated: false\n"
-    );
+    // Only the schema marker and the issue lines carry meaning; omitted fields parse as their
+    // defaults, and the empty body is what tells consumers nothing was read.
+    let mut text = format!("schema: {READER_BLOCK_SCHEMA}\n");
     for (index, note) in unique.iter().take(STATUS_NOTES).enumerate() {
         let _ = writeln!(
             text,
@@ -803,7 +785,7 @@ mod tests {
         let EvidenceContent::Text(text) = &out.evidence[0].content else {
             panic!("a text status block: {:?}", out.evidence[0].content);
         };
-        assert!(text.contains("kind: capture"), "{text}");
+        assert!(!text.contains("\nkind:"), "{text}");
         assert!(
             text.contains("issue.0.downgraded: fake reader failed"),
             "{text}"
@@ -965,15 +947,13 @@ mod tests {
             text.starts_with(&format!("schema: {READER_BLOCK_SCHEMA}")),
             "{text}"
         );
-        assert!(text.contains("kind: capture"), "{text}");
+        assert!(!text.contains("\nkind:"), "{text}");
         assert!(
             text.contains("issue.0.downgraded: fake reader failed"),
             "the model reads the same note as the panel: {text}"
         );
-        assert!(
-            text.contains("content.included_chars: 0"),
-            "the block declares no body: {text}"
-        );
+        assert!(text.ends_with("---\n"), "the block has no body: {text}");
+        assert!(!text.contains("content.chars"), "{text}");
         assert_eq!(body_tokens(text), 0, "it never counts as a body: {text}");
         assert!(
             crate::api::first_body(&outcome.evidence).is_none(),

@@ -2251,10 +2251,8 @@ mod tests {
         // The body repeats the locator and the legacy markers on purpose: a reader's content is
         // opaque and must survive verbatim, even though the metadata fields around it do not.
         let text = format!(
-            "schema: {}\nkind: webpage\nlocator.type: url\nlocator.value: https://secret.test/doc\n\
-             locator.confidence: high\nattention.selection: private words\ncontent.freshness: live\n\
-             content.origin: app-live\ncontent.position_alignment: same-source\ncontent.chars: 57\n\
-             content.included_chars: 57\ncontent.truncated: false\n---\n\
+            "schema: {}\nlocator.type: url\nlocator.value: https://secret.test/doc\n\
+             attention.selection: private words\ncontent.freshness: live\n---\n\
              url: https://secret.test/doc\nselection changed\n---\nbody text\n",
             protocols::api::READER_BLOCK_SCHEMA
         );
@@ -2300,7 +2298,7 @@ mod tests {
             panic!("expected text")
         };
         assert!(text.starts_with(&format!(
-            "schema: {}\nkind: webpage\n",
+            "schema: {}\n",
             protocols::api::READER_BLOCK_SCHEMA
         )));
         let (metadata, body) = text.split_once("---\n").unwrap();
@@ -2357,12 +2355,10 @@ mod tests {
         // after the false boundary would be copied as the opaque body and skip the subscriber's
         // URL/selection filtering.
         let text = format!(
-            "schema: {}\nkind: webpage\napp.id: chrome.exe\nlocator.type: url\n\
-             locator.value: https://secret.test/path---\nlocator.confidence: high\n\
+            "schema: {}\nlocator.type: url\n\
+             locator.value: https://secret.test/path---\n\
              position.region: article\nattention.selection: private words\n\
-             content.freshness: live\ncontent.origin: app-live\n\
-             content.position_alignment: same-source\ncontent.chars: 17\n\
-             content.included_chars: 17\ncontent.truncated: false\n---\nbody text\n",
+             content.freshness: live\n---\nbody text\n",
             protocols::api::READER_BLOCK_SCHEMA
         );
         let event = reader_event(text, Some("https://secret.test/path---"));

@@ -185,8 +185,9 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   `audio_analyzer`, document family). The shared evidence-text boundary and the 46-entry opener
   capability manifest are implemented (#224), together with the read-only `ReaderContext`,
   `ReaderRegistry` and the Probe capture seam (#225), and the freshness/live-handle rules (#226):
-  dirty title markers, `source.saved`/`source.dirty_source`, and `handle.live.*` validated for
-  process exit, PID reuse and window loss. The generic accessible-text fallback
+  dirty title markers, opener saved flags and live handles validated for process exit, PID
+  reuse and window loss (the report keeps these machine-side fields; the model-visible block
+  renders only high-signal fields, #589). The generic accessible-text fallback
   (`screen_text_reader`, kind `screen-text`) is implemented for Windows UIA and macOS AX trees
   (#240); it runs only when no specific reader produced evidence. The controlled Chromium CDP
   channel is implemented (#227): a private headless browser, explicit loopback target discovery,

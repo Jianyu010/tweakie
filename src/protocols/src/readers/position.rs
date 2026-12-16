@@ -105,7 +105,7 @@ impl DocumentPosition {
 pub struct DocumentLiveState {
     pub position: DocumentPosition,
     pub saved: Option<bool>,
-    /// Where `saved` came from, such as `office-com.Saved`; rendered as `source.dirty_source`.
+    /// Where `saved` came from, such as `office-com.Saved`; recorded in the report's dirty source.
     pub dirty_source: Option<String>,
     /// The opener's rooted file name, when it reports one. `None` also covers a provider that
     /// cannot name the file; [`Self::unsaved`] distinguishes that from a document with no saved

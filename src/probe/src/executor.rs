@@ -1982,14 +1982,11 @@ mod tests {
     }
 
     /// A reader block shaped like `ReaderReport::render`: metadata, the delimiter, the body.
-    /// The body count is reported in `content.included_chars`, as the real block does.
+    /// An untruncated body carries no length fields; its body is the count.
     fn block(body: &str, confidence: Confidence) -> Evidence {
-        let chars = body.chars().count();
         let mut text = format!(
-            "schema: {}\nkind: webpage\nlocator.type: url\n\
-             locator.value: https://example.com/login\ncontent.freshness: live\n\
-             content.origin: live\ncontent.chars: {chars}\ncontent.included_chars: {chars}\n\
-             content.truncated: false\n---\n",
+            "schema: {}\nlocator.type: url\n\
+             locator.value: https://example.com/login\ncontent.freshness: live\n---\n",
             protocols::api::READER_BLOCK_SCHEMA,
         );
         text.push_str(body);
