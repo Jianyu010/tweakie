@@ -998,21 +998,26 @@ async function showHistory(error = null) {
         cancelClearConfirm = null;
         cancel.disabled = true;
         confirm.disabled = true;
+        const visit = historyRefresh;
         let failure = null;
         try {
           await invoke("clear_history");
         } catch (error) {
           failure = typeof error === "string" ? error : String(error);
         }
-        // The user may have left history while the store cleared.
-        if (!showingHistory) return;
+        // The user may have left history, or opened a new visit, while the store cleared.
+        if (!showingHistory || visit !== historyRefresh) return;
         try {
           await showHistory(failure);
         } catch (error) {
-          // The clear already settled; a failed list refresh still replaces the disabled box.
-          historyEl.replaceChildren(historyError(
-            failure ?? (typeof error === "string" ? error : String(error)),
-          ));
+          // The clear already settled; a failed refresh of the same visit still replaces the
+          // disabled box. A newer visit owns the list, so it is left alone.
+          if (showingHistory && historyRefresh === visit + 1) {
+            historyEl.replaceChildren(historyError(
+              failure ?? (typeof error === "string" ? error : String(error)),
+            ));
+            fit();
+          }
         }
         // Disabling the focused button drops focus to the page body; return it to the history
         // view only while the user has not moved it elsewhere in the meantime.
