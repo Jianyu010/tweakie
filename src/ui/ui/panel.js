@@ -948,10 +948,52 @@ async function showHistory(error = null) {
       className: "link error",
       textContent: t("panel.history.clear", "Clear history"),
     });
-    clear.onclick = async () => {
-      await invoke("clear_history");
-      // The user may have left history while the store cleared.
-      if (showingHistory) showHistory();
+    clear.onclick = () => {
+      // Clear history deletes every past conversation at once, so the first click asks for a
+      // confirmation and focuses Cancel; only the explicit Delete all calls the backend.
+      const box = Object.assign(document.createElement("div"), { className: "history-clear-confirm" });
+      const warning = Object.assign(document.createElement("p"), {
+        textContent: t(
+          "panel.history.clear-confirm",
+          "Delete all past conversations? This cannot be undone.",
+        ),
+      });
+      warning.setAttribute("role", "alert");
+      const actions = Object.assign(document.createElement("div"), { className: "action-buttons" });
+      const cancel = Object.assign(document.createElement("button"), {
+        type: "button",
+        className: "action-btn",
+        textContent: t("panel.history.clear-cancel", "Cancel"),
+      });
+      const confirm = Object.assign(document.createElement("button"), {
+        type: "button",
+        className: "action-btn danger",
+        textContent: t("panel.history.clear-delete", "Delete all"),
+      });
+      cancel.onclick = () => {
+        box.replaceWith(clear);
+        clear.focus();
+        fit();
+      };
+      confirm.onclick = async () => {
+        // A second click would clear an already-empty store and report a false error.
+        cancel.disabled = true;
+        confirm.disabled = true;
+        try {
+          await invoke("clear_history");
+          // The user may have left history while the store cleared.
+          if (showingHistory) showHistory();
+        } catch (error) {
+          if (showingHistory) {
+            showHistory(typeof error === "string" ? error : String(error));
+          }
+        }
+      };
+      actions.append(cancel, confirm);
+      box.append(warning, actions);
+      clear.replaceWith(box);
+      cancel.focus();
+      fit();
     };
     historyEl.replaceChildren(...rows, clear);
   }
