@@ -102,6 +102,8 @@ let state = null;
 let showingHistory = false;
 /** Bumped whenever history is left, so a list refresh still loading cannot re-open it. */
 let historyRefresh = 0;
+/** Bumped when history is left, so a clear completion only updates the visit it began in. */
+let historyVisit = 0;
 /** Closes the open Clear history confirmation, if one is on screen (Escape calls it first). */
 /** @type {(() => void) | null} */
 let cancelClearConfirm = null;
@@ -110,6 +112,7 @@ let cancelClearConfirm = null;
 function leaveHistory() {
   showingHistory = false;
   historyRefresh += 1;
+  historyVisit += 1;
   cancelClearConfirm = null;
 }
 let detailsOpen = false;
@@ -998,7 +1001,7 @@ async function showHistory(error = null) {
         cancelClearConfirm = null;
         cancel.disabled = true;
         confirm.disabled = true;
-        const visit = historyRefresh;
+        const visit = historyVisit;
         let failure = null;
         try {
           await invoke("clear_history");
@@ -1006,13 +1009,13 @@ async function showHistory(error = null) {
           failure = typeof error === "string" ? error : String(error);
         }
         // The user may have left history, or opened a new visit, while the store cleared.
-        if (!showingHistory || visit !== historyRefresh) return;
+        if (!showingHistory || visit !== historyVisit) return;
         try {
           await showHistory(failure);
         } catch (error) {
           // The clear already settled; a failed refresh of the same visit still replaces the
           // disabled box. A newer visit owns the list, so it is left alone.
-          if (showingHistory && historyRefresh === visit + 1) {
+          if (showingHistory && historyVisit === visit) {
             historyEl.replaceChildren(historyError(
               failure ?? (typeof error === "string" ? error : String(error)),
             ));
