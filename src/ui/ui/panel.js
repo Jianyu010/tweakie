@@ -102,11 +102,18 @@ let state = null;
 let showingHistory = false;
 /** Bumped whenever history is left, so a list refresh still loading cannot re-open it. */
 let historyRefresh = 0;
+/** Bumped when history is left, so a clear completion only updates the visit it began in. */
+let historyVisit = 0;
+/** Closes the open Clear history confirmation, if one is on screen (Escape calls it first). */
+/** @type {(() => void) | null} */
+let cancelClearConfirm = null;
 
 /** Leaves the history view and invalidates any refresh that is still loading. */
 function leaveHistory() {
   showingHistory = false;
   historyRefresh += 1;
+  historyVisit += 1;
+  cancelClearConfirm = null;
 }
 let detailsOpen = false;
 let composing = false;
@@ -872,6 +879,17 @@ function stopAnswer() {
   invoke("cancel");
 }
 
+/** An error line under the history list; role=alert announces a failed clear or refresh. */
+/** @param {string} message */
+function historyError(message) {
+  const el = Object.assign(document.createElement("div"), {
+    className: "error",
+    textContent: message,
+  });
+  el.setAttribute("role", "alert");
+  return el;
+}
+
 /** @param {string | null} [error] A failed delete, shown under the refreshed list. */
 async function showHistory(error = null) {
   const refresh = ++historyRefresh;
@@ -881,6 +899,7 @@ async function showHistory(error = null) {
   const items = await invoke("history");
   // History was left, or another refresh started, while the list loaded.
   if (refresh !== historyRefresh) return;
+  cancelClearConfirm = null;
   if (items.length === 0) {
     historyEl.replaceChildren(Object.assign(document.createElement("div"), {
       className: "muted",
@@ -948,19 +967,76 @@ async function showHistory(error = null) {
       className: "link error",
       textContent: t("panel.history.clear", "Clear history"),
     });
-    clear.onclick = async () => {
-      await invoke("clear_history");
-      // The user may have left history while the store cleared.
-      if (showingHistory) showHistory();
+    clear.onclick = () => {
+      // Clear history deletes every past conversation at once, so the first click asks for a
+      // confirmation and focuses Cancel; only the explicit Delete all calls the backend.
+      const box = Object.assign(document.createElement("div"), { className: "history-clear-confirm" });
+      const warning = Object.assign(document.createElement("p"), {
+        textContent: t(
+          "panel.history.clear-confirm",
+          "Delete all past conversations? This cannot be undone.",
+        ),
+      });
+      warning.setAttribute("role", "alert");
+      const actions = Object.assign(document.createElement("div"), { className: "action-buttons" });
+      const cancel = Object.assign(document.createElement("button"), {
+        type: "button",
+        className: "action-btn",
+        textContent: t("panel.history.clear-cancel", "Cancel"),
+      });
+      const confirm = Object.assign(document.createElement("button"), {
+        type: "button",
+        className: "action-btn danger",
+        textContent: t("panel.history.clear-delete", "Delete all"),
+      });
+      cancelClearConfirm = () => {
+        cancelClearConfirm = null;
+        box.replaceWith(clear);
+        clear.focus();
+        fit();
+      };
+      cancel.onclick = cancelClearConfirm;
+      confirm.onclick = async () => {
+        // A second click would clear an already-empty store and report a false error.
+        cancelClearConfirm = null;
+        cancel.disabled = true;
+        confirm.disabled = true;
+        const visit = historyVisit;
+        let failure = null;
+        try {
+          await invoke("clear_history");
+        } catch (error) {
+          failure = typeof error === "string" ? error : String(error);
+        }
+        // The user may have left history, or opened a new visit, while the store cleared.
+        if (!showingHistory || visit !== historyVisit) return;
+        try {
+          await showHistory(failure);
+        } catch (error) {
+          // The clear already settled; a failed refresh of the same visit still replaces the
+          // disabled box. A newer visit owns the list, so it is left alone.
+          if (showingHistory && historyVisit === visit) {
+            historyEl.replaceChildren(historyError(
+              failure ?? (typeof error === "string" ? error : String(error)),
+            ));
+            fit();
+          }
+        }
+        // Disabling the focused button drops focus to the page body; return it to the history
+        // view only while the user has not moved it elsewhere in the meantime.
+        if (showingHistory && document.activeElement === document.body) {
+          historyEl.focus();
+        }
+      };
+      actions.append(cancel, confirm);
+      box.append(warning, actions);
+      clear.replaceWith(box);
+      cancel.focus();
+      fit();
     };
     historyEl.replaceChildren(...rows, clear);
   }
-  if (error) {
-    historyEl.append(Object.assign(document.createElement("div"), {
-      className: "error",
-      textContent: error,
-    }));
-  }
+  if (error) historyEl.append(historyError(error));
   showingHistory = true;
   if (state) render(state);
 }
@@ -1064,7 +1140,9 @@ sendBtn.onclick = () => {
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !e.isComposing && !composing) {
     e.preventDefault();
-    if (showingHistory) {
+    if (cancelClearConfirm) {
+      cancelClearConfirm();
+    } else if (showingHistory) {
       leaveHistory();
       if (state) render(state);
       focusComposer();

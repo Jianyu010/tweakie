@@ -452,6 +452,13 @@
     .past-row:hover .past-delete, .past-delete:focus-visible { opacity: 1; }
     .past-delete:hover { color: var(--danger); }
     .link { border: 0; background: transparent; padding: 4px 6px; font-size: 11px; cursor: default; }
+    /* Clearing history asks first: the red link gives way to a warning and two choices, with
+       Cancel focused so an accidental Enter or Space cannot confirm the delete. */
+    .history-clear-confirm { display: flex; flex-direction: column; gap: 6px; padding: 8px 6px 4px; margin-top: 4px; border-top: 1px solid var(--pet-line); }
+    .history-clear-confirm p { margin: 0; font-size: 12px; line-height: 1.4; color: var(--danger); }
+    .history-clear-confirm .action-buttons { margin-top: 0; }
+    .action-btn.danger { border-color: transparent; background: var(--danger); color: var(--pet-card); font-weight: 600; }
+    .action-btn.danger:hover { filter: brightness(1.06); }
 
     /* Suggestions are invitations gated by facts the capture actually has. */
     .suggestions { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -527,7 +534,7 @@
       </div>
     </section>
 
-    <div id="history" hidden></div>
+    <div id="history" hidden tabindex="-1"></div>
 
     <!-- A structured draft waits here instead of interrupting. The body is the copy target; the
          commentary and optional fields sit around it and never reach the clipboard. -->
