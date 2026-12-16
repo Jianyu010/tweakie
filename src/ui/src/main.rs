@@ -1214,14 +1214,21 @@ fn open_ask(app: AppHandle, open: AskOpen) {
         // The readers are started now, before the panel appears: at submit the panel is
         // frontmost and a second look would be refused (spec §3.0).
         if !refused && !state.readers.is_empty() {
-            let dialogue_body = lock(&state.rules).proactive.dialogue_body_tokens;
-            let job = ReaderJob::start(
-                Arc::clone(&state.readers),
-                reader_context,
-                reader_context_issues,
-                dialogue_body,
-            );
-            *lock(&state.reader_job) = Some(Arc::clone(&job));
+            // Serialize the body-budget read, job start and slot install with ask-policy saves,
+            // which hold `rules_save` while invalidating a look read; otherwise a save landing
+            // before the slot install would miss the job and leave its old-budget read alive.
+            let job = {
+                let _save = lock(&state.rules_save);
+                let dialogue_body = lock(&state.rules).proactive.dialogue_body_tokens;
+                let job = ReaderJob::start(
+                    Arc::clone(&state.readers),
+                    reader_context,
+                    reader_context_issues,
+                    dialogue_body,
+                );
+                *lock(&state.reader_job) = Some(Arc::clone(&job));
+                job
+            };
             // A read that outlives the completion task's wait still has to end `reading…`, and
             // only an emitted state does that. The worker runs this right after it stores, but
             // the emit must come after the read reaches the payload: before that the panel

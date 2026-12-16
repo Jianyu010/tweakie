@@ -1789,15 +1789,14 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
     // racing this ask's payload; the hunt joins it on its own worker instead of reading again,
     // which the frontmost panel would refuse. A follow-up has no look job and serves the read
     // retained from the look instead of leaving the text tier out of the bundle.
+    // Read the epoch before taking the job: a policy save landing between the take and an
+    // epoch read would find the slot empty and leave this submit under the new epoch.
+    let read_epoch = lock(&state.session).read_epoch();
     let reader_job = lock(&state.reader_job).take();
-    let (retained_read, read_epoch) = {
-        let session = lock(&state.session);
-        let retained = if reader_job.is_none() {
-            session.retained_read().cloned()
-        } else {
-            None
-        };
-        (retained, session.read_epoch())
+    let retained_read = if reader_job.is_none() {
+        lock(&state.session).retained_read().cloned()
+    } else {
+        None
     };
     let asked = question.trim().to_owned();
     let asked_for_error = asked.clone();
