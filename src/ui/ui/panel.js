@@ -876,6 +876,17 @@ function stopAnswer() {
   invoke("cancel");
 }
 
+/** An error line under the history list; role=alert announces a failed clear or refresh. */
+/** @param {string} message */
+function historyError(message) {
+  const el = Object.assign(document.createElement("div"), {
+    className: "error",
+    textContent: message,
+  });
+  el.setAttribute("role", "alert");
+  return el;
+}
+
 /** @param {string | null} [error] A failed delete, shown under the refreshed list. */
 async function showHistory(error = null) {
   const refresh = ++historyRefresh;
@@ -987,20 +998,26 @@ async function showHistory(error = null) {
         cancelClearConfirm = null;
         cancel.disabled = true;
         confirm.disabled = true;
-        // Disabling the focused button drops focus to the page body; return it to the history
-        // view once the list re-renders so keyboard and screen-reader users keep their place.
+        let failure = null;
         try {
           await invoke("clear_history");
-          // The user may have left history while the store cleared.
-          if (showingHistory) {
-            await showHistory();
-            if (showingHistory) historyEl.focus();
-          }
         } catch (error) {
-          if (showingHistory) {
-            await showHistory(typeof error === "string" ? error : String(error));
-            if (showingHistory) historyEl.focus();
-          }
+          failure = typeof error === "string" ? error : String(error);
+        }
+        // The user may have left history while the store cleared.
+        if (!showingHistory) return;
+        try {
+          await showHistory(failure);
+        } catch (error) {
+          // The clear already settled; a failed list refresh still replaces the disabled box.
+          historyEl.replaceChildren(historyError(
+            failure ?? (typeof error === "string" ? error : String(error)),
+          ));
+        }
+        // Disabling the focused button drops focus to the page body; return it to the history
+        // view only while the user has not moved it elsewhere in the meantime.
+        if (showingHistory && document.activeElement === document.body) {
+          historyEl.focus();
         }
       };
       actions.append(cancel, confirm);
@@ -1011,14 +1028,7 @@ async function showHistory(error = null) {
     };
     historyEl.replaceChildren(...rows, clear);
   }
-  if (error) {
-    const errorEl = Object.assign(document.createElement("div"), {
-      className: "error",
-      textContent: error,
-    });
-    errorEl.setAttribute("role", "alert");
-    historyEl.append(errorEl);
-  }
+  if (error) historyEl.append(historyError(error));
   showingHistory = true;
   if (state) render(state);
 }
