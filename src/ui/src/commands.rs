@@ -3624,7 +3624,11 @@ fn checked_rules(
     let ask_changed = ask_rules_changed(&before_ask, &set.proactive);
     *lock(&state.rules) = set.clone();
     if ask_changed {
+        // The look's pending or finished read was windowed under the old body budget; drop the
+        // job too so neither completion nor submit can re-apply or re-retain it.
+        state.cancel_reader_job();
         lock(&state.session).clear_retained_read();
+        emit_panel(app);
     }
     *lock(&state.rules_note) = None;
     // This save wrote the gate's `enabled`, so the file now carries the auto-off (or the user's
@@ -3945,7 +3949,9 @@ pub fn reload_rules(app: AppHandle, state: State<'_, App>) -> SettingsState {
     let ask_changed = ask_rules_changed(&before_ask, &loaded.proactive);
     *lock(&state.rules) = loaded.clone();
     if ask_changed {
+        state.cancel_reader_job();
         lock(&state.session).clear_retained_read();
+        emit_panel(&app);
     }
     *lock(&state.rules_note) = note;
     // A reload adopts the file as it is now; only a later hand edit is a change again.
