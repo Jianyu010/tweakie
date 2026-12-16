@@ -305,7 +305,8 @@ fn block_fold_line(folded: &[Action]) -> String {
 
 fn earlier_fold_line(events: usize, windows: usize) -> String {
     if windows > 0 {
-        format!("…and {events} earlier events ({windows} windows)")
+        let noun = if windows == 1 { "window" } else { "windows" };
+        format!("…and {events} earlier events ({windows} {noun})")
     } else {
         format!("…and {events} earlier events")
     }
@@ -378,12 +379,85 @@ fn timeline(
         }
     }
     if chosen.is_empty() {
-        // Even the newest header alone is over budget; keep as much of it as fits.
-        let header = &blocks[blocks.len() - 1].header;
-        let (prefix, _) = take_prefix(header, budget.tokens());
-        return (!prefix.is_empty()).then(|| prefix.to_string());
+        // Even the newest block's header plus its fold lines is over budget (a long title or
+        // element at the minimum setting). Keep every line represented, shortening the longest.
+        let block = &blocks[blocks.len() - 1];
+        let mut lines: Vec<String> = Vec::new();
+        if blocks.len() > 1 {
+            let dropped = &blocks[..blocks.len() - 1];
+            let events: usize = dropped.iter().map(|b| b.events).sum();
+            let windows = dropped.iter().filter(|b| b.window).count();
+            if events > 0 {
+                lines.push(earlier_fold_line(events, windows));
+            }
+        }
+        lines.push(block.header.clone());
+        if !block.actions.is_empty() {
+            lines.push(block_fold_line(&block.actions));
+        }
+        let text = fit_lines(&lines, budget.tokens());
+        return (!text.is_empty()).then_some(text);
     }
     Some(assemble(now, &blocks, &chosen, displays))
+}
+
+/// Joins lines within `tokens` estimated tokens, water-filling the budget so short fold lines
+/// stay whole and the longest line takes the cut, with an ellipsis marking any truncation.
+fn fit_lines(lines: &[String], tokens: usize) -> String {
+    let joined = lines.join("\n");
+    if text_tokens(&joined) <= tokens as u64 {
+        return joined;
+    }
+    if tokens == 0 || lines.is_empty() {
+        return String::new();
+    }
+    let costs: Vec<u64> = lines.iter().map(|line| text_tokens(line)).collect();
+    let mut budgets = vec![0u64; lines.len()];
+    let mut remaining = tokens as u64;
+    while remaining > 0 {
+        let open: Vec<usize> = (0..lines.len())
+            .filter(|&i| budgets[i] < costs[i])
+            .collect();
+        if open.is_empty() {
+            break;
+        }
+        let share = remaining.div_ceil(open.len() as u64);
+        let mut used = 0;
+        for &i in &open {
+            let give = (costs[i] - budgets[i]).min(share);
+            budgets[i] += give;
+            used += give;
+        }
+        remaining = remaining.saturating_sub(used);
+        if used == 0 {
+            break;
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for (line, &budget) in lines.iter().zip(&budgets) {
+        if budget == 0 {
+            continue;
+        }
+        if text_tokens(line) <= budget {
+            out.push(line.clone());
+        } else {
+            let (prefix, _) = take_prefix(line, budget.saturating_sub(1) as usize);
+            let prefix = prefix.trim_end();
+            if !prefix.is_empty() {
+                out.push(format!("{prefix}…"));
+            }
+        }
+    }
+    if out.is_empty() {
+        return take_prefix(&joined, tokens).0.to_string();
+    }
+    let text = out.join("\n");
+    if text_tokens(&text) <= tokens as u64 {
+        return text;
+    }
+    // The ellipses and newlines pushed it over: cut the joined text to fit, keeping the mark.
+    let (prefix, _) = take_prefix(&text, tokens.saturating_sub(1));
+    format!("{}…", prefix.trim_end())
 }
 
 fn window_name(app: &Option<String>, title: &Option<String>) -> String {
@@ -1162,6 +1236,57 @@ mod tests {
         assert!(
             lines[0].contains(&format!("({dropped} windows)")),
             "folded windows counted: {activity}"
+        );
+    }
+
+    #[test]
+    fn a_tiny_budget_keeps_all_fold_lines_and_marks_truncation() {
+        let long_app = "Application With A Rather Long Name For The Newest Window";
+        let long_title = "A document title that is also long enough to matter here";
+        let long_element =
+            "Button \"A very long clicked element label that will not fit in a tight budget\"";
+        let mut events = vec![
+            focus(0, "OldApp", "old"),
+            click(1, 1, Some("Button \"Old\"")),
+            focus(40, long_app, long_title),
+        ];
+        for i in 1..=9u64 {
+            let label = format!("Button \"b{i}\"");
+            events.push(click(40 + i, 1, Some(&label)));
+        }
+        let last = events.last_mut().unwrap();
+        last.kind = AttentionEventKind::Click {
+            display: 1,
+            x: 0.4,
+            y: 0.2,
+            element: Some(long_element.into()),
+        };
+        let clip = AttentionClip {
+            hotkey_at: Some(t(100)),
+            events,
+            ..Default::default()
+        };
+        let budget = TextBudget::from_tokens(55);
+        let mut packet = ContextPacket::default();
+        attach_attention(&mut packet, &clip, budget);
+        let activity = packet.recent_activity.unwrap();
+        assert!(
+            text_tokens(&activity) <= budget.tokens() as u64,
+            "within budget: {activity}"
+        );
+        let lines: Vec<&str> = activity.lines().collect();
+        assert_eq!(lines.len(), 3, "every line stays represented: {activity}");
+        assert!(
+            lines[0].contains("2 earlier events (1 window)"),
+            "older block stays counted: {activity}"
+        );
+        assert!(
+            lines[1].contains("switched to") && lines[1].ends_with('…'),
+            "long header is shortened with an ellipsis: {activity}"
+        );
+        assert!(
+            lines[2].contains("9 more clicks"),
+            "newest block's folded actions stay counted: {activity}"
         );
     }
 
