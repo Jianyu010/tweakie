@@ -3307,6 +3307,7 @@ pub struct ProactiveView {
     dedup_topic_mins: u64,
     max_tokens_per_hour: usize,
     text_floor_tokens: usize,
+    recent_activity_tokens: usize,
     image_consent: ImageConsent,
     tokens_per_call: usize,
     looks_per_hour: usize,
@@ -3332,6 +3333,7 @@ impl ProactiveView {
             dedup_topic_mins: rules.dedup_topic_mins,
             max_tokens_per_hour: rules.max_tokens_per_hour,
             text_floor_tokens: rules.text_floor_tokens.tokens(),
+            recent_activity_tokens: rules.recent_activity_tokens.tokens(),
             image_consent: rules.image_consent,
             tokens_per_call: rules.estimated_tokens_per_call(),
             looks_per_hour: rules.looks_per_hour(),
@@ -3359,6 +3361,7 @@ pub struct RecorderMemoryInput {
     text_span_tokens: Option<usize>,
     text_span_keep: Option<usize>,
     text_span_settle_secs: Option<u64>,
+    recent_activity_tokens: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -3421,6 +3424,9 @@ impl ProactivePatch {
             }
             if let Some(value) = memory.text_span_settle_secs {
                 proactive.text_span_settle_secs = value;
+            }
+            if let Some(value) = memory.recent_activity_tokens {
+                proactive.recent_activity_tokens = TextBudget::from_tokens(value);
             }
         }
         if let Some(value) = self.rhythm.and_then(|rhythm| rhythm.look_every_secs) {
@@ -5609,8 +5615,10 @@ mod tests {
         let mut set = rules::RuleSet::default();
         set.proactive.text_span_settle_secs = 7;
         set.proactive.text_span_keep = 4;
-        patch_json(r#"{"memory":{"textSpanTokens":1200}}"#).apply(&mut set.proactive);
+        patch_json(r#"{"memory":{"textSpanTokens":1200,"recentActivityTokens":500}}"#)
+            .apply(&mut set.proactive);
         assert_eq!(set.proactive.text_span_tokens.tokens(), 1200);
+        assert_eq!(set.proactive.recent_activity_tokens.tokens(), 500);
         assert_eq!(
             set.proactive.text_span_keep, 4,
             "a field the page does not carry is preserved, not re-sent as a default"

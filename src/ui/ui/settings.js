@@ -136,6 +136,8 @@ let hotkeyControl = null;
 /** @type {any} */
 let pageTextForm = null;
 /** @type {any} */
+let recentActivityForm = null;
+/** @type {any} */
 let questionSendsForm = null;
 
 /* ---- Pages ---------------------------------------------------------------- */
@@ -387,6 +389,7 @@ async function refresh() {
   // The three cards that own a part of `[proactive]` each refresh from the same view, so a
   // background change reaches every card while its own draft stays untouched.
   pageTextForm?.refresh(s.proactive);
+  recentActivityForm?.refresh(s.proactive);
   questionSendsForm?.refresh(s.proactive);
   renderActivityRetention(s);
   renderExportDir(s.exportDir);
@@ -2129,6 +2132,17 @@ pageTextForm = UI.form({
     fillFields($("remember-text-card"), "view" in value ? value.view : value);
   },
   saved: () => t("settings.activity.page-text.saved", "Saved. New pages follow these limits."),
+});
+
+recentActivityForm = UI.form({
+  name: "recent-activity",
+  root: $("recent-activity"),
+  read: () => patchFromControls($("recent-activity")),
+  save: (patch) => invoke("save_proactive_patch", { patch }),
+  apply: (/** @type {ProactiveState | ProactiveSettings} */ value) => {
+    fillFields($("recent-activity"), "view" in value ? value.view : value);
+  },
+  saved: () => t("settings.activity.recent-activity.saved", "Saved. New asks follow this budget."),
 });
 
 $("relaunch-btn").onclick = () => {

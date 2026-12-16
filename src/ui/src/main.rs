@@ -1028,15 +1028,18 @@ fn open_ask(app: AppHandle, open: AskOpen) {
             )
         });
         let window = attention_window(&lock(&state.rules));
+        let activity_budget = lock(&state.rules).proactive.recent_activity_tokens;
         let (mut context, clip, reader_context, reader_context_issues, refused) =
             match tauri::async_runtime::spawn_blocking(move || {
                 let mut snapshot = || recorder.is_recording().then(|| recorder.snapshot(window));
                 let scene = match probe {
                     Some((address, token, policy)) => {
                         probe::api::ProbeSense::new(address, token, policy, &*driver)
+                            .with_activity_budget(activity_budget)
                             .capture_scene(&mut snapshot, &mut |_| {})
                     }
                     None => probe::api::LocalSense::new(&*driver)
+                        .with_activity_budget(activity_budget)
                         .capture_scene(&mut snapshot, &mut |_| {}),
                 };
                 // A refused look stops every sensor, the body reads included: reading the
@@ -1084,7 +1087,7 @@ fn open_ask(app: AppHandle, open: AskOpen) {
                         Ok(clip) => {
                             let mut context = contracts::ContextPacket::default();
                             if let Some(clip) = &clip {
-                                probe::api::attach_attention(&mut context, clip);
+                                probe::api::attach_attention(&mut context, clip, activity_budget);
                             }
                             (
                                 context,
