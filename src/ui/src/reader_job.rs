@@ -9,11 +9,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use ambient_rt::api::Cancel;
+use ambient_rt::api::{Cancel, RetainedRead};
 use common::tokens::text_tokens;
 use contracts::{Budget, ContextPayload, Evidence, Issue, TextBudget, ToolManifest};
 use probe::api::{ToolFailure, ToolOutcome, ToolRegistryPort};
 use protocols::api::{ReaderContext, ReaderRegistry};
+
+/// The evidence and notes of one reader read; see [`RetainedRead`].
+pub type ReaderRead = RetainedRead;
 
 /// How long the readers get after the context sample. The same ceiling bounds a submit's join:
 /// the Quick lane's reader work is part of the ask's remaining budget, not a new one.
@@ -22,13 +25,6 @@ pub const READER_BUDGET: Duration = Duration::from_secs(2);
 /// How long the completion task waits past the deadline for the worker to store a result that
 /// arrived just after it. Submit does not get this grace: the ask's budget is already spent.
 pub const LATE_READ_GRACE: Duration = Duration::from_millis(250);
-
-/// What one look's reader read found.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ReaderRead {
-    pub evidence: Vec<Evidence>,
-    pub issues: Vec<Issue>,
-}
 
 struct Done {
     read: Option<ReaderRead>,
@@ -306,23 +302,54 @@ fn rung_from(job: &ReaderJob, read: Option<ReaderRead>) -> ReaderRung {
         }
         None => Arc::new(port.with_preloaded(None, job.context_issues().to_vec())),
     };
-    let reported = Arc::new(Mutex::new(None));
+    rung_over(port, body_tokens)
+}
+
+/// The rung for a follow-up in the same conversation: the look's retained evidence served as-is,
+/// so the item travels with each follow-up without a second read or a foreground check.
+pub fn retained_rung(
+    registry: Arc<ReaderRegistry>,
+    body: TextBudget,
+    read: ReaderRead,
+) -> ReaderRung {
+    let body_tokens = probe::api::first_body(&read.evidence).map(|part| text_tokens(&part.body));
+    // A preloaded port returns before touching the registry or the context, so an empty context
+    // is enough and no live handle from the look is kept past the turn.
+    let port: Arc<dyn ToolRegistryPort> = Arc::new(
+        probe::api::ReaderToolPort::new(registry, ReaderContext::default())
+            .with_limits(false, Some(body))
+            .with_preloaded(Some(read.evidence), read.issues),
+    );
+    rung_over(port, body_tokens)
+}
+
+/// Wraps `port` so the rung records the evidence and notes it served for the payload update and
+/// for retaining the read across follow-ups.
+fn rung_over(port: Arc<dyn ToolRegistryPort>, body_tokens: Option<u64>) -> ReaderRung {
+    let observed = Arc::new(Mutex::new(None));
     ReaderRung {
         port: Arc::new(ReportNotes {
             port,
-            reported: Arc::clone(&reported),
+            observed: Arc::clone(&observed),
         }),
-        reported,
+        observed,
         body_tokens,
     }
 }
 
-/// The reader rung and what it reported. `port` goes to the hunt; `reported` decides whether the
+/// What one rung invocation served, recorded in order for the payload update and retention.
+#[derive(Clone)]
+struct Observed {
+    evidence: Vec<Evidence>,
+    issues: Vec<Issue>,
+}
+
+/// The rung and what it reported. `port` goes to the hunt; `observed` decides whether the
 /// payload may be updated at all; `body_tokens` is the pre-read's estimated body cost when it
 /// found one.
 pub struct ReaderRung {
     port: Arc<dyn ToolRegistryPort>,
-    reported: Arc<Mutex<Option<Vec<Issue>>>>,
+    observed: Arc<Mutex<Option<Observed>>>,
     body_tokens: Option<u64>,
 }
 
@@ -342,14 +369,29 @@ impl ReaderRung {
     /// invocation means the bundle's reader evidence is this ask's; without one the payload keeps
     /// what it had.
     pub fn reported(&self) -> Option<Vec<Issue>> {
-        lock(&self.reported).clone()
+        lock(&self.observed)
+            .as_ref()
+            .map(|seen| seen.issues.clone())
+    }
+
+    /// The evidence and notes the rung served, when it produced a reader body. A follow-up
+    /// serves the same read from memory instead of reading again.
+    pub fn retained(&self) -> Option<ReaderRead> {
+        let seen = lock(&self.observed).clone()?;
+        probe::api::first_body(&seen.evidence)
+            .is_some()
+            .then_some(ReaderRead {
+                evidence: seen.evidence,
+                issues: seen.issues,
+            })
     }
 }
 
-/// Records what the wrapped port reports on each invocation, for [`ReaderRung::reported`].
+/// Records what the wrapped port serves on each invocation, for [`ReaderRung::reported`] and
+/// [`ReaderRung::retained`].
 struct ReportNotes {
     port: Arc<dyn ToolRegistryPort>,
-    reported: Arc<Mutex<Option<Vec<Issue>>>>,
+    observed: Arc<Mutex<Option<Observed>>>,
 }
 
 impl ToolRegistryPort for ReportNotes {
@@ -365,13 +407,22 @@ impl ToolRegistryPort for ReportNotes {
         cancel: &Cancel,
     ) -> Result<ToolOutcome, ToolFailure> {
         let outcome = self.port.invoke(tool, args, budget, cancel);
-        let reported = match &outcome {
-            Ok(outcome) => outcome.issues.clone(),
-            Err(failure) => vec![failure.issue.clone()],
+        let seen = match &outcome {
+            Ok(outcome) => Observed {
+                evidence: outcome.evidence.clone(),
+                issues: outcome.issues.clone(),
+            },
+            Err(failure) => Observed {
+                evidence: Vec::new(),
+                issues: vec![failure.issue.clone()],
+            },
         };
-        match &mut *lock(&self.reported) {
-            Some(notes) => notes.extend(reported),
-            slot @ None => *slot = Some(reported),
+        match &mut *lock(&self.observed) {
+            Some(served) => {
+                served.evidence.extend(seen.evidence);
+                served.issues.extend(seen.issues);
+            }
+            slot @ None => *slot = Some(seen),
         }
         outcome
     }
@@ -738,6 +789,128 @@ mod tests {
                 .any(|issue| issue.message == "the identity read failed"),
             "the fallback still reports a failed identity read: {:?}",
             outcome.issues
+        );
+    }
+
+    #[test]
+    fn a_retained_read_builds_a_preloaded_rung_without_reading_again() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reader = Arc::new(FakeReader {
+            body: LONG_BODY,
+            calls: Arc::clone(&calls),
+            delay: Duration::ZERO,
+        });
+        let registry = Arc::new(ReaderRegistry::new(vec![reader]));
+        let note = Issue::new(
+            contracts::IssueKind::Downgraded,
+            "document_reader skipped: live document text was read",
+        );
+        let job = ReaderJob::start(
+            Arc::clone(&registry),
+            ReaderContext::default(),
+            vec![note.clone()],
+            probe::api::DIALOGUE_BODY_TOKENS,
+        );
+        let rung = reader_port(job).expect("the pre-read supplies a rung");
+        assert!(
+            rung.retained().is_none(),
+            "nothing is retained until the hunt invokes the rung"
+        );
+        let served = rung
+            .port()
+            .invoke(
+                probe::api::READERS_TOOL,
+                &serde_json::json!({}),
+                contracts::Budget::default(),
+                &Cancel::default(),
+            )
+            .expect("the pre-read is served");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let retained = rung.retained().expect("the served evidence is retained");
+        assert_eq!(retained.evidence, served.evidence);
+        assert_eq!(retained.issues, served.issues);
+
+        let follow_up = retained_rung(registry, probe::api::DIALOGUE_BODY_TOKENS, retained.clone());
+        assert!(
+            follow_up
+                .port()
+                .catalog()
+                .iter()
+                .any(|tool| tool.tier == Tier::Text),
+            "the follow-up catalog offers the text tier"
+        );
+        assert_eq!(follow_up.body_tokens(), Some(text_tokens(LONG_BODY)));
+        let served_again = follow_up
+            .port()
+            .invoke(
+                probe::api::READERS_TOOL,
+                &serde_json::json!({}),
+                contracts::Budget::default(),
+                &Cancel::default(),
+            )
+            .expect("the retained evidence is served");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the follow-up serves the look's read without reading again"
+        );
+        assert_eq!(served_again.evidence, retained.evidence);
+        assert_eq!(served_again.issues, retained.issues);
+        assert_eq!(follow_up.reported(), Some(served_again.issues.clone()));
+
+        let mut payload = image_payload();
+        apply_bundle(
+            &mut payload,
+            &served_again.evidence,
+            &served_again.issues,
+            &rules::RuleSet::default(),
+            true,
+        );
+        apply_bundle(
+            &mut payload,
+            &served_again.evidence,
+            &served_again.issues,
+            &rules::RuleSet::default(),
+            true,
+        );
+        assert_eq!(
+            payload.reader.expect("the body reaches the payload").body,
+            LONG_BODY
+        );
+        assert_eq!(
+            payload.sensors.capture_issues,
+            vec![note.message.clone()],
+            "a follow-up's notes merge without repeating"
+        );
+    }
+
+    #[test]
+    fn a_bodyless_pre_read_retains_nothing() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reader = Arc::new(FakeReader {
+            body: "",
+            calls: Arc::clone(&calls),
+            delay: Duration::ZERO,
+        });
+        let registry = Arc::new(ReaderRegistry::new(vec![reader]));
+        let job = ReaderJob::start(
+            registry,
+            ReaderContext::default(),
+            Vec::new(),
+            probe::api::DIALOGUE_BODY_TOKENS,
+        );
+        let rung = reader_port(job).expect("a rung for the ask");
+        rung.port()
+            .invoke(
+                probe::api::READERS_TOOL,
+                &serde_json::json!({}),
+                contracts::Budget::default(),
+                &Cancel::default(),
+            )
+            .expect("the ladder runs");
+        assert!(
+            rung.retained().is_none(),
+            "a read without a body has nothing for a follow-up to preload"
         );
     }
 

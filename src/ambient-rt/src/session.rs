@@ -7,7 +7,8 @@ use std::time::{Instant, SystemTime};
 
 use contracts::{
     AttentionClip, AttentionTail, ContextBundle, ContextPacket, ContextPayload, ContextSummary,
-    ImagePart, ModelMode, TailKind, UsageMode, UsageOutcome, UsageRecord, UsageTrigger,
+    Evidence, ImagePart, Issue, ModelMode, TailKind, UsageMode, UsageOutcome, UsageRecord,
+    UsageTrigger,
 };
 use media_manager::api::{Conversation, ConversationTurn};
 use model_call::api::{AgentOutput, AskRequest};
@@ -33,6 +34,10 @@ pub struct Session {
     /// a policy decision while the look is open; this one lets a later submit that sends the
     /// screen put the same image (a `MediaRef`, never pixels) back into the mirror.
     look_image: Option<ImagePart>,
+    /// The look's reader read kept in memory for this conversation's follow-ups. The history
+    /// stores no reader body, so a replay cannot restore it; cancel, resume, a new conversation
+    /// and a dialogue policy change drop it.
+    retained_read: Option<RetainedRead>,
     /// What the user did right after asking, once the tail settles. It is not part of the packet:
     /// it becomes `ContextBundle::return_tail` of this turn's request (#4, slice D).
     return_tail: Option<AttentionTail>,
@@ -90,6 +95,13 @@ impl Default for Session {
     fn default() -> Self {
         Self::with_ledger(Ledger::memory())
     }
+}
+
+/// The look's reader evidence, kept in memory only for follow-ups in the same conversation.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RetainedRead {
+    pub evidence: Vec<Evidence>,
+    pub issues: Vec<Issue>,
 }
 
 /// Everything the panel shows. Sent whole on every change; answers are small.
@@ -249,6 +261,7 @@ impl Session {
             clip: Arc::new(AttentionClip::default()),
             payload: None,
             look_image: None,
+            retained_read: None,
             return_tail: None,
             conversation: Conversation::default(),
             default_mode: ModelMode::SingleTurn,
@@ -367,6 +380,21 @@ impl Session {
     /// The look's captured image, kept even after a policy cleared the payload's mirror.
     pub fn look_image(&self) -> Option<&ImagePart> {
         self.look_image.as_ref()
+    }
+
+    /// Keeps the look's reader evidence for the following questions of this conversation.
+    pub fn retain_read(&mut self, read: RetainedRead) {
+        self.retained_read = Some(read);
+    }
+
+    /// The look's retained reader evidence, served by a follow-up's preloaded reader rung.
+    pub fn retained_read(&self) -> Option<&RetainedRead> {
+        self.retained_read.as_ref()
+    }
+
+    /// Drops the retained read after a reader or image policy change.
+    pub fn clear_retained_read(&mut self) {
+        self.retained_read = None;
     }
 
     /// The payload for this ask, when one was assembled.
@@ -548,6 +576,7 @@ impl Session {
 
     /// Abandons the running answer, if any.
     pub fn cancel(&mut self) {
+        self.retained_read = None;
         self.run += 1;
         if self.busy {
             self.clear_pending();
@@ -1982,6 +2011,222 @@ mod tests {
             s.baseline(),
             Some(base),
             "the stored history still ends at the finished turn"
+        );
+    }
+
+    fn retained_read(body: &str) -> RetainedRead {
+        RetainedRead {
+            evidence: vec![contracts::Evidence {
+                handle: contracts::EvidenceHandle("read-1".into()),
+                tier: contracts::Tier::Text,
+                content: contracts::EvidenceContent::Text(body.into()),
+                provenance: contracts::Provenance {
+                    tool: "webpage_reader".into(),
+                    source: Some("https://example.com/article".into()),
+                    at: SystemTime::now(),
+                    method: contracts::CaptureMethod::Sensor,
+                    confidence: contracts::Confidence::High,
+                },
+                trust: contracts::Trust::Untrusted,
+                redaction: contracts::Redaction {
+                    status: contracts::RedactionStatus::None,
+                },
+                cost: contracts::Budget::default(),
+                estimate_tokens: None,
+            }],
+            issues: vec![contracts::Issue::new(
+                contracts::IssueKind::Downgraded,
+                "the reader skipped a sidebar",
+            )],
+        }
+    }
+
+    fn reader_part(body: &str) -> contracts::ReaderPart {
+        contracts::ReaderPart {
+            tool: "webpage_reader".into(),
+            locator: ("url".into(), "https://example.com/article".into()),
+            position: Vec::new(),
+            attention: Vec::new(),
+            freshness: contracts::Freshness::Live,
+            body: body.into(),
+            total_chars: body.chars().count(),
+            truncated: false,
+            anchor: contracts::BodyAnchor::Head,
+        }
+    }
+
+    fn image_part() -> contracts::ImagePart {
+        contracts::ImagePart {
+            media: contracts::MediaRef {
+                id: "screen".into(),
+                kind: contracts::MediaKind::Screenshot,
+                location: contracts::MediaLocation::Memory,
+                ttl: None,
+                size_bytes: 3,
+                created_at: SystemTime::now(),
+                issues: Vec::new(),
+            },
+            width: 100,
+            height: 100,
+            display: 0,
+            region: contracts::ImageRegion::FullDisplay,
+            cursor: None,
+            reason: contracts::ImageReason::TextTooShort,
+            consent: contracts::ImageConsent::Fallback,
+        }
+    }
+
+    #[test]
+    fn a_retained_read_lives_for_the_conversation_and_drops_at_every_clearing_point() {
+        let read = retained_read("the body");
+        let mut s = session();
+        let run = s.begin("Who wrote this?").unwrap();
+        s.retain_read(read.clone());
+        s.apply(run, AgentOutput::Text("The author.".into()));
+        s.finish(run).unwrap();
+        assert_eq!(
+            s.retained_read(),
+            Some(&read),
+            "the end of a turn keeps the read for a follow-up"
+        );
+
+        let follow = s.begin("When was it written?").unwrap();
+        s.apply(follow, AgentOutput::Text("In May.".into()));
+        s.finish(follow).unwrap();
+        assert_eq!(
+            s.retained_read(),
+            Some(&read),
+            "follow-up turns keep it too"
+        );
+
+        s.cancel();
+        assert!(s.retained_read().is_none(), "cancel drops it");
+
+        s.retain_read(read.clone());
+        s.new_conversation();
+        assert!(
+            s.retained_read().is_none(),
+            "a new conversation starts without one"
+        );
+
+        s.retain_read(read.clone());
+        s.reset(ContextPacket::default());
+        assert!(s.retained_read().is_none(), "a new look starts without one");
+
+        s.retain_read(read.clone());
+        s.resume(Conversation::default());
+        assert!(
+            s.retained_read().is_none(),
+            "a resumed conversation never inherits one"
+        );
+
+        s.retain_read(read.clone());
+        s.clear_for_policy_change();
+        assert!(s.retained_read().is_none(), "a policy change drops it");
+
+        s.retain_read(read);
+        s.clear_retained_read();
+        assert!(
+            s.retained_read().is_none(),
+            "a reader policy change drops it"
+        );
+    }
+
+    #[test]
+    fn a_finished_turn_persists_no_reader_body() {
+        const BODY: &str = "reader-body-secret-590";
+        let mut s = Session::default();
+        s.reset_with_payload(
+            ContextPacket {
+                app_name: Some("Preview".into()),
+                screenshot_jpeg: Some(vec![0xAB, 0xCD]),
+                ..Default::default()
+            },
+            AttentionClip::default(),
+            ContextPayload {
+                reader: Some(reader_part(BODY)),
+                ..ContextPayload::default()
+            },
+        );
+        s.retain_read(retained_read(BODY));
+        let run = s.begin("What is this?").unwrap();
+        s.apply(run, AgentOutput::Text("A paper.".into()));
+        let saved = s.finish(run).unwrap();
+
+        assert!(!saved.turns[0].context_description.contains(BODY));
+        assert!(!serde_json::to_string(&saved).unwrap().contains(BODY));
+        assert_eq!(
+            s.snapshot(Vec::new())
+                .context
+                .reader
+                .map(|reader| reader.body_chars),
+            Some(BODY.chars().count()),
+            "the panel still shows the read from memory"
+        );
+
+        let unique = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "tweakie-reader-history-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let mut store = ConversationStore::open(&path);
+        store.save(&saved).unwrap();
+        drop(store);
+        let raw = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+        std::fs::remove_file(&path).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = path.with_file_name(format!(
+                "{}{suffix}",
+                path.file_name().unwrap().to_string_lossy()
+            ));
+            let _ = std::fs::remove_file(sidecar);
+        }
+        assert!(!raw.contains(BODY), "the reader body leaked to disk: {raw}");
+    }
+
+    #[test]
+    fn the_panel_reader_and_screenshot_state_follow_the_payload() {
+        let mut s = Session::default();
+        s.reset_with_payload(
+            ContextPacket {
+                app_name: Some("Preview".into()),
+                screenshot_jpeg: Some(vec![1, 2, 3]),
+                ..Default::default()
+            },
+            AttentionClip::default(),
+            ContextPayload {
+                reader: Some(reader_part("the body")),
+                image: Some(image_part()),
+                ..ContextPayload::default()
+            },
+        );
+        let shown = s.snapshot(Vec::new());
+        assert!(shown.context.screenshot, "a kept image shows on the panel");
+        assert_eq!(
+            shown.context.reader.as_ref().map(|r| r.body_chars),
+            Some("the body".chars().count())
+        );
+
+        s.payload_mut().unwrap().image = None;
+        let shown = s.snapshot(Vec::new());
+        assert!(
+            !shown.context.screenshot,
+            "the packet's captured screenshot is not claimed as attached"
+        );
+        assert_eq!(
+            shown.context.reader.as_ref().map(|r| r.body_chars),
+            Some("the body".chars().count()),
+            "a follow-up keeps the reader summary"
+        );
+
+        s.payload_mut().unwrap().reader = None;
+        let shown = s.snapshot(Vec::new());
+        assert!(
+            shown.context.reader.is_none(),
+            "a request without a reader body clears the reader summary"
         );
     }
 }
