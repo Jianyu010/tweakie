@@ -879,7 +879,7 @@ mod tests {
         let mut context = context();
         context.app.as_mut().unwrap().window_title = Some("a.docx * - Writer".into());
         let text = capture_one(Behaviour::File, &context);
-        assert!(text.contains("source.dirty_source: title-marker"), "{text}");
+        assert!(!text.contains("source."), "{text}");
         assert!(text.contains("content.freshness: stale"), "{text}");
         assert!(text.contains(crate::readers::report::STALE_NOTE), "{text}");
     }
@@ -887,7 +887,7 @@ mod tests {
     #[test]
     fn a_clean_focused_title_does_not_make_a_file_reader_saved() {
         let text = capture_one(Behaviour::File, &context());
-        assert!(text.contains("source.saved: unknown"), "{text}");
+        assert!(!text.contains("source."), "{text}");
         assert!(text.contains("content.freshness: unknown"), "{text}");
     }
 
@@ -901,12 +901,12 @@ mod tests {
             process_started_at: Some(100),
         });
         let live = capture_one(Behaviour::Live, &context);
-        assert!(live.contains("handle.live.pid: 1"), "{live}");
-        assert!(live.contains("handle.live.window: 9"), "{live}");
+        assert!(!live.contains("handle.live."), "{live}");
         assert!(live.contains("content.freshness: live"), "{live}");
 
         let file = capture_one(Behaviour::File, &context);
         assert!(!file.contains("handle.live."), "{file}");
+        assert!(!file.contains("content.freshness: live"), "{file}");
     }
 
     #[test]
@@ -969,7 +969,8 @@ mod tests {
         assert_eq!(body.chars().count(), 400);
         // The total stays the document's own count; only the included window changed.
         assert!(text.contains("content.chars: 2000"), "{text}");
-        assert!(text.contains("content.included_chars: 400"), "{text}");
+        assert!(text.contains("content.truncated: true"), "{text}");
+        assert!(!text.contains("content.included_chars"), "{text}");
     }
 
     #[test]
@@ -1142,9 +1143,10 @@ mod tests {
         let text = text_of(&captured.evidence[0]);
         assert!(text.contains("http.status: 404"), "{text}");
         assert!(
-            text.contains("content.chars: 0"),
+            text.split_once("---\n").unwrap().1.is_empty(),
             "no body was read: {text}"
         );
+        assert!(!text.contains("content.chars"), "{text}");
         assert!(
             text.contains("the server returned HTTP 404; no content was read"),
             "{text}"
@@ -1161,13 +1163,9 @@ mod tests {
     }
 
     fn block_kind(evidence: &Evidence) -> String {
-        let EvidenceContent::Text(text) = &evidence.content else {
-            panic!("expected text evidence");
-        };
-        text.lines()
-            .find_map(|line| line.strip_prefix("kind: "))
+        ReaderKind::from_tool_name(&evidence.provenance.tool)
+            .map(|kind| kind.as_str().to_owned())
             .unwrap_or_default()
-            .to_owned()
     }
 
     #[test]
@@ -1632,7 +1630,8 @@ mod tests {
         let EvidenceContent::Text(text) = &evidence.content else {
             panic!("expected text")
         };
-        assert!(text.contains("\napp.id: test.exe\n"), "{text}");
+        assert!(!text.contains("app.id"), "{text}");
+        assert!(text.contains("locator.type:"), "{text}");
     }
 
     #[test]

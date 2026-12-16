@@ -36,70 +36,67 @@ there is no new `contracts` type and no new IPC field.
 ## 2. Block format
 
 ```text
-schema: tweakie.multimedia-reader/0.1
-kind: pdf
-app.id: chrome.exe
-source.saved: true
-source.dirty_source: none
+schema: tweakie.multimedia-reader/0.2
 locator.type: file
 locator.value: file:///tmp/paper.pdf
-locator.confidence: high
 position.page: 3
 position.pages: 12
 attention.selection: the highlighted sentence
 content.freshness: saved
-content.origin: file
-content.position_alignment: same-source
 content.chars: 182341
-content.included_chars: 16384
-content.tokens: 4096
 content.truncated: true
+content.anchor: page:3
 ---
 <page three text, bounded>
 ```
 
 Rules:
 
-- One line per metadata field. Fixed fields are always present; `position:` and `attention:`
-  read `unknown` when the reader has no such value. `app.id` is optional: the registry writes
-  the focused app's stable id when it has one, as provenance; the capture allowlist is applied
-  before the reader runs, so a subscriber no longer drops items by app name (#417), and a
-  consumer must not require the field.
+- One line per metadata field. Only high-signal fields are rendered to the model (#589).
+  `locator.type`/`locator.value` appear only when the reader named a locator (not `none`), and
+  `locator.value` only when it is non-empty. `position.*` and `attention.*` lines appear only
+  when the reader has such fields; an empty section is omitted rather than written as
+  `unknown`.
 - Every metadata value goes through `common::one_line` (control characters, U+2028/U+2029 and
   `<`/`>` become spaces), so captured text cannot forge a second field line or close a model
   fence. Dynamic field names are reduced to `[a-z0-9_.-]`.
-- `source.saved` is `true`, `false` or `unknown`; `source.dirty_source` names where that came
-  from (`title-marker`, an opener's saved flag such as `office-com.Saved`, or `none`). Both are
-  always present. `handle.live.*` lines appear only when the result came from a live app: `type`
-  is `live`, `pid` and `window` are opaque platform ids, and `process_started_at` is the creation
-  stamp used to detect PID reuse (`unknown` when the platform cannot report it).
+- The machine-side fields stay on `ReaderReport` (and `provenance`) but are not rendered: the
+  reader kind (the item's `provenance.tool` names it), `app.id` (the capture allowlist is
+  applied before the reader runs; #417), `locator.confidence`, `source.saved` /
+  `source.dirty_source` (they decide `content.freshness` and notes), `handle.live.*` (the live
+  handle is validated internally), `content.origin`, `content.position_alignment`, the kept
+  length and the token estimate. A consumer reading only the block takes its defaults from the
+  rules below.
 - `locator.type` is `url`, `file`, `unsaved` or `none`. `unsaved` carries a display name only;
   it is not a path the agent can open.
 - The `---` delimiter ends the metadata and starts untrusted, possibly multiline content. The
   reader windows are physical character caps sized from `contracts::MAX_BODY_BUDGET` (8,000
   estimated tokens, 32,000 all-Latin characters), so none binds before the largest configured
   body budget; the helper still enforces a hard 64 Ki-character ceiling. The body itself is
-  sliced to the caller's `TextBudget` with `common::tokens`. `content.chars` is the full window
-  length, `content.included_chars` is what was emitted, and `content.tokens` is the emitted
-  body's estimated-token cost. Truncation is explicit.
+  sliced to the caller's `TextBudget` with `common::tokens`. When the body is truncated, the
+  block reports `content.chars` (the full window length) and `content.truncated: true`; an
+  untruncated body is its own length and emits neither field. `content.tokens` is no longer
+  emitted; consumers estimate the body with the shared token basis.
+- `content.anchor` appears only when the slice used an anchor other than the head.
 - Issue lines are `issue.<index>.<kind>: <message>`, so repeated kinds stay distinct and a
   line-oriented parser does not overwrite one with another.
 - Content is truncated when the reader calls `content_window`, not at render time: the report
-  keeps only the bounded window, while `content.chars` still counts the full input.
-- Line order and field names are stable within schema `0.1`. A consumer may reject another
+  keeps only the bounded window, while `content.chars` still counts the full input when the
+  block is truncated.
+- Line order and field names are stable within schema `0.2`. A consumer may reject another
   schema rather than guessing.
 
 `ReaderReport::render()` exposes the block for tests; `ReaderReport::into_evidence(handle,
 elapsed)` is the production path.
 
 When a capture keeps no evidence at all but has notes, the observation seam and the Probe's
-reader rung add one status block: `kind: capture` (`provenance.tool: capture`), the same fixed
-fields every block carries with neutral defaults, up to three deduplicated `issue.*` lines and
-`content.included_chars: 0` (#581). The block is the model-visible copy of the notes the panel
-shows, so a miss is never silence: the live-text reader names it `empty` (the app reports no
-document content) or `unreadable` (no text channel, a failed range, a driver or COM error). The
-zero body means it never counts as content for the fallback floor, the image reason or the hunt's
-stop rules, and `tool: capture` names no reader, so it never becomes the payload's reader part.
+reader rung add one status block: the schema marker, up to three deduplicated `issue.*` lines
+(plus `issues.more` when capped) and an empty body, with `provenance.tool: capture` (#581,
+#589). The block is the model-visible copy of the notes the panel shows, so a miss is never
+silence: the live-text reader names it `empty` (the app reports no document content) or
+`unreadable` (no text channel, a failed range, a driver or COM error). The zero body means it
+never counts as content for the fallback floor, the image reason or the hunt's stop rules, and
+`tool: capture` names no reader, so it never becomes the payload's reader part.
 A cancelled capture gets no status block: its observation is not published.
 
 ## 3. Freshness: a path is not the current screen
@@ -110,25 +107,27 @@ A cancelled capture gets no status block: its observation is not published.
   `stale` and carries an issue; if dirty state cannot be read, it stays `unknown`.
 - Dirty state has two sources (#226): an opener's own saved flag, and the marker editors put in
   the window title (`*`, `●`, `•`, `[Modified]`, `[Unsaved]`, `已修改`, `未保存`). A marker
-  upgrades a file-backed result to `stale` and records `source.dirty_source=title-marker`. An
+  upgrades a file-backed result to `stale` and records the dirty source as `title-marker`. An
   absent marker is not proof of a match, so a clean title stays `unknown`; the title is only a
   hint, never a live read. The heuristic applies only when the report has a saved copy or an
   unsaved document to be about: a file-backed PDF/web/document report, or an `unsaved` document.
   Audio/video titles routinely contain `•`, and a browser title for a URL or app-live page is
   ignored because there is no saved copy to be stale. An unsaved document keeps its marker in
-  `source.saved` even though app-live content stays `live`.
+  the report's saved flag even though app-live content stays `live`.
 - An app-created unsaved document has `locator.type=unsaved` and no path. Its content and
   position can only come from a live channel; a reader must not invent a file path for it.
-- `content.origin` is `app-live`, `file` or `file-locator`; `content.position_alignment` is
-  `same-source`, `cross-source` or `unknown`. A page number from a live app plus text from the
-  saved file is `cross-source`, not proof that they describe the same bytes.
+- The report's internal `origin` is `app-live`, `file` or `file-locator`; its
+  `position_alignment` is `same-source`, `cross-source` or `unknown` (neither is rendered,
+  #589). A page number from a live app plus text from the saved file is `cross-source`, not
+  proof that they describe the same bytes.
 - Live content is `live` even when the buffer is dirty: what the reader took from the app is
   current. A reader's raw `Live` or `Saved` claim without the evidence those words require (an
-  `app-live` origin for live, a recorded `source.saved: true` for saved) is downgraded to
+  `app-live` origin for live, a recorded saved flag of `true` for saved) is downgraded to
   `unknown`; only `stale` and `unknown` pass through without an opener flag. The registry applies
   the title heuristic and attaches the context's handle to an app-live report even when a reader
   forgets, so these rules do not depend on each adapter remembering them.
-- A live result emits `handle.live.*`. Before a later expand treats the cached content as
+- A live result keeps its live handle (`pid`, `window` and process creation stamp) in the
+  report; it is not rendered (#589). Before a later expand treats the cached content as
   current, it rechecks the handle: process exit, PID reuse (a different creation stamp for the
   same pid) and window loss each make the handle invalid. An exited process object that another
   handle keeps alive counts as gone, and a recycled window id is accepted only while it still
@@ -205,9 +204,11 @@ renders it with the shared `ui_tree` text renderer (#240). It is a fallback read
 specific one: `ReaderRegistry::capture` runs specific readers first and offers this reader only
 when no specific reader produced evidence. When a specific reader did produce evidence, the
 registry records one `Downgraded` note per skipped fallback instead of running it. A
-`screen-text` report has `locator.type=none`, `position.window=<window title>` (falling back to
-the context title), `content.origin=app-live`, `content.freshness=live` and
-`content.position_alignment=same-source`; truncation lowers confidence. The dialogue body window
+`screen-text` report has `locator.type=unsaved` with the window title as its display name (a
+trailing ` - <app name>` suffix stripped), or `locator.type=file` when the capture named a
+document path; `content.freshness=live`, with internal `origin=app-live` and
+`position_alignment=same-source`. The app and window title already ride on the sensors item, so
+no `position.*` lines are rendered (#589); truncation lowers confidence. The dialogue body window
 slices screen text from the tail (`content.anchor: tail`) because the newest part of a chat, log
 or editor is at the end. The driver reads the document from its end, so a long document keeps its
 newest characters rather than its oldest; a read that can only page forward from the start (WPS
@@ -370,8 +371,8 @@ variants (`document_path_with_deadline`, `viewed_page_with_deadline`) carry the 
 remaining budget into the provider. The recovered path is rooted and PDF-named, the report notes
 that the context did not
 name it, and the file's parsed page count remains authoritative over the viewer's total.
-`content.position_alignment` is `cross-source` when a live page hint is paired with text parsed
-from the saved file. The outline is counted by the reader with an entry cap, a depth cap and a
+The report's internal `position_alignment` is `cross-source` when a live page hint is paired
+with text parsed from the saved file (not rendered, #589). The outline is counted by the reader with an entry cap, a depth cap and a
 visited set so a cyclic `/Next` chain cannot loop. The reader checks cancellation and the caller's
 deadline between steps, opens only a regular file, and has a read-only
 `SideEffect::ReadsUserState` manifest. A symlink is followed to its target, and the target must be
@@ -503,8 +504,8 @@ channel, kind, total cue count, window cue/character counts, anchor and language
 caption source does not suppress the locator/position report; the generic accessibility fallback
 can still supply visible text.
 
-`content.position_alignment` is `same-source` for a CDP position and a page track, or for a CDP
-position whose `src` names the same local file as the sidecar; an SMTC position with a sidecar is
+The report's internal `position_alignment` is `same-source` for a CDP position and a page track,
+or for a CDP position whose `src` names the same local file as the sidecar; an SMTC position with a sidecar is
 `cross-source`; an unknown position is `unknown`. The position providers receive the caller's
 deadline, and the position and caption fetches observe `Cancel` and that deadline; once the
 locator is resolved an expired deadline returns what was read with an `OverBudget` note rather
@@ -568,8 +569,8 @@ never claims completeness when text was dropped. The block records the transcrip
 An engine-reported transcript duration fills an absent channel duration. The inline block is
 the locator-plus-anchor reference: the full transcript is not inlined and stays behind the
 caller's evidence handle (the L4 seam). All provider seams receive the caller's deadline and
-observe `Cancel`. `content.origin` is `file`;
-`content.position_alignment` is `same-source` for a `file` position or a CDP position whose
+observe `Cancel`. The report's internal `origin` is `file`; its `position_alignment` is
+`same-source` for a `file` position or a CDP position whose
 `src` names that file, `cross-source` for SMTC or an unmatched CDP source, otherwise `unknown`.
 `probe-cli` registers the reader without a media-state, transcription or extraction provider,
 so it reports metadata and the no-engine note for audio until a caller injects them, and leaves
@@ -611,8 +612,8 @@ The live position belongs to the running editor, not the file. The seam is
 `readers::position::DocumentPositionProvider`, which lives apart from this reader so an adapter
 implements it without importing the document-family module. A provider report is merged as
 `page`, `pages`, `sheet`, `sheets`, `slide`, `slides`, `line`, `column`, `selection`,
-`used_range` and `position_source`; its saved flag sets `source.saved`, and a false flag makes
-the file content `stale`. File content is never reported `live`. A provider's `live_format` is
+`used_range` and `position_source`; its saved flag sets the report's saved state, and a false
+flag makes the file content `stale`. File content is never reported `live`. A provider's `live_format` is
 a cheap syntactic check of the focused app: when the context names no path or URL but the app is
 a known editor, the reader asks for the live state and uses a `url` or rooted `path` when the
 state reports one. A rooted path whose extension the reader parses becomes a normal bounded
@@ -626,8 +627,9 @@ only when the state names the same URL or no identity; a different URL or a loca
 different document. `notes` carry non-fatal findings such as several open documents. The
 reader never fabricates a path.
 Without a position the block carries a `Downgraded` note that the live position is unknown, and
-`content.position_alignment` is `unknown`; with a position it is `cross-source`, because the
-file bytes and the editor's cursor are not proof of the same state.
+the report's internal `position_alignment` is `unknown`; with a position it is `cross-source`,
+because the file bytes and the editor's cursor are not proof of the same state (neither is
+rendered, #589).
 
 The Office COM adapter (#234) is `adapters::office::OfficePositionProvider`; `probe-cli`
 registers it, the WPS provider and the Notepad provider through `LivePositionProviders`, a small

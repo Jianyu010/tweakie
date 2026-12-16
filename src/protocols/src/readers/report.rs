@@ -7,43 +7,42 @@
 //! neither forge a second field line nor close a model-call fence. The content window itself is
 //! untrusted text and stays multiline; `Evidence.trust` carries the fencing decision.
 //!
-//! The fixed fields are:
+//! The model-visible fields are the high-signal ones only (#589):
 //!
 //! ```text
-//! schema: tweakie.multimedia-reader/0.1
-//! kind: pdf
-//! app.id: chrome.exe
-//! source.saved: true
-//! source.dirty_source: none
+//! schema: tweakie.multimedia-reader/0.2
 //! locator.type: file
 //! locator.value: file:///tmp/paper.pdf
-//! locator.confidence: high
 //! position.page: 3
 //! attention.selection: ...
 //! content.freshness: saved
-//! content.origin: file
-//! content.position_alignment: unknown
 //! content.chars: 182341
-//! content.included_chars: 16384
-//! content.tokens: 4096
 //! content.truncated: true
+//! content.anchor: page:3
 //! ---
 //! <bounded page text>
 //! ```
 //!
-//! `app.id` is optional: it is present when the registry had an identified focused app, so the
-//! evidence names the app it came from. `source.*` records
-//! dirty state and `handle.live.*` is present only when the content itself is app-live (#226);
-//! the freshness rules live in [`super::freshness`]. `provenance.source`
-//! repeats the locator for consumers that rank evidence before reading the block;
-//! `provenance.tool` names the reader (`pdf_reader`, ...), and the evidence is always
-//! `Tier::Text`, `Trust::Untrusted`, `CaptureMethod::Adapter`.
+//! `locator.*` is present only when the reader named a locator (a `none` locator is omitted)
+//! and `locator.value` only when it is non-empty. `position.*` and `attention.*` lines appear
+//! only when the reader has such a field. `content.chars` and `content.truncated` appear only
+//! when the body is truncated; when the whole body fits, its length is what the model sees.
+//! `content.anchor` appears only when the slice used an anchor other than the head. The schema
+//! line stays as the parser/subscriber version marker.
+//!
+//! The report struct still records the machine-side fields (`kind`, `app_id`,
+//! `locator.confidence`, `source.saved`/`source.dirty_source`, `handle.live.*`,
+//! `content.origin`, `content.position_alignment`, the included length and token count): the
+//! freshness rules and registry keep using them, but they are not repeated to the model.
+//! `provenance.source` still repeats the locator for consumers that rank evidence before
+//! reading the block; `provenance.tool` names the reader (`pdf_reader`, ...), and the evidence
+//! is always `Tier::Text`, `Trust::Untrusted`, `CaptureMethod::Adapter`.
 
 use std::fmt::Write as _;
 use std::time::{Duration, SystemTime};
 
 use common::one_line;
-use common::tokens::{text_tokens, window_around, window_backward, window_forward};
+use common::tokens::{window_around, window_backward, window_forward};
 use contracts::{
     BodyAnchor, Budget, CaptureMethod, Confidence, Evidence, EvidenceContent, EvidenceHandle,
     Issue, IssueKind, Provenance, Redaction, RedactionStatus, TextBudget, Tier, Trust,
@@ -59,7 +58,7 @@ pub const STALE_NOTE: &str =
     "the opener reports unsaved changes; the file content may be older than the screen";
 
 /// The block's schema version. A consumer that parses the block may reject a different version.
-pub const READER_BLOCK_SCHEMA: &str = "tweakie.multimedia-reader/0.1";
+pub const READER_BLOCK_SCHEMA: &str = "tweakie.multimedia-reader/0.2";
 
 /// The helper's hard ceiling on one inline content window. Readers pass their own, smaller cap
 /// (PDF page 16 KiB, web body 64 KiB, transcript 8 KiB); this stops a bug from producing an
@@ -457,8 +456,9 @@ impl ReaderReport {
     /// The bounded inline window exactly as `render` appends it after its separator.
     ///
     /// This is the window, not the full document: `content_window` already applied the reader's
-    /// cap, `content.chars`/`content.included_chars` describe the original and the kept part, and
-    /// a caller that needs only the body does not have to split the rendered metadata block.
+    /// cap and the report keeps the original and kept lengths internally, while the rendered
+    /// block reports them only when the body is truncated (#589). A caller that needs only the
+    /// body does not have to split the rendered metadata block.
     pub fn content(&self) -> &str {
         &self.content
     }
@@ -738,78 +738,33 @@ impl ReaderReport {
     pub fn render(&self) -> String {
         let mut out = String::new();
         let _ = writeln!(out, "schema: {READER_BLOCK_SCHEMA}");
-        let _ = writeln!(out, "kind: {}", self.kind.as_str());
-        if let Some(app_id) = &self.app_id {
-            let _ = writeln!(out, "app.id: {}", metadata(app_id, MAX_METADATA_CHARS));
-        }
-        let _ = writeln!(
-            out,
-            "source.saved: {}",
-            match self.resolved_saved() {
-                Some(true) => "true",
-                Some(false) => "false",
-                None => "unknown",
+        if self.locator.kind != LocatorKind::None {
+            let _ = writeln!(out, "locator.type: {}", self.locator.kind.as_str());
+            let value = metadata(&self.locator.value, MAX_LOCATOR_CHARS);
+            if !value.is_empty() {
+                let _ = writeln!(out, "locator.value: {value}");
             }
-        );
-        let _ = writeln!(
-            out,
-            "source.dirty_source: {}",
-            metadata(self.resolved_dirty_source(), MAX_METADATA_CHARS)
-        );
-        let _ = writeln!(out, "locator.type: {}", self.locator.kind.as_str());
-        let _ = writeln!(
-            out,
-            "locator.value: {}",
-            metadata(&self.locator.value, MAX_LOCATOR_CHARS)
-        );
-        let _ = writeln!(
-            out,
-            "locator.confidence: {}",
-            confidence_name(self.locator.confidence)
-        );
+        }
         write_fields(&mut out, "position", &self.position);
         write_fields(&mut out, "attention", &self.attention);
-        // A live handle names the app whose current content this is. It is never rendered for
-        // saved bytes, so a file result cannot advertise an app-live session (#226 review).
-        if self.origin == ContentOrigin::AppLive
-            && let Some(live) = &self.live
-        {
-            let _ = writeln!(out, "handle.live.type: live");
-            let _ = writeln!(out, "handle.live.pid: {}", live.pid);
-            let _ = writeln!(
-                out,
-                "handle.live.window: {}",
-                live.window
-                    .map(|window| window.0.to_string())
-                    .unwrap_or_else(|| "unknown".into())
-            );
-            let _ = writeln!(
-                out,
-                "handle.live.process_started_at: {}",
-                live.process_started_at
-                    .map(|stamp| stamp.to_string())
-                    .unwrap_or_else(|| "unknown".into())
-            );
+        let _ = writeln!(
+            out,
+            "content.freshness: {}",
+            self.resolved_freshness().as_str()
+        );
+        // Length and truncation are only exceptions worth telling: an untruncated body is its
+        // own length, and the parser falls back to the body's char count.
+        if self.content_truncated {
+            let _ = writeln!(out, "content.chars: {}", self.content_total_chars);
+            let _ = writeln!(out, "content.truncated: true");
         }
-        let freshness = self.resolved_freshness();
-        let _ = writeln!(out, "content.freshness: {}", freshness.as_str());
-        let _ = writeln!(out, "content.origin: {}", self.origin.as_str());
-        let _ = writeln!(
-            out,
-            "content.position_alignment: {}",
-            self.alignment.as_str()
-        );
-        let _ = writeln!(out, "content.chars: {}", self.content_total_chars);
-        let _ = writeln!(
-            out,
-            "content.included_chars: {}",
-            self.content_included_chars
-        );
-        let _ = writeln!(out, "content.tokens: {}", text_tokens(&self.content));
-        let _ = writeln!(out, "content.truncated: {}", self.content_truncated);
         // The anchor the slice used, not the one it asked for: a payload assembler that only
-        // sees this block must be able to report where the body starts (spec §2.4).
-        if let Some(anchor) = self.body_anchor {
+        // sees this block must be able to report where the body starts (spec §2.4). The head is
+        // the default and needs no line.
+        if let Some(anchor) = self
+            .body_anchor
+            .filter(|anchor| *anchor != BodyAnchor::Head)
+        {
             let _ = writeln!(out, "content.anchor: {}", anchor_label(anchor));
         }
         for (index, issue) in self.resolved_issues().iter().enumerate() {
@@ -820,7 +775,10 @@ impl ReaderReport {
                 metadata(&issue.message, MAX_METADATA_CHARS)
             );
         }
-        out.push_str("---\n");
+        out.push_str(
+            "---
+",
+        );
         out.push_str(&self.content);
         out
     }
@@ -854,14 +812,6 @@ impl ReaderReport {
             None
         } else {
             self.saved
-        }
-    }
-
-    fn resolved_dirty_source(&self) -> &str {
-        if self.dirty_source.as_deref() == Some("title-marker") && !self.title_marker_applies() {
-            "none"
-        } else {
-            self.dirty_source.as_deref().unwrap_or("none")
         }
     }
 
@@ -982,10 +932,6 @@ pub fn anchor_label(anchor: BodyAnchor) -> String {
 }
 
 fn write_fields(out: &mut String, prefix: &str, fields: &[ReaderField]) {
-    if fields.is_empty() {
-        let _ = writeln!(out, "{prefix}: unknown");
-        return;
-    }
     for field in fields {
         let _ = writeln!(
             out,
@@ -1016,14 +962,6 @@ fn field_name(value: &str) -> String {
         out.push('_');
     }
     out
-}
-
-fn confidence_name(confidence: Confidence) -> &'static str {
-    match confidence {
-        Confidence::High => "high",
-        Confidence::Medium => "medium",
-        Confidence::Low => "low",
-    }
 }
 
 /// The kebab-case name of an issue kind in the block's `issue.<n>.<kind>` lines. Public so a
@@ -1561,8 +1499,11 @@ mod tests {
         let (body, _) = report.slice_body(BodyAnchor::Head, TextBudget::from_tokens(3));
         assert_eq!(body, "中文abcd");
         let text = report.render();
-        assert!(text.contains("content.tokens: 3"), "{text}");
-        assert!(text.contains("content.included_chars: 6"), "{text}");
+        assert_eq!(text.split_once("---\n").unwrap().1, "中文abcd");
+        assert!(text.contains("content.chars: 8"), "{text}");
+        assert!(text.contains("content.truncated: true"), "{text}");
+        assert!(!text.contains("content.tokens"), "{text}");
+        assert!(!text.contains("content.included_chars"), "{text}");
     }
 
     #[test]
@@ -1671,20 +1612,30 @@ mod tests {
     fn the_block_has_the_stable_fields_and_content_window() {
         let text = report().render();
         let (metadata, content) = text.split_once("---\n").unwrap();
-        assert!(metadata.contains("schema: tweakie.multimedia-reader/0.1"));
-        assert!(metadata.contains("kind: pdf"));
+        assert!(metadata.contains("schema: tweakie.multimedia-reader/0.2"));
         assert!(metadata.contains("locator.type: file"));
         assert!(metadata.contains("locator.value: file:///tmp/paper.pdf"));
-        assert!(metadata.contains("locator.confidence: high"));
         assert!(metadata.contains("position.page: 3"));
         assert!(metadata.contains("position.pages: 12"));
         assert!(metadata.contains("attention.selection: the highlighted sentence"));
         assert!(metadata.contains("content.freshness: saved"));
-        assert!(metadata.contains("content.origin: file"));
-        assert!(metadata.contains("content.position_alignment: same-source"));
-        assert!(metadata.contains("content.chars: 15"));
-        assert!(metadata.contains("content.included_chars: 15"));
-        assert!(metadata.contains("content.truncated: false"));
+        // Machine-side fields and neutral defaults are not repeated to the model (#589).
+        for omitted in [
+            "kind:",
+            "app.id:",
+            "source.saved:",
+            "source.dirty_source:",
+            "locator.confidence:",
+            "content.origin:",
+            "content.position_alignment:",
+            "content.chars:",
+            "content.included_chars:",
+            "content.tokens:",
+            "content.truncated:",
+            "content.anchor:",
+        ] {
+            assert!(!metadata.contains(omitted), "{omitted}: {metadata}");
+        }
         assert_eq!(content, "page three text");
     }
 
@@ -1735,10 +1686,16 @@ mod tests {
     }
 
     #[test]
-    fn empty_position_and_attention_are_explicit() {
+    fn empty_position_attention_and_locator_are_omitted() {
         let text = ReaderReport::new(ReaderKind::Audio, ReaderLocator::none()).render();
-        assert!(text.contains("position: unknown"));
-        assert!(text.contains("attention: unknown"));
+        assert!(!text.contains("position"), "{text}");
+        assert!(!text.contains("attention"), "{text}");
+        assert!(!text.contains("locator."), "{text}");
+        assert!(
+            text.starts_with("schema: tweakie.multimedia-reader/0.2\n"),
+            "{text}"
+        );
+        assert!(text.contains("content.freshness: unknown"), "{text}");
     }
 
     #[test]
@@ -1748,8 +1705,8 @@ mod tests {
             .render();
         let (metadata, content) = text.split_once("---\n").unwrap();
         assert!(metadata.contains("content.chars: 6"));
-        assert!(metadata.contains("content.included_chars: 4"));
         assert!(metadata.contains("content.truncated: true"));
+        assert!(!metadata.contains("content.included_chars"));
         assert_eq!(content, "abc…");
     }
 
@@ -1776,9 +1733,8 @@ mod tests {
             .content_window(content, usize::MAX)
             .render();
         let (metadata, body) = text.split_once("---\n").unwrap();
-        assert!(metadata.contains(&format!(
-            "content.included_chars: {MAX_INLINE_CONTENT_CHARS}"
-        )));
+        assert!(metadata.contains(&format!("content.chars: {}", MAX_INLINE_CONTENT_CHARS + 10)));
+        assert!(metadata.contains("content.truncated: true"));
         assert_eq!(body.chars().count(), MAX_INLINE_CONTENT_CHARS);
     }
 
@@ -1791,7 +1747,7 @@ mod tests {
             text.contains("issue.0.failed: timeout kind: audio"),
             "{text}"
         );
-        assert_eq!(text.matches("\nkind:").count(), 1, "{text}");
+        assert_eq!(text.matches("\nkind:").count(), 0, "{text}");
     }
 
     #[test]
@@ -1853,21 +1809,20 @@ mod tests {
     }
 
     #[test]
-    fn source_lines_are_always_present() {
-        let text = ReaderReport::new(ReaderKind::Audio, ReaderLocator::none()).render();
-        assert!(text.contains("source.saved: unknown"), "{text}");
-        assert!(text.contains("source.dirty_source: none"), "{text}");
+    fn freshness_line_is_always_present_and_source_lines_are_not() {
+        let empty = ReaderReport::new(ReaderKind::Audio, ReaderLocator::none());
+        assert_eq!(empty.resolved_saved(), None);
+        let text = empty.render();
+        assert!(text.contains("content.freshness: unknown"), "{text}");
+        assert!(!text.contains("source."), "{text}");
 
-        let text = report().render();
-        assert!(
-            text.contains("source.saved: true"),
-            "a recorded opener flag is reported"
-        );
-        assert!(
-            text.contains("source.dirty_source: test-opener.Saved"),
-            "{text}"
-        );
+        let report = report();
+        assert_eq!(report.resolved_saved(), Some(true));
+        assert_eq!(report.dirty_source.as_deref(), Some("test-opener.Saved"));
+        let text = report.render();
         assert!(text.contains("content.freshness: saved"), "{text}");
+        assert!(!text.contains("source.saved"), "{text}");
+        assert!(!text.contains("source.dirty_source"), "{text}");
     }
 
     #[test]
@@ -1875,27 +1830,27 @@ mod tests {
         // `Saved` means "the opener says the file matches"; without the opener flag that claim
         // has no basis, exactly like `Live` without an app-live origin.
         for freshness in [Freshness::Saved, Freshness::Live] {
-            let text = ReaderReport::new(ReaderKind::Pdf, ReaderLocator::file("/tmp/paper.pdf"))
+            let report = ReaderReport::new(ReaderKind::Pdf, ReaderLocator::file("/tmp/paper.pdf"))
                 .origin(ContentOrigin::File)
-                .freshness(freshness)
-                .render();
+                .freshness(freshness);
+            assert_eq!(report.resolved_saved(), None, "{freshness:?}");
+            let text = report.render();
             assert!(
                 text.contains("content.freshness: unknown"),
                 "{freshness:?}: {text}"
             );
-            assert!(text.contains("source.saved: unknown"), "{text}");
         }
     }
 
     #[test]
     fn a_title_marker_makes_a_file_result_stale_with_one_note() {
-        let text = ReaderReport::new(ReaderKind::Pdf, ReaderLocator::file("/tmp/paper.pdf"))
+        let report = ReaderReport::new(ReaderKind::Pdf, ReaderLocator::file("/tmp/paper.pdf"))
             .origin(ContentOrigin::File)
             .freshness(Freshness::Saved)
-            .source_title(Some("paper.pdf * - Reader"))
-            .render();
-        assert!(text.contains("source.saved: false"), "{text}");
-        assert!(text.contains("source.dirty_source: title-marker"), "{text}");
+            .source_title(Some("paper.pdf * - Reader"));
+        assert_eq!(report.resolved_saved(), Some(false));
+        assert_eq!(report.dirty_source.as_deref(), Some("title-marker"));
+        let text = report.render();
         assert!(text.contains("content.freshness: stale"), "{text}");
         assert_eq!(text.matches(STALE_NOTE).count(), 1, "{text}");
         assert!(text.contains("issue.0.downgraded:"), "{text}");
@@ -1917,40 +1872,37 @@ mod tests {
 
     #[test]
     fn a_clean_title_does_not_prove_the_file_matches() {
-        let text = ReaderReport::new(ReaderKind::Pdf, ReaderLocator::file("/tmp/paper.pdf"))
+        let report = ReaderReport::new(ReaderKind::Pdf, ReaderLocator::file("/tmp/paper.pdf"))
             .origin(ContentOrigin::File)
-            .source_title(Some("paper.pdf - Reader"))
-            .render();
-        assert!(text.contains("source.saved: unknown"), "{text}");
-        assert!(text.contains("source.dirty_source: none"), "{text}");
+            .source_title(Some("paper.pdf - Reader"));
+        assert_eq!(report.resolved_saved(), None);
+        assert!(report.dirty_source.is_none());
+        let text = report.render();
         assert!(text.contains("content.freshness: unknown"), "{text}");
         assert!(!text.contains(STALE_NOTE), "{text}");
     }
 
     #[test]
     fn an_opener_flag_wins_over_the_default_and_marks_a_dirty_file_stale() {
-        let text = ReaderReport::new(ReaderKind::Document, ReaderLocator::file("/tmp/a.docx"))
+        let report = ReaderReport::new(ReaderKind::Document, ReaderLocator::file("/tmp/a.docx"))
             .origin(ContentOrigin::File)
             .source_state(Some(false), "office-com.Saved")
-            .source_title(Some("a.docx - Word"))
-            .render();
-        assert!(text.contains("source.saved: false"), "{text}");
-        assert!(
-            text.contains("source.dirty_source: office-com.Saved"),
-            "{text}"
-        );
+            .source_title(Some("a.docx - Word"));
+        assert_eq!(report.resolved_saved(), Some(false));
+        assert_eq!(report.dirty_source.as_deref(), Some("office-com.Saved"));
+        let text = report.render();
         assert!(text.contains("content.freshness: stale"), "{text}");
         assert!(text.contains(STALE_NOTE), "{text}");
     }
 
     #[test]
     fn live_content_is_current_even_when_the_buffer_is_dirty() {
-        let text = ReaderReport::new(ReaderKind::Document, ReaderLocator::unsaved("draft"))
+        let report = ReaderReport::new(ReaderKind::Document, ReaderLocator::unsaved("draft"))
             .origin(ContentOrigin::AppLive)
             .source_state(Some(false), "wps-com.Saved")
-            .source_title(Some("draft * - Writer"))
-            .render();
-        assert!(text.contains("source.saved: false"), "{text}");
+            .source_title(Some("draft * - Writer"));
+        assert_eq!(report.resolved_saved(), Some(false));
+        let text = report.render();
         assert!(text.contains("content.freshness: live"), "{text}");
         assert!(!text.contains(STALE_NOTE), "{text}");
     }
@@ -1966,23 +1918,22 @@ mod tests {
     }
 
     #[test]
-    fn a_live_handle_is_emitted_with_its_validation_fields() {
-        let text = ReaderReport::new(ReaderKind::Video, ReaderLocator::none())
+    fn a_live_handle_is_kept_for_validation_but_not_rendered() {
+        let report = ReaderReport::new(ReaderKind::Video, ReaderLocator::none())
             .origin(ContentOrigin::AppLive)
             .live(LiveHandle {
                 app_id: Some("app.example".into()),
                 pid: 42,
                 window: Some(driver::WindowId(0x1a2b)),
                 process_started_at: Some(133_000),
-            })
-            .render();
-        assert!(text.contains("handle.live.type: live"), "{text}");
-        assert!(text.contains("handle.live.pid: 42"), "{text}");
-        assert!(text.contains("handle.live.window: 6699"), "{text}");
-        assert!(
-            text.contains("handle.live.process_started_at: 133000"),
-            "{text}"
-        );
+            });
+        let live = report.live.as_ref().expect("the handle is kept");
+        assert_eq!(live.pid, 42);
+        assert_eq!(live.window, Some(driver::WindowId(0x1a2b)));
+        assert_eq!(live.process_started_at, Some(133_000));
+        let text = report.render();
+        assert!(!text.contains("handle.live."), "{text}");
+        assert!(text.contains("content.freshness: live"), "{text}");
     }
 
     #[test]
@@ -1998,17 +1949,16 @@ mod tests {
             })
             .render();
         assert!(!text.contains("handle.live."), "{text}");
-        assert!(text.contains("content.origin: file"), "{text}");
+        assert!(text.contains("content.freshness: saved"), "{text}");
     }
 
     #[test]
     fn a_title_marker_on_a_non_file_report_is_ignored() {
         // Media titles routinely contain `•`; it is not evidence of an unsaved file.
-        let text = ReaderReport::new(ReaderKind::Audio, ReaderLocator::url("https://music.test"))
-            .source_title(Some("Song • Artist"))
-            .render();
-        assert!(text.contains("source.saved: unknown"), "{text}");
-        assert!(text.contains("source.dirty_source: none"), "{text}");
+        let report = ReaderReport::new(ReaderKind::Audio, ReaderLocator::url("https://music.test"))
+            .source_title(Some("Song • Artist"));
+        assert_eq!(report.resolved_saved(), None);
+        let text = report.render();
         assert!(text.contains("content.freshness: unknown"), "{text}");
         assert!(!text.contains(STALE_NOTE), "{text}");
     }
@@ -2016,44 +1966,37 @@ mod tests {
     #[test]
     fn a_title_marker_on_file_backed_media_is_ignored() {
         // A local media reader names a file, but a player title is not a document title.
-        let text = ReaderReport::new(ReaderKind::Audio, ReaderLocator::file("/music/song.mp3"))
+        let report = ReaderReport::new(ReaderKind::Audio, ReaderLocator::file("/music/song.mp3"))
             .origin(ContentOrigin::File)
-            .source_title(Some("Song • Artist"))
-            .render();
-        assert!(text.contains("source.saved: unknown"), "{text}");
-        assert!(text.contains("source.dirty_source: none"), "{text}");
+            .source_title(Some("Song • Artist"));
+        assert_eq!(report.resolved_saved(), None);
+        let text = report.render();
         assert!(text.contains("content.freshness: unknown"), "{text}");
         assert!(!text.contains(STALE_NOTE), "{text}");
     }
 
     #[test]
     fn a_title_marker_on_an_unsaved_live_document_is_kept() {
-        let text = ReaderReport::new(ReaderKind::Document, ReaderLocator::unsaved("draft"))
+        let report = ReaderReport::new(ReaderKind::Document, ReaderLocator::unsaved("draft"))
             .origin(ContentOrigin::AppLive)
-            .source_title(Some("draft * - Writer"))
-            .render();
-        assert!(text.contains("source.saved: false"), "{text}");
-        assert!(text.contains("source.dirty_source: title-marker"), "{text}");
-        assert!(text.contains("content.freshness: live"), "{text}");
+            .source_title(Some("draft * - Writer"));
+        assert_eq!(report.resolved_saved(), Some(false));
+        assert_eq!(report.dirty_source.as_deref(), Some("title-marker"));
+        assert!(report.render().contains("content.freshness: live"));
     }
 
     #[test]
     fn a_browser_title_separator_does_not_make_a_web_page_dirty() {
         // `•` separates many browser titles; a URL page has no saved copy to be stale.
         for origin in [ContentOrigin::AppLive, ContentOrigin::None] {
-            let text = ReaderReport::new(
+            let report = ReaderReport::new(
                 ReaderKind::WebPage,
                 ReaderLocator::url("https://music.test/song"),
             )
             .origin(origin)
-            .source_title(Some("Song • Artist - Chrome"))
-            .render();
-            assert!(text.contains("source.saved: unknown"), "{origin:?}: {text}");
-            assert!(
-                text.contains("source.dirty_source: none"),
-                "{origin:?}: {text}"
-            );
-            assert!(!text.contains(STALE_NOTE), "{origin:?}: {text}");
+            .source_title(Some("Song • Artist - Chrome"));
+            assert_eq!(report.resolved_saved(), None, "{origin:?}");
+            assert!(!report.render().contains(STALE_NOTE), "{origin:?}");
         }
     }
 
@@ -2061,36 +2004,33 @@ mod tests {
     fn a_named_file_is_stale_even_when_the_origin_was_not_set() {
         // The saved line and the freshness line must use the same file-backed notion.
         let opener = ReaderReport::new(ReaderKind::Document, ReaderLocator::file("/tmp/a.docx"))
-            .source_state(Some(false), "office-com.Saved")
-            .render();
-        assert!(opener.contains("content.origin: none"), "{opener}");
-        assert!(opener.contains("source.saved: false"), "{opener}");
+            .source_state(Some(false), "office-com.Saved");
+        assert_eq!(opener.resolved_saved(), Some(false));
+        let opener = opener.render();
         assert!(opener.contains("content.freshness: stale"), "{opener}");
         assert_eq!(opener.matches(STALE_NOTE).count(), 1, "{opener}");
 
         let marker = ReaderReport::new(ReaderKind::Pdf, ReaderLocator::file("/tmp/paper.pdf"))
             .source_title(Some("paper.pdf *"))
             .render();
-        assert!(marker.contains("content.origin: none"), "{marker}");
         assert!(marker.contains("content.freshness: stale"), "{marker}");
         assert_eq!(marker.matches(STALE_NOTE).count(), 1, "{marker}");
     }
 
     #[test]
-    fn an_unstamped_handle_says_unknown_instead_of_zero() {
-        let text = ReaderReport::new(ReaderKind::Video, ReaderLocator::none())
+    fn an_unstamped_handle_is_not_rendered() {
+        let report = ReaderReport::new(ReaderKind::Video, ReaderLocator::none())
             .origin(ContentOrigin::AppLive)
             .live(LiveHandle {
                 app_id: None,
                 pid: 42,
                 window: None,
                 process_started_at: None,
-            })
-            .render();
-        assert!(text.contains("handle.live.window: unknown"), "{text}");
-        assert!(
-            text.contains("handle.live.process_started_at: unknown"),
-            "{text}"
-        );
+            });
+        let live = report.live.as_ref().expect("the handle is kept");
+        assert_eq!(live.window, None);
+        assert_eq!(live.process_started_at, None);
+        let text = report.render();
+        assert!(!text.contains("handle.live."), "{text}");
     }
 }

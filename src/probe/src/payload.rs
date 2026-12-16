@@ -79,8 +79,10 @@ pub fn assemble_payload(
 
 /// Rebuild the payload's reader part from one reader `Evidence` item. The registry consumes the
 /// `ReaderReport` into the rendered block before it returns, so the block is the structured
-/// record that survives; every field is read from it, including the anchor the slice used
-/// (`content.anchor`). `None` when the item did not come from a reader or is not a reader block.
+/// record that survives. Trimmed blocks omit neutral defaults (#589): a missing locator is
+/// `none`/empty, missing `content.chars` is the body's own length, missing
+/// `content.truncated` is false and a missing `content.anchor` is the head. `None` when the
+/// item did not come from a reader or is not a reader block.
 pub fn reader_part(evidence: &Evidence) -> Option<ReaderPart> {
     // The block format is plain text, so any captured text can imitate it: a page, a selection or
     // a document draft carrying the schema line must not become the reader part, and its length
@@ -90,12 +92,12 @@ pub fn reader_part(evidence: &Evidence) -> Option<ReaderPart> {
         return None;
     };
     let (metadata, body) = reader_block(text)?;
-    let mut locator_kind = None;
-    let mut locator_value = None;
+    let mut locator_kind = "none".to_owned();
+    let mut locator_value = String::new();
     let mut position = Vec::new();
     let mut attention = Vec::new();
     let mut freshness = Freshness::Unknown;
-    let mut total_chars = 0;
+    let mut total_chars = None;
     let mut truncated = false;
     let mut anchor = BodyAnchor::Head;
     for line in metadata.lines() {
@@ -103,10 +105,10 @@ pub fn reader_part(evidence: &Evidence) -> Option<ReaderPart> {
             continue;
         };
         match key {
-            "locator.type" => locator_kind = Some(value.to_owned()),
-            "locator.value" => locator_value = Some(value.to_owned()),
+            "locator.type" => locator_kind = value.to_owned(),
+            "locator.value" => locator_value = value.to_owned(),
             "content.freshness" => freshness = parse_freshness(value),
-            "content.chars" => total_chars = value.trim().parse().unwrap_or(0),
+            "content.chars" => total_chars = value.trim().parse().ok(),
             "content.truncated" => truncated = value.trim() == "true",
             "content.anchor" => anchor = parse_anchor(value).unwrap_or(BodyAnchor::Head),
             _ => {
@@ -120,12 +122,12 @@ pub fn reader_part(evidence: &Evidence) -> Option<ReaderPart> {
     }
     Some(ReaderPart {
         tool: evidence.provenance.tool.clone(),
-        locator: (locator_kind?, locator_value?),
+        locator: (locator_kind, locator_value),
         position,
         attention,
         freshness,
         body: body.to_owned(),
-        total_chars,
+        total_chars: total_chars.unwrap_or_else(|| body.chars().count()),
         truncated,
         anchor,
     })
@@ -450,6 +452,38 @@ mod tests {
         assert_eq!(part.total_chars, 25);
         assert!(!part.truncated);
         assert_eq!(part.anchor, BodyAnchor::Viewport { scroll_pct: 0.4 });
+    }
+
+    #[test]
+    fn a_trimmed_reader_block_parses_with_neutral_defaults() {
+        let report = ReaderReport::new(ReaderKind::ScreenText, ReaderLocator::none())
+            .origin(protocols::api::ContentOrigin::AppLive)
+            .freshness(ProtocolFreshness::Live)
+            .content_window("body", 1024);
+        let evidence = report.into_evidence(EvidenceHandle("reader-0".into()), Duration::ZERO);
+        let part = reader_part(&evidence).expect("a trimmed reader block");
+        assert_eq!(part.locator, ("none".into(), String::new()));
+        assert!(part.position.is_empty());
+        assert!(part.attention.is_empty());
+        assert_eq!(part.freshness, Freshness::Live);
+        assert_eq!(part.body, "body");
+        assert_eq!(part.total_chars, 4);
+        assert!(!part.truncated);
+        assert_eq!(part.anchor, BodyAnchor::Head);
+    }
+
+    #[test]
+    fn a_truncated_trimmed_block_keeps_its_total_char_count() {
+        let report = ReaderReport::new(ReaderKind::WebPage, ReaderLocator::url("https://x.test"))
+            .freshness(ProtocolFreshness::Unknown)
+            .content_window("abcdef", 4);
+        let evidence = report.into_evidence(EvidenceHandle("reader-0".into()), Duration::ZERO);
+        let part = reader_part(&evidence).expect("a truncated reader block");
+        assert_eq!(part.locator, ("url".into(), "https://x.test".into()));
+        assert_eq!(part.body, "abc…");
+        assert_eq!(part.total_chars, 6);
+        assert!(part.truncated);
+        assert_eq!(part.anchor, BodyAnchor::Head);
     }
 
     fn text_evidence(text: &str) -> Evidence {

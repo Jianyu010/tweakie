@@ -1622,7 +1622,13 @@ mod tests {
             Some(transcriber.clone()),
         );
         let text = read(&reader, &context(Some(&audio), None));
-        assert!(text.contains("kind: audio"), "{text}");
+        assert!(
+            !text.contains(
+                "
+kind:"
+            ),
+            "{text}"
+        );
         assert!(
             text.contains(&format!("locator.value: {}", audio.display())),
             "{text}"
@@ -1635,11 +1641,8 @@ mod tests {
         assert!(text.contains("transcript.channel: file"), "{text}");
         assert!(text.contains("transcript.segments: 4"), "{text}");
         assert!(text.contains("transcript.language: en"), "{text}");
-        assert!(text.contains("content.origin: file"), "{text}");
-        assert!(
-            text.contains("content.position_alignment: same-source"),
-            "{text}"
-        );
+        assert!(!text.contains("content.origin"), "{text}");
+        assert!(!text.contains("content.position_alignment"), "{text}");
         assert!(
             text.contains("[00:00:05.000 --> 00:00:07.000] first"),
             "{text}"
@@ -1725,10 +1728,7 @@ mod tests {
         assert!(text.contains("position.position_source: smtc"), "{text}");
         assert!(text.contains("position.position_s: 42.000"), "{text}");
         assert!(text.contains("position.duration_s: 300.000"), "{text}");
-        assert!(
-            text.contains("content.position_alignment: cross-source"),
-            "{text}"
-        );
+        assert!(!text.contains("content.position_alignment"), "{text}");
     }
 
     #[test]
@@ -1743,8 +1743,14 @@ mod tests {
         assert!(reader.applies(&context));
 
         let text = read(&reader, &context);
-        assert!(text.contains("kind: audio"), "{text}");
-        assert!(text.contains("locator.type: none"), "{text}");
+        assert!(
+            !text.contains(
+                "
+kind:"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("locator."), "{text}");
         assert!(text.contains("position.state: playing"), "{text}");
         assert!(text.contains("position.position_source: smtc"), "{text}");
         assert!(text.contains("position.position_s: 42.000"), "{text}");
@@ -2294,7 +2300,13 @@ mod tests {
         let EvidenceContent::Text(text) = &evidence.content else {
             panic!("expected text evidence");
         };
-        assert!(text.contains("kind: audio"), "{text}");
+        assert!(
+            !text.contains(
+                "
+kind:"
+            ),
+            "{text}"
+        );
         assert!(text.contains("second"), "{text}");
     }
 }

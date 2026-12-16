@@ -1204,7 +1204,13 @@ mod tests {
         let reader = PdfReader::with_page_provider(Arc::new(FixedPage(Some(2))));
         let report = read(&reader, &context);
         let text = text_of(&report);
-        assert!(text.contains("kind: pdf"), "{text}");
+        assert!(
+            !text.contains(
+                "
+kind:"
+            ),
+            "{text}"
+        );
         assert!(text.contains("locator.type: file"), "{text}");
         assert!(text.contains("position.page: 2"), "{text}");
         assert!(text.contains("position.pages: 2"), "{text}");
@@ -1212,10 +1218,7 @@ mod tests {
         assert!(text.contains("position.author: Tweakie tests"), "{text}");
         assert!(text.contains("second page"), "{text}");
         assert!(!text.contains("first page"), "{text}");
-        assert!(
-            text.contains("content.position_alignment: cross-source"),
-            "{text}"
-        );
+        assert!(!text.contains("content.position_alignment"), "{text}");
         assert!(!text.contains("issue."), "{text}");
     }
 
@@ -1257,7 +1260,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("does not download"), "{text}");
-        assert!(text.contains("position: unknown"), "{text}");
+        assert!(!text.contains("\nposition."), "{text}");
     }
 
     #[test]
@@ -1337,7 +1340,7 @@ mod tests {
 
         let reader = PdfReader::with_page_provider(Arc::new(UnattestedPathPage));
         let text = text_of(&read(&reader, &live_context()));
-        assert!(text.contains("locator.type: none"), "{text}");
+        assert!(!text.contains("locator."), "{text}");
         assert!(text.contains("position.page: 2"), "{text}");
         assert!(text.contains("position.pages: 7"), "{text}");
         assert!(text.contains("not the file named"), "{text}");
@@ -1669,7 +1672,7 @@ mod tests {
         let report = read(&PdfReader::new(), &context_for(&path));
         let text = text_of(&report);
         assert!(text.contains("locator.type: file"), "{text}");
-        assert!(text.contains("content.origin: file-locator"), "{text}");
+        assert!(!text.contains("content.origin"), "{text}");
         assert!(text.contains("the PDF file could not be opened"), "{text}");
     }
 
@@ -1718,7 +1721,7 @@ mod tests {
         let report = read(&PdfReader::new(), &context_for(&path));
         let text = text_of(&report);
         assert!(text.contains("locator.type: file"), "{text}");
-        assert!(text.contains("content.origin: file-locator"), "{text}");
+        assert!(!text.contains("content.origin"), "{text}");
         assert!(text.contains("larger than 64 MiB"), "{text}");
     }
 
@@ -1799,7 +1802,7 @@ mod tests {
         let report = read(&PdfReader::new(), &context_for(&directory));
         let text = text_of(&report);
         assert!(text.contains("not a regular file"), "{text}");
-        assert!(text.contains("content.origin: file-locator"), "{text}");
+        assert!(!text.contains("content.origin"), "{text}");
         let _ = std::fs::remove_dir(&directory);
     }
 

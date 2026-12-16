@@ -41,7 +41,7 @@ use super::live::{document_identity, fresh_guards, run_bounded, target_path};
 mod com;
 mod pdf;
 
-/// The opener property the saved flag comes from; rendered as `source.dirty_source`.
+/// The opener property the saved flag comes from; recorded as the report's dirty source.
 pub const WPS_DIRTY_SOURCE: &str = "wps-com.Saved";
 
 /// The longest a single live read may wait for WPS, even without a caller deadline.

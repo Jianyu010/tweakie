@@ -59,7 +59,7 @@ pub use excel_edit::{
     ExcelUndoReceipt, MAX_EXCEL_FILL_CELLS,
 };
 
-/// The opener property the saved flag comes from; rendered as `source.dirty_source`.
+/// The opener property the saved flag comes from; recorded as the report's dirty source.
 pub const OFFICE_DIRTY_SOURCE: &str = "office-com.Saved";
 
 /// The longest a single live read may wait for Office, even without a caller deadline.

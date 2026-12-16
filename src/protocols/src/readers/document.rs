@@ -2438,14 +2438,12 @@ mod tests {
         let report = read(&reader, &context);
         assert_eq!(field(&report, "locator.type"), "unsaved");
         assert_eq!(field(&report, "locator.value"), "Document1");
-        assert_eq!(field(&report, "locator.confidence"), "low");
         assert_eq!(field(&report, "position.page"), "2");
         assert_eq!(field(&report, "position.pages"), "7");
         assert_eq!(field(&report, "position.selection"), "range 1..4");
-        assert_eq!(field(&report, "source.saved"), "false");
-        assert_eq!(field(&report, "source.dirty_source"), "office-com.Saved");
-        assert_eq!(field(&report, "content.origin"), "none");
-        assert_eq!(field(&report, "content.chars"), "0");
+        assert!(content(&report).is_empty(), "{report}");
+        assert!(!report.contains("locator.confidence"), "{report}");
+        assert!(!report.contains("source."), "{report}");
         assert!(
             report.contains("the document has no saved file"),
             "{report}"
@@ -2487,8 +2485,7 @@ mod tests {
         );
         assert_eq!(field(&report, "position.format"), "docx");
         assert_eq!(field(&report, "position.page"), "3");
-        assert_eq!(field(&report, "source.saved"), "true");
-        assert_eq!(field(&report, "content.origin"), "file");
+        assert_eq!(field(&report, "content.freshness"), "saved");
     }
 
     #[test]
@@ -2509,7 +2506,7 @@ mod tests {
         assert_eq!(field(&report, "locator.type"), "file");
         assert_eq!(field(&report, "position.format"), "docm");
         assert_eq!(field(&report, "position.page"), "2");
-        assert_eq!(field(&report, "content.origin"), "none");
+        assert!(content(&report).is_empty(), "{report}");
         assert!(report.contains("is not one the reader parses"), "{report}");
     }
 
@@ -2529,7 +2526,7 @@ mod tests {
             field(&report, "locator.value"),
             "https://example.sharepoint.com/report.docx"
         );
-        assert_eq!(field(&report, "source.saved"), "true");
+        assert_eq!(field(&report, "content.freshness"), "saved");
         assert!(
             !report.contains("the document has no saved file"),
             "{report}"
@@ -2579,8 +2576,7 @@ mod tests {
         }));
         let reader = DocumentReader::with_position_provider(Arc::new(provider));
         let report = read(&reader, &live_only_context());
-        assert_eq!(field(&report, "locator.type"), "none");
-        assert_eq!(field(&report, "source.saved"), "true");
+        assert!(!report.contains("locator."), "{report}");
         assert!(
             report.contains("did not report the document's location"),
             "{report}"
@@ -2624,7 +2620,7 @@ mod tests {
         let reader = DocumentReader::with_position_provider(Arc::new(provider));
         let report = read(&reader, &url_context(url));
         assert_eq!(field(&report, "position.page"), "5");
-        assert_eq!(field(&report, "source.saved"), "false");
+        assert_eq!(field(&report, "content.freshness"), "stale");
         assert!(
             !report.contains("does not match the focused document"),
             "{report}"
@@ -2651,7 +2647,7 @@ mod tests {
             report.contains("does not match the focused document"),
             "{report}"
         );
-        assert_eq!(field(&report, "source.saved"), "unknown");
+        assert_eq!(field(&report, "content.freshness"), "unknown");
         assert!(
             report
                 .lines()
@@ -2676,7 +2672,7 @@ mod tests {
             report.contains("does not match the focused document"),
             "{report}"
         );
-        assert_eq!(field(&report, "source.saved"), "unknown");
+        assert_eq!(field(&report, "content.freshness"), "unknown");
     }
 
     #[test]
@@ -2694,20 +2690,17 @@ mod tests {
             report.contains("does not match the focused document"),
             "{report}"
         );
-        assert_eq!(field(&report, "source.saved"), "unknown");
+        assert_eq!(field(&report, "content.freshness"), "unknown");
     }
 
     #[test]
     fn a_text_document_reports_content_format_and_line_count() {
         let doc = temp_doc("notes.txt", b"one\ntwo\nthree");
         let report = read(&DocumentReader::new(), &context_for(&doc.path));
-        assert_eq!(field(&report, "kind"), "document");
         assert_eq!(field(&report, "position.format"), "txt");
         assert_eq!(field(&report, "position.line_count"), "3");
         assert!(content(&report).contains("one\ntwo\nthree"), "{report}");
         assert_eq!(field(&report, "content.freshness"), "unknown");
-        assert_eq!(field(&report, "source.saved"), "unknown");
-        assert_eq!(field(&report, "content.origin"), "file");
         assert!(
             report.contains("the live document position is unknown"),
             "{report}"
@@ -2792,7 +2785,6 @@ mod tests {
         let report = read(&DocumentReader::new(), &context);
         assert_eq!(field(&report, "locator.type"), "url");
         assert_eq!(field(&report, "locator.value"), "https://host/paper.docx");
-        assert_eq!(field(&report, "content.origin"), "file-locator");
         assert!(report.contains("does not download"), "{report}");
     }
 
@@ -2806,7 +2798,6 @@ mod tests {
             report.contains("the live document position is unknown"),
             "{report}"
         );
-        assert_eq!(field(&report, "content.position_alignment"), "unknown");
     }
 
     #[test]
@@ -2827,10 +2818,6 @@ mod tests {
         assert_eq!(field(&report, "position.page"), "3");
         assert_eq!(field(&report, "position.position_source"), "com");
         assert_eq!(field(&report, "content.freshness"), "saved");
-        assert_eq!(field(&report, "source.saved"), "true");
-        assert_eq!(field(&report, "source.dirty_source"), "office-com.Saved");
-        assert_eq!(field(&report, "content.origin"), "file");
-        assert_eq!(field(&report, "content.position_alignment"), "cross-source");
         assert!(!report.contains("content.freshness: live"), "{report}");
         assert!(
             !report.contains("the live document position is unknown"),
@@ -2860,7 +2847,6 @@ mod tests {
         assert_eq!(field(&report, "position.line_text"), "the caret line");
         assert_eq!(field(&report, "position.position_source"), "uia");
         assert_eq!(field(&report, "content.freshness"), "stale");
-        assert_eq!(field(&report, "source.saved"), "false");
         assert!(!report.contains("content.freshness: live"), "{report}");
     }
 
@@ -2890,7 +2876,6 @@ mod tests {
         assert_eq!(field(&report, "position.outline.1"), "h1 Title");
         assert_eq!(field(&report, "position.outline.2"), "h2 Sub");
         assert!(content(&report).contains("First paragraph"), "{report}");
-        assert_eq!(field(&report, "content.origin"), "file");
     }
 
     #[test]
@@ -2898,7 +2883,6 @@ mod tests {
         let doc = temp_doc("broken.docx", b"not a package");
         let report = read(&DocumentReader::new(), &context_for(&doc.path));
         assert_eq!(field(&report, "locator.type"), "file");
-        assert_eq!(field(&report, "content.origin"), "file-locator");
         assert!(report.contains("ZIP package"), "{report}");
     }
 
@@ -2908,7 +2892,6 @@ mod tests {
         let doc = temp_doc("empty.docx", &bytes);
         let report = read(&DocumentReader::new(), &context_for(&doc.path));
         assert!(report.contains("no word/document.xml"), "{report}");
-        assert_eq!(field(&report, "content.origin"), "file-locator");
     }
 
     #[test]
@@ -2933,10 +2916,9 @@ mod tests {
         let doc = temp_doc("long.docx", &bytes);
         let report = read(&DocumentReader::new(), &context_for(&doc.path));
         assert_eq!(field(&report, "content.truncated"), "true");
-        assert_eq!(
-            field(&report, "content.included_chars"),
-            DOCUMENT_CONTENT_CHARS.to_string()
-        );
+        let total: usize = field(&report, "content.chars").parse().expect("a count");
+        assert!(total >= DOCUMENT_CONTENT_CHARS + 1024, "{total}");
+        assert_eq!(content(&report).chars().count(), DOCUMENT_CONTENT_CHARS);
     }
 
     #[test]
@@ -3126,7 +3108,6 @@ mod tests {
             report.contains("speaker-note parts that could not be read"),
             "{report}"
         );
-        assert_eq!(field(&report, "content.origin"), "file");
     }
 
     #[test]
@@ -3148,7 +3129,6 @@ mod tests {
             report.contains("shared strings could not be parsed"),
             "{report}"
         );
-        assert_eq!(field(&report, "content.origin"), "file");
     }
 
     #[test]
@@ -3180,7 +3160,6 @@ mod tests {
         let doc = temp_doc("secret.docx", &bytes);
         let report = read(&DocumentReader::new(), &context_for(&doc.path));
         assert!(report.contains("encrypted"), "{report}");
-        assert_eq!(field(&report, "content.origin"), "file-locator");
     }
 
     #[test]

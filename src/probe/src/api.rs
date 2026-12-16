@@ -570,10 +570,8 @@ mod tests {
             handle: EvidenceHandle("h-reader".into()),
             tier: Tier::Text,
             content: EvidenceContent::Text(format!(
-                "schema: {}\nkind: webpage\nlocator.type: url\n\
-                 locator.value: https://example.com/login\ncontent.freshness: live\n\
-                 content.origin: live\ncontent.chars: 0\ncontent.included_chars: 0\n\
-                 content.truncated: false\n---\n",
+                "schema: {}\nlocator.type: url\n\
+                 locator.value: https://example.com/login\ncontent.freshness: live\n---\n",
                 protocols::api::READER_BLOCK_SCHEMA
             )),
             provenance: Provenance {

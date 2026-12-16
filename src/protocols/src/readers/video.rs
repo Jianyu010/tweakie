@@ -1771,20 +1771,20 @@ mod tests {
         let text = read(&reader, &context(Some(&video), None));
 
         assert!(
-            text.starts_with("schema: tweakie.multimedia-reader/0.1\n"),
+            text.starts_with(&format!(
+                "schema: {}\n",
+                crate::readers::report::READER_BLOCK_SCHEMA
+            )),
             "{text}"
         );
-        assert!(text.contains("\nkind: video\n"), "{text}");
+        assert!(!text.contains("\nkind:"), "{text}");
         assert!(text.contains("locator.type: file"), "{text}");
         assert!(text.contains("position.position_s: 12.500"), "{text}");
         assert!(text.contains("position.duration_s: 120.000"), "{text}");
         assert!(text.contains("position.position_source: cdp"), "{text}");
         assert!(text.contains("position.state: playing"), "{text}");
         assert!(text.contains("content.freshness: unknown"), "{text}");
-        assert!(
-            text.contains("content.position_alignment: same-source"),
-            "{text}"
-        );
+        assert!(!text.contains("content.position_alignment"), "{text}");
         assert!(text.contains("position.caption.channel: sidecar"), "{text}");
         assert!(text.contains("position.caption.cues: 4"), "{text}");
         assert!(text.contains("position.caption.window_cues: 3"), "{text}");
@@ -1793,7 +1793,7 @@ mod tests {
             text.contains("position.caption.anchor_source: cdp"),
             "{text}"
         );
-        assert!(text.contains("content.truncated: false"), "{text}");
+        assert!(!text.contains("content.truncated"), "{text}");
         assert!(
             text.contains("[00:00:12.000 - 00:00:15.000] second"),
             "{text}"
@@ -1959,10 +1959,7 @@ mod tests {
         assert!(text.contains("position.position_s: 16.831"), "{text}");
         assert!(text.contains("position.estimated: true"), "{text}");
         assert!(text.contains("position.duration_s: 120.000"), "{text}");
-        assert!(
-            text.contains("content.position_alignment: cross-source"),
-            "{text}"
-        );
+        assert!(!text.contains("content.position_alignment"), "{text}");
         let _ = std::fs::remove_file(&sidecar);
     }
 
@@ -2000,10 +1997,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("position.caption.language: en"), "{text}");
-        assert!(
-            text.contains("content.position_alignment: same-source"),
-            "{text}"
-        );
+        assert!(!text.contains("content.position_alignment"), "{text}");
         assert!(text.contains("second"), "{text}");
         assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -2251,7 +2245,8 @@ mod tests {
         let reader = reader_with_state(media_state(12.0, true, 4, file_url(&video)));
         let text = read(&reader, &context(Some(&video), None));
         assert!(text.contains("position.position_s: 12.000"), "{text}");
-        assert!(text.contains("content.chars: 0"), "{text}");
+        assert!(text.split_once("---\n").unwrap().1.is_empty(), "{text}");
+        assert!(!text.contains("content.chars"), "{text}");
         assert!(text.contains("no caption track or sidecar"), "{text}");
         assert!(text.contains("issue.0.downgraded"), "{text}");
     }
@@ -2424,7 +2419,13 @@ mod tests {
         let EvidenceContent::Text(text) = &evidence.content else {
             panic!("expected text evidence");
         };
-        assert!(text.contains("kind: video"), "{text}");
+        assert!(
+            !text.contains(
+                "
+kind:"
+            ),
+            "{text}"
+        );
         assert!(text.contains("second"), "{text}");
         let _ = std::fs::remove_file(&sidecar);
     }

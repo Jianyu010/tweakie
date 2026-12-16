@@ -1335,7 +1335,13 @@ mod tests {
         let reader = WebPageReader::with_fetcher(Arc::new(FixedFetch(article_page())));
         let report = read(&reader, &context("https://example.test/article"));
         let text = text_of(&report);
-        assert!(text.contains("kind: webpage"), "{text}");
+        assert!(
+            !text.contains(
+                "
+kind:"
+            ),
+            "{text}"
+        );
         assert!(text.contains("locator.type: url"), "{text}");
         assert!(text.contains("https://example.test/article"), "{text}");
         assert!(text.contains("position.channel: http"), "{text}");
@@ -1350,7 +1356,7 @@ mod tests {
             text.contains("attention.selection: selected text"),
             "{text}"
         );
-        assert!(text.contains("content.origin: none"), "{text}");
+        assert!(!text.contains("content.origin"), "{text}");
         assert!(text.contains("content.freshness: unknown"), "{text}");
     }
 
@@ -1390,7 +1396,8 @@ mod tests {
         assert!(text.contains("https://example.test/private"), "{text}");
         assert!(text.contains("anti-bot wall"), "{text}");
         assert!(!text.contains("Sign in to continue"), "{text}");
-        assert!(text.contains("content.chars: 0"), "{text}");
+        assert!(text.split_once("---\n").unwrap().1.is_empty(), "{text}");
+        assert!(!text.contains("content.chars"), "{text}");
     }
 
     #[test]
@@ -1451,7 +1458,7 @@ mod tests {
         assert!(text.contains("position.channel: file"), "{text}");
         assert!(text.contains("position.title: Local page"), "{text}");
         assert!(text.contains("local body"), "{text}");
-        assert!(text.contains("content.origin: file"), "{text}");
+        assert!(!text.contains("content.origin"), "{text}");
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1504,12 +1511,9 @@ mod tests {
         let report = read(&reader, &context("https://example.test/article"));
         let text = text_of(&report);
         assert!(text.contains("position.channel: cdp"), "{text}");
-        assert!(text.contains("content.origin: app-live"), "{text}");
+        assert!(!text.contains("content.origin"), "{text}");
         assert!(text.contains("content.freshness: live"), "{text}");
-        assert!(
-            text.contains("content.position_alignment: same-source"),
-            "{text}"
-        );
+        assert!(!text.contains("content.position_alignment"), "{text}");
         assert!(text.contains("attention.selection: picked words"), "{text}");
         assert!(
             text.contains("position.viewport_scroll_pct: 0.2500"),
@@ -1831,7 +1835,7 @@ mod tests {
         assert!(text.contains("https://example.test/private"), "{text}");
         assert!(text.contains("anti-bot wall"), "{text}");
         assert!(!text.contains("Sign in to continue"), "{text}");
-        assert!(text.contains("content.chars: 0"), "{text}");
+        assert!(text.split_once("---\n").unwrap().1.is_empty(), "{text}");
     }
 
     #[test]
@@ -1843,7 +1847,8 @@ mod tests {
         )))));
         let text = text_of(&read(&reader, &context("https://example.test/empty")));
         assert!(text.contains("no readable text"), "{text}");
-        assert!(text.contains("content.chars: 0"), "{text}");
+        assert!(text.split_once("---\n").unwrap().1.is_empty(), "{text}");
+        assert!(!text.contains("content.chars"), "{text}");
     }
 
     #[test]

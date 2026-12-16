@@ -117,22 +117,16 @@ struct Builder {
 }
 
 impl Builder {
-    /// The sensors' read: when, which app and window, the document and URL, the cursor.
+    /// The sensors' read: which app and window, the document and URL (the item's `at` carries
+    /// the capture time).
     fn window(&mut self, packet: &ContextPacket) {
-        let mut lines = vec![format!(
-            "captured_at: {}",
-            common::rfc3339_utc(packet.captured_at)
-        )];
+        // The item's `at` attribute already carries the capture time, and the stable app id
+        // travels on the packet rather than the model-visible text (#589).
+        let mut lines = Vec::new();
         // Every value here comes from another app or a page: one sanitized line each, so a title
         // cannot forge a second `url:` or `document:` line inside the item.
         if let Some(app) = packet.app_name.as_deref().and_then(untrusted) {
-            let id = packet
-                .app_id
-                .as_deref()
-                .and_then(untrusted)
-                .map(|id| format!(" ({id})"))
-                .unwrap_or_default();
-            lines.push(format!("app: {app}{id}"));
+            lines.push(format!("app: {app}"));
         }
         if let Some(title) = packet.window_title.as_deref().and_then(untrusted) {
             lines.push(format!("window_title: {title}"));
@@ -143,10 +137,12 @@ impl Builder {
         if let Some(url) = packet.url.as_deref().and_then(untrusted) {
             lines.push(format!("url: {url}"));
         }
+        // The sensors item owns the app and window title, so its `source` would repeat the
+        // app name already in the body (#589).
         self.text(
             "sensors",
             Some(packet.captured_at),
-            packet.app_name.clone(),
+            None,
             CaptureMethod::Sensor,
             lines.join("\n"),
         );
@@ -161,10 +157,11 @@ impl Builder {
         let clipped = take_prefix(selection, ContextPacket::MAX_SELECTED_TEXT.tokens())
             .0
             .to_owned();
+        // The sensors item beside it already names the app; repeating it as `source` is noise.
         self.text(
             "selected_text",
             Some(packet.captured_at),
-            packet.app_name.clone(),
+            None,
             CaptureMethod::Sensor,
             clipped,
         );
@@ -621,7 +618,9 @@ mod tests {
         let EvidenceContent::Text(text) = &bundle.evidence[0].content else {
             panic!("the window is text");
         };
-        assert!(text.contains("app: Safari (com.apple.Safari)"), "{text}");
+        assert!(text.contains("app: Safari"), "{text}");
+        assert!(!text.contains("com.apple.Safari"), "{text}");
+        assert!(!text.contains("captured_at:"), "{text}");
         assert!(text.contains("window_title: Paper"));
         assert!(text.contains("url: https://example.com/paper"));
         assert!(
@@ -629,10 +628,7 @@ mod tests {
             "the cursor belongs to the screen it is on, not to the metadata"
         );
         assert_eq!(bundle.evidence[0].provenance.tool, "sensors");
-        assert_eq!(
-            bundle.evidence[0].provenance.source.as_deref(),
-            Some("Safari")
-        );
+        assert_eq!(bundle.evidence[0].provenance.source, None);
         assert_eq!(bundle.evidence[0].provenance.at, at(10), "the ask's time");
     }
 
@@ -749,7 +745,7 @@ mod tests {
             captured_at: at(0),
             ..Default::default()
         });
-        assert_eq!(bundle.evidence.len(), 1, "only the metadata item");
+        assert!(bundle.evidence.is_empty(), "no metadata means no item");
     }
 
     #[test]

@@ -184,18 +184,17 @@ impl LiveTextReader {
         // A slice that pushes the body past the bound is cut by `content_window`; mark it
         // truncated too, so the confidence matches what the block shows (#577 review F7).
         let truncated = next.is_some() || text.chars().count() > MAX_TEXT_CHARS;
-        Ok(self.report(context, "wps-com", text, redacted, truncated))
+        Ok(self.report(context, text, redacted, truncated))
     }
 
     fn report(
         &self,
         context: &ReaderContext,
-        channel: &str,
         text: String,
         redacted: bool,
         truncated: bool,
     ) -> ReaderReport {
-        let mut report = base_report(context, channel)
+        let mut report = base_report(context)
             .content_window(text, MAX_TEXT_CHARS)
             .content_already_truncated(truncated)
             .confidence(if truncated {
@@ -240,7 +239,7 @@ impl LiveTextReader {
         if let Some((_, masked)) = &selection {
             redacted |= *masked;
         }
-        let mut report = base_report(context, "uia-document")
+        let mut report = base_report(context)
             .content_window(body, MAX_TEXT_CHARS)
             .content_already_truncated(truncated)
             // Only a window the driver really read from the document end may claim the tail; a
@@ -428,25 +427,53 @@ impl Reader for LiveTextReader {
     }
 }
 
-fn base_report(context: &ReaderContext, channel: &str) -> ReaderReport {
-    ReaderReport::new(ReaderKind::ScreenText, ReaderLocator::none())
-        .position("channel", channel)
-        .position("window", window_name(context))
+fn base_report(context: &ReaderContext) -> ReaderReport {
+    ReaderReport::new(ReaderKind::ScreenText, screen_text_locator(context))
         .freshness(Freshness::Live)
         .origin(ContentOrigin::AppLive)
         .position_alignment(PositionAlignment::SameSource)
 }
 
-/// The window name is the only locator this read has; the content itself is app-live.
-fn window_name(context: &ReaderContext) -> String {
-    context
-        .app
-        .as_ref()
-        .and_then(|app| app.window_title.as_deref())
+/// The locator a screen-text read can offer: the document path when the capture named one,
+/// otherwise the window title as an unsaved document's display name. The app and window title
+/// already ride on the sensors item, so no position lines repeat them (#589).
+fn screen_text_locator(context: &ReaderContext) -> ReaderLocator {
+    if let Some(path) = context
+        .document_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    {
+        return ReaderLocator::file(path);
+    }
+    display_name(context)
+        .map(ReaderLocator::unsaved)
+        .unwrap_or_else(ReaderLocator::none)
+}
+
+/// The window title with a trailing ` - <app name>` suffix stripped. `None` when no title is
+/// available or only the suffix was there.
+fn display_name(context: &ReaderContext) -> Option<String> {
+    let app = context.app.as_ref()?;
+    let title = app
+        .window_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())?;
+    let title = match app
+        .name
+        .as_deref()
         .map(str::trim)
         .filter(|name| !name.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| "unknown".into())
+    {
+        Some(name) => title
+            .strip_suffix(name)
+            .and_then(|head| head.strip_suffix(" - ").or_else(|| head.strip_suffix(" -")))
+            .unwrap_or(title),
+        None => title,
+    };
+    let title = title.trim();
+    (!title.is_empty()).then(|| title.to_owned())
 }
 
 /// The one wording of a miss: the panel shows it and the model reads it, so the status word is
@@ -530,11 +557,11 @@ mod tests {
             text.contains(&format!("schema: {READER_BLOCK_SCHEMA}")),
             "{text}"
         );
-        assert!(text.contains("kind: screen-text"), "{text}");
-        assert!(text.contains("position.channel: uia-document"), "{text}");
-        assert!(text.contains("position.window: Untitled"), "{text}");
+        assert!(text.contains("locator.type: unsaved"), "{text}");
+        assert!(text.contains("locator.value: Untitled"), "{text}");
         assert!(text.contains("content.freshness: live"), "{text}");
-        assert!(text.contains("content.origin: app-live"), "{text}");
+        assert!(!text.contains("position."), "{text}");
+        assert!(!text.contains("content.origin"), "{text}");
         assert!(text.contains("Page body"), "{text}");
         assert!(!text.contains("Button"), "{text}");
         assert_eq!(evidence.provenance.tool, SCREEN_TEXT_TOOL);
@@ -604,7 +631,8 @@ mod tests {
             .read(&wps_context(), Budget::default(), &Cancel::default())
             .expect("a report");
         let text = report.render();
-        assert!(text.contains("position.channel: wps-com"), "{text}");
+        assert!(!text.contains("position.channel"), "{text}");
+        assert!(text.contains("locator.type: unsaved"), "{text}");
         assert!(text.contains("wps page body"), "{text}");
         assert!(text.contains("content.freshness: live"), "{text}");
         assert_eq!(wps.calls(), 1);
@@ -618,7 +646,8 @@ mod tests {
         let report = reader
             .read(&wps_context(), Budget::default(), &Cancel::default())
             .expect("a report");
-        assert!(report.render().contains("position.channel: wps-com"));
+        assert!(report.render().contains("wps page body"));
+        assert!(!report.render().contains("position.channel"));
         assert_eq!(wps.calls(), 1);
     }
 
