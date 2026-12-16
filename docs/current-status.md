@@ -64,6 +64,14 @@ Updated 2026-12-11. This page is mutable current guidance, not a history log.
 - **Default-deny capture policy**: `CapturePolicy` by stable app ID across macOS and Windows drivers,
   `Recorder`, `Session`, and `ConversationStore`, with prompt-injection sanitization in `model-call`
   (#164, #177, #187).
+- **Ask timeline grouped by window switch (#593)**: `probe::attention_packet::attach_attention`
+  renders recent activity as switch-anchored blocks with clicks indented underneath
+  (`clicked <element>`, same-target clicks coalesced into `double-clicked` / `clicked N×`), no
+  click coordinates and no scroll lines. Each block caps at six action lines, and the newest
+  blocks fill an estimated-token budget (default 300, adjustable 100–2000 as
+  `proactive.recent-activity-tokens` in the Activity page's recent-activity card); older blocks
+  fold into one explicit line. The Recorder's clip, events, text ring, frames, digest and tails
+  are unchanged, and the system prompt wording no longer mentions scrolls.
 - **Background CUA is open (ADR-0012, 2026-12-11; #571, 2026-12-14)**: an explicit `background`
   mode may act on the bound window without changing focus, behind an exact-mode grant and
   default deny; text input, paste, keys and opening a menu stay inline-only. The gate keeps every

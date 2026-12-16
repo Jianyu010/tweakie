@@ -334,9 +334,9 @@ v1 稿的 `jpeg: Vec<u8>` 与 §6"字节走 `FetchMedia`"直接矛盾（内联�
 
 ### 2.6 这些数字归用户：设置面
 
-正文长度、判读间隔、历史深度这类"成本 × 体验"的权衡，进设置由用户调。**本表是 `[proactive]` 的 16 个键**（§7.1 的 `[usage]` 另有 6 键），S0-2 按此冻结、S1-3 按此落地，后面三个 PR 不再改字段名。S6-6 按 #338（2026-11-24 修订）曾把 §4.1 的三个提前触发阈值定名入表（`dwell-first-mins` / `dwell-second-mins` / `idle-return-mins`），扩到 19 键；**#417（2026-11-30）删除全部提前触发，这三个键随之出表，回到 16 键**（旧 `rules.toml` 里的它们由迁移逻辑剥离，不报错）。
+正文长度、判读间隔、历史深度这类"成本 × 体验"的权衡，进设置由用户调。**本表是 `[proactive]` 的 17 个键**（§7.1 的 `[usage]` 另有 6 键），S0-2 按此冻结、S1-3 按此落地，后面三个 PR 不再改字段名。S6-6 按 #338（2026-11-24 修订）曾把 §4.1 的三个提前触发阈值定名入表（`dwell-first-mins` / `dwell-second-mins` / `idle-return-mins`），扩到 19 键；**#417（2026-11-30）删除全部提前触发，这三个键随之出表，回到 16 键**（旧 `rules.toml` 里的它们由迁移逻辑剥离，不报错）；**#593（2026-12-16）加入 `recent-activity-tokens`，共 17 个键**。
 
-**可调（软请求）**。正文相关的五个键是**估算 token 数**（`contracts::TextBudget`），用 `common::tokens` 的同一基准计量：Latin 约 4 字符/token，CJK 约 1 字/token，所以同一个数对两种文字携带的信息量相当；字符只用作物理安全上限。
+**可调（软请求）**。正文相关的五个键与最近活动时间线键都是**估算 token 数**（`contracts::TextBudget`），用 `common::tokens` 的同一基准计量：Latin 约 4 字符/token，CJK 约 1 字/token，所以同一个数对两种文字携带的信息量相当；字符只用作物理安全上限。
 
 | 项 | 默认 | 范围 | 影响 |
 |---|---|---|---|
@@ -356,10 +356,13 @@ v1 稿的 `jpeg: Vec<u8>` 与 §6"字节走 `FetchMedia`"直接矛盾（内联�
 | token 桶 `max-tokens-per-hour` | 20000 | — | 滚动小时硬上限（典型流量见 §4.2：6 次 ×1.7k ≈ 10k） |
 | 发图阈值 `text-floor-tokens` | 200 | 0–600 | 正文低于此值带兜底图（§2.4.1②） |
 | 对话发图 `image-consent` | fallback | never / fallback / always | 费用与隐私 |
+| 最近活动时间线 `recent-activity-tokens` | 300 | 100–2000 | 提问附带的最近活动时间线估算 token 预算（#593） |
 
 **#417（2026-11-30）**：`Dwell` / `SwitchBurst` / `ContentChanged` / `IdleReturn` 四种提前触发已全部删除，§4.1 只剩固定间隔一种触发；原先与它们一起入表的三个阈值键不再存在，设置面也不再有"提前查看"一组。间隔仍是 60–3600 s 可调，但运行时另有 **600 s 的两次查看最小间隔**（`MIN_LOOK_GAP`），所以"频繁"预设改为 600 s（10 分钟），页面注明这条硬下限。
 
 **#585（2026-12-15）**：五个正文键从字符改成估算 token，默认值与范围数字不变：`body-tokens`(400, 200–2000)、`dialogue-body-tokens`(3000, 300–6000)、`text-span-tokens`(400, 200–800)、`digest-span-tokens`(250, 100–500)、`text-floor-tokens`(200, 0–600)。范围由 `TEXT_LIMITS` 一张表给出。旧键（`body-chars` / `dialogue-body-chars` / `text-span-chars` / `digest-span-chars` / `text-floor`）加入 `REMOVED_KEYS`：加载时剥离并采用新默认值，**不做别名、不做换算**——旧值是字符数，直接搬成 token 会静默改变实际大小。`estimated_tokens_per_call` 不变，因为 §4.2 的估算本来就把这些数当 token。设置卡片的标签写"estimated tokens"。
+
+**#593（2026-12-16）**：提问时送给模型的最近活动时间线（`attention_packet::attach_attention` 写入的 `recent_activity`，经 `v0` 渲染为 `<item tool="recorder">`）改为按窗口切换分组的格式：切换行 `N s ago: switched to <app> — "<title>"` 作锚点，其下的点击缩进为 `N s ago: clicked <元素>`（UIA/AX 标签，例如 `Button "最小化"`；无名容器只留角色；无元素只有 `clicked`）；同一目标的连续点击 2 s 内合并为 `double-clicked`（2 次）或 `clicked N×`（≥3 次，时间取最后一次），与滚动合并同约定；首个切换之前的点击归入 `earlier:` 块；与切换同一时刻的点击归上一个块。不再渲染坐标与滚动（记录器的 clip、事件、正文环、帧和摘要都不变，点击坐标仍本地记录）。多屏时切换行带 `(display N)`，点击只在跨屏时带显示后缀。每个切换块最多 6 条动作行，更早的折叠为 `…and N more clicks (last: <元素>)`。时间线不再按 12 行截断，而按 `common::tokens` 的估算 token 预算（默认 300，设置键 `recent-activity-tokens`，范围 100–2000，归属活动页"最近活动"卡片）从最新块向前填充，放不下的旧块折叠为 `…and N earlier events (M windows)`，不再静默丢弃。提问链路通过 `LocalSense` / `ProbeSense` 的 `with_activity_budget` 接收该预算；daemon、probe-cli 与 usecase 使用默认值。系统提示中"clicks and scrolls"相应改为"clicks made in each window"。
 
 其中 `dialogue-body-tokens`、`text-floor-tokens`、`image-consent` 自 2026-11-26（#385）起真正影响提问链路：正文上限进入 reader，后两者在最终请求上决定是否随图。其余判读项仍只落盘，等宿主循环接入后才生效；设置界面必须把"已保存"和"正在运行"分开说。
 

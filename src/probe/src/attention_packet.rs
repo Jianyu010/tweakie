@@ -1,6 +1,6 @@
 //! The Quick lane's attention rendering: the hunter's attention step (#139) picks the frames the
 //! user dwelled on from the Recorder's clip, and this module turns them into what the agent
-//! reads — a short timeline of the last focus switches, clicks and scrolls, and the screens of
+//! reads — a timeline of the last window switches, with the clicks made in each window, and the screens of
 //! the picked visits, each labelled with its window. That is the case a single screenshot
 //! misses: the user looked at several windows, then asked.
 //!
@@ -11,20 +11,32 @@ use std::time::{Duration, SystemTime};
 
 use crate::attention::{Visit, visits};
 use common::one_line;
+use common::tokens::{take_prefix, text_tokens};
 use contracts::{
     AttentionClip, AttentionEvent, AttentionEventKind, ContextPacket, EarlierFrame, FrameTier,
+    TextBudget,
 };
 
 /// How far back the timeline reaches.
 const TIMELINE: Duration = Duration::from_secs(120);
-/// At most this many timeline lines, the newest kept.
-const MAX_LINES: usize = 12;
 /// Longest window name, element name or URL rendered from an untrusted source.
 const MAX_UNTRUSTED_CHARS: usize = 200;
+/// Same-target clicks this close together read as one repeated action.
+const CLICK_RUN: Duration = Duration::from_secs(2);
+/// Clicks farther apart than this fraction of the screen are different targets even when their
+/// labels match; coordinates stay local but still keep coalescing honest.
+const CLICK_SLOP: f64 = 0.02;
+/// Action lines shown under one switch before the older ones fold into one line.
+const MAX_BLOCK_ACTIONS: usize = 6;
 
 /// Adds the clip's recent activity and earlier screens to `packet`, and its issues to the
 /// packet's capture notes. A clip with no events or frames adds only its notes.
-pub fn attach_attention(packet: &mut ContextPacket, clip: &AttentionClip) {
+///
+/// The timeline is grouped by window switch: each switch line anchors the clicks made while
+/// that window was in front. Scrolls stay in the Recorder's clip but are not rendered here, and
+/// click coordinates are omitted. The newest blocks are kept up to `budget` estimated tokens;
+/// older ones fold into one explicit line so nothing disappears silently.
+pub fn attach_attention(packet: &mut ContextPacket, clip: &AttentionClip, budget: TextBudget) {
     for issue in &clip.issues {
         if !packet.capture_issues.contains(&issue.message) {
             packet.capture_issues.push(issue.message.clone());
@@ -37,14 +49,7 @@ pub fn attach_attention(packet: &mut ContextPacket, clip: &AttentionClip) {
         .iter()
         .filter(|e| now.duration_since(e.at).is_ok_and(|age| age <= TIMELINE))
         .collect();
-    if !recent.is_empty() {
-        let lines: Vec<String> = coalesce(&recent)
-            .iter()
-            .map(|(e, n)| line(now, e, *n, &displays))
-            .collect();
-        let start = lines.len().saturating_sub(MAX_LINES);
-        packet.recent_activity = Some(lines[start..].join("\n"));
-    }
+    packet.recent_activity = timeline(now, &recent, &displays, budget);
     packet.earlier_frames = earlier_frames(clip, now, &displays);
 }
 
@@ -92,88 +97,374 @@ impl Displays {
             .map(|label| format!(" ({label})"))
             .unwrap_or_default()
     }
-}
 
-/// Scrolls this close together are one line.
-const SCROLL_RUN: Duration = Duration::from_secs(5);
-
-/// The display of a scroll event.
-fn scroll_display(kind: &AttentionEventKind) -> Option<u64> {
-    match kind {
-        AttentionEventKind::Scroll { display } => Some(*display),
-        _ => None,
+    /// A click names its display only when more than one is in play and it differs from the
+    /// switch line it sits under; a click in the same window needs no label.
+    fn differing_suffix(&self, display: u64, context: Option<u64>) -> String {
+        if self.ids.len() > 1 && context != Some(display) {
+            self.suffix(Some(display))
+        } else {
+            String::new()
+        }
     }
 }
 
-/// Runs of scrolls on the same display, each within a few seconds of the last, become one line
-/// with a count.
-fn coalesce<'a>(events: &[&'a AttentionEvent]) -> Vec<(&'a AttentionEvent, usize)> {
-    let mut out: Vec<(&AttentionEvent, usize)> = Vec::new();
-    for e in events {
-        match out.last_mut() {
-            Some((last, n))
-                if scroll_display(&last.kind)
-                    .zip(scroll_display(&e.kind))
-                    .is_some_and(|(last, now)| last == now)
-                    && e.at
-                        .duration_since(last.at)
-                        .is_ok_and(|gap| gap <= SCROLL_RUN) =>
-            {
-                *last = e;
-                *n += 1;
+#[derive(Clone, PartialEq)]
+enum ActionKind {
+    Click {
+        display: u64,
+        x: f64,
+        y: f64,
+        element: Option<String>,
+    },
+    Selection,
+    Url(String),
+}
+
+/// One rendered click (or selection/URL change) under a switch. Coalesced clicks keep the
+/// newest time and the run's count.
+struct Action {
+    at: SystemTime,
+    kind: ActionKind,
+    /// Raw clicks this line stands for.
+    count: usize,
+}
+
+/// A switch line and the actions taken while that window was in front. `window` is false for
+/// the actions before the first switch in the window, headed `earlier:`.
+struct Block {
+    header: String,
+    display: Option<u64>,
+    window: bool,
+    actions: Vec<Action>,
+    /// Raw non-scroll events this block stands for.
+    events: usize,
+}
+
+/// The events of a block as they should appear when the block is shortened: the newest `keep`
+/// action lines are shown, the older ones fold into one line.
+struct Chosen {
+    block: usize,
+    keep: usize,
+}
+
+fn action_rank(kind: &AttentionEventKind) -> u8 {
+    match kind {
+        // A click with the same timestamp as a switch happened just before it.
+        AttentionEventKind::FocusChanged { .. } => 1,
+        _ => 0,
+    }
+}
+
+fn build_blocks(now: SystemTime, events: &[&AttentionEvent], displays: &Displays) -> Vec<Block> {
+    let mut ordered: Vec<&AttentionEvent> = events.to_vec();
+    ordered.sort_by(|a, b| {
+        a.at.cmp(&b.at)
+            .then_with(|| action_rank(&a.kind).cmp(&action_rank(&b.kind)))
+    });
+    let mut out: Vec<Block> = Vec::new();
+    let mut current = Block {
+        header: "earlier:".into(),
+        display: None,
+        window: false,
+        actions: Vec::new(),
+        events: 0,
+    };
+    for event in ordered {
+        match &event.kind {
+            // Scrolls stay in the clip but say little about what the user was doing; the
+            // timeline omits them.
+            AttentionEventKind::Scroll { .. } => {}
+            AttentionEventKind::FocusChanged {
+                display,
+                app,
+                window_title,
+                ..
+            } => {
+                if current.events > 0 {
+                    out.push(std::mem::replace(
+                        &mut current,
+                        Block {
+                            header: String::new(),
+                            display: None,
+                            window: false,
+                            actions: Vec::new(),
+                            events: 0,
+                        },
+                    ));
+                }
+                current = Block {
+                    header: format!(
+                        "{} ago: switched to {}{}",
+                        ago(now, event.at),
+                        window_name(app, window_title),
+                        displays.suffix(*display)
+                    ),
+                    display: *display,
+                    window: true,
+                    actions: Vec::new(),
+                    events: 1,
+                };
             }
-            _ => out.push((e, 1)),
+            AttentionEventKind::Click {
+                display,
+                x,
+                y,
+                element,
+            } => {
+                let kind = ActionKind::Click {
+                    display: *display,
+                    x: *x,
+                    y: *y,
+                    element: element.as_deref().and_then(untrusted),
+                };
+                push_action(&mut current, event.at, kind);
+            }
+            AttentionEventKind::SelectionChanged => {
+                push_action(&mut current, event.at, ActionKind::Selection);
+            }
+            AttentionEventKind::UrlChanged { url } => {
+                let url = untrusted(url).unwrap_or_default();
+                push_action(&mut current, event.at, ActionKind::Url(url));
+            }
         }
+    }
+    if current.events > 0 {
+        out.push(current);
     }
     out
 }
 
-fn line(now: SystemTime, event: &AttentionEvent, count: usize, displays: &Displays) -> String {
-    let what = match &event.kind {
-        AttentionEventKind::FocusChanged {
-            display,
-            app,
-            window_title,
+/// Adds an action to the current block, coalescing a run of clicks on the same target.
+fn push_action(block: &mut Block, at: SystemTime, kind: ActionKind) {
+    block.events += 1;
+    if let ActionKind::Click {
+        display,
+        x,
+        y,
+        element,
+    } = &kind
+        && let Some(Action {
+            at: last_at,
+            kind:
+                ActionKind::Click {
+                    display: last_display,
+                    x: last_x,
+                    y: last_y,
+                    element: last_element,
+                },
+            count,
             ..
-        } => {
-            format!(
-                "switched to {}{}",
-                window_name(app, window_title),
-                displays.suffix(*display)
-            )
-        }
-        AttentionEventKind::Click {
-            display,
-            x,
-            y,
-            element,
-        } => {
-            let on = element
-                .as_deref()
-                .and_then(untrusted)
-                .map(|e| format!(" on {e}"))
-                .unwrap_or_default();
-            format!(
-                "clicked at {:.0}% from left, {:.0}% from top{on}{}",
-                x * 100.0,
-                y * 100.0,
-                displays.suffix(Some(*display))
-            )
-        }
-        AttentionEventKind::Scroll { display } => {
-            let what = if count > 1 {
-                format!("scrolled ({count}×)")
-            } else {
-                "scrolled".to_owned()
-            };
-            format!("{what}{}", displays.suffix(Some(*display)))
-        }
-        AttentionEventKind::SelectionChanged => "changed the selection".into(),
-        AttentionEventKind::UrlChanged { url } => {
-            format!("went to {}", untrusted(url).unwrap_or_default())
-        }
+        }) = block.actions.last_mut()
+        && last_display == display
+        && last_element == element
+        && (*last_x - *x).abs() <= CLICK_SLOP
+        && (*last_y - *y).abs() <= CLICK_SLOP
+        && at
+            .duration_since(*last_at)
+            .is_ok_and(|gap| gap <= CLICK_RUN)
+    {
+        *last_at = at;
+        *count += 1;
+        return;
+    }
+    block.actions.push(Action { at, kind, count: 1 });
+}
+
+fn click_what(element: Option<&str>, count: usize) -> String {
+    let label = element.map(|e| format!(" {e}")).unwrap_or_default();
+    match count {
+        1 => format!("clicked{label}"),
+        2 => format!("double-clicked{label}"),
+        n => format!("clicked{label} ({n}×)"),
+    }
+}
+
+fn action_line(
+    now: SystemTime,
+    action: &Action,
+    context: Option<u64>,
+    displays: &Displays,
+) -> String {
+    let suffix = match &action.kind {
+        ActionKind::Click { display, .. } => displays.differing_suffix(*display, context),
+        _ => String::new(),
     };
-    format!("{} ago: {what}", ago(now, event.at))
+    let what = match &action.kind {
+        ActionKind::Click { element, .. } => click_what(element.as_deref(), action.count),
+        ActionKind::Selection => "changed the selection".into(),
+        ActionKind::Url(url) => format!("went to {url}"),
+    };
+    format!("  {} ago: {what}{suffix}", ago(now, action.at))
+}
+
+fn raw_events(action: &Action) -> usize {
+    match action.kind {
+        ActionKind::Click { .. } => action.count,
+        _ => 1,
+    }
+}
+
+/// One line standing for the older actions a block leaves out.
+fn block_fold_line(folded: &[Action]) -> String {
+    let n: usize = folded.iter().map(raw_events).sum();
+    let clicks = folded
+        .iter()
+        .all(|a| matches!(a.kind, ActionKind::Click { .. }));
+    let kind = if clicks { "clicks" } else { "actions" };
+    let last = match folded.last().map(|a| &a.kind) {
+        Some(ActionKind::Click {
+            element: Some(element),
+            ..
+        }) => format!(" (last: {element})"),
+        _ => String::new(),
+    };
+    format!("  …and {n} more {kind}{last}")
+}
+
+fn earlier_fold_line(events: usize, windows: usize) -> String {
+    if windows > 0 {
+        let noun = if windows == 1 { "window" } else { "windows" };
+        format!("…and {events} earlier events ({windows} {noun})")
+    } else {
+        format!("…and {events} earlier events")
+    }
+}
+
+/// Renders the chosen blocks in order, with one explicit fold line for every block left out.
+fn assemble(now: SystemTime, blocks: &[Block], chosen: &[Chosen], displays: &Displays) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let dropped: Vec<&Block> = blocks
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !chosen.iter().any(|c| c.block == *i))
+        .map(|(_, b)| b)
+        .collect();
+    let dropped_events: usize = dropped.iter().map(|b| b.events).sum();
+    if dropped_events > 0 {
+        let dropped_windows = dropped.iter().filter(|b| b.window).count();
+        lines.push(earlier_fold_line(dropped_events, dropped_windows));
+    }
+    for c in chosen {
+        let block = &blocks[c.block];
+        lines.push(block.header.clone());
+        let keep = c.keep.min(block.actions.len());
+        let split = block.actions.len() - keep;
+        if split > 0 {
+            lines.push(block_fold_line(&block.actions[..split]));
+        }
+        for action in &block.actions[split..] {
+            lines.push(action_line(now, action, block.display, displays));
+        }
+    }
+    lines.join("\n")
+}
+
+/// Fills the budget with the newest switch blocks first, then a partial boundary block, and
+/// folds whatever remains.
+fn timeline(
+    now: SystemTime,
+    events: &[&AttentionEvent],
+    displays: &Displays,
+    budget: TextBudget,
+) -> Option<String> {
+    let blocks = build_blocks(now, events, displays);
+    if blocks.is_empty() {
+        return None;
+    }
+    let limit = budget.tokens() as u64;
+    let mut chosen: Vec<Chosen> = Vec::new();
+    for idx in (0..blocks.len()).rev() {
+        let block = &blocks[idx];
+        let full = block.actions.len().min(MAX_BLOCK_ACTIONS);
+        let mut kept = None;
+        for keep in (0..=full).rev() {
+            let mut candidate = vec![Chosen { block: idx, keep }];
+            candidate.extend(chosen.iter().map(|c| Chosen {
+                block: c.block,
+                keep: c.keep,
+            }));
+            if text_tokens(&assemble(now, &blocks, &candidate, displays)) <= limit {
+                kept = Some(keep);
+                break;
+            }
+        }
+        let Some(keep) = kept else {
+            break;
+        };
+        chosen.insert(0, Chosen { block: idx, keep });
+        if keep < full {
+            break;
+        }
+    }
+    if chosen.is_empty() {
+        // Even the newest block's header plus its fold lines is over budget (a long title or
+        // element at the minimum setting). Keep every line represented, shortening the longest.
+        let block = &blocks[blocks.len() - 1];
+        let mut lines: Vec<String> = Vec::new();
+        if blocks.len() > 1 {
+            let dropped = &blocks[..blocks.len() - 1];
+            let events: usize = dropped.iter().map(|b| b.events).sum();
+            let windows = dropped.iter().filter(|b| b.window).count();
+            if events > 0 {
+                lines.push(earlier_fold_line(events, windows));
+            }
+        }
+        lines.push(block.header.clone());
+        if !block.actions.is_empty() {
+            lines.push(block_fold_line(&block.actions));
+        }
+        let text = fit_lines(&lines, budget.tokens());
+        return (!text.is_empty()).then_some(text);
+    }
+    Some(assemble(now, &blocks, &chosen, displays))
+}
+
+/// Joins lines within `tokens` estimated tokens, shortening the longest line one token at a
+/// time (with an ellipsis) until the whole join fits. Measuring the join itself counts the
+/// newlines between lines, so the result never needs a second cut at the end.
+fn fit_lines(lines: &[String], tokens: usize) -> String {
+    let joined = lines.join("\n");
+    if text_tokens(&joined) <= tokens as u64 {
+        return joined;
+    }
+    if tokens == 0 || lines.is_empty() {
+        return String::new();
+    }
+    let mut limits: Vec<usize> = lines
+        .iter()
+        .map(|line| text_tokens(line) as usize)
+        .collect();
+    loop {
+        let rendered: Vec<String> = lines
+            .iter()
+            .zip(&limits)
+            .filter_map(|(line, &limit)| {
+                if text_tokens(line) <= limit as u64 {
+                    return (!line.is_empty()).then(|| line.clone());
+                }
+                if limit == 0 {
+                    return None;
+                }
+                let (prefix, _) = take_prefix(line, limit - 1);
+                let prefix = prefix.trim_end();
+                (!prefix.is_empty()).then(|| format!("{prefix}…"))
+            })
+            .collect();
+        let text = rendered.join("\n");
+        if text_tokens(&text) <= tokens as u64 {
+            return text;
+        }
+        let Some((idx, _)) = limits
+            .iter()
+            .enumerate()
+            .filter(|(_, limit)| **limit > 0)
+            .max_by_key(|(_, limit)| **limit)
+        else {
+            return take_prefix(&text, tokens).0.to_string();
+        };
+        limits[idx] -= 1;
+    }
 }
 
 fn window_name(app: &Option<String>, title: &Option<String>) -> String {
@@ -329,6 +620,22 @@ mod tests {
         }
     }
 
+    fn attach(packet: &mut ContextPacket, clip: &AttentionClip) {
+        attach_attention(packet, clip, contracts::DEFAULT_RECENT_ACTIVITY_TOKENS);
+    }
+
+    fn click(at: u64, display: u64, element: Option<&str>) -> AttentionEvent {
+        AttentionEvent {
+            at: t(at),
+            kind: AttentionEventKind::Click {
+                display,
+                x: 0.4,
+                y: 0.22,
+                element: element.map(str::to_owned),
+            },
+        }
+    }
+
     #[test]
     fn the_screen_before_a_switch_is_attached_with_its_window() {
         // The user read a paper in Safari, then clicked into Xcode just before asking.
@@ -351,13 +658,13 @@ mod tests {
             ..Default::default()
         };
         let mut packet = ContextPacket::default();
-        attach_attention(&mut packet, &clip);
+        attach(&mut packet, &clip);
 
         let activity = packet.recent_activity.unwrap();
         assert_eq!(
             activity,
             "10 s ago: switched to Safari — \"Paper\"\n\
-             3.0 s ago: clicked at 40% from left, 22% from top on AXButton \"Run\"\n\
+             \x20 3.0 s ago: clicked AXButton \"Run\"\n\
              2.0 s ago: switched to Xcode — \"main.rs\""
         );
         assert_eq!(packet.earlier_frames.len(), 1);
@@ -391,7 +698,7 @@ mod tests {
             ..Default::default()
         };
         let mut packet = ContextPacket::default();
-        attach_attention(&mut packet, &clip);
+        attach(&mut packet, &clip);
 
         let shown: Vec<u8> = packet
             .earlier_frames
@@ -426,7 +733,7 @@ mod tests {
             ..Default::default()
         };
         let mut packet = ContextPacket::default();
-        attach_attention(&mut packet, &clip);
+        attach(&mut packet, &clip);
 
         assert_eq!(packet.earlier_frames.len(), 1);
         assert!(
@@ -450,7 +757,7 @@ mod tests {
             ..Default::default()
         };
         let mut packet = ContextPacket::default();
-        attach_attention(&mut packet, &clip);
+        attach(&mut packet, &clip);
 
         assert_eq!(packet.earlier_frames.len(), 1);
         assert_eq!(packet.earlier_frames[0].display, 1);
@@ -491,7 +798,7 @@ mod tests {
             ..Default::default()
         };
         let mut packet = ContextPacket::default();
-        attach_attention(&mut packet, &clip);
+        attach(&mut packet, &clip);
         assert_eq!(packet.earlier_frames.len(), 1);
         assert_eq!(packet.earlier_frames[0].jpeg, [7]);
     }
@@ -507,7 +814,7 @@ mod tests {
             ..Default::default()
         };
         let mut packet = ContextPacket::default();
-        attach_attention(&mut packet, &clip);
+        attach(&mut packet, &clip);
         assert!(packet.earlier_frames.is_empty());
     }
 
@@ -524,7 +831,7 @@ mod tests {
             ..Default::default()
         };
         let mut packet = ContextPacket::default();
-        attach_attention(&mut packet, &clip);
+        attach(&mut packet, &clip);
         assert!(
             !packet
                 .recent_activity
@@ -551,7 +858,7 @@ mod tests {
             ..Default::default()
         };
         let mut packet = ContextPacket::default();
-        attach_attention(&mut packet, &clip);
+        attach(&mut packet, &clip);
         assert!(packet.earlier_frames.is_empty());
     }
 
@@ -566,7 +873,7 @@ mod tests {
             ..Default::default()
         };
         let mut packet = ContextPacket::default();
-        attach_attention(&mut packet, &clip);
+        attach(&mut packet, &clip);
         let activity = packet.recent_activity.unwrap();
         assert_eq!(activity.lines().count(), 1, "{activity:?}");
         assert!(
@@ -599,36 +906,28 @@ mod tests {
             ..Default::default()
         };
         let mut packet = ContextPacket::default();
-        attach_attention(&mut packet, &clip);
-        assert!(
-            packet
-                .recent_activity
-                .as_deref()
-                .is_some_and(|activity| activity.contains(
-                    "clicked at 40% from left, 22% from top on AXButton \"Run\" (display 2)"
-                ))
+        attach(&mut packet, &clip);
+        assert_eq!(
+            packet.recent_activity.as_deref(),
+            Some(
+                "10 s ago: switched to Safari — \"Paper\" (display 1)\n\
+                 \x20 5.0 s ago: clicked AXButton \"Run\" (display 2)"
+            )
         );
 
-        // A single-display clip keeps the old wording.
+        // A single-display clip names no display, and a click before any switch is under
+        // `earlier:`.
         let one = AttentionClip {
             hotkey_at: Some(t(10)),
-            events: vec![AttentionEvent {
-                at: t(5),
-                kind: AttentionEventKind::Click {
-                    display: 1,
-                    x: 0.4,
-                    y: 0.22,
-                    element: None,
-                },
-            }],
+            events: vec![click(5, 1, None)],
             frames: vec![frame_on(1, 1, 1)],
             ..Default::default()
         };
         let mut packet = ContextPacket::default();
-        attach_attention(&mut packet, &one);
+        attach(&mut packet, &one);
         assert_eq!(
             packet.recent_activity.as_deref(),
-            Some("5.0 s ago: clicked at 40% from left, 22% from top")
+            Some("earlier:\n  5.0 s ago: clicked")
         );
     }
 
@@ -646,7 +945,7 @@ mod tests {
             ..Default::default()
         };
         let mut packet = ContextPacket::default();
-        attach_attention(&mut packet, &clip);
+        attach(&mut packet, &clip);
         let shown: Vec<u8> = packet.earlier_frames.iter().map(|f| f.jpeg[0]).collect();
         assert_eq!(
             shown,
@@ -665,7 +964,7 @@ mod tests {
             ..Default::default()
         };
         let mut packet = ContextPacket::default();
-        attach_attention(&mut packet, &clip);
+        attach(&mut packet, &clip);
         let labels: Vec<&str> = packet
             .earlier_frames
             .iter()
@@ -687,7 +986,7 @@ mod tests {
             ..Default::default()
         };
         let mut packet = ContextPacket::default();
-        attach_attention(&mut packet, &clip);
+        attach(&mut packet, &clip);
         assert_eq!(packet.earlier_frames.len(), 1);
         assert_eq!(packet.earlier_frames[0].jpeg, [1]);
         assert_eq!(
@@ -703,7 +1002,7 @@ mod tests {
             ..Default::default()
         };
         let mut packet = ContextPacket::default();
-        attach_attention(&mut packet, &fresh);
+        attach(&mut packet, &fresh);
         assert!(packet.earlier_frames.is_empty());
     }
 
@@ -726,7 +1025,7 @@ mod tests {
             ..Default::default()
         };
         let mut packet = ContextPacket::default();
-        attach_attention(&mut packet, &clip);
+        attach(&mut packet, &clip);
         let labels: Vec<&str> = packet
             .earlier_frames
             .iter()
@@ -745,7 +1044,7 @@ mod tests {
     }
 
     #[test]
-    fn scrolls_coalesce_and_issues_become_notes() {
+    fn scrolls_do_not_render_but_issues_become_notes() {
         let scroll = |at| AttentionEvent {
             at: t(at),
             kind: AttentionEventKind::Scroll { display: 1 },
@@ -760,11 +1059,8 @@ mod tests {
             ..Default::default()
         };
         let mut packet = ContextPacket::default();
-        attach_attention(&mut packet, &clip);
-        assert_eq!(
-            packet.recent_activity.as_deref(),
-            Some("4.0 s ago: scrolled (3×)")
-        );
+        attach(&mut packet, &clip);
+        assert_eq!(packet.recent_activity, None);
         assert_eq!(
             packet.capture_issues,
             ["recent activity, clicks: Accessibility off"]
@@ -773,44 +1069,264 @@ mod tests {
     }
 
     #[test]
-    fn scrolls_on_different_displays_do_not_coalesce() {
-        let scroll = |at, display| AttentionEvent {
-            at: t(at),
-            kind: AttentionEventKind::Scroll { display },
-        };
+    fn clicks_group_under_their_window_switch_and_coalesce() {
         let clip = AttentionClip {
             hotkey_at: Some(t(10)),
-            events: vec![scroll(4, 2), scroll(5, 2), scroll(6, 1)],
-            frames: vec![frame_on(1, 1, 1), frame_on(2, 2, 2)],
+            events: vec![
+                focus(0, "Notes", "a.txt"),
+                AttentionEvent {
+                    at: t(2),
+                    kind: AttentionEventKind::Scroll { display: 1 },
+                },
+                click(3, 1, Some("Button \"Save\"")),
+                click(4, 1, Some("Button \"Save\"")),
+                click(5, 1, Some("Document \"x\"")),
+                click(6, 1, Some("Button \"Save\"")),
+                click(7, 1, Some("Button \"Save\"")),
+            ],
             ..Default::default()
         };
         let mut packet = ContextPacket::default();
-        attach_attention(&mut packet, &clip);
+        attach(&mut packet, &clip);
         assert_eq!(
             packet.recent_activity.as_deref(),
             Some(
-                "5.0 s ago: scrolled (2×) (display 2)\n\
-                 4.0 s ago: scrolled (display 1)"
+                "10 s ago: switched to Notes — \"a.txt\"\n\
+                 \x20 6.0 s ago: double-clicked Button \"Save\"\n\
+                 \x20 5.0 s ago: clicked Document \"x\"\n\
+                 \x20 3.0 s ago: double-clicked Button \"Save\""
             )
         );
     }
 
     #[test]
-    fn scrolls_minutes_apart_stay_separate() {
-        let scroll = |at| AttentionEvent {
-            at: t(at),
-            kind: AttentionEventKind::Scroll { display: 1 },
-        };
+    fn clicks_far_apart_or_on_another_target_stay_separate() {
         let clip = AttentionClip {
-            hotkey_at: Some(t(100)),
-            events: vec![scroll(10), scroll(12), scroll(90)],
+            hotkey_at: Some(t(10)),
+            events: vec![
+                focus(0, "Notes", "a.txt"),
+                click(2, 1, Some("Button \"A\"")),
+                click(7, 1, Some("Button \"A\"")),
+            ],
             ..Default::default()
         };
         let mut packet = ContextPacket::default();
-        attach_attention(&mut packet, &clip);
+        attach(&mut packet, &clip);
         assert_eq!(
             packet.recent_activity.as_deref(),
-            Some("88 s ago: scrolled (2×)\n10 s ago: scrolled")
+            Some(
+                "10 s ago: switched to Notes — \"a.txt\"\n\
+                 \x20 8.0 s ago: clicked Button \"A\"\n\
+                 \x20 3.0 s ago: clicked Button \"A\""
+            )
+        );
+    }
+
+    #[test]
+    fn clicks_with_the_same_label_at_different_positions_stay_separate() {
+        let at = |secs: u64, x: f64| AttentionEvent {
+            at: t(secs),
+            kind: AttentionEventKind::Click {
+                display: 1,
+                x,
+                y: 0.5,
+                element: Some("Button \"X\"".into()),
+            },
+        };
+        let clip = AttentionClip {
+            hotkey_at: Some(t(10)),
+            events: vec![
+                focus(0, "Notes", "a.txt"),
+                at(3, 0.2),
+                at(4, 0.8),
+                at(5, 0.8),
+            ],
+            ..Default::default()
+        };
+        let mut packet = ContextPacket::default();
+        attach(&mut packet, &clip);
+        assert_eq!(
+            packet.recent_activity.as_deref(),
+            Some(
+                "10 s ago: switched to Notes — \"a.txt\"\n\
+                 \x20 7.0 s ago: clicked Button \"X\"\n\
+                 \x20 5.0 s ago: double-clicked Button \"X\""
+            )
+        );
+    }
+
+    #[test]
+    fn more_than_six_actions_under_one_switch_fold_the_older_ones() {
+        let mut events = vec![focus(0, "Notes", "a.txt")];
+        for i in 1..=9u64 {
+            let label = format!("Button \"b{i}\"");
+            events.push(click(i, 1, Some(&label)));
+        }
+        let clip = AttentionClip {
+            hotkey_at: Some(t(10)),
+            events,
+            ..Default::default()
+        };
+        let mut packet = ContextPacket::default();
+        attach(&mut packet, &clip);
+        assert_eq!(
+            packet.recent_activity.as_deref(),
+            Some(
+                "10 s ago: switched to Notes — \"a.txt\"\n\
+                 \x20 …and 3 more clicks (last: Button \"b3\")\n\
+                 \x20 6.0 s ago: clicked Button \"b4\"\n\
+                 \x20 5.0 s ago: clicked Button \"b5\"\n\
+                 \x20 4.0 s ago: clicked Button \"b6\"\n\
+                 \x20 3.0 s ago: clicked Button \"b7\"\n\
+                 \x20 2.0 s ago: clicked Button \"b8\"\n\
+                 \x20 1.0 s ago: clicked Button \"b9\""
+            )
+        );
+    }
+
+    #[test]
+    fn leading_clicks_before_the_first_switch_get_an_earlier_block() {
+        let clip = AttentionClip {
+            hotkey_at: Some(t(10)),
+            events: vec![
+                click(2, 1, Some("Button \"A\"")),
+                click(4, 1, Some("Button \"B\"")),
+                focus(6, "App", "x"),
+            ],
+            ..Default::default()
+        };
+        let mut packet = ContextPacket::default();
+        attach(&mut packet, &clip);
+        assert_eq!(
+            packet.recent_activity.as_deref(),
+            Some(
+                "earlier:\n\
+                 \x20 8.0 s ago: clicked Button \"A\"\n\
+                 \x20 6.0 s ago: clicked Button \"B\"\n\
+                 4.0 s ago: switched to App — \"x\""
+            )
+        );
+    }
+
+    #[test]
+    fn a_click_at_the_same_second_as_a_switch_stays_in_the_previous_block() {
+        let clip = AttentionClip {
+            hotkey_at: Some(t(10)),
+            events: vec![
+                focus(0, "A", "a"),
+                click(5, 1, Some("Button \"X\"")),
+                focus(5, "B", "b"),
+            ],
+            ..Default::default()
+        };
+        let mut packet = ContextPacket::default();
+        attach(&mut packet, &clip);
+        assert_eq!(
+            packet.recent_activity.as_deref(),
+            Some(
+                "10 s ago: switched to A — \"a\"\n\
+                 \x20 5.0 s ago: clicked Button \"X\"\n\
+                 5.0 s ago: switched to B — \"b\""
+            )
+        );
+    }
+
+    #[test]
+    fn a_budget_keeps_the_newest_switch_blocks_and_folds_older_ones() {
+        let mut events = Vec::new();
+        for i in 0..8u64 {
+            events.push(focus(
+                i * 10,
+                &format!("Application{i}"),
+                &format!("Document Title {i}"),
+            ));
+            let label = format!("Button \"Action {i}\"");
+            events.push(click(i * 10 + 5, 1, Some(&label)));
+        }
+        let clip = AttentionClip {
+            hotkey_at: Some(t(100)),
+            events,
+            ..Default::default()
+        };
+        let budget = TextBudget::from_tokens(45);
+        let mut packet = ContextPacket::default();
+        attach_attention(&mut packet, &clip, budget);
+        let activity = packet.recent_activity.unwrap();
+        assert!(
+            text_tokens(&activity) <= budget.tokens() as u64,
+            "within budget: {activity}"
+        );
+        let lines: Vec<&str> = activity.lines().collect();
+        assert!(lines[0].starts_with("…and "), "{activity}");
+        let included = activity.matches("switched to Application").count();
+        assert!(
+            (1..8).contains(&included),
+            "some but not all blocks kept: {activity}"
+        );
+        assert!(activity.contains("Application7"), "newest kept: {activity}");
+        assert!(
+            !activity.contains("Application0"),
+            "oldest folded: {activity}"
+        );
+        let dropped = 8 - included;
+        assert!(
+            lines[0].contains(&format!("{} earlier events", dropped * 2)),
+            "every folded block counted: {activity}"
+        );
+        assert!(
+            lines[0].contains(&format!("({dropped} windows)")),
+            "folded windows counted: {activity}"
+        );
+    }
+
+    #[test]
+    fn a_tiny_budget_keeps_all_fold_lines_and_marks_truncation() {
+        let long_app = "Application With A Rather Long Name For The Newest Window";
+        let long_title = "A document title that is also long enough to matter here";
+        let long_element =
+            "Button \"A very long clicked element label that will not fit in a tight budget\"";
+        let mut events = vec![
+            focus(0, "OldApp", "old"),
+            click(1, 1, Some("Button \"Old\"")),
+            focus(40, long_app, long_title),
+        ];
+        for i in 1..=9u64 {
+            let label = format!("Button \"b{i}\"");
+            events.push(click(40 + i, 1, Some(&label)));
+        }
+        let last = events.last_mut().unwrap();
+        last.kind = AttentionEventKind::Click {
+            display: 1,
+            x: 0.4,
+            y: 0.2,
+            element: Some(long_element.into()),
+        };
+        let clip = AttentionClip {
+            hotkey_at: Some(t(100)),
+            events,
+            ..Default::default()
+        };
+        let budget = TextBudget::from_tokens(55);
+        let mut packet = ContextPacket::default();
+        attach_attention(&mut packet, &clip, budget);
+        let activity = packet.recent_activity.unwrap();
+        assert!(
+            text_tokens(&activity) <= budget.tokens() as u64,
+            "within budget: {activity}"
+        );
+        let lines: Vec<&str> = activity.lines().collect();
+        assert_eq!(lines.len(), 3, "every line stays represented: {activity}");
+        assert!(
+            lines[0].contains("2 earlier events (1 window)"),
+            "older block stays counted: {activity}"
+        );
+        assert!(
+            lines[1].contains("switched to") && lines[1].ends_with('…'),
+            "long header is shortened with an ellipsis: {activity}"
+        );
+        assert!(
+            lines[2].contains("9 more clicks"),
+            "newest block's folded actions stay counted: {activity}"
         );
     }
 
@@ -834,7 +1350,7 @@ mod tests {
             ..Default::default()
         };
         let mut packet = ContextPacket::default();
-        attach_attention(&mut packet, &clip);
+        attach(&mut packet, &clip);
         assert_eq!(packet.earlier_frames.len(), 1);
         assert_eq!(
             packet.earlier_frames[0].label,
@@ -845,7 +1361,7 @@ mod tests {
     #[test]
     fn an_empty_clip_adds_nothing() {
         let mut packet = ContextPacket::default();
-        attach_attention(&mut packet, &AttentionClip::default());
+        attach(&mut packet, &AttentionClip::default());
         assert_eq!(packet.recent_activity, None);
         assert!(packet.earlier_frames.is_empty() && packet.capture_issues.is_empty());
     }

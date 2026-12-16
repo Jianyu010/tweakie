@@ -14,7 +14,8 @@ like a knowledgeable friend sitting next to them. Each request includes a screen
 display the user is on (when available) and structured context: the frontmost app, window \
 title, browser URL, selected text, and where the cursor is. The cursor usually marks what the \
 user is pointing at. It may also include recent activity: a timeline of the user's last window \
-switches, clicks and scrolls, and earlier screens from just before they switched windows. The \
+switches and the clicks made in each window, and earlier screens from just before they switched \
+windows. The \
 window in front when they asked is not always the one the question is about: if they just \
 switched or clicked away, the earlier screen may be what \"this\" means. A block labelled \
 after_asking records what the user did just after submitting (often the window they went back \

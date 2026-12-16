@@ -5,7 +5,9 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use contracts::{DEFAULT_TEXT_FLOOR, ImageConsent, ProbeTrigger, TextBudget};
+use contracts::{
+    DEFAULT_RECENT_ACTIVITY_TOKENS, DEFAULT_TEXT_FLOOR, ImageConsent, ProbeTrigger, TextBudget,
+};
 
 /// The whole `Rules (Data)` configuration: one table per concern.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -236,6 +238,7 @@ const TEXT_LIMITS: &[(&str, usize, usize)] = &[
     ("proactive.text-span-tokens", 200, 800),
     ("proactive.digest-span-tokens", 100, 500),
     ("proactive.text-floor-tokens", 0, 600),
+    ("proactive.recent-activity-tokens", 100, 2000),
 ];
 
 /// The `[proactive]` ranges and both §4.2 products: the interval's own rate and the cap.
@@ -280,6 +283,7 @@ fn validate_proactive(p: &ProactiveRules, v: &mut Violations) {
         p.text_span_tokens.tokens() as u64,
         p.digest_span_tokens.tokens() as u64,
         p.text_floor_tokens.tokens() as u64,
+        p.recent_activity_tokens.tokens() as u64,
     ];
     for ((name, min, max), value) in TEXT_LIMITS.iter().zip(text_values) {
         let (min, max) = (*min as u64, *max as u64);
@@ -551,6 +555,9 @@ pub struct ProactiveRules {
     /// Below this estimated-token body cost the fallback image is attached. Default 200 (range
     /// 0–600).
     pub text_floor_tokens: TextBudget,
+    /// Estimated tokens the ask timeline of recent activity may use. Default 300 (range
+    /// 100–2000).
+    pub recent_activity_tokens: TextBudget,
     /// Whether an image may be sent, and when. Default fallback.
     pub image_consent: ImageConsent,
 }
@@ -573,6 +580,7 @@ impl Default for ProactiveRules {
             dedup_topic_mins: 10,
             max_tokens_per_hour: 20_000,
             text_floor_tokens: DEFAULT_TEXT_FLOOR,
+            recent_activity_tokens: DEFAULT_RECENT_ACTIVITY_TOKENS,
             image_consent: ImageConsent::Fallback,
         }
     }
@@ -733,6 +741,7 @@ mod tests {
         assert_eq!(p.dedup_topic_mins, 10);
         assert_eq!(p.max_tokens_per_hour, 20_000);
         assert_eq!(p.text_floor_tokens.tokens(), 200);
+        assert_eq!(p.recent_activity_tokens.tokens(), 300);
         assert_eq!(p.image_consent, ImageConsent::Fallback);
         assert_eq!(p.event_window_secs(), 1_800, "30 min is the floor");
         let long = ProactiveRules {

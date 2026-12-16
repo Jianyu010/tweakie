@@ -543,7 +543,7 @@
           </div>
         </header>
 
-        <section class="card" id="recent-activity">
+        <section class="card" id="recent-activity" data-form="recent-activity">
           <label class="row">
             <span class="row-text">
               <span class="row-title" data-i18n="settings.activity.recent-activity.remember-recent-activity">Remember recent activity</span>
@@ -551,6 +551,16 @@
             </span>
             <input id="record-activity" class="switch" type="checkbox">
           </label>
+          <div class="field">
+            <label for="a-activity-tokens" data-i18n="settings.activity.recent-activity.tokens">Recent activity timeline (estimated tokens)</label>
+            <div class="field-input"><input id="a-activity-tokens" type="number" min="100" max="2000" step="50" data-default="300" data-field="recentActivityTokens" data-group="memory" data-rule-key="proactive.recent-activity-tokens"></div>
+          </div>
+          <div class="card-note" data-i18n="settings.activity.recent-activity.timeline-note">The timeline groups clicks under the window that was in front. Older activity beyond this limit folds into one summary line.</div>
+          <div class="save-bar">
+            <span id="recent-activity-status" class="status" data-status></span>
+            <span class="form-state" data-form-state></span>
+            <button id="recent-activity-save" class="btn" data-save data-i18n="settings.activity.page-text.save">Save</button>
+          </div>
           <div class="card-note">
             <span data-i18n="settings.activity.recent-activity.nothing-saved">Nothing is saved to disk or history. The tray shows ● while it records.</span><span id="record-mac" data-i18n="settings.activity.record-mac.macos-also-asks-whether-tweakie"> macOS also asks whether Tweakie may access your screen directly: click “Allow”, and again whenever it asks.</span>
           </div>

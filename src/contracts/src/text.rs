@@ -14,6 +14,9 @@ use common::tokens::QUARTERS_PER_TOKEN;
 /// configured budget and the token estimate stays the only semantic limit.
 pub const MAX_BODY_BUDGET: TextBudget = TextBudget::from_tokens(8_000);
 
+/// The default estimated-token budget for the ask timeline of recent activity.
+pub const DEFAULT_RECENT_ACTIVITY_TOKENS: TextBudget = TextBudget::from_tokens(300);
+
 /// An estimated token budget for model-bound text.
 ///
 /// The value is the estimate `common::tokens` produces, not a provider tokenizer count. It

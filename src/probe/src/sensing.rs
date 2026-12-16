@@ -14,8 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use contracts::{
-    AttentionClip, CapturePolicySnapshot, ContextPacket, ContextPayload, FetchMediaRequest,
-    FreezeRequest, FreezeResponse, ImagePart, Issue, IssueKind, ProbeMessage,
+    AttentionClip, CapturePolicySnapshot, ContextPacket, ContextPayload,
+    DEFAULT_RECENT_ACTIVITY_TOKENS, FetchMediaRequest, FreezeRequest, FreezeResponse, ImagePart,
+    Issue, IssueKind, ProbeMessage, TextBudget,
 };
 use driver::OsDriver;
 use protocols::api::LiveHandle;
@@ -64,11 +65,21 @@ pub trait SensePort {
 /// The in-process sensors: today's implementation, behind [`SensePort`].
 pub struct LocalSense<'a> {
     driver: &'a dyn OsDriver,
+    activity_budget: TextBudget,
 }
 
 impl<'a> LocalSense<'a> {
     pub fn new(driver: &'a dyn OsDriver) -> Self {
-        Self { driver }
+        Self {
+            driver,
+            activity_budget: DEFAULT_RECENT_ACTIVITY_TOKENS,
+        }
+    }
+
+    /// The token budget for the ask timeline of recent activity.
+    pub fn with_activity_budget(mut self, budget: TextBudget) -> Self {
+        self.activity_budget = budget;
+        self
     }
 }
 
@@ -84,7 +95,7 @@ impl SensePort for LocalSense<'_> {
             protocols::api::capture_context_with_binding_traced(self.driver, trace);
         if let Some(clip) = &clip {
             trace("attach_attention");
-            attach_attention(&mut packet, clip);
+            attach_attention(&mut packet, clip, self.activity_budget);
         }
         Scene {
             packet,
@@ -145,6 +156,7 @@ pub struct ProbeSense<'a> {
     deadline: Duration,
     image_timeout: Duration,
     next_request: AtomicU64,
+    activity_budget: TextBudget,
     fallback: LocalSense<'a>,
 }
 
@@ -162,8 +174,17 @@ impl<'a> ProbeSense<'a> {
             deadline: FREEZE_DEADLINE,
             image_timeout: IMAGE_FETCH_TIMEOUT,
             next_request: AtomicU64::new(0),
+            activity_budget: DEFAULT_RECENT_ACTIVITY_TOKENS,
             fallback: LocalSense::new(driver),
         }
+    }
+
+    /// The token budget for the ask timeline of recent activity, for both the Probe path and
+    /// the local fallback.
+    pub fn with_activity_budget(mut self, budget: TextBudget) -> Self {
+        self.activity_budget = budget;
+        self.fallback = self.fallback.with_activity_budget(budget);
+        self
     }
 
     /// The round-trip limit for tests and callers that need a different bound.
@@ -461,7 +482,7 @@ impl SensePort for ProbeSense<'_> {
             None => None,
         };
         let (mut packet, clip) = look_from_payload(&payload, screenshot);
-        attach_attention(&mut packet, &clip);
+        attach_attention(&mut packet, &clip, self.activity_budget);
         Scene {
             packet,
             clip: Some(clip),
