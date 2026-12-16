@@ -23,6 +23,9 @@ const TIMELINE: Duration = Duration::from_secs(120);
 const MAX_UNTRUSTED_CHARS: usize = 200;
 /// Same-target clicks this close together read as one repeated action.
 const CLICK_RUN: Duration = Duration::from_secs(2);
+/// Clicks farther apart than this fraction of the screen are different targets even when their
+/// labels match; coordinates stay local but still keep coalescing honest.
+const CLICK_SLOP: f64 = 0.02;
 /// Action lines shown under one switch before the older ones fold into one line.
 const MAX_BLOCK_ACTIONS: usize = 6;
 
@@ -110,6 +113,8 @@ impl Displays {
 enum ActionKind {
     Click {
         display: u64,
+        x: f64,
+        y: f64,
         element: Option<String>,
     },
     Selection,
@@ -202,10 +207,15 @@ fn build_blocks(now: SystemTime, events: &[&AttentionEvent], displays: &Displays
                 };
             }
             AttentionEventKind::Click {
-                display, element, ..
+                display,
+                x,
+                y,
+                element,
             } => {
                 let kind = ActionKind::Click {
                     display: *display,
+                    x: *x,
+                    y: *y,
                     element: element.as_deref().and_then(untrusted),
                 };
                 push_action(&mut current, event.at, kind);
@@ -228,12 +238,19 @@ fn build_blocks(now: SystemTime, events: &[&AttentionEvent], displays: &Displays
 /// Adds an action to the current block, coalescing a run of clicks on the same target.
 fn push_action(block: &mut Block, at: SystemTime, kind: ActionKind) {
     block.events += 1;
-    if let ActionKind::Click { display, element } = &kind
+    if let ActionKind::Click {
+        display,
+        x,
+        y,
+        element,
+    } = &kind
         && let Some(Action {
             at: last_at,
             kind:
                 ActionKind::Click {
                     display: last_display,
+                    x: last_x,
+                    y: last_y,
                     element: last_element,
                 },
             count,
@@ -241,6 +258,8 @@ fn push_action(block: &mut Block, at: SystemTime, kind: ActionKind) {
         }) = block.actions.last_mut()
         && last_display == display
         && last_element == element
+        && (*last_x - *x).abs() <= CLICK_SLOP
+        && (*last_y - *y).abs() <= CLICK_SLOP
         && at
             .duration_since(*last_at)
             .is_ok_and(|gap| gap <= CLICK_RUN)
@@ -401,8 +420,9 @@ fn timeline(
     Some(assemble(now, &blocks, &chosen, displays))
 }
 
-/// Joins lines within `tokens` estimated tokens, water-filling the budget so short fold lines
-/// stay whole and the longest line takes the cut, with an ellipsis marking any truncation.
+/// Joins lines within `tokens` estimated tokens, shortening the longest line one token at a
+/// time (with an ellipsis) until the whole join fits. Measuring the join itself counts the
+/// newlines between lines, so the result never needs a second cut at the end.
 fn fit_lines(lines: &[String], tokens: usize) -> String {
     let joined = lines.join("\n");
     if text_tokens(&joined) <= tokens as u64 {
@@ -411,53 +431,40 @@ fn fit_lines(lines: &[String], tokens: usize) -> String {
     if tokens == 0 || lines.is_empty() {
         return String::new();
     }
-    let costs: Vec<u64> = lines.iter().map(|line| text_tokens(line)).collect();
-    let mut budgets = vec![0u64; lines.len()];
-    let mut remaining = tokens as u64;
-    while remaining > 0 {
-        let open: Vec<usize> = (0..lines.len())
-            .filter(|&i| budgets[i] < costs[i])
+    let mut limits: Vec<usize> = lines
+        .iter()
+        .map(|line| text_tokens(line) as usize)
+        .collect();
+    loop {
+        let rendered: Vec<String> = lines
+            .iter()
+            .zip(&limits)
+            .filter_map(|(line, &limit)| {
+                if text_tokens(line) <= limit as u64 {
+                    return (!line.is_empty()).then(|| line.clone());
+                }
+                if limit == 0 {
+                    return None;
+                }
+                let (prefix, _) = take_prefix(line, limit - 1);
+                let prefix = prefix.trim_end();
+                (!prefix.is_empty()).then(|| format!("{prefix}…"))
+            })
             .collect();
-        if open.is_empty() {
-            break;
+        let text = rendered.join("\n");
+        if text_tokens(&text) <= tokens as u64 {
+            return text;
         }
-        let share = remaining.div_ceil(open.len() as u64);
-        let mut used = 0;
-        for &i in &open {
-            let give = (costs[i] - budgets[i]).min(share);
-            budgets[i] += give;
-            used += give;
-        }
-        remaining = remaining.saturating_sub(used);
-        if used == 0 {
-            break;
-        }
+        let Some((idx, _)) = limits
+            .iter()
+            .enumerate()
+            .filter(|(_, limit)| **limit > 0)
+            .max_by_key(|(_, limit)| **limit)
+        else {
+            return take_prefix(&text, tokens).0.to_string();
+        };
+        limits[idx] -= 1;
     }
-    let mut out: Vec<String> = Vec::new();
-    for (line, &budget) in lines.iter().zip(&budgets) {
-        if budget == 0 {
-            continue;
-        }
-        if text_tokens(line) <= budget {
-            out.push(line.clone());
-        } else {
-            let (prefix, _) = take_prefix(line, budget.saturating_sub(1) as usize);
-            let prefix = prefix.trim_end();
-            if !prefix.is_empty() {
-                out.push(format!("{prefix}…"));
-            }
-        }
-    }
-    if out.is_empty() {
-        return take_prefix(&joined, tokens).0.to_string();
-    }
-    let text = out.join("\n");
-    if text_tokens(&text) <= tokens as u64 {
-        return text;
-    }
-    // The ellipses and newlines pushed it over: cut the joined text to fit, keeping the mark.
-    let (prefix, _) = take_prefix(&text, tokens.saturating_sub(1));
-    format!("{}…", prefix.trim_end())
 }
 
 fn window_name(app: &Option<String>, title: &Option<String>) -> String {
@@ -1111,6 +1118,39 @@ mod tests {
                 "10 s ago: switched to Notes — \"a.txt\"\n\
                  \x20 8.0 s ago: clicked Button \"A\"\n\
                  \x20 3.0 s ago: clicked Button \"A\""
+            )
+        );
+    }
+
+    #[test]
+    fn clicks_with_the_same_label_at_different_positions_stay_separate() {
+        let at = |secs: u64, x: f64| AttentionEvent {
+            at: t(secs),
+            kind: AttentionEventKind::Click {
+                display: 1,
+                x,
+                y: 0.5,
+                element: Some("Button \"X\"".into()),
+            },
+        };
+        let clip = AttentionClip {
+            hotkey_at: Some(t(10)),
+            events: vec![
+                focus(0, "Notes", "a.txt"),
+                at(3, 0.2),
+                at(4, 0.8),
+                at(5, 0.8),
+            ],
+            ..Default::default()
+        };
+        let mut packet = ContextPacket::default();
+        attach(&mut packet, &clip);
+        assert_eq!(
+            packet.recent_activity.as_deref(),
+            Some(
+                "10 s ago: switched to Notes — \"a.txt\"\n\
+                 \x20 7.0 s ago: clicked Button \"X\"\n\
+                 \x20 5.0 s ago: double-clicked Button \"X\""
             )
         );
     }

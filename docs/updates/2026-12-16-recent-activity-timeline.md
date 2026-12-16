@@ -23,7 +23,7 @@
   switches and the clicks made in each window instead of clicks and scrolls.
 
   The local gates pass: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets
-  --locked -- -D warnings`; `cargo test --workspace --locked` (2,649 passed, 19 ignored); and,
+  --locked -- -D warnings`; `cargo test --workspace --locked` (2,650 passed, 19 ignored); and,
   with `PYTHONUTF8=1 py -3.12`, `scripts/ci_layers.py` (19 crates), `scripts/ci_i18n.py` (637
   keys), `scripts/ci_usecases.py` (7 scenarios, 64 cases) and `scripts/tests` (382 passed).
   - Closes [#593](https://github.com/Jianyu010/tweakie/issues/593).
