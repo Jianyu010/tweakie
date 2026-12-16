@@ -1,0 +1,21 @@
+id = "follow-up-keeps-reader"
+title = "A follow-up keeps the look's reader item in the same conversation"
+tier = "weekly"
+status = "documented"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["any"]
+budget_minutes = 3
+notes = """
+Open a page or document with a reader, ask the first question, then ask a follow-up in the same
+conversation. The follow-up must still carry the look's reader evidence and its issue notes
+without reading the foreground app again or asking for the foreground guard, so the answer still
+uses the read text rather than falling back to the screen. The retained read must drop after a new
+look, a new or resumed conversation, a cancel, and a reader, body or image policy change, and the
+persisted history must never store the reader body. The runner models one `ask` step per case, so
+it cannot send a second turn in the same conversation; the runtime and UI tests cover the
+retained read until the runner supports multi-turn cases.
+"""
+
+[setup]
+recent_activity = false

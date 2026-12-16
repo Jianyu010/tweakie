@@ -247,10 +247,10 @@ impl ContextPacket {
     /// [`RecorderPart::tail`](crate::RecorderPart::tail) is the previous turn's post tail. A
     /// second copy on the packet would let the status line and the payload disagree.
     ///
-    /// Two display-only facts stay on the packet: how many earlier screens the frame track
-    /// captured (the payload carries no count), and the screenshot the request still attaches in
-    /// S3-5a (a media-store refusal can leave the payload without an image while the request
-    /// keeps sending it). Every other value is read from `payload`.
+    /// One display-only fact stays on the packet: how many earlier screens the frame track
+    /// captured (the payload carries no count). Every other value is read from `payload`;
+    /// whether the request keeps an image follows `payload.image`, and a session with a kept
+    /// screenshot but no stored media ref overrides it with its own kept-image flag.
     pub fn from_payload(payload: &ContextPayload, packet: &ContextPacket) -> ContextSummary {
         ContextSummary {
             app: payload.sensors.app_name.as_deref().and_then(one_line_field),
@@ -277,10 +277,7 @@ impl ContextPacket {
                 .as_deref()
                 .filter(|text| !text.is_empty())
                 .map(|text| text.chars().count()),
-            // The request still attaches the packet's screenshot in S3-5a; the payload's image
-            // describes what S4 will send, and a media-store refusal leaves it empty while the
-            // screenshot is still sent. Keep the request's fact until S4 reads the payload.
-            screenshot: packet.screenshot_jpeg.is_some(),
+            screenshot: payload.image.is_some(),
             recent_activity: !payload.recorder.events.is_empty(),
             earlier_screens: packet.earlier_frames.len(),
             after_asking: payload.tail.is_some(),
@@ -668,8 +665,6 @@ mod tests {
     fn the_payload_summary_reads_both_owning_tails_from_the_payload() {
         // #406: each tail has one owner in the payload. The summary must report those copies,
         // not a second copy on the packet, or the panel and the payload can disagree (F7).
-        // The screenshot stays on the packet: a media-store refusal can leave the payload
-        // without an image while the request still sends the packet's.
         let tail = |kind| AttentionTail {
             kind,
             left_at: SystemTime::now(),
@@ -691,11 +686,44 @@ mod tests {
             ..Default::default()
         };
         let summary = ContextPacket::from_payload(&payload, &packet);
-        assert!(summary.screenshot);
+        assert!(
+            !summary.screenshot,
+            "the packet's captured screenshot is not attached when the payload keeps no image"
+        );
         assert!(summary.after_asking);
         assert!(summary.previous_tail);
         assert!(summary.reader.is_none());
         assert_eq!(summary.recorder, RecorderSummary::default());
+    }
+
+    #[test]
+    fn the_payload_summary_reads_the_kept_image_from_the_payload() {
+        let payload = ContextPayload {
+            image: Some(crate::ImagePart {
+                media: crate::MediaRef {
+                    id: "media-1".into(),
+                    kind: crate::MediaKind::Screenshot,
+                    location: crate::MediaLocation::Memory,
+                    ttl: None,
+                    size_bytes: 1,
+                    created_at: SystemTime::now(),
+                    issues: Vec::new(),
+                },
+                width: 10,
+                height: 10,
+                display: 0,
+                region: crate::ImageRegion::FullDisplay,
+                cursor: None,
+                reason: crate::ImageReason::TextTooShort,
+                consent: crate::ImageConsent::Fallback,
+            }),
+            ..ContextPayload::default()
+        };
+        let summary = ContextPacket::from_payload(&payload, &ContextPacket::default());
+        assert!(
+            summary.screenshot,
+            "an image the request keeps is shown even without the packet's capture flag"
+        );
     }
 
     #[test]

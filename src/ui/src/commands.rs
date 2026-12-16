@@ -1787,8 +1787,17 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
     *lock(&state.tool_cancel) = Some((run, tool_cancel.clone()));
     // The look's reader read (spec §3.0). Taking the slot stops its completion update from
     // racing this ask's payload; the hunt joins it on its own worker instead of reading again,
-    // which the frontmost panel would refuse.
+    // which the frontmost panel would refuse. A follow-up has no look job and serves the read
+    // retained from the look instead of leaving the text tier out of the bundle.
+    // Read the epoch before taking the job: a policy save landing between the take and an
+    // epoch read would find the slot empty and leave this submit under the new epoch.
+    let read_epoch = lock(&state.session).read_epoch();
     let reader_job = lock(&state.reader_job).take();
+    let retained_read = if reader_job.is_none() {
+        lock(&state.session).retained_read().cloned()
+    } else {
+        None
+    };
     let asked = question.trim().to_owned();
     let asked_for_error = asked.clone();
     let handle = app.clone();
@@ -1815,13 +1824,20 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         let rules = lock(&state.rules).clone();
         let text_floor = rules.proactive.text_floor_tokens;
         let image_consent = rules.proactive.image_consent;
+        let dialogue_body = rules.proactive.dialogue_body_tokens;
+        let registry = Arc::clone(&state.readers);
         // No built-in Visual class remains after #417; the screen follows the text floor.
         let visual_app = false;
         let payload_rules = rules;
         let hunt = tauri::async_runtime::spawn_blocking(move || {
             // Join the read started before the panel appeared (spec §3.0); an empty pre-read
-            // leaves the ladder bound to the pre-UI context.
-            let rung = reader_job.and_then(crate::reader_job::reader_port);
+            // leaves the ladder bound to the pre-UI context. A follow-up serves the look's
+            // retained read, so the reader item and its text tier stay in the catalog.
+            let rung = match reader_job {
+                Some(job) => crate::reader_job::reader_port(job),
+                None => retained_read
+                    .map(|read| crate::reader_job::retained_rung(registry, dialogue_body, read)),
+            };
             let readers = rung.as_ref().map(crate::reader_job::ReaderRung::port);
             // Decide the image from the pre-read body before the assembler prices one: a
             // sufficient fallback body would only have the image stripped afterwards, after the
@@ -1918,7 +1934,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         }
         // Build the fallback only for a run that still owns its slot: an abandoned run's bundle
         // is never sent, so it must not spend the cache's room or copy its images (#4).
-        let (outcome, rung) = match hunted {
+        let (mut outcome, rung) = match hunted {
             Ok(pair) => pair,
             // A panicked or cancelled hunt must not cost the ask its context: send the capture
             // unfiltered and say why (#4).
@@ -1932,26 +1948,52 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 None,
             ),
         };
-        // The payload's reader part follows what the rung actually read: the pre-read served
-        // as-is, or the ladder fallback when it found nothing (spec §3.0). Only a rung that ran
-        // updates it, and only with its own notes: a follow-up ask has no look, so it keeps the
-        // reader part and must not take the hunt's unrelated diagnostics as capture problems (F8).
+        // The payload's reader part follows the hunt's bundle even when no rung ran, so the
+        // panel never advertises a reader the request lacks. The rung's own notes are the only
+        // capture notes merged (F8), and a run that still owns the session under the same ask
+        // policy also keeps the served evidence for later follow-ups.
+        let mut policy_current = true;
+        let mut applied_issues = Vec::new();
         {
             let mut session = lock(&state.session);
-            if session.run_id() == run
-                && let Some(payload) = session.payload_mut()
-                && let Some(issues) = rung
-                    .as_ref()
-                    .and_then(crate::reader_job::ReaderRung::reported)
-            {
-                crate::reader_job::apply_bundle(
-                    payload,
-                    &outcome.bundle.evidence,
-                    &issues,
-                    &payload_rules,
-                    supports_images,
-                );
+            if session.run_id() == run {
+                policy_current = session.read_epoch() == read_epoch;
+                if policy_current
+                    && let Some(read) = rung
+                        .as_ref()
+                        .and_then(crate::reader_job::ReaderRung::retained)
+                {
+                    session.retain_read_if(read_epoch, read);
+                }
+                if let Some(payload) = session.payload_mut() {
+                    if policy_current {
+                        applied_issues = rung
+                            .as_ref()
+                            .and_then(crate::reader_job::ReaderRung::reported)
+                            .unwrap_or_default();
+                        crate::reader_job::apply_bundle(
+                            payload,
+                            &outcome.bundle.evidence,
+                            &applied_issues,
+                            &payload_rules,
+                            supports_images,
+                        );
+                    } else {
+                        payload.reader = None;
+                    }
+                }
+                if policy_current && !applied_issues.is_empty() {
+                    session.note_reader_issues(&applied_issues);
+                }
             }
+        }
+        if !policy_current {
+            // A policy change during the hunt invalidated the rung; drop its reader evidence from
+            // the bundle so the sent request matches the cleared payload mirror.
+            outcome
+                .bundle
+                .evidence
+                .retain(|item| probe::api::reader_part(item).is_none());
         }
         let notes: Vec<String> = outcome
             .issues
@@ -1998,11 +2040,12 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         // the one screen only when the body is missing, empty or short, or the app is Visual.
         let reader_body =
             probe::api::first_body(&request.bundle.evidence).map(|part| text_tokens(&part.body));
+        let final_rules = lock(&state.rules).clone();
         let send_images = supports_images
             && probe::api::ask_sends_image(
-                payload_rules.proactive.image_consent,
+                final_rules.proactive.image_consent,
                 reader_body,
-                payload_rules.proactive.text_floor_tokens,
+                final_rules.proactive.text_floor_tokens,
                 visual_app,
             );
         probe::api::limit_ask_images(&mut request.bundle, send_images);
@@ -2020,13 +2063,17 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             // superseded task would hide the next ask's image while its request still sends it.
             let mut session = lock(&state.session);
             if session.run_id() == run {
+                session.set_image_kept(kept_image);
                 let restored = kept_image
                     .then(|| session.look_image().cloned())
                     .flatten()
                     .map(|mut image| {
-                        image.reason =
-                            probe::api::dialogue_image_reason(reader_body, text_floor, visual_app);
-                        image.consent = image_consent;
+                        image.reason = probe::api::dialogue_image_reason(
+                            reader_body,
+                            final_rules.proactive.text_floor_tokens,
+                            visual_app,
+                        );
+                        image.consent = final_rules.proactive.image_consent;
                         image
                     });
                 if let Some(payload) = session.payload_mut() {
@@ -3537,6 +3584,14 @@ fn rules_changed_on_disk(state: &App) -> bool {
     current != *lock(&state.rules_mtime)
 }
 
+/// Whether a rules edit changed the ask-time reader, image or body policy. The look's retained
+/// read was cut and gated under the old policy, so it must not carry into a follow-up.
+fn ask_rules_changed(before: &rules::ProactiveRules, after: &rules::ProactiveRules) -> bool {
+    before.image_consent != after.image_consent
+        || before.text_floor_tokens != after.text_floor_tokens
+        || before.dialogue_body_tokens != after.dialogue_body_tokens
+}
+
 /// Applies an edit to the rule tables, validates the whole set, writes `rules.toml`, and swaps
 /// the in-memory set so the change takes effect at once. Any violation aborts the save: a
 /// rejected value must never reach the file or the running app.
@@ -3554,6 +3609,7 @@ fn checked_rules(
         return Err(RuleSaveError::plain(reload_first()));
     }
     let mut set = lock(&state.rules).clone();
+    let before_ask = set.proactive.clone();
     edit(&mut set);
     // The gate is the switch authority: never persist a stale `enabled` carried through an edit
     // or left by an earlier reload (F3).
@@ -3564,7 +3620,15 @@ fn checked_rules(
     }
     crate::settings::save_rules(&state.rules_path, &set).map_err(RuleSaveError::plain)?;
     mark_rules_mtime(state);
+    let ask_changed = ask_rules_changed(&before_ask, &set.proactive);
     *lock(&state.rules) = set.clone();
+    if ask_changed {
+        // The look's pending or finished read was windowed under the old body budget; drop the
+        // job too so neither completion nor submit can re-apply or re-retain it.
+        state.cancel_reader_job();
+        lock(&state.session).clear_retained_read();
+        emit_panel(app);
+    }
     *lock(&state.rules_note) = None;
     // This save wrote the gate's `enabled`, so the file now carries the auto-off (or the user's
     // enable) and the remembered note is spent (#420 F7).
@@ -3827,6 +3891,7 @@ pub fn reload_rules(app: AppHandle, state: State<'_, App>) -> SettingsState {
     // A reload is another read-edit-write: a save landing between its read and swap would be
     // overwritten in memory while the file holds the newer set (F5).
     let _save = lock(&state.rules_save);
+    let before_ask = lock(&state.rules).proactive.clone();
     let (mut loaded, note) = match state.rules_path.parent() {
         Some(dir) => crate::settings::load_rules(dir),
         None => (
@@ -3880,7 +3945,13 @@ pub fn reload_rules(app: AppHandle, state: State<'_, App>) -> SettingsState {
         // later explicit enable.
         clear_proactive_auto_off(&state);
     }
+    let ask_changed = ask_rules_changed(&before_ask, &loaded.proactive);
     *lock(&state.rules) = loaded.clone();
+    if ask_changed {
+        state.cancel_reader_job();
+        lock(&state.session).clear_retained_read();
+        emit_panel(&app);
+    }
     *lock(&state.rules_note) = note;
     // A reload adopts the file as it is now; only a later hand edit is a change again.
     mark_rules_mtime(&state);
@@ -5977,5 +6048,33 @@ mod tests {
         // A hand-written grant without its own budget shows the policy-wide allowance.
         assert_eq!(json[1]["budget"]["perSession"], 0);
         assert_eq!(json[1]["budget"]["perHour"], 0);
+    }
+
+    #[test]
+    fn ask_rule_edits_that_invalidate_a_retained_read_are_detected() {
+        let base = rules::ProactiveRules::default();
+        assert!(!ask_rules_changed(&base, &base));
+
+        let mut unrelated = base.clone();
+        unrelated.enabled = true;
+        unrelated.look_every_secs += 60;
+        unrelated.body_tokens = TextBudget::from_tokens(500);
+        unrelated.max_bubbles_per_day += 1;
+        assert!(
+            !ask_rules_changed(&base, &unrelated),
+            "a change outside the ask's reader, image and body policy keeps the read"
+        );
+
+        let mut consent = base.clone();
+        consent.image_consent = ImageConsent::Always;
+        assert!(ask_rules_changed(&base, &consent));
+
+        let mut floor = base.clone();
+        floor.text_floor_tokens = TextBudget::from_tokens(100);
+        assert!(ask_rules_changed(&base, &floor));
+
+        let mut dialogue = base.clone();
+        dialogue.dialogue_body_tokens = TextBudget::from_tokens(1_000);
+        assert!(ask_rules_changed(&base, &dialogue));
     }
 }

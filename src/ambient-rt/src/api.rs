@@ -71,8 +71,8 @@ pub use crate::replay::{
     render as render_replay,
 };
 pub use crate::session::{
-    ActionOutcomeView, ActionStepView, ActionView, GrantBudgetView, PanelState, Session, TurnView,
-    UsageSummary,
+    ActionOutcomeView, ActionStepView, ActionView, GrantBudgetView, PanelState, RetainedRead,
+    Session, TurnView, UsageSummary,
 };
 pub use crate::tails::{GRACE, PostTail, TAIL_LENGTH, TailSource, Tails, WATCH_LIMIT};
 pub use crate::theme_router::{

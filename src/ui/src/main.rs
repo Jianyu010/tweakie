@@ -1122,6 +1122,10 @@ fn open_ask(app: AppHandle, open: AskOpen) {
         // (#4, slice E), so a stale handle can never reach this ask's evidence.
         state.evidence_cache.clear();
         // Do not repopulate a Session cleared by Settings with a clip from the old policy.
+        // Rule saves take `rules_save` and then `policy_change` (when applying the allowlist);
+        // take them in that order and hold `rules_save` through the reader job install so an
+        // ask-policy save cannot slip between the body-budget read and the slot assignment.
+        let save = lock(&state.rules_save);
         let change = lock(&state.policy_change);
         if state.driver.capture_policy_revision() != policy_revision {
             lock(&state.session).clear_for_policy_change();
@@ -1130,6 +1134,7 @@ fn open_ask(app: AppHandle, open: AskOpen) {
             state.guard.reset_session();
             commands::clear_action(&state);
             drop(change);
+            drop(save);
             show_panel_with_prefill(&app, prefill);
             return;
         }
@@ -1243,11 +1248,17 @@ fn open_ask(app: AppHandle, open: AskOpen) {
                     .as_ref()
                     .is_some_and(|provider| provider.supports_images());
                 let mut session = lock(&state.session);
-                if let Some(payload) = session.payload_mut()
+                let applied = if let Some(payload) = session.payload_mut()
                     && payload.reader.is_none()
                     && let Some(read) = current.try_take()
                 {
                     reader_job::apply_read(payload, &read, &rules, supports_images);
+                    Some(read.issues)
+                } else {
+                    None
+                };
+                if let Some(issues) = applied {
+                    session.note_reader_issues(&issues);
                 }
                 drop(session);
                 drop(slot);
@@ -1285,10 +1296,16 @@ fn open_ask(app: AppHandle, open: AskOpen) {
                 let mut session = lock(&state.session);
                 // A reader part the ladder wrote is the one the hunt used for this ask; a
                 // grace-caught pre-read must not replace it behind the model's back.
-                if let Some(payload) = session.payload_mut()
+                let applied = if let Some(payload) = session.payload_mut()
                     && payload.reader.is_none()
                 {
                     reader_job::apply_read(payload, &read, &rules, supports_images);
+                    true
+                } else {
+                    false
+                };
+                if applied {
+                    session.note_reader_issues(&read.issues);
                 }
                 drop(session);
                 drop(slot);
@@ -1296,6 +1313,7 @@ fn open_ask(app: AppHandle, open: AskOpen) {
             });
         }
         drop(change);
+        drop(save);
         show_panel_with_prefill(&app, prefill);
     });
 }

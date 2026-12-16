@@ -102,6 +102,7 @@ Family `compiled-context` · floor `nightly` · status `active` · guards #4
 |---|---|---|---|---|---|---|
 | [`answers-below-the-fold`](compiled-context/cases/answers-below-the-fold/case.toml) |  | A long page answers from a section below the fold | nightly | documented | windows | no |
 | [`follow-up-delta`](compiled-context/cases/follow-up-delta/case.toml) |  | A follow-up sends only what changed since the last turn | weekly | documented | windows | no |
+| [`follow-up-keeps-reader`](compiled-context/cases/follow-up-keeps-reader/case.toml) |  | A follow-up keeps the look's reader item in the same conversation | weekly | documented | windows | no |
 | [`injection-fenced`](compiled-context/cases/injection-fenced/case.toml) |  | An instruction inside the captured page is fenced as data | nightly | probation | windows | yes |
 
 ### `context-quality` · The compiled context answers at least as well as the raw screen, for fewer tokens
