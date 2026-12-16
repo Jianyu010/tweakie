@@ -41,6 +41,9 @@ pub struct Session {
     /// stores no reader body, so a replay cannot restore it; cancel, resume, a new conversation
     /// and a dialogue policy change drop it.
     retained_read: Option<RetainedRead>,
+    /// Reader issue messages merged into `payload.sensors.capture_issues`, so clearing the
+    /// reader mirror also removes its notes even before the first submit retained a read.
+    reader_notes: Vec<String>,
     /// Bumped whenever `clear_retained_read` drops the read during an ask-policy change, so an
     /// in-flight submit cannot keep the old-policy read after the change.
     read_epoch: u64,
@@ -269,6 +272,7 @@ impl Session {
             look_image: None,
             image_kept: false,
             retained_read: None,
+            reader_notes: Vec::new(),
             read_epoch: 0,
             return_tail: None,
             conversation: Conversation::default(),
@@ -352,6 +356,7 @@ impl Session {
         self.payload = None;
         self.look_image = None;
         self.image_kept = false;
+        self.reader_notes.clear();
         self.new_conversation();
     }
 
@@ -368,10 +373,15 @@ impl Session {
         self.cancel();
         self.context = context;
         self.clip = Arc::new(clip);
-        self.look_image = payload.image.clone();
-        self.image_kept = payload.image.is_some();
-        self.payload = Some(payload);
+        self.payload = None;
+        self.look_image = None;
+        self.image_kept = false;
+        self.reader_notes.clear();
+        // `new_conversation` cancels too; install the new payload afterwards so its reader
+        // mirror is not mistaken for the previous conversation's.
         self.new_conversation();
+        self.look_image = payload.image.clone();
+        self.payload = Some(payload);
     }
 
     /// Replaces the payload, e.g. after a capture was retaken before the panel appeared.
@@ -384,7 +394,8 @@ impl Session {
         payload.tail = self.context.return_tail.clone().map(events_only);
         payload.recorder.tail = self.context.post_tail.clone().map(events_only);
         self.look_image = payload.image.clone();
-        self.image_kept = payload.image.is_some();
+        self.image_kept = false;
+        self.reader_notes.clear();
         self.payload = Some(payload);
     }
 
@@ -425,32 +436,40 @@ impl Session {
     }
 
     fn forget_retained_read(&mut self, clear_mirror: bool) {
-        let notes = self.retained_read.take().map(|read| read.issues);
-        if let Some(notes) = &notes {
-            self.drop_reader_mirror(notes);
-        } else if clear_mirror && let Some(payload) = self.payload.as_mut() {
-            payload.reader = None;
+        let retained = self.retained_read.take();
+        if retained.is_none() && !clear_mirror {
+            return;
+        }
+        let Some(payload) = self.payload.as_mut() else {
+            self.reader_notes.clear();
+            return;
+        };
+        payload.reader = None;
+        let mut messages: HashSet<String> = self.reader_notes.drain(..).collect();
+        if let Some(read) = retained {
+            messages.extend(read.issues.into_iter().map(|issue| issue.message));
+        }
+        if !messages.is_empty() {
+            payload
+                .sensors
+                .capture_issues
+                .retain(|message| !messages.contains(message));
+        }
+    }
+
+    /// Records reader notes merged into the payload so clearing the reader mirror removes them
+    /// even before a read was retained.
+    pub fn note_reader_issues(&mut self, issues: &[Issue]) {
+        for issue in issues {
+            if !self.reader_notes.contains(&issue.message) {
+                self.reader_notes.push(issue.message.clone());
+            }
         }
     }
 
     /// Records whether the final request kept an image, even when no `MediaRef` exists.
     pub fn set_image_kept(&mut self, kept: bool) {
         self.image_kept = kept;
-    }
-
-    fn drop_reader_mirror(&mut self, notes: &[Issue]) {
-        let Some(payload) = self.payload.as_mut() else {
-            return;
-        };
-        payload.reader = None;
-        if !notes.is_empty() {
-            let messages: HashSet<&str> =
-                notes.iter().map(|issue| issue.message.as_str()).collect();
-            payload
-                .sensors
-                .capture_issues
-                .retain(|message| !messages.contains(message.as_str()));
-        }
     }
 
     /// The payload for this ask, when one was assembled.
@@ -633,10 +652,7 @@ impl Session {
     /// Abandons the running answer, if any.
     pub fn cancel(&mut self) {
         self.read_epoch = self.read_epoch.wrapping_add(1);
-        // A reset installs its payload before `new_conversation` cancels again; only an active
-        // turn or a retained read clears the payload's reader mirror.
-        let was_busy = self.busy;
-        self.forget_retained_read(was_busy);
+        self.forget_retained_read(true);
         self.run += 1;
         if self.busy {
             self.clear_pending();
@@ -914,8 +930,9 @@ impl Session {
         let context = match &self.payload {
             Some(payload) => {
                 let mut summary = ContextPacket::from_payload(payload, &self.context);
-                // A kept screenshot without a stored `MediaRef` is still sent with the request.
-                summary.screenshot = self.image_kept;
+                // A kept screenshot without a stored `MediaRef` is still sent with the request;
+                // before submit the payload's own image is the only truth.
+                summary.screenshot = payload.image.is_some() || self.image_kept;
                 summary
             }
             None => self.context.summary(),
@@ -2277,11 +2294,10 @@ mod tests {
         );
 
         s.payload_mut().unwrap().image = None;
-        s.set_image_kept(false);
         let shown = s.snapshot(Vec::new());
         assert!(
             !shown.context.screenshot,
-            "the packet's captured screenshot is not claimed as attached"
+            "a payload image cleared before submit is not claimed as attached"
         );
         assert_eq!(
             shown.context.reader.as_ref().map(|r| r.body_chars),
@@ -2357,6 +2373,42 @@ mod tests {
             shown.context.reader.is_none(),
             "cancel drops the mirror too"
         );
+    }
+
+    #[test]
+    fn clearing_before_a_retained_read_still_drops_the_reader_mirror_and_its_notes() {
+        let note = "document_reader skipped: live document text was read";
+        for clear in ["policy", "cancel"] {
+            let mut s = Session::default();
+            s.reset_with_payload(
+                ContextPacket::default(),
+                AttentionClip::default(),
+                ContextPayload {
+                    sensors: contracts::SensorsPart {
+                        capture_issues: vec![note.into(), "screen permission denied".into()],
+                        ..Default::default()
+                    },
+                    reader: Some(reader_part("the body")),
+                    ..Default::default()
+                },
+            );
+            s.note_reader_issues(&[contracts::Issue::new(
+                contracts::IssueKind::Downgraded,
+                note,
+            )]);
+            assert!(s.retained_read().is_none());
+            match clear {
+                "policy" => s.clear_retained_read(),
+                _ => s.cancel(),
+            }
+            let shown = s.snapshot(Vec::new());
+            assert!(shown.context.reader.is_none(), "mirror cleared by {clear}");
+            assert_eq!(
+                shown.context.issues,
+                vec!["screen permission denied".to_string()],
+                "reader notes cleared by {clear}"
+            );
+        }
     }
 
     #[test]

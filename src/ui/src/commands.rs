@@ -1935,7 +1935,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         }
         // Build the fallback only for a run that still owns its slot: an abandoned run's bundle
         // is never sent, so it must not spend the cache's room or copy its images (#4).
-        let (outcome, rung) = match hunted {
+        let (mut outcome, rung) = match hunted {
             Ok(pair) => pair,
             // A panicked or cancelled hunt must not cost the ask its context: send the capture
             // unfiltered and say why (#4).
@@ -1953,10 +1953,12 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         // panel never advertises a reader the request lacks. The rung's own notes are the only
         // capture notes merged (F8), and a run that still owns the session under the same ask
         // policy also keeps the served evidence for later follow-ups.
+        let mut policy_current = true;
+        let mut applied_issues = Vec::new();
         {
             let mut session = lock(&state.session);
             if session.run_id() == run {
-                let policy_current = session.read_epoch() == read_epoch;
+                policy_current = session.read_epoch() == read_epoch;
                 if policy_current
                     && let Some(read) = rung
                         .as_ref()
@@ -1966,14 +1968,14 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 }
                 if let Some(payload) = session.payload_mut() {
                     if policy_current {
-                        let issues = rung
+                        applied_issues = rung
                             .as_ref()
                             .and_then(crate::reader_job::ReaderRung::reported)
                             .unwrap_or_default();
                         crate::reader_job::apply_bundle(
                             payload,
                             &outcome.bundle.evidence,
-                            &issues,
+                            &applied_issues,
                             &payload_rules,
                             supports_images,
                         );
@@ -1981,7 +1983,18 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                         payload.reader = None;
                     }
                 }
+                if policy_current && !applied_issues.is_empty() {
+                    session.note_reader_issues(&applied_issues);
+                }
             }
+        }
+        if !policy_current {
+            // A policy change during the hunt invalidated the rung; drop its reader evidence from
+            // the bundle so the sent request matches the cleared payload mirror.
+            outcome
+                .bundle
+                .evidence
+                .retain(|item| probe::api::reader_part(item).is_none());
         }
         let notes: Vec<String> = outcome
             .issues
@@ -2028,11 +2041,12 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         // the one screen only when the body is missing, empty or short, or the app is Visual.
         let reader_body =
             probe::api::first_body(&request.bundle.evidence).map(|part| text_tokens(&part.body));
+        let final_rules = lock(&state.rules).clone();
         let send_images = supports_images
             && probe::api::ask_sends_image(
-                payload_rules.proactive.image_consent,
+                final_rules.proactive.image_consent,
                 reader_body,
-                payload_rules.proactive.text_floor_tokens,
+                final_rules.proactive.text_floor_tokens,
                 visual_app,
             );
         probe::api::limit_ask_images(&mut request.bundle, send_images);
@@ -2055,9 +2069,12 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                     .then(|| session.look_image().cloned())
                     .flatten()
                     .map(|mut image| {
-                        image.reason =
-                            probe::api::dialogue_image_reason(reader_body, text_floor, visual_app);
-                        image.consent = image_consent;
+                        image.reason = probe::api::dialogue_image_reason(
+                            reader_body,
+                            final_rules.proactive.text_floor_tokens,
+                            visual_app,
+                        );
+                        image.consent = final_rules.proactive.image_consent;
                         image
                     });
                 if let Some(payload) = session.payload_mut() {
