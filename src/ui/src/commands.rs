@@ -1258,7 +1258,9 @@ fn run_authorized_action(
 ) {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<App>();
+        let started = std::time::Instant::now();
         if let Err(issue) = pending.gate.check_authorized(pending.offer.mode) {
+            record_action_rerun(&state, started, ToolOutcome::Failed);
             let mut action = lock(&state.action);
             if action.epoch != epoch {
                 return;
@@ -1287,6 +1289,7 @@ fn run_authorized_action(
             {
                 Ok(before) => before,
                 Err(issue) => {
+                    record_action_rerun(&state, started, ToolOutcome::Failed);
                     let mut action = lock(&state.action);
                     if action.epoch != epoch {
                         return;
@@ -1306,7 +1309,6 @@ fn run_authorized_action(
                     return;
                 }
             };
-            let started = std::time::Instant::now();
             let mut report = pending.engines.invoke_authorized_in(
                 &pending.offer.request,
                 &pending.offer.app,
@@ -1341,7 +1343,6 @@ fn run_authorized_action(
                 }
                 Ok(())
             };
-            let started = std::time::Instant::now();
             let mut batch = pending.engines.invoke_batch_authorized_in_with(
                 &pending.offer.steps,
                 &pending.offer.app,
@@ -1384,6 +1385,7 @@ fn run_authorized_content(
 ) {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<App>();
+        let started = std::time::Instant::now();
         let outcome = match state.guard.authorize_in(
             &pending.offer.app,
             "content.edit",
@@ -1391,14 +1393,24 @@ fn run_authorized_content(
             scope,
             pending.generation,
         ) {
-            Err(issue) => ActionOutcomeView::NotDone {
-                kind: issue_kind(&issue),
-                message: issue.message,
-            },
+            Err(issue) => {
+                let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                lock(&state.tool_metrics).record_call(
+                    SystemTime::now(),
+                    ToolName::ContentEdit.as_str(),
+                    Some("apply"),
+                    ToolOutcome::Failed,
+                    latency_ms,
+                    None,
+                );
+                ActionOutcomeView::NotDone {
+                    kind: issue_kind(&issue),
+                    message: issue.message,
+                }
+            }
             Ok(_) => {
                 // The card's rerun is the write that actually lands; the first attempt only
                 // recorded that it was waiting. Record this one as the apply it turns out to be.
-                let started = std::time::Instant::now();
                 let applied = pending
                     .write
                     .apply_authorized(&pending.offer.request, &Cancel::default());
@@ -2951,7 +2963,9 @@ fn record_card(state: &App, kind: CardKind, outcome: CardOutcome) {
     lock(&state.tool_metrics).record_card(SystemTime::now(), kind, outcome);
 }
 
-/// What an action's outcome counts as in the evaluation timeline.
+/// What an action's outcome counts as in the evaluation timeline. Same classification the inline
+/// dispatch gives a `desktop.act` result: only `Unsupported` is kept apart, every other refusal
+/// is a failure, so a card rerun and the model's own call land in the same row the same way.
 fn action_tool_outcome(outcome: &ActionOutcome) -> ToolOutcome {
     match outcome {
         ActionOutcome::Done { .. } => ToolOutcome::Ok,
@@ -2960,7 +2974,7 @@ fn action_tool_outcome(outcome: &ActionOutcome) -> ToolOutcome {
         ActionOutcome::NotDone(issue) if issue.kind == IssueKind::Unsupported => {
             ToolOutcome::Unsupported
         }
-        ActionOutcome::NotDone(_) => ToolOutcome::NotDone,
+        ActionOutcome::NotDone(_) => ToolOutcome::Failed,
     }
 }
 
@@ -2973,7 +2987,7 @@ fn action_view_tool_outcome(view: &ActionOutcomeView) -> ToolOutcome {
         ActionOutcomeView::NotDone { kind, .. } if kind == &kind_name(IssueKind::Unsupported) => {
             ToolOutcome::Unsupported
         }
-        ActionOutcomeView::NotDone { .. } | ActionOutcomeView::Dismissed => ToolOutcome::NotDone,
+        ActionOutcomeView::NotDone { .. } | ActionOutcomeView::Dismissed => ToolOutcome::Failed,
     }
 }
 

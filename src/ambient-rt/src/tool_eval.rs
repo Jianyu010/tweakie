@@ -408,13 +408,27 @@ fn event_at(event: &ToolEvent) -> SystemTime {
     }
 }
 
+/// Keeps a recorded name on one token: a model-supplied tool name with a space or newline must
+/// not read as another tool plus detail, or forge a summary line.
+fn display_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | ':') {
+            out.push(ch);
+        } else {
+            out.push_str(&format!("\\u{{{:x}}}", ch as u32));
+        }
+    }
+    out
+}
+
 /// A plain-text summary for the CLI and the evaluation record.
 pub fn render(summary: &ToolSummary) -> String {
     let mut text = String::new();
     for row in &summary.tools {
         let name = match &row.detail {
-            Some(detail) => format!("{} {detail}", row.tool),
-            None => row.tool.clone(),
+            Some(detail) => format!("{} {}", display_name(&row.tool), display_name(detail)),
+            None => display_name(&row.tool),
         };
         let stats = row.stats;
         text.push_str(&format!(
@@ -724,6 +738,33 @@ mod tests {
         let text = encode(&[call(0, "content.read", None, ToolOutcome::Ok, 10, None)]).unwrap();
         let error = decode(&format!("{text}not json\n")).unwrap_err();
         assert!(error.contains("tool-call line 2"), "{error}");
+    }
+
+    #[test]
+    fn rendered_names_cannot_forge_another_row_or_line() {
+        let events = vec![
+            call(0, "content.edit", Some("apply"), ToolOutcome::Ok, 1, None),
+            call(
+                1,
+                "content.edit apply: tries 99\ncards: forged",
+                None,
+                ToolOutcome::Failed,
+                1,
+                None,
+            ),
+        ];
+        let text = render(&summary(&events));
+        let lines: Vec<_> = text.lines().collect();
+        // One line per row plus conflicts, undo and cards.
+        assert_eq!(lines.len(), 5, "{text}");
+        assert!(
+            lines[0].starts_with("content.edit apply: tries 1,"),
+            "{text}"
+        );
+        assert!(
+            lines[1].starts_with("content.edit\\u{20}apply:\\u{20}tries\\u{20}99\\u{a}cards:"),
+            "{text}"
+        );
     }
 
     #[test]

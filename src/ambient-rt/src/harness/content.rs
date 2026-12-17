@@ -1224,6 +1224,14 @@ fn proposal_receipt(
     text
 }
 
+/// The sub-operation an edit call names in the evaluation timeline.
+fn edit_detail(mode: EditMode) -> &'static str {
+    match mode {
+        EditMode::Propose => "propose",
+        EditMode::Apply => "apply",
+    }
+}
+
 impl ContentTools {
     /// Dispatches one content call and returns what the handler classified beyond the result:
     /// the sub-operation (`propose` / `apply`) and, for an apply, its outcome and whether the
@@ -1234,6 +1242,16 @@ impl ContentTools {
         cancel: &Cancel,
     ) -> (ToolResult, Option<CallNote>) {
         if cancel.is_cancelled() {
+            // The sub-operation is known before anything runs; keep it so a cancelled propose or
+            // apply still lands in its own row.
+            let note = match &call.tool {
+                TweakieTool::ContentEdit { request } => Some(CallNote {
+                    outcome: None,
+                    detail: Some(edit_detail(request.mode)),
+                    undo_closed: None,
+                }),
+                _ => None,
+            };
             return (
                 ToolResult::failed(
                     call.id.clone(),
@@ -1242,16 +1260,13 @@ impl ContentTools {
                         "the run was cancelled before the tool ran",
                     ),
                 ),
-                None,
+                note,
             );
         }
         if let TweakieTool::ContentEdit { request } = &call.tool
             && let Some(refusal) = request.refusal()
         {
-            let detail = match request.mode {
-                EditMode::Propose => "propose",
-                EditMode::Apply => "apply",
-            };
+            let detail = edit_detail(request.mode);
             return (
                 ToolResult::failed(
                     call.id.clone(),
