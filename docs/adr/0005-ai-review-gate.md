@@ -1,7 +1,9 @@
 # ADR-0005: The AI review gates the automatic merge
 
 - Status: Accepted; amended by ADR-0006 (the macOS evidence paths are now
-  `crates/tweakie-driver-macos` and `crates/tweakie-app`)
+  `crates/tweakie-driver-macos` and `crates/tweakie-app`); amended by
+  [ADR-0014](0014-gate-docs-exemption-trust.md) (proposed: the docs-only exemption covers only
+  trusted authors and record docs)
 - Date: 2026-10-22
 - Amends: ADR-0002 ("A merge gate and an automatic merger"): its port left out PPMA's AI review
 
@@ -41,6 +43,9 @@ can only be built on a Mac (`make check-mac`), and Windows runtime behaviour onl
    `COLLABORATOR` is not dispatched. It waits for a maintainer's review and `ready`.
 4. **Docs-only PRs skip the review.** A PR that changes only files under `docs/` outside
    `docs/adr/` needs no review (`review_exempt`). An ADR is a decision, so it is reviewed.
+   *Amended by [ADR-0014](0014-gate-docs-exemption-trust.md): only a trusted author's PR that
+   changes only record docs (`docs/updates/`, `docs/status/`, `docs/lessons/`,
+   `docs/research/`) is exempt; other docs and outsider PRs are reviewed or wait for `ready`.*
 5. **`ready` is the deliberate maintainer override, never the default.** A `ready` label added by
    a maintainer (repository role `admin` or `maintain`) turns `merge-gate` green without the
    review, only when the PR is not a draft, merges cleanly, its head is not shared with another

@@ -84,12 +84,15 @@ No CI runner is macOS or Windows; platform evidence must be provided by the auth
   conversion or `pr/hold` changes. A maintainer `ready` label turns the gate green without AI review
   once tier-1 checks pass (any subsequent push or edit clears `ready`).
 - **`opencode-review.yml`**: Dispatched by the gate once tier-1 checks pass on a member's PR (never on
-  drafts, failed PRs, or docs-only PRs outside `docs/adr/`). Posts a review with findings.
+  drafts, failed PRs, or a member's PR that changes only record docs under `docs/updates/`,
+  `docs/status/`, `docs/lessons/` or `docs/research/`, ADR-0014). Posts a review with findings. An
+  outsider's PR is not reviewed automatically; a maintainer reviews it and adds `ready`.
 - **`gate-queue.yml`**:
   - `revoke`: Fails `merge-gate` if any tier-1 check fails.
   - `auto`: Marks `merge-gate` successful once all tier-1 checks (`check`, `hygiene`) pass on the head,
-    the OpenCode review is clean and each finding is addressed, the PR is not draft, has no `pr/hold`,
-    has no merge conflicts, and no other open PR shares its head.
+    the OpenCode review is clean and each finding is addressed (or the PR is a member's record-docs-only
+    change, ADR-0014), the PR is not draft, has no `pr/hold`, has no merge conflicts, and no other open
+    PR shares its head.
   - `merge`: Merges eligible green PRs, oldest first, pinned to head (`scripts/ci_merge.py`).
 - **`gate-tick.yml`**: Dispatches the queue sweep every 15 minutes from the `tweakie-tick` runner to
   compensate for GitHub Actions cron scheduling jitter.
