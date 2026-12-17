@@ -468,10 +468,12 @@ mod tests {
                 return SpanOutcome::Refused;
             }
             let mut spans = self.spans.lock().unwrap();
-            if spans
-                .iter()
-                .any(|kept| kept.target == span.target && kept.hash == span.hash)
-            {
+            if spans.iter().any(|kept| {
+                kept.target.app_id == span.target.app_id
+                    && kept.target.host == span.target.host
+                    && kept.target.document == span.target.document
+                    && kept.hash == span.hash
+            }) {
                 return SpanOutcome::Duplicate;
             }
             spans.push(span);

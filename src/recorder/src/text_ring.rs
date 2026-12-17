@@ -12,7 +12,7 @@
 use std::collections::VecDeque;
 
 use common::tokens::{take_prefix, take_suffix};
-use contracts::{BodyAnchor, TextBudget, TextSpan};
+use contracts::{BodyAnchor, TargetKey, TextBudget, TextSpan};
 
 /// A hard cap on the ring, so a page of churn cannot grow it without bound. The number of spans
 /// a consumer sends is a separate, smaller limit (`text-span-keep`, S5-2); this is the ring's own
@@ -64,10 +64,11 @@ impl TextRing {
         if let Some(index) = self
             .spans
             .iter()
-            .position(|old| old.target == span.target && old.hash == span.hash)
+            .position(|old| same_target(&old.target, &span.target) && old.hash == span.hash)
         {
             let mut existing = self.spans.remove(index).expect("found by position");
             existing.at = span.at;
+            existing.target = span.target;
             self.spans.push_back(existing);
             return false;
         }
@@ -91,6 +92,12 @@ impl TextRing {
     pub(crate) fn len(&self) -> usize {
         self.spans.len()
     }
+}
+
+/// Whether two targets name the same source for dedupe: the identity fields only. `app_name` is
+/// a display label, so a name that appears or changes between samples must not make a duplicate.
+fn same_target(a: &TargetKey, b: &TargetKey) -> bool {
+    a.app_id == b.app_id && a.host == b.host && a.document == b.document
 }
 
 /// Re-cap one stored body in the anchor's direction: a tail-anchored body keeps its end (the
@@ -149,6 +156,24 @@ mod tests {
         assert!(!ring.record(again), "an unchanged page is not a new entry");
         assert_eq!(ring.len(), 1);
         assert_eq!(ring.spans()[0].at, at(9), "the revisit refreshes its time");
+    }
+
+    #[test]
+    fn a_changed_app_name_does_not_make_a_duplicate_entry() {
+        let mut ring = TextRing::new(TextBudget::from_tokens(400));
+        ring.record(span("example.com", "same", 7));
+        let mut renamed = span("example.com", "same", 7);
+        renamed.target.app_name = None;
+        assert!(
+            !ring.record(renamed),
+            "the display name is not part of the dedupe key"
+        );
+        assert_eq!(ring.len(), 1);
+        assert_eq!(
+            ring.spans()[0].target.app_name,
+            None,
+            "the refreshed entry carries the latest label"
+        );
     }
 
     #[test]

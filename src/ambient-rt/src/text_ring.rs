@@ -23,8 +23,8 @@ const MAX_SOURCE_CHARS: usize = 200;
 pub struct RingItem {
     /// When the span was sampled.
     pub at: SystemTime,
-    /// Short label for where the text is from: the URL host, the document path, the app display
-    /// name, or the app id when nothing better was recorded. Empty when the target names nothing.
+    /// Short label for where the text is from: the URL host, the document path, or the app
+    /// display name. Empty when the target names none of them; the raw app id is never a label.
     pub source: String,
     /// Where the excerpt starts in the source; the head is the default and omitted when rendered.
     pub anchor: BodyAnchor,
@@ -116,14 +116,14 @@ pub(crate) fn excerpt(text: &str, anchor: BodyAnchor, tokens: usize) -> (String,
 }
 
 /// The short label a model sees for the span's source: the host first (one site stays one place
-/// across pages), then the document path, then the app display name, then the app id. Sanitized
-/// and bounded like any untrusted locator.
+/// across pages), then the document path, then the app display name. The raw app id never
+/// becomes a label (on Windows it is the executable path); with none of the three the source is
+/// empty. Sanitized and bounded like any untrusted locator.
 fn source_label(target: &TargetKey) -> String {
     [
         target.host.as_deref(),
         target.document.as_deref(),
         target.app_name.as_deref(),
-        target.app_id.as_deref(),
     ]
     .into_iter()
     .flatten()
@@ -181,7 +181,7 @@ mod tests {
     }
 
     #[test]
-    fn the_source_label_prefers_host_then_document_then_name_then_id() {
+    fn the_source_label_prefers_host_then_document_then_name_and_never_the_id() {
         let host = RingItem::from_span(&span(1, web(), "text", 4), 400);
         assert_eq!(host.source, "example.com");
 
@@ -207,13 +207,12 @@ mod tests {
         );
 
         let id_only = TargetKey {
-            app_id: Some("notepad.exe".into()),
+            app_id: Some("C:\\Program Files\\Notepad\\notepad.exe".into()),
             ..TargetKey::default()
         };
-        assert_eq!(
-            RingItem::from_span(&span(1, id_only, "text", 4), 400).source,
-            "notepad.exe"
-        );
+        let item = RingItem::from_span(&span(1, id_only, "text", 4), 400);
+        assert_eq!(item.source, "", "the raw app id is not a label");
+        assert_eq!(item.render(), "10:00: \"text\"");
     }
 
     #[test]

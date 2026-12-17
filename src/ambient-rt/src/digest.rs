@@ -403,7 +403,7 @@ pub(crate) fn hhmm(at: SystemTime) -> String {
 pub(crate) fn anchor_label(anchor: BodyAnchor) -> String {
     match anchor {
         BodyAnchor::Selection => "selection".into(),
-        BodyAnchor::Viewport { scroll_pct } => format!("scroll {scroll_pct:.0}%"),
+        BodyAnchor::Viewport { scroll_pct } => format!("scroll {:.0}%", scroll_pct * 100.0),
         BodyAnchor::Page { page } => format!("page {page}"),
         BodyAnchor::Line { line } => format!("line {line}"),
         BodyAnchor::Timecode { anchor_s } => format!("at {anchor_s:.0}s"),
@@ -727,6 +727,15 @@ mod tests {
         assert!(excerpt.truncated);
         assert!(excerpt.text.starts_with('…'), "{}", excerpt.text);
         assert!(excerpt.text.ends_with("TAIL"), "{}", excerpt.text);
+    }
+
+    #[test]
+    fn a_viewport_anchor_renders_its_ratio_as_a_percentage() {
+        let mut scrolled = span(100, "the page", 2);
+        scrolled.anchor = BodyAnchor::Viewport { scroll_pct: 0.4 };
+        let digest = digest(t(0), t(900), &[], t(0), &[scrolled], None);
+        let rendered = digest.render();
+        assert!(rendered.contains("(scroll 40%)"), "{rendered}");
     }
 
     #[test]
