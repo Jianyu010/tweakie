@@ -29,6 +29,11 @@ pub(crate) fn recent(spans: &VecDeque<TextSpan>, keep: usize) -> Vec<TextSpan> {
 pub(crate) struct TextRing {
     /// Oldest first, as the event track keeps its events.
     spans: VecDeque<TextSpan>,
+    /// Parallel to `spans`: set when the budget changed after the body was stored. Its hash then
+    /// describes the slice at the old budget, and a re-cap cannot reproduce the reader's window
+    /// (a selection or a bottom-clamped viewport depends on the source), so the next sample of
+    /// the same target and anchor replaces the entry whatever its body says.
+    stale: VecDeque<bool>,
     max_tokens: TextBudget,
 }
 
@@ -36,6 +41,7 @@ impl TextRing {
     pub(crate) fn new(max_tokens: TextBudget) -> Self {
         Self {
             spans: VecDeque::new(),
+            stale: VecDeque::new(),
             max_tokens,
         }
     }
@@ -43,10 +49,12 @@ impl TextRing {
     /// Re-caps stored bodies (`text-span-tokens` changed in Settings). A smaller budget
     /// truncates the bodies already held, so the next snapshot honours the new promise.
     pub(crate) fn set_max_tokens(&mut self, max_tokens: TextBudget) {
+        let changed = max_tokens.tokens() != self.max_tokens.tokens();
         self.max_tokens = max_tokens;
         let max = self.max_tokens.tokens();
-        for span in &mut self.spans {
+        for (span, stale) in self.spans.iter_mut().zip(self.stale.iter_mut()) {
             span.text = capped(std::mem::take(&mut span.text), span.anchor, max);
+            *stale |= changed;
         }
     }
 
@@ -61,13 +69,12 @@ impl TextRing {
             span.anchor,
             self.max_tokens.tokens(),
         );
-        if let Some(index) = self.spans.iter().position(|old| {
-            // A re-cap keeps the entry's old hash over the longer body, so an equal body at the
-            // same anchor matches too and refreshes the hash to the sampler's current one.
+        if let Some(index) = self.spans.iter().enumerate().position(|(index, old)| {
             same_target(&old.target, &span.target)
-                && (old.hash == span.hash || (old.anchor == span.anchor && old.text == span.text))
+                && (old.hash == span.hash || (self.stale[index] && old.anchor == span.anchor))
         }) {
             let mut existing = self.spans.remove(index).expect("found by position");
+            self.stale.remove(index);
             existing.at = span.at;
             existing.hash = span.hash;
             // The body may have been re-read at a different budget or length since the entry was
@@ -82,17 +89,21 @@ impl TextRing {
             }
             existing.target = target;
             self.spans.push_back(existing);
+            self.stale.push_back(false);
             return false;
         }
         self.spans.push_back(span);
+        self.stale.push_back(false);
         while self.spans.len() > MAX_SPANS {
             self.spans.pop_front();
+            self.stale.pop_front();
         }
         true
     }
 
     pub(crate) fn clear(&mut self) {
         self.spans.clear();
+        self.stale.clear();
     }
 
     /// The entries, oldest first; a snapshot slices the newest through [`recent`].
@@ -205,6 +216,53 @@ mod tests {
             2,
             "the refreshed entry carries the current hash"
         );
+    }
+
+    #[test]
+    fn a_re_capped_selection_is_replaced_by_the_fresh_reader_window() {
+        let mut ring = TextRing::new(TextBudget::from_tokens(2));
+        let mut selection = span("example.com", "xxMIDyy", 1);
+        selection.anchor = BodyAnchor::Selection;
+        ring.record(selection);
+        ring.set_max_tokens(TextBudget::from_tokens(1));
+        // The re-cap cannot reproduce the reader's window around the selection, so the fresh
+        // sample replaces the derived excerpt whatever text it carries.
+        let mut fresh = span("example.com", "MIDy", 2);
+        fresh.anchor = BodyAnchor::Selection;
+        assert!(!ring.record(fresh));
+        assert_eq!(ring.len(), 1);
+        assert_eq!(ring.spans()[0].text, "MIDy");
+        assert_eq!(ring.spans()[0].hash, 2);
+    }
+
+    #[test]
+    fn a_re_capped_bottom_viewport_is_replaced_by_the_fresh_window() {
+        let mut ring = TextRing::new(TextBudget::from_tokens(2));
+        let mut bottom = span("example.com", "abcdef", 1);
+        bottom.anchor = BodyAnchor::Viewport { scroll_pct: 1.0 };
+        ring.record(bottom);
+        ring.set_max_tokens(TextBudget::from_tokens(1));
+        let mut fresh = span("example.com", "cdef", 2);
+        fresh.anchor = BodyAnchor::Viewport { scroll_pct: 1.0 };
+        assert!(!ring.record(fresh), "the fresh window is the same page");
+        assert_eq!(ring.len(), 1);
+        assert_eq!(ring.spans()[0].text, "cdef");
+    }
+
+    #[test]
+    fn growing_the_budget_after_a_re_read_refreshes_the_same_entry() {
+        let mut ring = TextRing::new(TextBudget::from_tokens(4));
+        ring.record(span("example.com", "abcdefgh", 1));
+        ring.set_max_tokens(TextBudget::from_tokens(1));
+        // Re-read at the small budget, then grow back and re-read the longer window.
+        assert!(!ring.record(span("example.com", "abcd", 2)));
+        ring.set_max_tokens(TextBudget::from_tokens(4));
+        assert!(
+            !ring.record(span("example.com", "abcdefgh", 1)),
+            "the grown window is the same page, not a second entry"
+        );
+        assert_eq!(ring.len(), 1);
+        assert_eq!(ring.spans()[0].text, "abcdefgh");
     }
 
     #[test]
