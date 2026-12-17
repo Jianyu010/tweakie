@@ -83,8 +83,14 @@ pub struct AgentRound {
     pub messages: Arc<Vec<AgentMessage>>,
     /// Empty on the forced final round.
     pub tools: Arc<Vec<AgentToolSpec>>,
+    /// Tool-use guidance for a round that offers Tweakie's tools: appended to the system
+    /// prompt. None on a single-turn round and on the forced final round.
+    pub guidance: Option<String>,
     /// Set only on the final round: the budget is spent, answer with what you have.
     pub notice: Option<String>,
+    /// Tool calls this run can still execute, including the current round. Set on a tool round
+    /// after the first tool result; backends show it beside the last tool result.
+    pub tool_calls_remaining: Option<u32>,
     pub target: TargetModel,
 }
 
@@ -106,9 +112,27 @@ impl AgentRound {
             history: Some(Arc::new(request.history)),
             messages: Arc::new(Vec::new()),
             tools: Arc::new(Vec::new()),
+            guidance: None,
             notice: None,
+            tool_calls_remaining: None,
             target,
         }
+    }
+
+    /// Runtime notices this round carries after its tool turns: how many tool calls remain, and
+    /// the closing notice. A round with neither returns an empty list.
+    pub fn runtime_notices(&self) -> Vec<String> {
+        let mut notices = Vec::new();
+        if let Some(remaining) = self.tool_calls_remaining {
+            notices.push(match remaining {
+                1 => "Tool calls remaining in this run: 1.".to_owned(),
+                n => format!("Tool calls remaining in this run: {n}."),
+            });
+        }
+        if let Some(notice) = &self.notice {
+            notices.push(notice.clone());
+        }
+        notices
     }
 
     /// The single-turn view of this round, for a backend that cannot render tools. The tool

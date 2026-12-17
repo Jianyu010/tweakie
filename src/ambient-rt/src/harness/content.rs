@@ -18,10 +18,10 @@ use common::tokens::text_tokens;
 use common::{Cancel, one_line};
 use contracts::{
     ActionEffects, ActionSummary, Budget, CaptureMethod, Confidence, ContentEditRequest,
-    ContentNode, ContentRef, ContentSource, ContentTarget, ContextBundle, EditMode, EditOp,
-    Evidence, EvidenceContent, EvidenceHandle, InsertPosition, Issue, IssueKind, Provenance,
-    Redaction, RedactionStatus, SideEffect, TargetVersion, Tier, ToolCall, ToolResult, Trust,
-    TweakieTool, WorkspaceId, WorkspaceInfo,
+    ContentKind, ContentNode, ContentRef, ContentSource, ContentTarget, ContextBundle, EditMode,
+    EditOp, Evidence, EvidenceContent, EvidenceHandle, InsertPosition, Issue, IssueKind,
+    Provenance, Redaction, RedactionStatus, SideEffect, TargetVersion, Tier, ToolCall, ToolResult,
+    Trust, TweakieTool, WorkspaceId, WorkspaceInfo,
 };
 use model_call::api::AgentToolSpec;
 
@@ -310,11 +310,13 @@ pub trait ContentReadPort: Send + Sync {
 pub fn workspace_current_spec() -> AgentToolSpec {
     AgentToolSpec {
         name: WORKSPACE_CURRENT.into(),
-        description: "Return the document or page this ask is working in: its kind and stable \
-                      identity, whether it has unsaved changes, the current location inside it \
-                      (such as a spreadsheet sheet), the selection and caret as metadata (not \
-                      text), and which actions it supports. Read-only: it reads no body text, \
-                      changes no selection and takes no screen capture."
+        description: "Return metadata about the document or page this ask is working in: its \
+                      kind and stable identity, whether it has unsaved changes, the current \
+                      location inside it (such as a spreadsheet sheet), the selection and caret \
+                      as metadata (not text), and which actions it supports. Optional: \
+                      content.read and content.edit address the bound workspace directly. \
+                      Read-only: it reads no body text, changes no selection and takes no \
+                      screen capture."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
@@ -328,12 +330,15 @@ pub fn workspace_current_spec() -> AgentToolSpec {
 pub fn content_read_spec() -> AgentToolSpec {
     AgentToolSpec {
         name: CONTENT_READ.into(),
-        description: "Read a bounded slice of the current workspace: the selection by default, \
-                      otherwise the paragraph, page or spreadsheet region `target` names, or the \
-                      node a previous read returned. Returns nodes with an opaque ref, the \
-                      actions each supports, a version and the channel used. Large targets are \
-                      paged by cursor and truncated with a marker, never returned whole. \
-                      Read-only."
+        description: "Read a bounded slice of the bound document workspace: the selection by \
+                      default (an empty selection falls back to the current page), or the \
+                      paragraph, page or spreadsheet region `target` names, or the node a \
+                      previous read returned by `ref`. Returns nodes with an opaque ref, the \
+                      actions each supports, a version and the channel used; copy the ref and \
+                      version exactly into content.edit. A paragraph may be empty when the \
+                      caret sits in a blank paragraph; read target=page for the surrounding \
+                      text. Large targets are paged by cursor and truncated with a marker, \
+                      never returned whole. Read-only."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
@@ -368,20 +373,22 @@ pub fn content_edit_spec() -> AgentToolSpec {
         description: "Propose or apply a replacement or insertion in the current workspace. \
                       ref, op, value and mode are required. mode=propose returns a proposal id \
                       and a diff and changes nothing; mode=apply writes and also names the read \
-                      it is based on, as expected_version or as proposal_id. When applying by \
-                      proposal_id, send that proposal's own ref, op and value. If the user has \
-                      not said what text to write, ask them instead of applying a guess. An edit \
-                      whose target changed since that read is refused instead of overwriting. An \
-                      insert lands before the referenced slice unless position=after names the \
-                      slice's end; there is no caret or arbitrary offset. A write may ask the \
-                      user to authorize it."
+                      it is based on, as expected_version or as proposal_id: pass the ref that \
+                      content.read returned and its version fields copied exactly. When \
+                      applying by proposal_id, send that proposal's own ref, op and value. If \
+                      the user has not said what text to write, ask them instead of applying a \
+                      guess. An edit whose target changed since that read is refused instead of \
+                      overwriting. An insert lands before the referenced slice unless \
+                      position=after names the slice's end; there is no caret or arbitrary \
+                      offset. A successful apply ends the run. A write may ask the user to \
+                      authorize it."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
                 "ref": {
                     "type": "string",
-                    "description": "The node ref returned by content.read."
+                    "description": "The node ref returned by content.read; copy it exactly."
                 },
                 "op": {
                     "type": "string",
@@ -404,7 +411,7 @@ pub fn content_edit_spec() -> AgentToolSpec {
                 },
                 "expected_version": {
                     "type": "object",
-                    "description": "The version returned beside the ref by content.read.",
+                    "description": "The version returned beside the ref by content.read; copy all four fields exactly.",
                     "properties": {
                         "workspace_id": { "type": "string" },
                         "document_id": { "type": "string" },
@@ -544,71 +551,49 @@ impl ContentTools {
             reference: reference.clone(),
             cursor: cursor.clone(),
         };
-        match self.content.read(&request, cancel) {
-            ContentRead::Nodes(result) => {
-                let (text, truncated) = content_block(&result);
-                let redaction = if result.redacted {
-                    Redaction {
-                        status: RedactionStatus::Applied {
-                            rule: common::redact::RULE.into(),
-                        },
-                    }
-                } else {
-                    Redaction {
-                        status: RedactionStatus::None,
-                    }
-                };
-                ToolResult {
-                    id: call.id.clone(),
-                    bundle: ContextBundle {
-                        evidence: vec![Evidence {
-                            handle: EvidenceHandle(format!(
-                                "content:{}",
-                                result
-                                    .nodes
-                                    .first()
-                                    .map(|node| node.reference.0.as_str())
-                                    .unwrap_or("empty")
-                            )),
-                            tier: Tier::Text,
-                            content: EvidenceContent::Text(text),
-                            provenance: Provenance {
-                                tool: CONTENT_READ.into(),
-                                source: result
-                                    .nodes
-                                    .first()
-                                    .map(|node| node.version.document_id.0.clone()),
-                                at: SystemTime::now(),
-                                method: CaptureMethod::Adapter,
-                                confidence: Confidence::High,
-                            },
-                            trust: Trust::Untrusted,
-                            redaction,
-                            cost: Budget::default(),
-                            estimate_tokens: None,
-                        }],
-                        return_tail: None,
-                    },
-                    issues: truncated
-                        .then(|| {
-                            Issue::new(
-                                IssueKind::Downgraded,
-                                "the read was cut at its token limit; a node was dropped and no \
-                                 cursor continues past it, so read a narrower target",
-                            )
-                        })
-                        .into_iter()
-                        .collect(),
-                    cached: false,
-                    action: None,
-                }
-            }
+        let read = self.content.read(&request, cancel);
+        // A collapsed caret makes the default selection read empty; the current page is what the
+        // ask meant, so read it in the same call instead of spending another round on the retry.
+        let default_selection = matches!(request.target, None | Some(ContentTarget::Selection))
+            && request.reference.is_none()
+            && request.cursor.is_none();
+        if default_selection && matches!(read, ContentRead::Empty) {
+            let page = ContentReadRequest {
+                workspace: request.workspace,
+                target: Some(ContentTarget::Page),
+                reference: None,
+                cursor: None,
+            };
+            return match self.content.read(&page, cancel) {
+                ContentRead::Nodes(result) => nodes_result(
+                    call,
+                    result,
+                    Some("the selection is empty; the current page was read instead"),
+                ),
+                ContentRead::Empty => ToolResult::failed(
+                    call.id.clone(),
+                    Issue::new(
+                        IssueKind::Unsupported,
+                        "the selection is empty and the current page has no text; read \
+                         target=paragraph for the caret's paragraph, or target=region for a \
+                         spreadsheet",
+                    ),
+                ),
+                _ => ToolResult::failed(
+                    call.id.clone(),
+                    Issue::new(
+                        IssueKind::Unsupported,
+                        "the selection is empty; read target=page for a document, target=region \
+                         for a spreadsheet, or select text and read again",
+                    ),
+                ),
+            };
+        }
+        match read {
+            ContentRead::Nodes(result) => nodes_result(call, result, None),
             ContentRead::Empty => ToolResult::failed(
                 call.id.clone(),
-                Issue::new(
-                    IssueKind::Unsupported,
-                    "the selection is empty; read a paragraph or the current page instead",
-                ),
+                Issue::new(IssueKind::Unsupported, empty_target_message(request.target)),
             ),
             ContentRead::NoDocument => ToolResult::failed(
                 call.id.clone(),
@@ -1345,6 +1330,85 @@ impl ToolDispatchPort for ContentTools {
     }
 }
 
+/// The tool result for a read that returned nodes, with an optional note explaining a fallback.
+fn nodes_result(call: &ToolCall, result: ContentReadResult, note: Option<&str>) -> ToolResult {
+    let (text, truncated) = content_block(&result);
+    let redaction = if result.redacted {
+        Redaction {
+            status: RedactionStatus::Applied {
+                rule: common::redact::RULE.into(),
+            },
+        }
+    } else {
+        Redaction {
+            status: RedactionStatus::None,
+        }
+    };
+    let mut issues: Vec<Issue> = note
+        .map(|message| Issue::new(IssueKind::Downgraded, message))
+        .into_iter()
+        .collect();
+    if truncated {
+        issues.push(Issue::new(
+            IssueKind::Downgraded,
+            "the read was cut at its token limit; a node was dropped and no cursor continues \
+             past it, so read a narrower target",
+        ));
+    }
+    ToolResult {
+        id: call.id.clone(),
+        bundle: ContextBundle {
+            evidence: vec![Evidence {
+                handle: EvidenceHandle(format!(
+                    "content:{}",
+                    result
+                        .nodes
+                        .first()
+                        .map(|node| node.reference.0.as_str())
+                        .unwrap_or("empty")
+                )),
+                tier: Tier::Text,
+                content: EvidenceContent::Text(text),
+                provenance: Provenance {
+                    tool: CONTENT_READ.into(),
+                    source: result
+                        .nodes
+                        .first()
+                        .map(|node| node.version.document_id.0.clone()),
+                    at: SystemTime::now(),
+                    method: CaptureMethod::Adapter,
+                    confidence: Confidence::High,
+                },
+                trust: Trust::Untrusted,
+                redaction,
+                cost: Budget::default(),
+                estimate_tokens: None,
+            }],
+            return_tail: None,
+        },
+        issues,
+        cached: false,
+        action: None,
+    }
+}
+
+/// The refusal for a read that came back empty, naming what to read instead.
+fn empty_target_message(target: Option<ContentTarget>) -> &'static str {
+    match target {
+        None | Some(ContentTarget::Selection) => {
+            "the selection is empty; read target=page for a document, target=region for a \
+             spreadsheet, or select text and read again"
+        }
+        Some(ContentTarget::Paragraph) => {
+            "the paragraph is empty; read target=page to see the surrounding text"
+        }
+        Some(ContentTarget::Page) => "the page has no text; read the selection or a paragraph",
+        Some(ContentTarget::Region) => {
+            "the region has no text; read the selection or a node ref from an earlier read"
+        }
+    }
+}
+
 /// A field value may not forge a second line or flood the context.
 const MAX_FIELD_CHARS: usize = 512;
 
@@ -1417,7 +1481,13 @@ fn content_block(result: &ContentReadResult) -> (String, bool) {
         );
         let _ = writeln!(part, "freshness: live");
         let _ = writeln!(part, "text:");
-        part.push_str(node.text.as_deref().unwrap_or("(empty)"));
+        match node.text.as_deref() {
+            Some(text) if !text.trim().is_empty() => part.push_str(text),
+            _ if node.kind == ContentKind::Paragraph => {
+                part.push_str("(empty paragraph; read target=page to see the surrounding text)")
+            }
+            _ => part.push_str("(empty)"),
+        }
         part.push('\n');
         let cost = text_tokens(&part);
         let after = spent.saturating_add(cost);
@@ -1537,6 +1607,26 @@ mod tests {
         fn read(&self, request: &ContentReadRequest, _: &Cancel) -> ContentRead {
             *self.seen.lock().unwrap() = Some(request.clone());
             self.read.clone()
+        }
+    }
+
+    /// An empty selection whose page has text: `Empty` for the selection, nodes for a page read.
+    struct PageFallback {
+        seen: Mutex<Vec<ContentReadRequest>>,
+    }
+
+    impl ContentReadPort for PageFallback {
+        fn read(&self, request: &ContentReadRequest, _: &Cancel) -> ContentRead {
+            self.seen.lock().unwrap().push(request.clone());
+            match request.target {
+                Some(ContentTarget::Page) => ContentRead::Nodes(ContentReadResult {
+                    nodes: vec![node("page text")],
+                    cursor: None,
+                    redacted: false,
+                    dirty: None,
+                }),
+                _ => ContentRead::Empty,
+            }
         }
     }
 
@@ -1954,6 +2044,94 @@ mod tests {
             assert!(result.bundle.evidence.is_empty());
             assert_eq!(result.issues[0].kind, IssueKind::Unsupported);
             assert!(!result.issues[0].message.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_empty_selection_falls_back_to_the_current_page_in_one_call() {
+        for (target, call) in [
+            (None, read_call(None, None)),
+            (
+                Some(ContentTarget::Selection),
+                ToolCall {
+                    id: ToolCallId("call-read".into()),
+                    tool: TweakieTool::ContentRead {
+                        target: Some(ContentTarget::Selection),
+                        workspace: None,
+                        reference: None,
+                        cursor: None,
+                    },
+                },
+            ),
+        ] {
+            let port = Arc::new(PageFallback {
+                seen: Mutex::new(Vec::new()),
+            });
+            let tools = ContentTools::new(
+                Arc::new(FakeWorkspace(WorkspaceRead::NotWorkspace)),
+                port.clone(),
+                FakeWrite::unreachable(),
+            );
+            let result = tools.call(&call, &Cancel::default());
+            let seen = port.seen.lock().unwrap().clone();
+            assert_eq!(seen.len(), 2, "the selection read, then the page read");
+            assert_eq!(seen[0].target, target);
+            assert_eq!(seen[1].target, Some(ContentTarget::Page));
+            assert_eq!(result.issues.len(), 1);
+            assert_eq!(result.issues[0].kind, IssueKind::Downgraded);
+            assert!(
+                result.issues[0]
+                    .message
+                    .contains("current page was read instead")
+            );
+            assert!(evidence_text(&result).contains("page text"));
+        }
+    }
+
+    #[test]
+    fn an_explicitly_empty_paragraph_or_page_says_what_to_read_instead() {
+        let read = |target| ToolCall {
+            id: ToolCallId("call-read".into()),
+            tool: TweakieTool::ContentRead {
+                target: Some(target),
+                workspace: None,
+                reference: None,
+                cursor: None,
+            },
+        };
+        let paragraph = content_tools(ContentRead::Empty)
+            .call(&read(ContentTarget::Paragraph), &Cancel::default());
+        assert_eq!(paragraph.issues[0].kind, IssueKind::Unsupported);
+        assert!(paragraph.issues[0].message.contains("paragraph is empty"));
+        assert!(paragraph.issues[0].message.contains("target=page"));
+
+        let page =
+            content_tools(ContentRead::Empty).call(&read(ContentTarget::Page), &Cancel::default());
+        assert_eq!(page.issues[0].kind, IssueKind::Unsupported);
+        assert!(page.issues[0].message.contains("page has no text"));
+        assert!(page.issues[0].message.contains("selection"));
+    }
+
+    #[test]
+    fn a_blank_paragraph_node_is_labelled_empty_and_keeps_its_ref() {
+        for blank in ["", "\r\n"] {
+            let mut node = node(blank);
+            node.kind = ContentKind::Paragraph;
+            let result = content_tools(ContentRead::Nodes(ContentReadResult {
+                nodes: vec![node],
+                cursor: None,
+                redacted: false,
+                dirty: None,
+            }))
+            .call(&read_call(None, None), &Cancel::default());
+            let text = evidence_text(&result);
+            assert!(text.contains("kind: paragraph"), "{text}");
+            assert!(
+                text.contains("(empty paragraph; read target=page to see the surrounding text)"),
+                "{text}"
+            );
+            assert!(text.contains("ref: word:ref:selection:120"), "{text}");
+            assert!(!text.contains("(empty)\n"), "{text}");
         }
     }
 

@@ -12,7 +12,7 @@ use std::thread;
 use std::time::Instant;
 
 use ambient_rt::api::{
-    AgentRun, FINAL_ROUND_NOTICE, FinalizeReason, ModelMode, RunLimits, RunState, RunStep,
+    AgentRun, FinalizeReason, ModelMode, REPEATED_TOOL_NOTICE, RunLimits, RunState, RunStep,
     tool_specs,
 };
 use contracts::{ContextBundle, Issue, IssueKind, TargetModel, ToolCall, ToolResult, TweakieTool};
@@ -250,7 +250,7 @@ async fn a_malformed_edit_says_which_arguments_are_missing_and_the_closing_round
     assert_eq!(driven.rounds[3].1, 0, "the closing round offers no tools");
     assert_eq!(
         driven.rounds[3].2.as_deref(),
-        Some(FINAL_ROUND_NOTICE),
+        Some(REPEATED_TOOL_NOTICE),
         "the run builds the closing notice"
     );
 
@@ -273,7 +273,7 @@ async fn a_malformed_edit_says_which_arguments_are_missing_and_the_closing_round
     // The closing request declares no tools and does carry the notice.
     assert!(driven.bodies[0].contains("\"tools\""));
     assert!(!driven.bodies[3].contains("\"tools\""));
-    assert!(driven.bodies[3].contains(FINAL_ROUND_NOTICE));
+    assert!(driven.bodies[3].contains(REPEATED_TOOL_NOTICE));
 }
 
 #[tokio::test]
@@ -324,7 +324,7 @@ async fn closing_round_markup_is_never_saved_as_the_answer() {
         failed.message
     );
     assert!(
-        driven.bodies[3].contains(FINAL_ROUND_NOTICE),
+        driven.bodies[3].contains(REPEATED_TOOL_NOTICE),
         "the closing round was told that no tools remain"
     );
 }

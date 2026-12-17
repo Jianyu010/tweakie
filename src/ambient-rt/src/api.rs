@@ -14,8 +14,9 @@ pub use crate::digest::{
 };
 pub use crate::harness::act::{ActTools, ActionOffer, ActionRenewal, desktop_act_spec};
 pub use crate::harness::agent_run::{
-    ACTION_NOTICE, AgentRun, CancelReason, FINAL_ROUND_NOTICE, FinalizeReason, RunLimits, RunState,
-    RunStep,
+    ACTION_NOTICE, AgentRun, CancelReason, FINAL_ROUND_NOTICE, FinalizeReason,
+    REPEATED_TOOL_NOTICE, ROUND_LIMIT_NOTICE, RunLimits, RunState, RunStep, TIME_LIMIT_NOTICE,
+    TOKEN_LIMIT_NOTICE, TOOL_GUIDANCE, TOOL_LIMIT_NOTICE,
 };
 pub use crate::harness::content::{
     CONTENT_EDIT, CONTENT_READ, ContentApplied, ContentApply, ContentApplyEffects,

@@ -49,7 +49,9 @@ pub fn desktop_snapshot_spec() -> AgentToolSpec {
                       toggled= and value= facets show the state the node's platform reports; an \
                       absent facet is unknown. A background read reads the bound window while \
                       another window is in front, without raising or focusing it. Read-only: it \
-                      never screenshots, focuses or moves the pointer."
+                      never screenshots, focuses or moves the pointer. A fallback for apps \
+                      without a content adapter: when this ask is bound to a document workspace, \
+                      use content.read or content.edit for its text instead."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
@@ -78,7 +80,9 @@ pub fn desktop_read_spec() -> AgentToolSpec {
                       once in a fresh snapshot and the result names its id; a node missing from \
                       the current snapshot, or an ambiguous one, is not re-snapshotted. A \
                       background read reads the bound window while another window is in front; \
-                      an ordinary read keeps the foreground rule. Read-only."
+                      an ordinary read keeps the foreground rule. Read-only. A fallback for apps \
+                      without a content adapter: when this ask is bound to a document workspace, \
+                      use content.read for its text instead."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",

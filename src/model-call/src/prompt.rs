@@ -49,6 +49,15 @@ impl TweakiePrompt {
         }
     }
 
+    /// The system prompt for a round that offers Tweakie's tools: the base prompt followed by
+    /// the run's tool-use guidance, when it has one.
+    pub fn system_with_guidance(web_access: bool, guidance: Option<&str>) -> String {
+        match guidance.map(str::trim).filter(|text| !text.is_empty()) {
+            Some(guidance) => format!("{}\n\n{guidance}", Self::system(web_access)),
+            None => Self::system(web_access),
+        }
+    }
+
     /// The question under the already-rendered context block.
     pub(crate) fn user_text(question: &str, rendered_context: &str) -> String {
         format!("{rendered_context}\n\n{question}")

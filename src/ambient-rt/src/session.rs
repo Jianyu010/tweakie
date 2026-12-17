@@ -249,9 +249,11 @@ pub struct UsageSummary {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct TurnView {
     pub question: String,
     pub answer: String,
+    pub tool_calls: u32,
 }
 
 /// A payload copy of a tail. The payload is metadata-only, so its copy never carries frames
@@ -898,11 +900,11 @@ impl Session {
         }
         let question = self.pending.take().unwrap_or_default();
         let answer = std::mem::take(&mut self.answer);
-        self.conversation.turns.push(ConversationTurn::new(
-            question,
-            answer,
-            &self.context.describe_for_history(),
-        ));
+        let tool_calls = self.run_usage.map(|usage| usage.tool_calls).unwrap_or(0);
+        let mut turn =
+            ConversationTurn::new(question, answer, &self.context.describe_for_history());
+        turn.tool_calls = tool_calls;
+        self.conversation.turns.push(turn);
         // Only a finished turn leaves a base: the history stores this turn's description, so the
         // next request's diff can count on the model having it (#4, slice F).
         self.baseline = Some(DiffBaseline::of(&self.context));
@@ -948,6 +950,7 @@ impl Session {
                 .map(|t| TurnView {
                     question: t.question.clone(),
                     answer: t.answer.clone(),
+                    tool_calls: t.tool_calls,
                 })
                 .collect(),
             pending: self.pending.clone(),
@@ -1761,6 +1764,30 @@ mod tests {
         let failed = s.snapshot(Vec::new()).run_usage.unwrap();
         assert_eq!(failed.rounds, 2);
         assert_eq!((failed.input_tokens, failed.output_tokens), (0, 0));
+    }
+
+    #[test]
+    fn a_finished_turn_keeps_its_tool_call_count_for_the_panel_and_history() {
+        let mut s = session();
+        let run = s.begin("Why?").unwrap();
+        assert!(s.note_tool_call(run));
+        assert!(s.note_tool_call(run));
+        s.apply(run, AgentOutput::Text("Done.".into()));
+        let saved = s.finish(run).unwrap();
+        assert_eq!(saved.turns[0].tool_calls, 2);
+        let panel = s.snapshot(Vec::new());
+        assert_eq!(panel.turns[0].tool_calls, 2);
+        let json = serde_json::to_value(&panel).unwrap();
+        assert_eq!(json["turns"][0]["toolCalls"], 2, "the page reads camelCase");
+
+        let run = s.begin("And?").unwrap();
+        s.apply(run, AgentOutput::Text("Direct.".into()));
+        let saved = s.finish(run).unwrap();
+        assert_eq!(
+            saved.turns[1].tool_calls, 0,
+            "a direct answer used no tools"
+        );
+        assert_eq!(s.snapshot(Vec::new()).turns[1].tool_calls, 0);
     }
 
     #[test]
