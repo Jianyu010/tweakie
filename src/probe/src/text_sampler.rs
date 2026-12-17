@@ -20,13 +20,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
 
 use common::Cancel;
-use common::tokens::take_prefix;
 use contracts::{Budget, PrivacyPolicy, ReaderPart, TargetKey, TextBudget, TextSpan};
 use driver::{FocusEvents, OsDriver};
 use protocols::api::{ReaderRegistry, read_reader_context};
 use recorder::api::{Recorder, SpanOutcome};
-
-use crate::payload::first_body;
 
 /// How often the loop wakes without a focus change. It only re-checks local switches, the pause
 /// state and the settle clock; it never reads a page. A focus change wakes it sooner.
@@ -279,7 +276,10 @@ impl TextSampler {
             false,
             Some(TextBudget::from_tokens(tokens)),
         );
-        let Some(part) = first_body(&capture.evidence) else {
+        // The structured part is the same body the reader sliced for its own budget, cut to the
+        // ring's `text-span-tokens` in the anchor's direction (`slice_body` already ran); no
+        // second head-first cut is applied here.
+        let Some(part) = capture.first_body_part() else {
             gate.handled = Some(last_event);
             return Sampled::NoBody;
         };
@@ -296,15 +296,16 @@ impl TextSampler {
             return Sampled::Disabled;
         }
 
-        let text = take_prefix(&part.body, tokens).0.to_owned();
-
-        if text.trim().is_empty() {
-            gate.handled = Some(last_event);
-            return Sampled::NoBody;
-        }
+        let text = part.body.clone();
+        let app_name = context
+            .app
+            .as_ref()
+            .and_then(|app| app.name.as_deref())
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
         let span = TextSpan {
             at: now,
-            target: target_of(context.app_id(), &part),
+            target: target_of(context.app_id(), app_name, part),
             hash: hash_text(&text),
             text,
             total_chars: part.total_chars,
@@ -328,8 +329,9 @@ impl TextSampler {
 }
 
 /// The app plus a web host or a document path (spec §2.2 `TargetKey`). A URL's host keeps the
-/// same site together across pages; a document's path keeps two files apart.
-fn target_of(app_id: Option<&str>, part: &ReaderPart) -> TargetKey {
+/// same site together across pages; a document's path keeps two files apart. The app display
+/// name rides along for a model-facing label; `app_id` stays the identity key.
+fn target_of(app_id: Option<&str>, app_name: Option<&str>, part: &ReaderPart) -> TargetKey {
     let (kind, value) = &part.locator;
     let (host, document) = match kind.as_str() {
         // A URL without a host (`file:`, `about:`, a malformed string) is not a web site: leave
@@ -340,6 +342,7 @@ fn target_of(app_id: Option<&str>, part: &ReaderPart) -> TargetKey {
     };
     TargetKey {
         app_id: app_id.map(str::to_owned),
+        app_name: app_name.map(str::to_owned),
         host,
         document,
     }
@@ -465,10 +468,12 @@ mod tests {
                 return SpanOutcome::Refused;
             }
             let mut spans = self.spans.lock().unwrap();
-            if spans
-                .iter()
-                .any(|kept| kept.target == span.target && kept.hash == span.hash)
-            {
+            if spans.iter().any(|kept| {
+                kept.target.app_id == span.target.app_id
+                    && kept.target.host == span.target.host
+                    && kept.target.document == span.target.document
+                    && kept.hash == span.hash
+            }) {
                 return SpanOutcome::Duplicate;
             }
             spans.push(span);
@@ -666,6 +671,7 @@ mod tests {
             spans[0].target,
             TargetKey {
                 app_id: Some(APP_ID.into()),
+                app_name: Some("Chrome".into()),
                 host: Some("example.test".into()),
                 document: None,
             }
@@ -846,9 +852,10 @@ mod tests {
             anchor: contracts::BodyAnchor::Head,
         };
         assert_eq!(
-            target_of(Some(APP_ID), &part),
+            target_of(Some(APP_ID), None, &part),
             TargetKey {
                 app_id: Some(APP_ID.into()),
+                app_name: None,
                 host: None,
                 document: None,
             }
@@ -908,12 +915,88 @@ mod tests {
             anchor: contracts::BodyAnchor::Head,
         };
         assert_eq!(
-            target_of(Some(APP_ID), &part),
+            target_of(Some(APP_ID), None, &part),
             TargetKey {
                 app_id: Some(APP_ID.into()),
+                app_name: None,
                 host: None,
                 document: Some("C:\\docs\\paper.pdf".into()),
             }
         );
+    }
+
+    #[test]
+    fn an_app_name_is_recorded_beside_the_id_when_the_driver_gives_one() {
+        let part = ReaderPart {
+            tool: "webpage_reader".into(),
+            locator: ("url".into(), "https://example.test/paper".into()),
+            position: Vec::new(),
+            attention: Vec::new(),
+            freshness: contracts::Freshness::Live,
+            body: "text".into(),
+            total_chars: 4,
+            truncated: false,
+            anchor: contracts::BodyAnchor::Head,
+        };
+        assert_eq!(
+            target_of(Some(APP_ID), Some("Chrome"), &part),
+            TargetKey {
+                app_id: Some(APP_ID.into()),
+                app_name: Some("Chrome".into()),
+                host: Some("example.test".into()),
+                document: None,
+            }
+        );
+    }
+
+    /// A screen-text reader whose window came from the end of the document.
+    struct TailReader {
+        body: String,
+    }
+
+    impl Reader for TailReader {
+        fn manifest(&self) -> ToolManifest {
+            ToolManifest {
+                name: ReaderKind::ScreenText.tool().into(),
+                description: "live screen text".into(),
+                input_schema: serde_json::json!({}),
+                tier: Tier::Text,
+                side_effect: SideEffect::ReadsUserState,
+            }
+        }
+        fn kind(&self) -> ReaderKind {
+            ReaderKind::ScreenText
+        }
+        fn read(
+            &self,
+            _: &ReaderContext,
+            _: Budget,
+            _: &Cancel,
+        ) -> Result<ReaderReport, ReaderFailure> {
+            Ok(
+                ReaderReport::new(ReaderKind::ScreenText, ReaderLocator::none())
+                    .content_window(self.body.as_str(), 4_000)
+                    .content_from_end(true),
+            )
+        }
+    }
+
+    #[test]
+    fn a_tail_body_is_cut_from_the_end_not_restarted_at_the_head() {
+        let sink = Arc::new(FakeSink::new());
+        // One estimated token is four Latin characters.
+        sink.chars.store(1, Ordering::Relaxed);
+        sink.event(t(10));
+        let driver = Arc::new(FakeDriver::default());
+        let readers = Arc::new(ReaderRegistry::new(vec![Arc::new(TailReader {
+            body: "abcdef".into(),
+        })]));
+        let sampler = TextSampler::new(driver, readers, sink.clone());
+        let mut gate = SampleGate::default();
+        assert_eq!(sampler.sample_at(&mut gate, t(16)), Sampled::Recorded);
+        let spans = sink.spans();
+        assert_eq!(spans[0].anchor, contracts::BodyAnchor::Tail);
+        assert_eq!(spans[0].text, "cdef", "the newest text, not the page head");
+        assert_eq!(spans[0].total_chars, 6, "the source length is kept");
     }
 }

@@ -1,6 +1,6 @@
 # Current status
 
-Updated 2026-12-11. This page is mutable current guidance, not a history log.
+Updated 2026-12-17. This page is mutable current guidance, not a history log.
 
 ## What is accepted and built on `main` today
 
@@ -64,6 +64,15 @@ Updated 2026-12-11. This page is mutable current guidance, not a history log.
 - **Default-deny capture policy**: `CapturePolicy` by stable app ID across macOS and Windows drivers,
   `Recorder`, `Session`, and `ConversationStore`, with prompt-injection sanitization in `model-call`
   (#164, #177, #187).
+- **Text ring kept on the reader seam (#599)**: `ReaderReport::part()` exposes the structured
+  reader part and `ReaderCapture` carries `parts` beside `evidence`; `probe::text_sampler` reads
+  `first_body_part()` directly instead of parsing the rendered block and re-cutting the body from
+  the head. Truncation follows the slice anchor (a tail body keeps its end) in the samplers,
+  the Recorder's re-cap and the proactive digest excerpts. `TargetKey` records the app display
+  name (`app_name`, old payloads default to `None`) beside the identity `app_id`. The derived
+  interface `ambient_rt::text_ring::ring_items` / `RingItem::render` (short source label,
+  anchor, anchor-aware excerpt, source length only when cut, no hash) exists without a caller
+  yet.
 - **Ask timeline grouped by window switch (#593)**: `probe::attention_packet::attach_attention`
   renders recent activity as switch-anchored blocks with clicks indented underneath
   (`clicked <element>`, same-target clicks coalesced into `double-clicked` / `clicked N×`), no

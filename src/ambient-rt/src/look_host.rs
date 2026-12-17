@@ -783,6 +783,7 @@ mod tests {
             at,
             target: TargetKey {
                 app_id: Some("app".into()),
+                app_name: None,
                 host: Some("example.com".into()),
                 document: None,
             },

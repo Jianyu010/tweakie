@@ -595,6 +595,7 @@ mod tests {
             at,
             target: TargetKey {
                 app_id: Some("com.apple.preview".into()),
+                app_name: None,
                 host: Some(host.into()),
                 document: None,
             },

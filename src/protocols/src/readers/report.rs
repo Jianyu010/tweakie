@@ -45,7 +45,7 @@ use common::one_line;
 use common::tokens::{window_around, window_backward, window_forward};
 use contracts::{
     BodyAnchor, Budget, CaptureMethod, Confidence, Evidence, EvidenceContent, EvidenceHandle,
-    Issue, IssueKind, Provenance, Redaction, RedactionStatus, TextBudget, Tier, Trust,
+    Issue, IssueKind, Provenance, ReaderPart, Redaction, RedactionStatus, TextBudget, Tier, Trust,
 };
 use serde::{Deserialize, Serialize};
 
@@ -847,6 +847,42 @@ impl ReaderReport {
         issues
     }
 
+    /// The same structured fields [`Self::render`] writes, read from the report without a
+    /// render-then-parse round trip: the current (already sliced) body, the source length only
+    /// when the body is truncated, and the anchor the slice actually used. A consumer that wants
+    /// the report's body at another budget slices the report first and calls this.
+    pub fn part(&self) -> ReaderPart {
+        let fields = |fields: &[ReaderField]| {
+            fields
+                .iter()
+                .map(|field| {
+                    (
+                        field_name(&field.name),
+                        metadata(&field.value, MAX_METADATA_CHARS),
+                    )
+                })
+                .collect()
+        };
+        ReaderPart {
+            tool: self.kind.tool().to_owned(),
+            locator: (
+                self.locator.kind.as_str().to_owned(),
+                metadata(&self.locator.value, MAX_LOCATOR_CHARS),
+            ),
+            position: fields(&self.position),
+            attention: fields(&self.attention),
+            freshness: payload_freshness(self.resolved_freshness()),
+            body: self.content.clone(),
+            total_chars: if self.content_truncated {
+                self.content_total_chars
+            } else {
+                self.content.chars().count()
+            },
+            truncated: self.content_truncated,
+            anchor: self.body_anchor.unwrap_or(BodyAnchor::Head),
+        }
+    }
+
     /// Build the one evidence item for this read. `handle` is the one the caller minted for it;
     /// `elapsed` is what the read spent.
     pub fn into_evidence(self, handle: EvidenceHandle, elapsed: Duration) -> Evidence {
@@ -876,6 +912,17 @@ impl ReaderReport {
             },
             estimate_tokens: None,
         }
+    }
+}
+
+/// The payload vocabulary for a report's freshness. The two enums carry the same values; the
+/// boundary stays plain data so the report enum is not flattened into `contracts`.
+fn payload_freshness(freshness: Freshness) -> contracts::Freshness {
+    match freshness {
+        Freshness::Live => contracts::Freshness::Live,
+        Freshness::Saved => contracts::Freshness::Saved,
+        Freshness::Stale => contracts::Freshness::Stale,
+        Freshness::Unknown => contracts::Freshness::Unknown,
     }
 }
 
@@ -1012,6 +1059,23 @@ mod tests {
             ReaderKind::from_tool_name("screen_text_reader"),
             Some(ReaderKind::ScreenText)
         );
+    }
+
+    #[test]
+    fn part_reads_the_sliced_report_without_parsing_the_block() {
+        let mut report = ReaderReport::new(ReaderKind::ScreenText, ReaderLocator::none())
+            .content_window("abcdef", 1_024)
+            .content_from_end(true);
+        let anchor = report.preferred_anchor();
+        report.slice_body(anchor, TextBudget::from_tokens(1));
+        let part = report.part();
+        assert_eq!(part.tool, "screen_text_reader");
+        assert_eq!(part.locator, ("none".into(), String::new()));
+        assert_eq!(part.freshness, contracts::Freshness::Unknown);
+        assert_eq!(part.body, "cdef");
+        assert_eq!(part.total_chars, 6);
+        assert!(part.truncated);
+        assert_eq!(part.anchor, BodyAnchor::Tail);
     }
 
     #[test]

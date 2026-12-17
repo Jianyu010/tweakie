@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use common::Cancel;
 use contracts::{
-    Budget, Evidence, EvidenceContent, EvidenceHandle, Issue, IssueKind, SideEffect, TextBudget,
-    Tier, ToolManifest,
+    Budget, Evidence, EvidenceContent, EvidenceHandle, Issue, IssueKind, ReaderPart, SideEffect,
+    TextBudget, Tier, ToolManifest,
 };
 
 use crate::readers::capabilities::{ContentCapability, ManifestPlatform, capability_manifest};
@@ -185,11 +185,23 @@ pub struct ReaderCatalogEntry {
 #[derive(Debug, Default, PartialEq)]
 pub struct ReaderCapture {
     pub evidence: Vec<Evidence>,
+    /// The structured report of each kept item, in the same order as `evidence`: consumers that
+    /// need the body and its accounting read it here instead of parsing the rendered block.
+    pub parts: Vec<ReaderPart>,
     pub issues: Vec<Issue>,
     /// Cost and actions failed readers spent before they failed. A kept item carries its own
     /// cost; this is the work that produced only a note, so a caller tracking the hunt's budget
     /// can charge it too.
     pub spent: Budget,
+}
+
+impl ReaderCapture {
+    /// The structured part of the first item that produced a body, in capture order. An item
+    /// with an empty body is the reader saying it found nothing; it is skipped as it is when the
+    /// rendered block is searched for a body.
+    pub fn first_body_part(&self) -> Option<&ReaderPart> {
+        self.parts.iter().find(|part| !part.body.trim().is_empty())
+    }
 }
 
 /// The one registry every Probe capture consults. Readers are independent siblings; only this
@@ -268,6 +280,7 @@ impl ReaderRegistry {
             Err(issue) => return Err(ReaderFailure::new(issue)),
         };
         self.invoke_reader(reader, tool, context, budget, cancel, body)
+            .map(|(evidence, _)| evidence)
     }
 
     /// Invoke this exact registered reader. `capture` uses it so two readers that share a
@@ -280,7 +293,7 @@ impl ReaderRegistry {
         budget: Budget,
         cancel: &Cancel,
         body: Option<TextBudget>,
-    ) -> Result<Evidence, ReaderFailure> {
+    ) -> Result<(Evidence, ReaderPart), ReaderFailure> {
         let manifest = match guarded(tool, || reader.manifest()) {
             Ok(manifest) => manifest,
             Err(issue) => return Err(ReaderFailure::new(issue)),
@@ -383,7 +396,8 @@ impl ReaderRegistry {
                     let anchor = report.preferred_anchor();
                     let _ = report.slice_body(anchor, body);
                 }
-                Ok(report.into_evidence(handle, elapsed))
+                let part = report.part();
+                Ok((report.into_evidence(handle, elapsed), part))
             }
             Err(failure) => Err(failure),
         }
@@ -582,10 +596,11 @@ impl ReaderRegistry {
                     ..left
                 };
                 match self.invoke_reader(reader, &manifest.name, context, narrowed, cancel, body) {
-                    Ok(evidence) => {
+                    Ok((evidence, part)) => {
                         take_left(&mut left, &evidence.cost);
                         produced.push((candidate.kind, body_chars(&evidence)));
                         out.evidence.push(evidence);
+                        out.parts.push(part);
                     }
                     Err(failure) => {
                         // Only the capture's own limits stop the remaining readers: a reader that
@@ -971,6 +986,26 @@ mod tests {
         assert!(text.contains("content.chars: 2000"), "{text}");
         assert!(text.contains("content.truncated: true"), "{text}");
         assert!(!text.contains("content.included_chars"), "{text}");
+    }
+
+    #[test]
+    fn a_capture_carries_the_structured_part_beside_each_evidence() {
+        let mut reader = FakeReader::new("document_reader", ReaderKind::Document);
+        reader.behaviour = Behaviour::Long;
+        let registry = ReaderRegistry::new(vec![Arc::new(reader)]);
+        let captured = registry.capture(
+            &context(),
+            Budget::default(),
+            &Cancel::default(),
+            false,
+            Some(TextBudget::from_tokens(100)),
+        );
+        assert_eq!(captured.parts.len(), captured.evidence.len());
+        let part = captured.first_body_part().expect("a body part");
+        assert_eq!(part.tool, "document_reader");
+        assert_eq!(part.body.chars().count(), 400);
+        assert_eq!(part.total_chars, 2_000);
+        assert!(part.truncated);
     }
 
     #[test]
