@@ -78,13 +78,24 @@ impl OpenAiProvider {
         let history = round.history.as_deref().map(Vec::as_slice).unwrap_or(&[]);
         let mut messages = self.messages(history, &round.question, &bundle);
         self.tool_turns(&mut messages, &round.messages);
-        // The closing round says why no tools are declared, or the model may keep answering with
-        // the tool markup it used in the rounds before (#579).
-        if let Some(notice) = &round.notice {
+        // Runtime notices (remaining tool calls, or why no tools are declared) follow the tool
+        // turns so they reach the model before it answers or calls again (#579).
+        for notice in round.runtime_notices() {
             messages.push(json!({
                 "role": "user",
                 "content": format!("Runtime notice: {notice}"),
             }));
+        }
+        // Tool guidance rides the system message without changing the single-turn prompt.
+        if let Some(guidance) = round
+            .guidance
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            && let Some(system) = messages.first_mut().filter(|m| m["role"] == "system")
+        {
+            let base = system["content"].as_str().unwrap_or_default();
+            system["content"] = json!(format!("{base}\n\n{guidance}"));
         }
         let mut request = self.api_request(messages);
         if !round.tools.is_empty() {
@@ -928,7 +939,9 @@ mod tests {
                 }),
             ]),
             tools: Arc::new(vec![read_spec()]),
+            guidance: None,
             notice: None,
+            tool_calls_remaining: None,
             target: contracts::TargetModel::default(),
         };
         let request = provider().make_round_request(&round);
@@ -999,6 +1012,59 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_tool_round_appends_guidance_to_the_system_message_and_the_remaining_count_to_the_turn() {
+        let call = ToolCall {
+            id: ToolCallId("call_1".into()),
+            tool: parse_tool("content.read", &json!({ "ref": "r-1" })),
+        };
+        let mut round = round_with(vec![
+            AgentMessage::AssistantToolCall(call.clone()),
+            AgentMessage::ToolResult(contracts::ToolResult {
+                id: call.id.clone(),
+                bundle: packet(),
+                issues: vec![],
+                cached: false,
+                action: None,
+            }),
+        ]);
+        round.guidance = Some("GUIDANCE-TEXT".into());
+        round.tool_calls_remaining = Some(4);
+        let request = provider().make_round_request(&round);
+
+        let messages = request.body["messages"].as_array().unwrap();
+        let system = messages[0]["content"].as_str().unwrap();
+        assert_eq!(messages[0]["role"], "system");
+        assert!(
+            system.ends_with("\n\nGUIDANCE-TEXT"),
+            "the guidance follows the base prompt: {system}"
+        );
+        let notice = messages.last().expect("the remaining-call notice");
+        assert_eq!(notice["role"], "user");
+        assert_eq!(
+            notice["content"],
+            "Runtime notice: Tool calls remaining in this run: 4."
+        );
+    }
+
+    #[test]
+    fn the_first_round_gets_guidance_without_a_remaining_count_notice() {
+        let mut round = round_with(vec![]);
+        round.guidance = Some("GUIDANCE-TEXT".into());
+        round.tool_calls_remaining = None;
+        let request = provider().make_round_request(&round);
+        let messages = request.body["messages"].as_array().unwrap();
+        let system = messages[0]["content"].as_str().unwrap();
+        assert!(system.ends_with("\n\nGUIDANCE-TEXT"), "{system}");
+        assert_eq!(messages.len(), 2, "the system message and the question");
+        assert_eq!(messages[1]["role"], "user");
+        let question = messages[1]["content"].to_string();
+        assert!(
+            !question.contains("Runtime notice"),
+            "no notice without a tool result: {question}"
+        );
+    }
+
     fn round_with(messages: Vec<AgentMessage>) -> AgentRound {
         AgentRound {
             round: 1,
@@ -1007,7 +1073,9 @@ mod tests {
             history: Some(Arc::new(Vec::new())),
             messages: Arc::new(messages),
             tools: Arc::new(vec![read_spec()]),
+            guidance: None,
             notice: None,
+            tool_calls_remaining: None,
             target: contracts::TargetModel::default(),
         }
     }
@@ -1294,7 +1362,9 @@ mod tests {
             history: Some(Arc::new(vec![])),
             messages: Arc::new(vec![]),
             tools: Arc::new(vec![read_spec()]),
+            guidance: None,
             notice: None,
+            tool_calls_remaining: None,
             target: contracts::TargetModel::default(),
         };
         let mut stream = provider.ask_round(ask.clone());

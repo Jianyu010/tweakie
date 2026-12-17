@@ -24,7 +24,7 @@ impl Schema {
     /// reinterprets the other.
     pub(crate) fn version(self) -> i64 {
         match self {
-            Self::History => 2,
+            Self::History => 3,
             Self::Media => 2,
             // v2 adds the tool-round counter (#546): a step-by-step call that ends in a tool
             // call is work, not the model staying silent.
@@ -37,7 +37,7 @@ impl Schema {
     pub(crate) fn can_migrate(self, from: i64) -> bool {
         matches!(
             (self, from),
-            (Self::History, 1) | (Self::Media, 1) | (Self::Usage, 1)
+            (Self::History, 1 | 2) | (Self::Media, 1) | (Self::Usage, 1)
         )
     }
 }
@@ -47,9 +47,12 @@ impl Schema {
 /// exactly as it was.
 pub(crate) fn migrate(conn: &Connection, schema: Schema, from: i64) -> rusqlite::Result<()> {
     match (schema, from) {
-        // v2 adds the conversation's answer mode (#440). Every existing row reads back as
-        // "never chosen", which replays as a single-turn answer.
-        (Schema::History, 1) => conn.execute_batch(HISTORY_V2_MODE),
+        // v2 adds the conversation's answer mode (#440); v3 adds the turn's tool-call count.
+        (Schema::History, 1) => {
+            conn.execute_batch(HISTORY_V2_MODE)?;
+            conn.execute_batch(HISTORY_V3_TOOL_CALLS)
+        }
+        (Schema::History, 2) => conn.execute_batch(HISTORY_V3_TOOL_CALLS),
         // v2 adds the content-addressed artifact index (#220); the metadata tables and their
         // FTS triggers are unchanged.
         (Schema::Media, 1) => conn.execute_batch(ARTIFACTS),
@@ -90,6 +93,7 @@ fn apply_history(conn: &Connection) -> rusqlite::Result<()> {
             answer              TEXT NOT NULL,
             context_description TEXT NOT NULL,
             asked_at            INTEGER NOT NULL,
+            tool_calls          INTEGER NOT NULL DEFAULT 0,
             UNIQUE(conversation_id, position)
         );
 
@@ -163,6 +167,10 @@ const USAGE_V2_TOOL: &str = "ALTER TABLE usage_hours ADD COLUMN tool INTEGER NOT
 /// History v1 → v2: a conversation remembers the answer mode the user picked. `NULL` is
 /// "never chosen" and replays as a single-turn answer.
 const HISTORY_V2_MODE: &str = "ALTER TABLE conversations ADD COLUMN mode TEXT";
+
+/// History v2 → v3: a turn remembers how many tool calls its run made; existing rows read 0.
+const HISTORY_V3_TOOL_CALLS: &str =
+    "ALTER TABLE turns ADD COLUMN tool_calls INTEGER NOT NULL DEFAULT 0";
 
 /// The artifact index: one row per logical name, pointing at a content-addressed object under
 /// `base/media/objects/`. Several names may share one object (dedup), while `name` stays unique

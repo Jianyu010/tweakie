@@ -18,6 +18,10 @@ pub struct ConversationTurn {
     pub context_description: String,
     #[serde(with = "iso8601")]
     pub asked_at: SystemTime,
+    /// Tool calls the turn's run executed, refusals included. `0` for legacy rows and turns
+    /// answered without tools.
+    #[serde(default)]
+    pub tool_calls: u32,
 }
 
 impl ConversationTurn {
@@ -27,6 +31,7 @@ impl ConversationTurn {
             answer: answer.into(),
             context_description: context.to_owned(),
             asked_at: SystemTime::now(),
+            tool_calls: 0,
         }
     }
 }
@@ -557,6 +562,7 @@ mod tests {
             answer: answer.into(),
             context_description: "app: Preview".into(),
             asked_at,
+            tool_calls: 0,
         }
     }
 
@@ -628,6 +634,10 @@ mod tests {
         let json = r#"[{"id":"E621E1F8-C36C-495A-93FC-0C247A3E6E5F","turns":[{"question":"q","answer":"a","contextDescription":"app: Notes","askedAt":"2026-05-01T10:20:30Z"}]}]"#;
         let parsed: Vec<Conversation> = serde_json::from_str(json).unwrap();
         assert_eq!(parsed[0].turns[0].context_description, "app: Notes");
+        assert_eq!(
+            parsed[0].turns[0].tool_calls, 0,
+            "legacy rows have no count"
+        );
         assert_eq!(parsed[0].allowed_apps, None);
         assert_eq!(parsed[0].mode, None, "a legacy JSON row is never chosen");
         let mut with_mode = parsed[0].clone();
@@ -1455,7 +1465,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         let mode: Option<String> = conn
             .query_row(
                 "SELECT mode FROM conversations WHERE id = ?1",
@@ -1464,6 +1474,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(mode, None, "the added column starts empty");
+        let counts: Vec<i64> = conn
+            .prepare("SELECT tool_calls FROM turns ORDER BY position ASC")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(counts, [0, 0], "the tool-call column starts at zero");
         drop(conn);
 
         // The migrated store writes and reads the new column.
@@ -1475,6 +1493,56 @@ mod tests {
             ConversationStore::open(&path).conversations()[0].mode,
             Some(ModelMode::AgentLoop)
         );
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_v2_store_migrates_to_v3_and_round_trips_the_tool_call_count() {
+        let path = temp_store_path("sqlite3");
+        let id = Uuid::new_v4().to_string();
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(V1_HISTORY_SCHEMA).unwrap();
+            conn.execute_batch("ALTER TABLE conversations ADD COLUMN mode TEXT;")
+                .unwrap();
+            conn.execute(
+                "INSERT INTO conversations (id, allowed_apps, mode, created_at, updated_at)
+                 VALUES (?1, NULL, 'agent-loop', 1000, 2000)",
+                [&id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO turns (conversation_id, position, question, answer,
+                                    context_description, asked_at)
+                 VALUES (?1, 0, 'asked at v2', 'an answer', 'app: Preview', 1000)",
+                [&id],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 2i64).unwrap();
+        }
+
+        let (mut store, issues) = ConversationStore::open_with_issues(&path);
+
+        assert!(issues.is_empty(), "{issues:?}");
+        let loaded = &store.conversations()[0];
+        assert_eq!(loaded.mode, Some(ModelMode::AgentLoop));
+        assert_eq!(loaded.turns.len(), 1);
+        assert_eq!(loaded.turns[0].question, "asked at v2");
+        assert_eq!(loaded.turns[0].tool_calls, 0, "a v2 turn had no count");
+        let mut updated = loaded.clone();
+        updated.turns[0].tool_calls = 3;
+        store.save(&updated).unwrap();
+        drop(store);
+        assert_eq!(
+            ConversationStore::open(&path).conversations()[0].turns[0].tool_calls,
+            3,
+            "the migrated store writes and reads the new column"
+        );
+        let version: i64 = rusqlite::Connection::open(&path)
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 3);
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 

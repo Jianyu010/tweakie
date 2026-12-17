@@ -18,7 +18,7 @@ const { listen } = TAURI.event;
  *   recentActivity: boolean, earlierScreens: number, afterAsking: boolean,
  *   previousTail: boolean, issues: string[], reader: ReaderSummary | null,
  *   recorder: RecorderSummary }} ContextSummary
- * @typedef {{ question: string, answer: string }} Turn
+ * @typedef {{ question: string, answer: string, toolCalls?: number }} Turn
  * @typedef {{ inputTokens: number | null, outputTokens: number | null, hourCalls: number,
  *   hourTokens: number }} Usage
  * @typedef {{ rounds: number, toolCalls: number, inputTokens: number, outputTokens: number }} RunUsage
@@ -142,7 +142,7 @@ function render(next) {
   submitPending = false;
   const context = next.context ?? {};
   const notes = next.notes ?? [];
-  const turns = (next.turns ?? []).map((t) => turnEl(t.question, t.answer));
+  const turns = (next.turns ?? []).map((t) => turnEl(t.question, t.answer, t.toolCalls));
   if (next.pending != null) turns.push(turnEl(next.pending, next.answer));
   const progress = progressEl(next);
   if (progress) turns.push(progress);
@@ -189,8 +189,8 @@ function render(next) {
   fit();
 }
 
-/** @param {string} question @param {string} answer */
-function turnEl(question, answer) {
+/** @param {string} question @param {string} answer @param {number} [toolCalls] */
+function turnEl(question, answer, toolCalls = 0) {
   const el = document.createElement("div");
   el.className = "turn";
   // A conversation opened from a proactive bubble starts with the cat's remark: an assistant
@@ -206,6 +206,18 @@ function turnEl(question, answer) {
     a.className = "a";
     a.innerHTML = inlineMarkdown(answer);
     el.append(a);
+  }
+  if (answer && toolCalls > 0) {
+    const meta = Object.assign(document.createElement("div"), {
+      className: "a-meta muted",
+      textContent: tn(
+        "panel.turn.tool_calls",
+        toolCalls,
+        `${toolCalls} tool call`,
+        `${toolCalls} tool calls`,
+      ),
+    });
+    el.append(meta);
   }
   return el;
 }

@@ -188,8 +188,9 @@ pub(crate) fn save_one(conn: &Connection, conversation: &Conversation) -> rusqli
 
     let mut statement = conn.prepare(
         "INSERT INTO turns
-             (conversation_id, position, question, answer, context_description, asked_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             (conversation_id, position, question, answer, context_description, asked_at,
+              tool_calls)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?;
     for (position, turn) in conversation.turns.iter().enumerate() {
         statement.execute(params![
@@ -199,6 +200,7 @@ pub(crate) fn save_one(conn: &Connection, conversation: &Conversation) -> rusqli
             turn.answer,
             turn.context_description,
             unix_millis(turn.asked_at),
+            turn.tool_calls,
         ])?;
     }
     Ok(())
@@ -373,7 +375,7 @@ fn load_one(conn: &Connection, id: &str) -> rusqlite::Result<Option<(Conversatio
 
 fn load_turns(conn: &Connection, id: &str) -> rusqlite::Result<Option<Vec<ConversationTurn>>> {
     let mut statement = conn.prepare(
-        "SELECT question, answer, context_description, asked_at
+        "SELECT question, answer, context_description, asked_at, tool_calls
          FROM turns WHERE conversation_id = ?1 ORDER BY position ASC",
     )?;
     let rows = statement.query_map([id], |row| {
@@ -382,11 +384,12 @@ fn load_turns(conn: &Connection, id: &str) -> rusqlite::Result<Option<Vec<Conver
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
             row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
         ))
     })?;
     let mut turns = Vec::new();
     for row in rows {
-        let (question, answer, context_description, asked_at) = row?;
+        let (question, answer, context_description, asked_at, tool_calls) = row?;
         let Some(asked_at) = from_unix_millis(asked_at) else {
             return Ok(None);
         };
@@ -395,6 +398,7 @@ fn load_turns(conn: &Connection, id: &str) -> rusqlite::Result<Option<Vec<Conver
             answer,
             context_description,
             asked_at,
+            tool_calls: u32::try_from(tool_calls).unwrap_or(0),
         });
     }
     Ok(Some(turns))

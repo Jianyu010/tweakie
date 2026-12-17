@@ -579,6 +579,7 @@
   "panel.details.entries": "{count} 条",
   "panel.details.hour": "{count} 次调用 · {tokens} token",
   "panel.history.turns": "{count} 轮对话",
+  "panel.turn.tool_calls": "{count} 次工具调用",
   "panel.notes.button": "{count} 条上下文笔记 — 详情",
   "panel.notes.aria": "{count} 条上下文笔记。打开详情。",
   "panel.new-btn.title-mac": "新对话（⌘N）",

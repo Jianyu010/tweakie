@@ -21,14 +21,52 @@ use model_call::api::{
     AgentMessage, AgentOutput, AgentRound, AgentToolSpec, AskRequest, ToolSupport,
 };
 
-/// The forced final round's instruction: spent budget, answer from what is already known.
+/// The forced final round's fallback instruction: spent budget, answer from what is known.
 pub const FINAL_ROUND_NOTICE: &str =
     "The tool budget is spent. Answer with what you have; do not call tools.";
+
+/// The forced final round's instruction when the round cap fired (not a spent tool budget).
+pub const ROUND_LIMIT_NOTICE: &str =
+    "The run reached its round limit. Answer with what you have; do not call tools.";
+
+/// The forced final round's instruction when the tool-call cap fired.
+pub const TOOL_LIMIT_NOTICE: &str =
+    "The run reached its tool-call limit. Answer with what you have; do not call tools.";
+
+/// The forced final round's instruction when the wall-clock limit fired.
+pub const TIME_LIMIT_NOTICE: &str =
+    "The run reached its time limit. Answer with what you have; do not call tools.";
+
+/// The forced final round's instruction when the token budget ran out.
+pub const TOKEN_LIMIT_NOTICE: &str =
+    "The run reached its token budget. Answer with what you have; do not call tools.";
+
+/// The forced final round's instruction when the same call was refused as a repeat.
+pub const REPEATED_TOOL_NOTICE: &str = "The same tool call was repeated and will not run \
+                                         again. Answer with what you have; do not call tools.";
 
 /// The closing round after the run's one write (P6, #502): the effect may still be waiting for
 /// the user, so the model answers rather than chaining another write.
 pub const ACTION_NOTICE: &str = "The run's one write is spent or waiting for the user. Answer \
                                  with what you have; do not call tools.";
+
+/// The system-prompt guidance for a round that offers Tweakie's tools. The tool descriptions
+/// state each tool's fields; this states which route to take and what costs a call.
+pub const TOOL_GUIDANCE: &str = "Tools are available. Use them instead of guessing or asking \
+the user to do the work for you. This ask is bound to a workspace (an app window, document or \
+page). For a bound document or page, use the content tools: content.read, then content.edit. \
+The desktop tools are the fallback for apps without a content adapter. workspace.current is \
+optional: content.read and content.edit already target this ask's workspace, so call it only \
+when you need the workspace id, the selection or caret metadata, or the supported actions.
+
+To change text, call content.read once, then call content.edit with mode=apply using a node's \
+ref and its expected_version copied exactly from that read. target=page finds the text in the \
+document; target=paragraph reads only the paragraph the caret is in, which may be empty. A \
+collapsed selection has no text to read, and the empty selection falls back to the page; do \
+not call content.read for a selection you know is empty. If the user has not said what text to \
+write, ask them instead of calling a tool. Do not repeat a read you already have. A successful \
+or waiting apply ends the run. Each tool result reports how many tool calls remain in this \
+run; when none remain, answer with what you have.";
 
 /// Does this call write outside the conversation? `desktop.act` and `content.edit(mode=apply)`
 /// share the run's one-write budget (#502); reads, proposals and drafts do not.
@@ -137,7 +175,7 @@ impl RunLimits {
     /// The plan's budget wins where it has a value; defaults fill the rest.
     pub fn from_budget(budget: Budget) -> Self {
         Self {
-            max_rounds: 4,
+            max_rounds: 6,
             max_tool_calls: budget.actions.unwrap_or(8),
             max_wall: budget.time.unwrap_or(Duration::from_secs(90)),
             max_tokens: budget.tokens.or(Some(64_000)),
@@ -171,6 +209,8 @@ pub struct AgentRun {
     repeat_run: u32,
     tools_closed: bool,
     final_sent: bool,
+    /// The limit that closed the tools, so the closing notice names the real reason.
+    final_reason: Option<FinalizeReason>,
     /// The run's one write — `desktop.act` or `content.edit(mode=apply)` — is spent or waiting
     /// for the user (#502). Set when a write completes, not when it is asked for: a refused
     /// write spends nothing. A second write is refused and the tools close when it completes;
@@ -209,6 +249,7 @@ impl AgentRun {
             repeat_run: 0,
             tools_closed: false,
             final_sent: false,
+            final_reason: None,
             write_used: false,
         };
         let mut steps = Vec::new();
@@ -258,6 +299,7 @@ impl AgentRun {
             // A normal round would exceed the round cap; the caller must `end_stream`.
             return None;
         }
+        let offers_tools = !self.tools_closed && !self.tools.is_empty();
         let round = AgentRound {
             round: self.round,
             question: self.question.clone(),
@@ -269,13 +311,11 @@ impl AgentRun {
             } else {
                 self.tools.clone()
             }),
-            notice: self.tools_closed.then(|| {
-                if self.write_used {
-                    ACTION_NOTICE.to_owned()
-                } else {
-                    FINAL_ROUND_NOTICE.to_owned()
-                }
-            }),
+            guidance: offers_tools.then(|| self.tool_guidance()),
+            notice: self.tools_closed.then(|| self.closing_notice()),
+            // The first round has no tool result to carry the count; its guidance names the cap.
+            tool_calls_remaining: (offers_tools && !self.messages.is_empty())
+                .then(|| self.tool_calls_remaining()),
             target: self.target,
         };
         if self.tools_closed {
@@ -285,6 +325,53 @@ impl AgentRun {
         self.usage_seen = false;
         self.round_text.clear();
         Some(round)
+    }
+
+    /// Tool calls still executable from the start of the round about to be sent: the smaller of
+    /// the call cap and the rounds that can still run a tool (the last normal round has no
+    /// follow-up round left for a tool result).
+    pub fn tool_calls_remaining(&self) -> u32 {
+        if self.tools_closed {
+            return 0;
+        }
+        let by_calls = self
+            .limits
+            .max_tool_calls
+            .saturating_sub(self.tool_calls_used);
+        let by_rounds = self
+            .limits
+            .max_rounds
+            .saturating_sub(1)
+            .saturating_sub(self.round);
+        by_calls.min(by_rounds)
+    }
+
+    /// The guidance carried by a round that offers tools.
+    fn tool_guidance(&self) -> String {
+        let cap = self
+            .limits
+            .max_tool_calls
+            .min(self.limits.max_rounds.saturating_sub(1));
+        format!(
+            "{TOOL_GUIDANCE}\n\nThis run allows at most {cap} tool call{} in total.",
+            if cap == 1 { "" } else { "s" }
+        )
+    }
+
+    /// The closing round's notice named after the limit that closed the tools.
+    fn closing_notice(&self) -> String {
+        if self.write_used {
+            return ACTION_NOTICE.to_owned();
+        }
+        match self.final_reason {
+            Some(FinalizeReason::RoundLimit) => ROUND_LIMIT_NOTICE,
+            Some(FinalizeReason::ToolLimit) => TOOL_LIMIT_NOTICE,
+            Some(FinalizeReason::WallLimit) => TIME_LIMIT_NOTICE,
+            Some(FinalizeReason::TokenLimit) => TOKEN_LIMIT_NOTICE,
+            Some(FinalizeReason::RepeatedTool) => REPEATED_TOOL_NOTICE,
+            _ => FINAL_ROUND_NOTICE,
+        }
+        .to_owned()
     }
 
     /// Feeds one stream item. Items that arrive after the run ended are dropped.
@@ -414,6 +501,7 @@ impl AgentRun {
 
     fn finalize_with(&mut self, reason: FinalizeReason, refused_call: bool) -> Vec<RunStep> {
         self.tools_closed = true;
+        self.final_reason = Some(reason);
         self.state = RunState::Finalizing;
         vec![RunStep::Finalize {
             reason,
@@ -683,7 +771,7 @@ mod tests {
             final_round.tools.is_empty(),
             "the final round offers no tools"
         );
-        assert_eq!(final_round.notice.as_deref(), Some(FINAL_ROUND_NOTICE));
+        assert_eq!(final_round.notice.as_deref(), Some(TOOL_LIMIT_NOTICE));
         text(&mut run, "here is what I have");
         assert!(matches!(
             run.end_stream(Duration::ZERO).as_slice(),
@@ -715,11 +803,153 @@ mod tests {
         );
         let final_round = run.take_round().expect("the forced final round");
         assert!(final_round.tools.is_empty());
+        assert_eq!(final_round.notice.as_deref(), Some(ROUND_LIMIT_NOTICE));
         text(&mut run, "answer");
         assert!(matches!(
             run.end_stream(Duration::ZERO).as_slice(),
             [RunStep::Done]
         ));
+    }
+
+    /// Two alternating tools, so the repeat guard never fires across the rounds of a test.
+    fn distinct_call(index: usize) -> ToolCall {
+        ToolCall {
+            id: ToolCallId(format!("call-{index}")),
+            tool: if index.is_multiple_of(2) {
+                TweakieTool::DesktopSnapshot {
+                    scope: contracts::SnapshotScope::Foreground,
+                    background: false,
+                }
+            } else {
+                TweakieTool::DesktopWindows
+            },
+        }
+    }
+
+    #[test]
+    fn a_tool_round_carries_the_guidance_and_the_remaining_call_count() {
+        let mut single = start(
+            ModelMode::SingleTurn,
+            ToolSupport::TweakieTools,
+            RunLimits::default(),
+        );
+        let round = single.take_round().expect("round 0");
+        assert!(round.guidance.is_none(), "a single turn offers no guidance");
+        assert_eq!(round.tool_calls_remaining, None);
+
+        let mut run = looping();
+        let first = run.take_round().expect("round 0");
+        let guidance = first
+            .guidance
+            .as_deref()
+            .expect("a tool round carries guidance");
+        assert!(guidance.starts_with(TOOL_GUIDANCE), "{guidance}");
+        assert!(
+            guidance.contains("at most 5 tool calls in total"),
+            "the first round names the cap: {guidance}"
+        );
+        assert_eq!(
+            first.tool_calls_remaining, None,
+            "no tool result to carry the count yet"
+        );
+        assert!(first.runtime_notices().is_empty());
+
+        let issued = call("call-1", "h-1");
+        run.observe(AgentOutput::ToolCall(issued.clone()), Duration::ZERO);
+        run.complete_tool(result(&issued), Duration::ZERO);
+        let second = run.take_round().expect("round 1");
+        assert!(second.guidance.is_some());
+        assert_eq!(second.tool_calls_remaining, Some(4));
+        assert_eq!(
+            second.runtime_notices(),
+            vec!["Tool calls remaining in this run: 4.".to_owned()]
+        );
+    }
+
+    #[test]
+    fn the_round_cap_gives_five_tool_calls_and_names_the_round_limit() {
+        let mut run = looping();
+        let expected_remaining = [None, Some(4), Some(3), Some(2), Some(1)];
+        for (index, expected) in expected_remaining.into_iter().enumerate() {
+            let round = run.take_round().expect("a normal round");
+            assert_eq!(round.round, index as u32);
+            assert_eq!(round.tool_calls_remaining, expected);
+            let issued = distinct_call(index);
+            let steps = run.observe(AgentOutput::ToolCall(issued.clone()), Duration::ZERO);
+            assert!(matches!(steps.as_slice(), [RunStep::ToolCall(_)]));
+            run.complete_tool(result(&issued), Duration::ZERO);
+        }
+        let last = run.take_round().expect("the sixth normal round");
+        assert_eq!(last.round, 5);
+        assert_eq!(
+            last.tool_calls_remaining,
+            Some(0),
+            "no tool call can run from the last round"
+        );
+        let steps = run.observe(AgentOutput::ToolCall(distinct_call(5)), Duration::ZERO);
+        assert_eq!(
+            steps,
+            vec![RunStep::Finalize {
+                reason: FinalizeReason::RoundLimit,
+                refused_call: true,
+            }]
+        );
+        let closing = run.take_round().expect("the forced final round");
+        assert!(closing.tools.is_empty());
+        assert!(closing.guidance.is_none());
+        assert_eq!(closing.tool_calls_remaining, None);
+        assert_eq!(closing.notice.as_deref(), Some(ROUND_LIMIT_NOTICE));
+        assert!(
+            closing
+                .runtime_notices()
+                .iter()
+                .any(|notice| notice == ROUND_LIMIT_NOTICE),
+            "the closing notice reaches the backend"
+        );
+        text(&mut run, "here is what I have");
+        assert!(matches!(
+            run.end_stream(Duration::ZERO).as_slice(),
+            [RunStep::Done]
+        ));
+    }
+
+    #[test]
+    fn each_limit_closing_notice_names_its_own_reason() {
+        let mut wall = start(
+            ModelMode::AgentLoop,
+            ToolSupport::TweakieTools,
+            RunLimits {
+                max_wall: Duration::from_secs(10),
+                ..RunLimits::default()
+            },
+        );
+        wall.take_round();
+        wall.observe(
+            AgentOutput::ToolCall(call("call-1", "h-1")),
+            Duration::from_secs(11),
+        );
+        let round = wall.take_round().expect("the forced final round");
+        assert_eq!(round.notice.as_deref(), Some(TIME_LIMIT_NOTICE));
+
+        let mut tokens = start(
+            ModelMode::AgentLoop,
+            ToolSupport::TweakieTools,
+            RunLimits {
+                max_tokens: Some(10),
+                ..RunLimits::default()
+            },
+        );
+        tokens.take_round();
+        tokens.observe(
+            AgentOutput::Usage {
+                input_tokens: 8,
+                output_tokens: 4,
+            },
+            Duration::ZERO,
+        );
+        tokens.observe(AgentOutput::ToolCall(call("call-2", "h-2")), Duration::ZERO);
+        let round = tokens.take_round().expect("the forced final round");
+        assert_eq!(round.notice.as_deref(), Some(TOKEN_LIMIT_NOTICE));
     }
 
     #[test]
@@ -987,7 +1217,7 @@ mod tests {
         assert_eq!(limits.max_tool_calls, 3);
         assert_eq!(limits.max_wall, Duration::from_secs(30));
         assert_eq!(limits.max_tokens, Some(2_000));
-        assert_eq!(limits.max_rounds, 4);
+        assert_eq!(limits.max_rounds, 6);
 
         let defaults = RunLimits::from_budget(Budget::default());
         assert_eq!(defaults.max_tool_calls, 8);

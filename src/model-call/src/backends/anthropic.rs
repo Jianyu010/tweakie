@@ -103,7 +103,7 @@ impl AnthropicProvider {
             &request.bundle,
             self.supports_images,
         ));
-        self.api_request(messages)
+        self.api_request(messages, TweakiePrompt::system(false))
     }
 
     /// One round of the tool loop (#431). Every round re-sends the question and bundle because
@@ -119,24 +119,30 @@ impl AnthropicProvider {
             self.supports_images,
         ));
         Self::tool_turns(&mut messages, &round.messages, self.supports_images);
-        // The closing round says why no tools are declared, or the model may keep answering with
-        // the tool markup it used in the rounds before (#579). It joins the last tool-result user
-        // message so the two roles still alternate.
-        if let Some(notice) = &round.notice {
+        // Runtime notices (remaining tool calls, or why no tools are declared) join the last
+        // user turn — the question or a tool-result turn — so the two roles still alternate
+        // (#579, #595 review F3).
+        for notice in round.runtime_notices() {
             let block = json!({
                 "type": "text",
                 "text": format!("Runtime notice: {notice}"),
             });
             match messages.last_mut() {
-                Some(last) if Self::is_tool_result_message(last) => {
-                    if let Some(content) = last.get_mut("content").and_then(Value::as_array_mut) {
-                        content.push(block);
+                Some(last) if last.get("role").and_then(Value::as_str) == Some("user") => {
+                    match last.get_mut("content") {
+                        Some(Value::Array(blocks)) => blocks.push(block),
+                        Some(content) => {
+                            let text = content.as_str().unwrap_or_default().to_owned();
+                            *content = json!([{ "type": "text", "text": text }, block]);
+                        }
+                        None => last["content"] = json!([block]),
                     }
                 }
                 _ => messages.push(json!({ "role": "user", "content": [block] })),
             }
         }
-        let mut request = self.api_request(messages);
+        let system = TweakiePrompt::system_with_guidance(false, round.guidance.as_deref());
+        let mut request = self.api_request(messages, system);
         if !round.tools.is_empty() {
             request.body["tools"] = tools(&round.tools);
         }
@@ -242,7 +248,7 @@ impl AnthropicProvider {
                 })
     }
 
-    fn api_request(&self, messages: Vec<Value>) -> ApiRequest {
+    fn api_request(&self, messages: Vec<Value>, system: String) -> ApiRequest {
         let mut headers = vec![
             ("content-type", "application/json".into()),
             ("x-api-key", self.api_key.clone()),
@@ -252,7 +258,7 @@ impl AnthropicProvider {
             "model": self.model,
             "max_tokens": self.max_tokens,
             "stream": true,
-            "system": TweakiePrompt::system(false),
+            "system": system,
             "messages": messages,
         });
         if self.is_official() {
@@ -1307,7 +1313,9 @@ mod tests {
             history: Some(Arc::new(vec![])),
             messages: Arc::new(messages),
             tools: Arc::new(vec![read_spec()]),
+            guidance: None,
             notice: None,
+            tool_calls_remaining: None,
             target: contracts::TargetModel::default(),
         }
     }
@@ -1419,6 +1427,118 @@ mod tests {
                 .unwrap()
                 .contains("The tool budget is spent."),
             "{notice}"
+        );
+    }
+
+    #[test]
+    fn a_closing_round_without_a_tool_result_joins_the_question_turn() {
+        let mut round = round(vec![]);
+        round.tools = Arc::new(Vec::new());
+        round.notice = Some("The time limit is reached. Answer with what you have.".into());
+        let request = AnthropicProvider::new("k").make_round_request(&round);
+
+        let messages = request.body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1, "the notice joins the question turn");
+        let content = messages[0]["content"].as_array().unwrap();
+        let notice = content.last().expect("the notice block");
+        assert_eq!(notice["type"], "text");
+        assert!(
+            notice["text"]
+                .as_str()
+                .unwrap()
+                .contains("The time limit is reached."),
+            "{notice}"
+        );
+        let question = content[content.len() - 2]["text"].as_str().unwrap();
+        assert!(question.ends_with("Where is this?"), "{question}");
+    }
+
+    #[test]
+    fn two_notices_join_one_user_turn() {
+        let mut round = round(vec![]);
+        round.tools = Arc::new(Vec::new());
+        round.notice = Some("The tool budget is spent. Answer with what you have.".into());
+        round.tool_calls_remaining = Some(0);
+        let request = AnthropicProvider::new("k").make_round_request(&round);
+
+        let messages = request.body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1, "both notices join the question turn");
+        let roles: Vec<_> = messages.iter().map(|m| m["role"].as_str()).collect();
+        assert_eq!(roles, [Some("user")]);
+        let content = messages[0]["content"].as_array().unwrap();
+        assert_eq!(
+            content[content.len() - 2]["text"],
+            "Runtime notice: Tool calls remaining in this run: 0."
+        );
+        assert_eq!(
+            content[content.len() - 1]["text"],
+            "Runtime notice: The tool budget is spent. Answer with what you have."
+        );
+    }
+
+    #[test]
+    fn a_tool_round_appends_guidance_to_the_system_prompt_and_the_remaining_count_to_the_turn() {
+        use contracts::TweakieTool;
+        let call = ToolCall {
+            id: ToolCallId("toolu_4".into()),
+            tool: TweakieTool::ContentRead {
+                target: None,
+                workspace: None,
+                reference: Some(contracts::ContentRef("r-1".into())),
+                cursor: None,
+            },
+        };
+        let result = ToolResult {
+            id: call.id.clone(),
+            bundle: packet(),
+            issues: vec![],
+            cached: false,
+            action: None,
+        };
+        let mut round = round(vec![
+            AgentMessage::AssistantToolCall(call),
+            AgentMessage::ToolResult(result),
+        ]);
+        round.guidance = Some("GUIDANCE-TEXT".into());
+        round.tool_calls_remaining = Some(4);
+        let request = AnthropicProvider::new("k").make_round_request(&round);
+
+        let system = request.body["system"].as_str().unwrap();
+        assert!(
+            system.ends_with("\n\nGUIDANCE-TEXT"),
+            "the guidance follows the base prompt: {system}"
+        );
+        assert!(system.starts_with(&TweakiePrompt::system(false)));
+        let messages = request.body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3, "the notice joins the tool-result turn");
+        let last = messages[2]["content"].as_array().unwrap();
+        let notice = last.last().expect("the remaining-call notice");
+        assert_eq!(notice["type"], "text");
+        assert_eq!(
+            notice["text"],
+            "Runtime notice: Tool calls remaining in this run: 4."
+        );
+    }
+
+    #[test]
+    fn the_first_round_gets_guidance_without_a_remaining_count_notice() {
+        let mut round = round(vec![]);
+        round.guidance = Some("GUIDANCE-TEXT".into());
+        round.tool_calls_remaining = None;
+        let request = AnthropicProvider::new("k").make_round_request(&round);
+        let system = request.body["system"].as_str().unwrap();
+        assert!(system.ends_with("\n\nGUIDANCE-TEXT"), "{system}");
+        let messages = request.body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1, "only the question turn");
+        assert!(
+            !messages[0]["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|block| block["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Runtime notice"))),
+            "no notice without a tool result"
         );
     }
 
@@ -1852,7 +1972,9 @@ mod tests {
             history: Some(Arc::new(vec![])),
             messages: Arc::new(vec![]),
             tools: Arc::new(vec![read_spec()]),
+            guidance: None,
             notice: None,
+            tool_calls_remaining: None,
             target: contracts::TargetModel::default(),
         };
         let mut stream = provider.ask_round(ask.clone());
