@@ -24,9 +24,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ambient_rt::api::{
     ActionGate, ActionOffer, ActionRenewal, ActionView, AnalysisResult, BubbleOutcome, Cancel,
     Consent, ContentOffer, ContentWritePort, DesktopBinding, DraftLane, DraftSource, GateDecision,
-    InteractionKind, Ledger, LookHost, LookInput, LookSignals, LoopMetrics, MAX_IN_FLIGHT,
-    ModelCallOrigin, ModelMode, ModelRouter, PanelState, Poll, PollReason, PostTail, Session,
-    Tails, WindowFrame, current_body_hash, focus_started_at, system_proxy,
+    InteractionKind, Ledger, LookHost, LookInput, LookSignals, MAX_IN_FLIGHT, ModelCallOrigin,
+    ModelMode, ModelRouter, PanelState, Poll, PollReason, PostTail, Session, Tails, ToolMetrics,
+    WindowFrame, current_body_hash, focus_started_at, system_proxy,
 };
 use contracts::{AttentionTail, ModelRouteKind, OutputGrade, ScreenRect};
 use driver::{DisplayId, DriverError, HotKey, HotKeyId, InputEvent, Key, Modifiers, OsDriver};
@@ -281,8 +281,8 @@ pub struct App {
     /// The proactive look's schedule and its retained diagnostics. Set once during setup, before
     /// the companion thread starts, so Settings can export the same timeline the loop records.
     pub look_host: OnceLock<Arc<Mutex<LookHost>>>,
-    /// The Word loop's metadata timeline: content operations and authorization cards.
-    pub loop_metrics: Arc<Mutex<LoopMetrics>>,
+    /// The tool-call metadata timeline: every dispatched tool call and authorization cards.
+    pub tool_metrics: Arc<Mutex<ToolMetrics>>,
     /// The last evaluation export this process wrote. "Open containing folder" reveals this
     /// path, never one the page supplies (#534).
     pub last_export: Mutex<Option<PathBuf>>,
@@ -3865,7 +3865,7 @@ fn main() {
             commands::set_action_estop,
             commands::revoke_action_grant,
             commands::export_look_timeline,
-            commands::export_loop_metrics,
+            commands::export_tool_calls,
             commands::choose_export_dir,
             commands::set_export_dir,
             commands::open_export_folder,
@@ -4090,7 +4090,7 @@ fn main() {
                 displayed_monitor: Mutex::new(None),
                 _text_sampler: text_sampler,
                 look_host: OnceLock::new(),
-                loop_metrics: Arc::new(Mutex::new(LoopMetrics::new())),
+                tool_metrics: Arc::new(Mutex::new(ToolMetrics::new())),
                 last_export: Mutex::new(None),
             });
             app.state::<App>().handle.set(app.handle().clone()).ok();

@@ -881,13 +881,13 @@ function renderExportDir(view) {
   const note = $("eval-dir-note");
   if (!view.dir) {
     note.textContent = t(
-      "settings.proactive.eval.dir-unavailable",
+      "settings.diagnostics.eval.dir-unavailable",
       "The default folder could not be found. Choose an export location.",
     );
     note.hidden = false;
   } else if (!view.isDefault && !view.exists) {
     note.textContent = t(
-      "settings.proactive.eval.dir-missing",
+      "settings.diagnostics.eval.dir-missing",
       "This folder is missing; an export would fail. Choose another folder or restore the default.",
     );
     note.hidden = false;
@@ -908,14 +908,14 @@ async function exportEval(command) {
     $("eval-last").hidden = false;
     UI.status(
       note,
-      tf(t("settings.proactive.eval.exported", "Exported to {path}."), { path: saved.path }),
+      tf(t("settings.diagnostics.eval.exported", "Exported to {path}."), { path: saved.path }),
       "muted",
     );
   } catch (e) {
     $("eval-last").hidden = true;
     UI.status(
       note,
-      tf(t("settings.proactive.eval.failed", "Could not export the metadata: {error}"), {
+      tf(t("settings.diagnostics.eval.failed", "Could not export the metadata: {error}"), {
         error: String(e),
       }),
       "warn",
@@ -924,7 +924,7 @@ async function exportEval(command) {
 }
 
 $("eval-looks").onclick = () => exportEval("export_look_timeline");
-$("eval-loop").onclick = () => exportEval("export_loop_metrics");
+$("eval-calls").onclick = () => exportEval("export_tool_calls");
 
 $("eval-choose").onclick = async () => {
   const note = $("eval-status");
@@ -934,7 +934,7 @@ $("eval-choose").onclick = async () => {
   } catch (e) {
     UI.status(
       note,
-      tf(t("settings.proactive.eval.choose-failed", "Could not change the export location: {error}"), {
+      tf(t("settings.diagnostics.eval.choose-failed", "Could not change the export location: {error}"), {
         error: String(e),
       }),
       "warn",
@@ -950,7 +950,7 @@ $("eval-default").onclick = async () => {
   } catch (e) {
     UI.status(
       note,
-      tf(t("settings.proactive.eval.choose-failed", "Could not change the export location: {error}"), {
+      tf(t("settings.diagnostics.eval.choose-failed", "Could not change the export location: {error}"), {
         error: String(e),
       }),
       "warn",
@@ -965,7 +965,7 @@ $("eval-open").onclick = async () => {
   } catch (e) {
     UI.status(
       $("eval-status"),
-      tf(t("settings.proactive.eval.open-failed", "Could not open the folder: {error}"), {
+      tf(t("settings.diagnostics.eval.open-failed", "Could not open the folder: {error}"), {
         error: String(e),
       }),
       "warn",

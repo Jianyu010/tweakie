@@ -53,11 +53,6 @@ pub use crate::look_host::{
     Poll, SAID_RECENTLY, SYSTEM_TOKENS, Settlement, current_body_hash, focus_started_at,
     look_topic, spoken_line, target_moved,
 };
-pub use crate::loop_eval::{
-    CardEvent, CardKind, CardOutcome, LoopEvent, LoopMetrics, LoopOp, LoopSummary, OpEvent,
-    OpOutcome, OpStats, decode as decode_loop, encode as encode_loop, render as render_loop,
-    summary as summarize_loop,
-};
 pub use crate::media_port::media_port;
 pub use crate::model_router::{
     AgentOpen, AgentSessionPort, LanePlan, ModeResolution, ModelRouter, ModelTask, OneShotAnswer,
@@ -79,6 +74,11 @@ pub use crate::tails::{GRACE, PostTail, TAIL_LENGTH, TailSource, Tails, WATCH_LI
 pub use crate::theme_router::{
     AMBIGUITY_MARGIN, AmbiguityResolver, MAX_STORED_CONTENT_REFS, MatchExplanation, ThemeRouter,
     evidence_from_event,
+};
+pub use crate::tool_eval::{
+    CardEvent, CardKind, CardOutcome, ToolCallEvent, ToolEvent, ToolMetrics, ToolOutcome, ToolRow,
+    ToolStats, ToolSummary, decode as decode_tool_calls, encode as encode_tool_calls,
+    render as render_tool_calls, summary as summarize_tool_calls,
 };
 pub use crate::wiring::system_proxy;
 pub use crate::work_packet::{

@@ -8,10 +8,10 @@ use ambient_rt::api::{
     BubbleOutcome, Cancel, CancelReason, CardKind, CardOutcome, Consent, ContentApplied,
     ContentApply, ContentApplyEffects, ContentApplyRequest, ContentOffer, ContentRead,
     ContentReadPort, ContentReadRequest, ContentReadResult, ContentWritePort, ContextEngine,
-    GrantBudgetView, HuntInput, Lane, LookObservation, LoopOp, ModelMode, ModelRouter, PanelState,
-    RunLimits, RunState, RunStep, Session, ToolDispatchPort, ToolHost, ToolPolicyPort, UsageTotals,
-    WorkspaceRead, WorkspaceReadPort, encode_loop, encode_timeline, fallback, hour_start, hunt,
-    tool_specs,
+    GrantBudgetView, HuntInput, Lane, LookObservation, ModelMode, ModelRouter, PanelState,
+    RunLimits, RunState, RunStep, Session, ToolDispatchPort, ToolHost, ToolOutcome, ToolPolicyPort,
+    UsageTotals, WorkspaceRead, WorkspaceReadPort, encode_timeline, encode_tool_calls, fallback,
+    hour_start, hunt, tool_specs,
 };
 use common::tokens::text_tokens;
 use contracts::{
@@ -1089,6 +1089,7 @@ pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
         // The card may have waited on screen while the user was elsewhere: the app, process,
         // window and capture policy must still allow the action, or the click is answered
         // without spending the ticket.
+        let started = std::time::Instant::now();
         let outcome = match pending.gate.check_authorized(pending.offer.mode) {
             Err(issue) => ActionOutcomeView::NotDone {
                 kind: issue_kind(&issue),
@@ -1152,6 +1153,7 @@ pub fn confirm_action(app: AppHandle, state: State<'_, App>, ticket: String) {
             },
         };
         let state = app.state::<App>();
+        record_action_rerun(&state, started, action_view_tool_outcome(&outcome));
         {
             // Compare and write under the same lock the clear uses, so an outcome finishing as
             // the card is dropped cannot draw itself into the conversation after it.
@@ -1304,6 +1306,7 @@ fn run_authorized_action(
                     return;
                 }
             };
+            let started = std::time::Instant::now();
             let mut report = pending.engines.invoke_authorized_in(
                 &pending.offer.request,
                 &pending.offer.app,
@@ -1326,6 +1329,7 @@ fn run_authorized_action(
                 &pending.offer.request,
                 &report,
             );
+            record_action_rerun(&state, started, action_tool_outcome(&report.outcome));
             action_outcome_view(&report)
         } else {
             // The last step's baseline is sampled after the earlier steps ran, so a popup they
@@ -1337,6 +1341,7 @@ fn run_authorized_action(
                 }
                 Ok(())
             };
+            let started = std::time::Instant::now();
             let mut batch = pending.engines.invoke_batch_authorized_in_with(
                 &pending.offer.steps,
                 &pending.offer.app,
@@ -1346,6 +1351,7 @@ fn run_authorized_action(
                 &mut sample_last,
             );
             renew_batch_last(&pending, &mut batch, menu_before.as_deref().unwrap_or(&[]));
+            record_action_rerun(&state, started, action_tool_outcome(&batch.outcome));
             batch_outcome_view(&batch)
         };
         // Compare and write under the same lock the clear uses, so an outcome finishing as the
@@ -1401,9 +1407,10 @@ fn run_authorized_content(
                     ContentApply::Applied(applied) => Some(applied.undo_record_closed),
                     _ => None,
                 };
-                lock(&state.loop_metrics).record_op(
+                lock(&state.tool_metrics).record_call(
                     SystemTime::now(),
-                    LoopOp::Apply,
+                    ToolName::ContentEdit.as_str(),
+                    Some("apply"),
                     applied.outcome(),
                     latency_ms,
                     undo,
@@ -1595,13 +1602,13 @@ pub fn export_look_timeline(app: AppHandle, state: State<'_, App>) -> Result<Exp
     save_export(&app, &state, "tweakie-look-timeline", &text)
 }
 
-/// Exports the retained Word-loop timeline as one JSON object per line, for the offline
-/// evaluation. Counts, kinds, latencies and outcomes; no document text.
+/// Exports the retained tool-call timeline as one JSON object per line, for the offline
+/// evaluation. Counts, tool names, latencies and outcomes; no document text.
 #[tauri::command]
-pub fn export_loop_metrics(app: AppHandle, state: State<'_, App>) -> Result<ExportSaved, String> {
-    let events: Vec<_> = lock(&state.loop_metrics).events().iter().cloned().collect();
-    let text = encode_loop(&events)?;
-    save_export(&app, &state, "tweakie-word-loop", &text)
+pub fn export_tool_calls(app: AppHandle, state: State<'_, App>) -> Result<ExportSaved, String> {
+    let events: Vec<_> = lock(&state.tool_metrics).events().iter().cloned().collect();
+    let text = encode_tool_calls(&events)?;
+    save_export(&app, &state, "tweakie-tool-calls", &text)
 }
 
 fn save_export(
@@ -2153,7 +2160,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             workspace,
             Arc::clone(&state.guard),
         )
-        .with_metrics(Arc::clone(&state.loop_metrics));
+        .with_metrics(Arc::clone(&state.tool_metrics));
         let policy = ToolCatalog;
         let started = std::time::Instant::now();
         let port = ProviderAgentPort {
@@ -2941,7 +2948,47 @@ fn grant_views(policy: &ActionPolicy) -> Vec<GrantView> {
 /// Records one authorization card line for the evaluation. Offer and answer are recorded where
 /// the card is drawn and answered, so the timeline follows what the user actually saw.
 fn record_card(state: &App, kind: CardKind, outcome: CardOutcome) {
-    lock(&state.loop_metrics).record_card(SystemTime::now(), kind, outcome);
+    lock(&state.tool_metrics).record_card(SystemTime::now(), kind, outcome);
+}
+
+/// What an action's outcome counts as in the evaluation timeline.
+fn action_tool_outcome(outcome: &ActionOutcome) -> ToolOutcome {
+    match outcome {
+        ActionOutcome::Done { .. } => ToolOutcome::Ok,
+        ActionOutcome::NeedsConfirmation(_) => ToolOutcome::NeedsConfirmation,
+        ActionOutcome::NeedsAuthorization => ToolOutcome::NeedsAuthorization,
+        ActionOutcome::NotDone(issue) if issue.kind == IssueKind::Unsupported => {
+            ToolOutcome::Unsupported
+        }
+        ActionOutcome::NotDone(_) => ToolOutcome::NotDone,
+    }
+}
+
+/// The same classification from the card's view, for a rerun whose view is what the panel has.
+fn action_view_tool_outcome(view: &ActionOutcomeView) -> ToolOutcome {
+    match view {
+        ActionOutcomeView::Done { .. } => ToolOutcome::Ok,
+        ActionOutcomeView::NeedsConfirmation => ToolOutcome::NeedsConfirmation,
+        ActionOutcomeView::NeedsAuthorization => ToolOutcome::NeedsAuthorization,
+        ActionOutcomeView::NotDone { kind, .. } if kind == &kind_name(IssueKind::Unsupported) => {
+            ToolOutcome::Unsupported
+        }
+        ActionOutcomeView::NotDone { .. } | ActionOutcomeView::Dismissed => ToolOutcome::NotDone,
+    }
+}
+
+/// Records a panel-run action (a confirmed or authorized card's rerun) as the `desktop.act` call
+/// it is, so the action that actually ran is counted with its real outcome.
+fn record_action_rerun(state: &App, started: std::time::Instant, outcome: ToolOutcome) {
+    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    lock(&state.tool_metrics).record_call(
+        SystemTime::now(),
+        ToolName::DesktopAct.as_str(),
+        None,
+        outcome,
+        latency_ms,
+        None,
+    );
 }
 
 fn scope_card(scope: AuthorizationScope) -> CardOutcome {
