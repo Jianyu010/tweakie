@@ -704,7 +704,10 @@ impl ContentTools {
                     if let Some(id) = &proposal_id {
                         proposals.take(id, now);
                     }
-                    if let Some(version) = written.as_ref().or(applied.version.as_ref()) {
+                    for version in [written.as_ref(), applied.version.as_ref()]
+                        .into_iter()
+                        .flatten()
+                    {
                         proposals.invalidate(version);
                     }
                     proposals.invalidate_reference(&applied.reference);

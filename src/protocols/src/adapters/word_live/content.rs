@@ -783,13 +783,20 @@ impl WordContentReader {
             if snapshot.from < from {
                 break;
             }
-            from = snapshot.from;
             let fetched = snapshot.text.encode_utf16().count() as u32;
-            if fetched == 0 {
+            let has_more = snapshot.from.saturating_add(fetched) < snapshot.end;
+            let mut chunk = snapshot.text;
+            // A fetch bound can split a surrogate pair; drop the replacement character and
+            // resume at its position, as the bounded read does.
+            if has_more && chunk.ends_with('\u{FFFD}') {
+                chunk.pop();
+            }
+            let retained = chunk.encode_utf16().count() as u32;
+            if retained == 0 {
                 break;
             }
-            text.push_str(&snapshot.text);
-            from = from.saturating_add(fetched);
+            text.push_str(&chunk);
+            from = snapshot.from.saturating_add(retained);
         }
         Ok(Some(text))
     }
@@ -853,7 +860,11 @@ impl WordContentReader {
             )));
         }
         // Fast path: the slice text is still at the offset the read recorded.
-        if first.from == recorded_start && Self::snapshot_slice_text(&first) == receipt.raw {
+        let candidate = Self::snapshot_slice_text(&first);
+        if first.from == recorded_start
+            && (candidate == receipt.raw
+                || (!receipt.raw.is_empty() && candidate.starts_with(&receipt.raw)))
+        {
             let end = recorded_start.saturating_add(receipt.raw.encode_utf16().count() as u32);
             return Ok(Located::Ready(LocatedSlice {
                 document_id,
@@ -869,6 +880,17 @@ impl WordContentReader {
         else {
             return Ok(Located::Refused(WordContentApply::NoDocument));
         };
+        // The scan skips the bounded read's private-key check, so it runs the same refusal
+        // here rather than letting a target that begins or ends inside a key reach the model.
+        if ends_inside_private_key(&current)
+            || begins_inside_private_key(&first.before, &current, first.before_story_start)
+        {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                "the node bound falls inside a private key or its header; read a target that \
+                 does not contain it",
+            ));
+        }
         let matches = utf16_find_all(&current, &receipt.raw);
         let Some(offset) = pick_match(&matches, recorded_start, first.start) else {
             let (mut text, _) = redact::redact_secrets(&current);
@@ -1029,16 +1051,18 @@ enum Located {
 }
 
 /// Every UTF-16 offset in `haystack` where `needle` starts. Word positions count UTF-16 units,
-/// so the offsets are counted the same way; the scan only starts on char boundaries.
+/// so the offsets are counted the same way.
 fn utf16_find_all(haystack: &str, needle: &str) -> Vec<u32> {
     if needle.is_empty() {
         return Vec::new();
     }
     let mut found = Vec::new();
+    let mut matches = haystack.match_indices(needle).peekable();
     let mut units = 0u32;
     for (at, ch) in haystack.char_indices() {
-        if haystack[at..].starts_with(needle) {
+        while matches.peek().is_some_and(|&(byte, _)| byte == at) {
             found.push(units);
+            matches.next();
         }
         units += ch.len_utf16() as u32;
     }

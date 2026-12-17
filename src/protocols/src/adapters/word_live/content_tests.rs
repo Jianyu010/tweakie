@@ -1220,6 +1220,67 @@ fn text_that_shifted_earlier_in_the_target_is_located_by_text() {
 }
 
 #[test]
+fn text_appended_after_the_slice_keeps_the_recorded_offset() {
+    let (reader, content, editor, backend, _, reference) = apply_setup("hello");
+    *content.applied.lock().unwrap() = Some("hello world".into());
+    let outcome = reader
+        .apply(
+            &word_context(),
+            &editor,
+            &WordContentEdit {
+                reference,
+                op: contracts::EditOp::Replace,
+                value: "world".into(),
+                position: contracts::InsertPosition::Before,
+            },
+            None,
+            &common::Cancel::default(),
+        )
+        .expect("the write at the recorded offset");
+    let WordContentApply::Applied(applied) = outcome else {
+        panic!("expected an applied edit, got {outcome:?}");
+    };
+    assert_eq!(applied.chunk_start, 120);
+    let seen = backend
+        .seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the editor saw");
+    assert_eq!((seen.start, seen.end), (120, 125));
+}
+
+#[test]
+fn a_relocation_scan_that_ends_inside_a_private_key_is_refused_without_echoing_it() {
+    let (reader, content, editor, _, _, reference) = apply_setup("hello");
+    *content.applied.lock().unwrap() = Some("-----BEGIN PRIVATE KEY----- secret".into());
+    let edit = WordContentEdit {
+        reference,
+        op: contracts::EditOp::Replace,
+        value: "world".into(),
+        position: contracts::InsertPosition::Before,
+    };
+    for error in [
+        reader
+            .check(&word_context(), &edit, None, &common::Cancel::default())
+            .unwrap_err(),
+        reader
+            .apply(
+                &word_context(),
+                &editor,
+                &edit,
+                None,
+                &common::Cancel::default(),
+            )
+            .unwrap_err(),
+    ] {
+        assert_eq!(error.kind, IssueKind::Failed);
+        assert!(error.message.contains("private key"));
+        assert!(!error.message.contains("secret"));
+    }
+}
+
+#[test]
 fn text_removed_from_the_target_is_target_changed_with_the_current_text() {
     let (reader, content, editor, backend, _, reference) = apply_setup("hello");
     *content.applied.lock().unwrap() = Some("goodbye".into());
