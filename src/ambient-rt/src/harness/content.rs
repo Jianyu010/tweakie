@@ -5,9 +5,11 @@
 //! metadata read and never renders body text; `content.read` answers from the injected bounded
 //! read with the 2,000-token cap owned here. `content.edit(mode=propose)` re-reads the target,
 //! checks the version the model saw and holds a bounded proposal in this run. `mode=apply`
-//! resolves a proposal id or the version the model echoed, then hands the edit to the injected
-//! write port, which re-reads the target, writes one range and returns the new version. A
-//! changed target is `NotDone`, never overwritten — no fabricated content and no silent success.
+//! resolves a proposal id or the ref the model passed, then hands the edit to the injected
+//! write port, which checks the target against the read it issued for that ref, relocates by
+//! text when offsets moved, writes one range and returns the new version. A target whose text
+//! changed is `NotDone`/`Conflict`, never overwritten — no fabricated content and no silent
+//! success.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -96,8 +98,9 @@ pub enum ContentRead {
     Failed(Issue),
 }
 
-/// One apply after the runtime resolved which read it is based on. The version is the one the
-/// port must still find at the ref.
+/// One apply the runtime resolved. The ref names the read it came from; the write port checks
+/// freshness against the read it issued for that ref. `expected_version` is informational only
+/// (the proposal's version, or the model's echo when it sent one).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContentApplyRequest {
     pub reference: ContentRef,
@@ -105,7 +108,7 @@ pub struct ContentApplyRequest {
     pub value: String,
     /// For `insert`: before (default) or after the referenced slice.
     pub position: InsertPosition,
-    pub expected_version: TargetVersion,
+    pub expected_version: Option<TargetVersion>,
 }
 
 /// What a write left around the edit. Measured, not assumed.
@@ -287,6 +290,12 @@ impl ProposalStore {
             .retain(|proposal| !same_cell(&proposal.version, version));
     }
 
+    /// Drop every proposal built on a ref that has just been written.
+    fn invalidate_reference(&mut self, reference: &ContentRef) {
+        self.entries
+            .retain(|proposal| &proposal.reference != reference);
+    }
+
     fn prune(&mut self, now: Instant) {
         self.entries
             .retain(|proposal| now.saturating_duration_since(proposal.created_at) < PROPOSAL_TTL);
@@ -334,8 +343,9 @@ pub fn content_read_spec() -> AgentToolSpec {
                       default (an empty selection falls back to the current page), or the \
                       paragraph, page or spreadsheet region `target` names, or the node a \
                       previous read returned by `ref`. Returns nodes with an opaque ref, the \
-                      actions each supports, a version and the channel used; copy the ref and \
-                      version exactly into content.edit. A paragraph may be empty when the \
+                      actions each supports, a version and the channel used; pass the ref \
+                      unchanged into content.edit to edit that node. A paragraph may be empty \
+                      when the \
                       caret sits in a blank paragraph; read target=page for the surrounding \
                       text. Large targets are paged by cursor and truncated with a marker, \
                       never returned whole. Read-only."
@@ -372,16 +382,15 @@ pub fn content_edit_spec() -> AgentToolSpec {
         name: CONTENT_EDIT.into(),
         description: "Propose or apply a replacement or insertion in the current workspace. \
                       ref, op, value and mode are required. mode=propose returns a proposal id \
-                      and a diff and changes nothing; mode=apply writes and also names the read \
-                      it is based on, as expected_version or as proposal_id: pass the ref that \
-                      content.read returned and its version fields copied exactly. When \
-                      applying by proposal_id, send that proposal's own ref, op and value. If \
-                      the user has not said what text to write, ask them instead of applying a \
-                      guess. An edit whose target changed since that read is refused instead of \
-                      overwriting. An insert lands before the referenced slice unless \
-                      position=after names the slice's end; there is no caret or arbitrary \
-                      offset. A successful apply ends the run. A write may ask the user to \
-                      authorize it."
+                      and a diff and changes nothing; mode=apply writes to the slice the ref \
+                      names: pass the ref that content.read returned, unchanged. When applying \
+                      by proposal_id, send that proposal's own ref, op and value. If the user \
+                      has not said what text to write, ask them instead of applying a guess. \
+                      The edit is refused only when the referenced text itself changed since \
+                      it was read; changes elsewhere in the document do not invalidate the \
+                      ref. An insert lands before the referenced slice unless position=after \
+                      names the slice's end; there is no caret or arbitrary offset. A \
+                      successful apply ends the run. A write may ask the user to authorize it."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
@@ -402,23 +411,12 @@ pub fn content_edit_spec() -> AgentToolSpec {
                 "mode": {
                     "type": "string",
                     "enum": ["propose", "apply"],
-                    "description": "propose previews without writing; apply writes after naming the read."
+                    "description": "propose previews without writing; apply writes to the slice the ref names."
                 },
                 "position": {
                     "type": "string",
                     "enum": ["before", "after"],
                     "description": "For op=insert: where the value lands relative to the referenced slice; before (default) or after. Ignored for replace."
-                },
-                "expected_version": {
-                    "type": "object",
-                    "description": "The version returned beside the ref by content.read; copy all four fields exactly.",
-                    "properties": {
-                        "workspace_id": { "type": "string" },
-                        "document_id": { "type": "string" },
-                        "target_anchor": { "type": "string" },
-                        "target_hash": { "type": "string" }
-                    },
-                    "required": ["workspace_id", "document_id", "target_anchor", "target_hash"]
                 },
                 "proposal_id": {
                     "type": "string",
@@ -644,7 +642,7 @@ impl ContentTools {
                         IssueKind::Failed,
                         format!(
                             "`{id}` is not a held proposal; it may have expired or already been \
-                             applied. Propose again or apply with expected_version"
+                             applied. Propose again or apply with the ref"
                         ),
                     ),
                 );
@@ -659,20 +657,7 @@ impl ContentTools {
                     Issue::new(
                         IssueKind::Failed,
                         "the proposal id names a different ref, op, value or insert position than \
-                         this request; send the proposal's own fields, or apply with \
-                         expected_version",
-                    ),
-                );
-            }
-            if let Some(expected) = &request.expected_version
-                && !expected.matches(&proposal.version)
-            {
-                return ToolResult::failed(
-                    call.id.clone(),
-                    Issue::new(
-                        IssueKind::Failed,
-                        "the expected_version does not match the proposal's read; apply the \
-                         proposal without a different expected_version",
+                         this request; send the proposal's own fields, or apply with the ref",
                     ),
                 );
             }
@@ -681,27 +666,18 @@ impl ContentTools {
                 proposal.op,
                 proposal.value,
                 proposal.position,
-                proposal.version,
+                Some(proposal.version),
                 Some(id.to_string()),
             )
         } else {
-            // `refusal()` has already guaranteed a well-formed version here.
-            let Some(version) = request.expected_version.clone() else {
-                return ToolResult::failed(
-                    call.id.clone(),
-                    Issue::new(
-                        IssueKind::Failed,
-                        "an apply must name the read it is based on, as expected_version or \
-                         proposal_id",
-                    ),
-                );
-            };
+            // The ref alone names the read; the write port checks the target against what it
+            // issued for that ref, so no echoed version is needed.
             (
                 request.reference.clone(),
                 request.op,
                 request.value.clone(),
                 request.position,
-                version,
+                request.expected_version.clone(),
                 None,
             )
         };
@@ -728,7 +704,10 @@ impl ContentTools {
                     if let Some(id) = &proposal_id {
                         proposals.take(id, now);
                     }
-                    proposals.invalidate(&written);
+                    if let Some(version) = written.as_ref().or(applied.version.as_ref()) {
+                        proposals.invalidate(version);
+                    }
+                    proposals.invalidate_reference(&applied.reference);
                 }
                 let text = apply_receipt(applied, op, position, proposal_id.as_deref());
                 let mut issues = Vec::new();
@@ -1261,22 +1240,6 @@ impl ContentTools {
                     ),
                 ),
                 note,
-            );
-        }
-        if let TweakieTool::ContentEdit { request } = &call.tool
-            && let Some(refusal) = request.refusal()
-        {
-            let detail = edit_detail(request.mode);
-            return (
-                ToolResult::failed(
-                    call.id.clone(),
-                    Issue::new(IssueKind::Failed, refusal.message()),
-                ),
-                Some(CallNote {
-                    outcome: Some(ToolOutcome::Failed),
-                    detail: Some(detail),
-                    undo_closed: None,
-                }),
             );
         }
         match &call.tool {
@@ -2252,11 +2215,13 @@ mod tests {
     }
 
     #[test]
-    fn an_apply_without_a_prior_read_is_refused_before_the_adapter_note() {
+    fn an_apply_needs_only_its_ref_and_reaches_the_write_port() {
         let result = tools(WorkspaceRead::NotWorkspace)
             .call(&edit(apply_without_version()), &Cancel::default());
-        assert_eq!(result.issues[0].kind, IssueKind::Failed);
-        assert!(result.issues[0].message.contains("expected_version"));
+        // FakeWrite::unreachable answers NotWorkspace -> Unsupported; the call was not refused
+        // before dispatch for lacking a model-echoed version.
+        assert_eq!(result.issues[0].kind, IssueKind::Unsupported);
+        assert!(result.issues[0].message.contains("document workspace"));
     }
 
     #[test]
@@ -2695,7 +2660,7 @@ mod tests {
                 op: EditOp::Replace,
                 value: "shorter".into(),
                 position: InsertPosition::Before,
-                expected_version: node_version(),
+                expected_version: Some(node_version()),
             })
         );
         let text = evidence_text(&result);
@@ -2747,7 +2712,7 @@ mod tests {
             1
         );
         let seen = write.seen.lock().unwrap().clone().expect("the write ran");
-        assert_eq!(seen.expected_version, node_version());
+        assert_eq!(seen.expected_version, Some(node_version()));
 
         let replay = tools.call(&edit(request), &Cancel::default());
         assert_eq!(replay.issues[0].kind, IssueKind::Failed);
@@ -2887,7 +2852,7 @@ mod tests {
                 op: EditOp::Replace,
                 value: "shorter".into(),
                 position: InsertPosition::Before,
-                expected_version: node_version(),
+                expected_version: Some(node_version()),
             },
             "the click reruns exactly the resolved request"
         );

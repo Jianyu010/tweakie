@@ -218,16 +218,16 @@ pub enum WordContentRead {
     NotWord,
 }
 
-/// One bounded edit: the slice a read named, the op, the value, the insert position and the
-/// version that read returned. `Insert` lands before the slice's own text unless `position`
-/// asks for its end, so the model chooses the side instead of the adapter guessing (#546).
+/// One bounded edit: the slice a read named, the op, the value and the insert position.
+/// `Insert` lands before the slice's own text unless `position` asks for its end, so the model
+/// chooses the side instead of the adapter guessing (#546). The ref alone names the read; the
+/// reader locates that read's slice text again and never trusts a model-echoed version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WordContentEdit {
     pub reference: String,
     pub op: contracts::EditOp,
     pub value: String,
     pub position: contracts::InsertPosition,
-    pub expected: contracts::TargetVersion,
 }
 
 /// One applied content edit. `hash` and `next` come from a fresh read of the same ref after the
@@ -253,6 +253,11 @@ pub enum WordContentApply {
     Applied(WordContentApplied),
     /// The gate refused before writing; the reason says which fact changed.
     NotDone(edit::WordEditReason),
+    /// The slice text the read handed out is no longer in the target; carries the target's
+    /// current text (masked and bounded) so the caller can read or plan again.
+    TargetChanged {
+        current: String,
+    },
     NotWord,
     NoDocument,
 }
@@ -268,8 +273,26 @@ pub trait WordContentBackend: Send + Sync {
     ) -> Result<Option<WordContentSnapshot>, Issue>;
 }
 
-/// One issued position: document digest, target, chunk start, and the target's bounds at issue.
-type IssuedPosition = (String, WordTarget, u32, u32, u32);
+/// What a read handed out for one slice: the hash it returned, the raw (unmasked) slice text,
+/// and whether the target continued past it. Kept in process memory only, so an apply can find
+/// the text again without trusting an offset or a version the model echoed.
+#[derive(Clone)]
+struct IssuedSlice {
+    hash: String,
+    raw: String,
+    continues: bool,
+}
+
+/// One issued position: document digest, target and chunk start, with the target's bounds at
+/// issue and, for a position returned as a node, the read receipt an apply checks against.
+#[derive(Clone)]
+struct IssuedPosition {
+    digest: String,
+    target: WordTarget,
+    start: u32,
+    bounds: (u32, u32),
+    slice: Option<IssuedSlice>,
+}
 
 pub struct WordContentReader {
     backend: Arc<dyn WordContentBackend>,
@@ -287,13 +310,11 @@ pub struct WordContentReader {
 /// cannot grow it without limit.
 const MAX_ISSUED_POSITIONS: usize = 256;
 
-/// The refusal a follow-up read gets when the ref's target bounds changed. The apply reports it
-/// as a target change rather than a read failure, so a caller sees one refusal channel.
-const REF_TARGET_MOVED: &str = "the ref's target moved since that read; read again without a ref";
+/// How far an apply searches a target for the slice text a read handed out.
+const SEARCH_CAP_UNITS: u32 = 256 * 1024;
 
-fn is_ref_target_moved(issue: &Issue) -> bool {
-    issue.kind == IssueKind::Failed && issue.message == REF_TARGET_MOVED
-}
+/// The refusal a follow-up read gets when the ref's target bounds changed.
+const REF_TARGET_MOVED: &str = "the ref's target moved since that read; read again without a ref";
 
 /// Where a bounded read starts: a target, a ref or a cursor, exactly as the caller asked.
 #[derive(Clone, Copy)]
@@ -342,26 +363,62 @@ impl WordContentReader {
         }
     }
 
-    fn remember(&self, digest: &str, target: WordTarget, start: u32, bounds: (u32, u32)) {
+    fn remember(
+        &self,
+        digest: &str,
+        target: WordTarget,
+        start: u32,
+        bounds: (u32, u32),
+        slice: Option<IssuedSlice>,
+    ) {
+        let mut issued = self
+            .issued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = issued
+            .iter_mut()
+            .find(|p| p.digest == digest && p.target == target && p.start == start)
+        {
+            existing.bounds = bounds;
+            if slice.is_some() {
+                existing.slice = slice;
+            }
+            return;
+        }
+        if issued.len() == MAX_ISSUED_POSITIONS {
+            issued.remove(0);
+        }
+        issued.push(IssuedPosition {
+            digest: digest.to_owned(),
+            target,
+            start,
+            bounds,
+            slice,
+        });
+    }
+
+    /// Records a position a write is about to lay down so the post-write read accepts its ref.
+    fn ensure_issued(&self, digest: &str, target: WordTarget, start: u32) {
         let mut issued = self
             .issued
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if issued
             .iter()
-            .any(|(digest_of, target_of, start_of, from_of, to_of)| {
-                digest_of == digest
-                    && *target_of == target
-                    && *start_of == start
-                    && (*from_of, *to_of) == bounds
-            })
+            .any(|p| p.digest == digest && p.target == target && p.start == start)
         {
             return;
         }
         if issued.len() == MAX_ISSUED_POSITIONS {
             issued.remove(0);
         }
-        issued.push((digest.to_owned(), target, start, bounds.0, bounds.1));
+        issued.push(IssuedPosition {
+            digest: digest.to_owned(),
+            target,
+            start,
+            bounds: (0, 0),
+            slice: None,
+        });
     }
 
     fn was_issued(&self, digest: &str, target: WordTarget, start: u32) -> bool {
@@ -369,9 +426,9 @@ impl WordContentReader {
             .issued
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        issued.iter().any(|(digest_of, target_of, start_of, _, _)| {
-            digest_of == digest && *target_of == target && *start_of == start
-        })
+        issued
+            .iter()
+            .any(|p| p.digest == digest && p.target == target && p.start == start)
     }
 
     /// Whether the position was issued for this document's current target bounds. A selection
@@ -388,14 +445,9 @@ impl WordContentReader {
             .issued
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        issued
-            .iter()
-            .any(|(digest_of, target_of, start_of, from_of, to_of)| {
-                digest_of == digest
-                    && *target_of == target
-                    && *start_of == start
-                    && (*from_of, *to_of) == bounds
-            })
+        issued.iter().any(|p| {
+            p.digest == digest && p.target == target && p.start == start && p.bounds == bounds
+        })
     }
 
     fn was_issued_for_any_document(&self, target: WordTarget, start: u32) -> bool {
@@ -405,7 +457,19 @@ impl WordContentReader {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         issued
             .iter()
-            .any(|(_, target_of, start_of, _, _)| *target_of == target && *start_of == start)
+            .any(|p| p.target == target && p.start == start)
+    }
+
+    /// The read receipt for a position a node was returned at.
+    fn issued_slice(&self, digest: &str, target: WordTarget, start: u32) -> Option<IssuedSlice> {
+        let issued = self
+            .issued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        issued
+            .iter()
+            .find(|p| p.digest == digest && p.target == target && p.start == start)
+            .and_then(|p| p.slice.clone())
     }
 
     /// Reads one bounded slice. `target` chooses the part when neither a ref nor a cursor names
@@ -631,9 +695,20 @@ impl WordContentReader {
         let protected = snapshot.protected;
         let read_only = snapshot.read_only;
         let bounds = (snapshot.start, snapshot.end);
-        self.remember(&current_digest, target, snapshot.from, bounds);
+        let continues = next.is_some();
+        self.remember(
+            &current_digest,
+            target,
+            snapshot.from,
+            bounds,
+            Some(IssuedSlice {
+                hash: hash.clone(),
+                raw,
+                continues,
+            }),
+        );
         if let Some(next) = next {
-            self.remember(&current_digest, target, next, bounds);
+            self.remember(&current_digest, target, next, bounds, None);
         }
         Ok(WordContentRead::Slice(WordContentSlice {
             document,
@@ -652,12 +727,194 @@ impl WordContentReader {
         }))
     }
 
-    /// Applies an edit to the slice `edit.reference` names. The slice is re-read first and its
-    /// document, anchor and hash are compared with `edit.expected`; a mismatch is a refusal, not
-    /// a retry. The write goes through [`edit::WordEditor`], which uses a detached `Range` — not
-    /// the live selection — and wraps the span in one undo record. After the write the same ref
-    /// is read again, so the caller gets the new version; that read is best effort, because the
-    /// write already happened.
+    /// Where an apply will write, decided by the read-only [`Self::locate`] pass.
+    fn read_target(
+        &self,
+        target: WordTarget,
+        from: Option<u32>,
+        deadline: Option<Instant>,
+        cancel: &common::Cancel,
+    ) -> Result<Option<WordContentSnapshot>, Issue> {
+        let backend = Arc::clone(&self.backend);
+        run_bounded(
+            Arc::clone(&self.busy),
+            self.channel.label(),
+            WORD_LIVE_TIMEOUT,
+            deadline,
+            cancel,
+            self.channel.worker(),
+            move |limit, worker_cancel| backend.read(target, from, limit, &worker_cancel),
+        )
+    }
+
+    /// The raw slice text a read takes from `snapshot` at its own start, cut exactly like the
+    /// read cuts a node.
+    fn snapshot_slice_text(snapshot: &WordContentSnapshot) -> String {
+        let fetched_units = snapshot.text.encode_utf16().count() as u32;
+        let has_more = snapshot.from.saturating_add(fetched_units) < snapshot.end;
+        let mut raw = snapshot.text.clone();
+        if has_more && raw.ends_with('\u{FFFD}') {
+            raw.pop();
+        }
+        if raw.chars().count() > MAX_CONTENT_NODE_CHARS {
+            raw = cut_at_node_bound(&raw);
+        }
+        raw
+    }
+
+    /// The target's current text from `start` to `end`, bounded by [`SEARCH_CAP_UNITS`], read
+    /// in backend-sized chunks.
+    fn target_text(
+        &self,
+        target: WordTarget,
+        start: u32,
+        end: u32,
+        deadline: Option<Instant>,
+        cancel: &common::Cancel,
+    ) -> Result<Option<String>, Issue> {
+        let cap = start.saturating_add(SEARCH_CAP_UNITS);
+        let mut text = String::new();
+        let mut from = start;
+        while from < end && from < cap {
+            let Some(snapshot) = self.read_target(target, Some(from), deadline, cancel)? else {
+                return Ok(None);
+            };
+            // A backend clamps a start before the target bounds to the target's start.
+            if snapshot.from < from {
+                break;
+            }
+            from = snapshot.from;
+            let fetched = snapshot.text.encode_utf16().count() as u32;
+            if fetched == 0 {
+                break;
+            }
+            text.push_str(&snapshot.text);
+            from = from.saturating_add(fetched);
+        }
+        Ok(Some(text))
+    }
+
+    /// Finds where the edit `edit.reference` names would land, without writing. The read the ref
+    /// was issued from is the authority: its slice text is located again in the live target —
+    /// at the recorded offset while the same text still sits there, otherwise at the unique (or
+    /// nearest) place that text now appears. Only when the text itself is gone is the edit
+    /// refused, carrying the target's current text so the caller can read or plan again.
+    fn locate(
+        &self,
+        context: &ReaderContext,
+        edit: &WordContentEdit,
+        deadline: Option<Instant>,
+        cancel: &common::Cancel,
+    ) -> Result<Located, Issue> {
+        if self.channel != WordChannel::Word {
+            return Ok(Located::Refused(WordContentApply::NotDone(
+                edit::WordEditReason::ReadOnly,
+            )));
+        }
+        if !self.channel.matches(context) {
+            return Ok(Located::Refused(WordContentApply::NotWord));
+        }
+        let (digest, target, recorded_start) = parse_word_ref(&edit.reference, self.channel)
+            .ok_or_else(|| {
+                Issue::new(
+                    IssueKind::Failed,
+                    "the ref was not one content.read returned; read again without a ref",
+                )
+            })?;
+        let Some(receipt) = self.issued_slice(&digest, target, recorded_start) else {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                "the ref was not one content.read returned; read again without a ref",
+            ));
+        };
+        let Some(first) = self.read_target(target, Some(recorded_start), deadline, cancel)? else {
+            return Ok(Located::Refused(WordContentApply::NoDocument));
+        };
+        let document_id = document_id_of(&first.full_name, &first.path_hint, &first.name);
+        if digest != document_digest(&document_id) {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                "the ref was read from another document; read this document again",
+            ));
+        }
+        if first.protected || first.read_only {
+            return Ok(Located::Refused(WordContentApply::NotDone(
+                edit::WordEditReason::ReadOnly,
+            )));
+        }
+        if first.story != edit::BODY_STORY {
+            return Ok(Located::Refused(WordContentApply::NotDone(
+                edit::WordEditReason::NotBodyText,
+            )));
+        }
+        if target == WordTarget::Selection && first.start >= first.end {
+            return Ok(Located::Refused(WordContentApply::NotDone(
+                edit::WordEditReason::EmptyTarget,
+            )));
+        }
+        // Fast path: the slice text is still at the offset the read recorded.
+        if first.from == recorded_start && Self::snapshot_slice_text(&first) == receipt.raw {
+            let end = recorded_start.saturating_add(receipt.raw.encode_utf16().count() as u32);
+            return Ok(Located::Ready(LocatedSlice {
+                document_id,
+                target,
+                start: recorded_start,
+                end,
+                raw: receipt.raw,
+                hash: receipt.hash,
+                continues: receipt.continues,
+            }));
+        }
+        let Some(current) = self.target_text(target, first.start, first.end, deadline, cancel)?
+        else {
+            return Ok(Located::Refused(WordContentApply::NoDocument));
+        };
+        let matches = utf16_find_all(&current, &receipt.raw);
+        let Some(offset) = pick_match(&matches, recorded_start, first.start) else {
+            let (mut text, _) = redact::redact_secrets(&current);
+            if text.chars().count() > MAX_CONTENT_NODE_CHARS {
+                text = cut_at_node_bound(&text);
+            }
+            return Ok(Located::Refused(WordContentApply::TargetChanged {
+                current: text,
+            }));
+        };
+        let start = first.start.saturating_add(offset);
+        let end = start.saturating_add(receipt.raw.encode_utf16().count() as u32);
+        let hash = super::selection_hash(&document_id, &receipt.raw, start, end, receipt.continues);
+        Ok(Located::Ready(LocatedSlice {
+            document_id,
+            target,
+            start,
+            end,
+            raw: receipt.raw,
+            hash,
+            continues: receipt.continues,
+        }))
+    }
+
+    /// Pre-flight for a write the caller will authorize first: `Ok(None)` when the edit would
+    /// write, `Ok(Some(outcome))` with the refusal otherwise. A doomed apply returns before
+    /// Guard offers a card or spends an authorization.
+    pub fn check(
+        &self,
+        context: &ReaderContext,
+        edit: &WordContentEdit,
+        deadline: Option<Instant>,
+        cancel: &common::Cancel,
+    ) -> Result<Option<WordContentApply>, Issue> {
+        Ok(match self.locate(context, edit, deadline, cancel)? {
+            Located::Ready(_) => None,
+            Located::Refused(outcome) => Some(outcome),
+        })
+    }
+
+    /// Applies an edit to the slice `edit.reference` names. The read the ref was issued from is
+    /// located again in the live target by its text ([`Self::locate`]); a target whose text
+    /// changed is a refusal, not an overwrite. The write goes through [`edit::WordEditor`],
+    /// which uses a detached `Range` — not the live selection — and wraps the span in one undo
+    /// record. After the write the located start is read again, so the caller gets the new
+    /// version; that read is best effort, because the write already happened.
     pub fn apply(
         &self,
         context: &ReaderContext,
@@ -666,75 +923,43 @@ impl WordContentReader {
         deadline: Option<Instant>,
         cancel: &common::Cancel,
     ) -> Result<WordContentApply, Issue> {
-        if self.channel != WordChannel::Word {
-            return Ok(WordContentApply::NotDone(edit::WordEditReason::ReadOnly));
-        }
-        if !self.channel.matches(context) {
-            return Ok(WordContentApply::NotWord);
-        }
-        // A target whose bounds moved is a refusal, not a read failure: the apply's contract is
-        // one `NotDone(TargetChanged)` channel for every kind of move.
-        let read = match self.read(context, None, Some(&edit.reference), None, deadline, cancel) {
-            Ok(read) => read,
-            Err(issue) if is_ref_target_moved(&issue) => {
-                return Ok(WordContentApply::NotDone(
-                    edit::WordEditReason::TargetChanged,
-                ));
+        match self.locate(context, edit, deadline, cancel)? {
+            Located::Refused(outcome) => Ok(outcome),
+            Located::Ready(plan) => {
+                self.write_located(context, editor, edit, plan, deadline, cancel)
             }
-            Err(issue) => return Err(issue),
-        };
-        let slice = match read {
-            WordContentRead::Slice(slice) => slice,
-            // A bare caret is an empty target, not a missing document: the reader opened the
-            // document and found nothing at the ref.
-            WordContentRead::Empty => {
-                return Ok(WordContentApply::NotDone(edit::WordEditReason::EmptyTarget));
-            }
-            WordContentRead::NoDocument => return Ok(WordContentApply::NoDocument),
-            WordContentRead::NotWord => return Ok(WordContentApply::NotWord),
-        };
-        if slice.protected || slice.read_only {
-            return Ok(WordContentApply::NotDone(edit::WordEditReason::ReadOnly));
         }
-        if !slice.editable {
-            return Ok(WordContentApply::NotDone(edit::WordEditReason::NotBodyText));
-        }
-        // An empty slice has no text to hash, so the gate could not tell whether its position
-        // still addresses the same place.
-        if slice.chunk_end <= slice.chunk_start {
-            return Ok(WordContentApply::NotDone(edit::WordEditReason::EmptyTarget));
-        }
-        let anchor = format!("{}:{}", slice.target.as_str(), slice.chunk_start);
-        let unchanged = edit.expected.is_well_formed()
-            && edit.expected.workspace_id.0 == super::WORD_WORKSPACE_ID
-            && edit.expected.document_id.0 == slice.document.id
-            && edit.expected.target_anchor.0 == anchor
-            && edit.expected.target_hash.0 == slice.hash;
-        if !unchanged {
-            return Ok(WordContentApply::NotDone(
-                edit::WordEditReason::TargetChanged,
-            ));
-        }
-        // A replace writes the slice's span; an insert writes an empty span at the side the
-        // request named. Either way the gate hashes the read slice: an empty-span hash would
-        // match wherever that offset lands.
+    }
+
+    fn write_located(
+        &self,
+        context: &ReaderContext,
+        editor: &edit::WordEditor,
+        edit: &WordContentEdit,
+        plan: LocatedSlice,
+        deadline: Option<Instant>,
+        cancel: &common::Cancel,
+    ) -> Result<WordContentApply, Issue> {
+        // A replace writes the located slice; an insert writes an empty span at the side the
+        // request named. Either way the gate hashes the slice: an empty-span hash would match
+        // wherever that offset lands.
         let (start, end) = match edit.op {
-            contracts::EditOp::Replace => (slice.chunk_start, slice.chunk_end),
+            contracts::EditOp::Replace => (plan.start, plan.end),
             contracts::EditOp::Insert => match edit.position {
-                contracts::InsertPosition::Before => (slice.chunk_start, slice.chunk_start),
-                contracts::InsertPosition::After => (slice.chunk_end, slice.chunk_end),
+                contracts::InsertPosition::Before => (plan.start, plan.start),
+                contracts::InsertPosition::After => (plan.end, plan.end),
             },
         };
         let mut word_edit = edit::WordEdit::for_slice(
-            slice.document.id.clone(),
+            plan.document_id.clone(),
             start,
             end,
-            slice.hash.clone(),
-            slice.next.is_some(),
+            plan.hash.clone(),
+            plan.continues,
             edit.value.clone(),
         );
-        word_edit.check_start = slice.chunk_start;
-        word_edit.check_end = slice.chunk_end;
+        word_edit.check_start = plan.start;
+        word_edit.check_end = plan.end;
         let outcome = editor.apply(context, &word_edit, deadline, cancel)?;
         let receipt = match outcome {
             edit::WordEditOutcome::Refused(refusal) => {
@@ -742,16 +967,16 @@ impl WordContentReader {
             }
             edit::WordEditOutcome::Applied(receipt) => receipt,
         };
-        // The ref names the document, target and start, and this reader issued it, so the read
-        // follows the write to the same position and returns the new text's version. The
-        // re-read does not re-check the target bounds (the write may have changed them), so its
-        // own chunk start is used with its hash rather than pairing the write start with a slice
-        // that began elsewhere.
+        // Read again from the located start so the new version names where the write landed.
+        // A position the read never issued is recorded first, so the post-write read accepts
+        // its ref without re-checking target bounds the write may have changed.
+        self.ensure_issued(&document_digest(&plan.document_id), plan.target, plan.start);
+        let new_ref = content_ref(self.channel, &plan.document_id, plan.target, plan.start);
         let (hash, next, chunk_start, chunk_end) = match self.read_inner(
             context,
             ReadFrom {
                 target: None,
-                reference: Some(&edit.reference),
+                reference: Some(&new_ref),
                 cursor: None,
             },
             deadline,
@@ -764,14 +989,13 @@ impl WordContentReader {
                 slice.chunk_start,
                 slice.chunk_end,
             ),
-            // The ref names the position the reader recorded. An insert-after write starts at
-            // `chunk_end`, which a non-truncated read never issues, so the fallback would hand
-            // back a ref the next read refuses (#546 review F2).
-            _ => (None, None, slice.chunk_start, receipt.end),
+            // The fallback still names the position the reader issued; an insert-after write
+            // starts at the slice's end, which no read issued (#546 review F2).
+            _ => (None, None, plan.start, receipt.end),
         };
         Ok(WordContentApply::Applied(WordContentApplied {
             document_id: receipt.document_id,
-            target: slice.target,
+            target: plan.target,
             chunk_start,
             chunk_end,
             hash,
@@ -781,6 +1005,53 @@ impl WordContentReader {
             effects: receipt.effects,
         }))
     }
+}
+
+/// Where an apply will write, decided by the read-only locate pass.
+struct LocatedSlice {
+    document_id: String,
+    target: WordTarget,
+    /// The slice's start and end in the live target.
+    start: u32,
+    end: u32,
+    #[allow(dead_code)]
+    raw: String,
+    /// The span hash the editor's gate recomputes at `start..end`.
+    hash: String,
+    /// Whether the target continued past the slice when it was read.
+    continues: bool,
+}
+
+/// The result of locating an edit's slice.
+enum Located {
+    Ready(LocatedSlice),
+    Refused(WordContentApply),
+}
+
+/// Every UTF-16 offset in `haystack` where `needle` starts. Word positions count UTF-16 units,
+/// so the offsets are counted the same way; the scan only starts on char boundaries.
+fn utf16_find_all(haystack: &str, needle: &str) -> Vec<u32> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    let mut units = 0u32;
+    for (at, ch) in haystack.char_indices() {
+        if haystack[at..].starts_with(needle) {
+            found.push(units);
+        }
+        units += ch.len_utf16() as u32;
+    }
+    found
+}
+
+/// The occurrence closest to the offset the read recorded; the earliest wins a tie. `matches`
+/// are offsets inside a target that starts at `target_start`.
+fn pick_match(matches: &[u32], recorded_start: u32, target_start: u32) -> Option<u32> {
+    matches.iter().copied().min_by_key(|&offset| {
+        let absolute = target_start.saturating_add(offset);
+        (absolute.abs_diff(recorded_start), absolute)
+    })
 }
 
 impl Default for WordContentReader {

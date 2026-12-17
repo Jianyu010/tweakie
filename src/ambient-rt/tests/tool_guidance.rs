@@ -2,7 +2,7 @@
 //! real content tools (#595).
 //!
 //! The model is a one-shot SSE server that plays the documented route: read the page, then
-//! apply the edit with the ref and version copied from that read. The test checks that the
+//! apply the edit with the ref from that read. The test checks that the
 //! round carries the tool-use guidance in its system prompt, reports the remaining tool calls
 //! beside the tool result, and closes with the one-write notice after the apply.
 
@@ -192,7 +192,7 @@ async fn a_word_edit_takes_two_tool_calls_with_guidance_and_remaining_counts() {
         },
         Script::ToolCall {
             name: "content.edit",
-            arguments: r#"{"ref":"word:ref:page:0","op":"replace","value":"hello there","mode":"apply","expected_version":{"workspace_id":"word","document_id":"C:/docs/report.docx","target_anchor":"page:0","target_hash":"sha1:abc"}}"#,
+            arguments: r#"{"ref":"word:ref:page:0","op":"replace","value":"hello there","mode":"apply"}"#,
         },
         Script::Text("Updated the page."),
     ]);
@@ -300,7 +300,10 @@ async fn a_word_edit_takes_two_tool_calls_with_guidance_and_remaining_counts() {
     assert_eq!(writes.len(), 1);
     assert_eq!(writes[0].reference, ContentRef("word:ref:page:0".into()));
     assert_eq!(writes[0].value, "hello there");
-    assert_eq!(writes[0].expected_version.target_hash.0, "sha1:abc");
+    assert_eq!(
+        writes[0].expected_version, None,
+        "an apply needs no model-echoed version"
+    );
 
     let bodies = bodies.lock().unwrap().clone();
     assert_eq!(bodies.len(), 3);

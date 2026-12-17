@@ -355,6 +355,27 @@ impl LiveWorkspace {
                  was written",
             ));
         }
+        let edit = protocols::api::OfficeContentEdit {
+            reference: request.reference.0.clone(),
+            op: request.op,
+            value: request.value.clone(),
+            position: request.position,
+            user_initiated,
+        };
+        // Pre-flight: a doomed edit is refused before Guard offers a card or spends a grant.
+        match self.content.check(&self.context, &edit, None, cancel) {
+            Ok(None) => {}
+            Ok(Some(protocols::api::OfficeContentApply::Word(applied))) => {
+                return word_content_apply(applied);
+            }
+            Ok(Some(protocols::api::OfficeContentApply::Excel(applied))) => {
+                return excel_content_apply(applied);
+            }
+            Ok(Some(protocols::api::OfficeContentApply::NotWorkspace)) => {
+                return ContentApply::NotWorkspace;
+            }
+            Err(issue) => return ContentApply::NotDone(issue),
+        }
         // Guard comes first: an unauthorized apply makes no write. NeedsAuthorization is the
         // panel's card, and a granted card reruns the held request.
         let action = ActionRequest {
@@ -382,25 +403,19 @@ impl LiveWorkspace {
             }
             Err(issue) => return ContentApply::NotDone(issue),
         }
-        // The user's hands (#502): write only into the app they are actually in, and only after
-        // they have paused. Both checks run before the document is read, and the editor
-        // re-checks IME and the span inside the undo record.
-        if let Err(issue) = write_ready(
-            self.driver.focused_app(),
-            self.driver.idle_time(),
-            self.context.app.as_ref().and_then(|app| app.id.as_deref()),
-            user_initiated,
-        ) {
+        // The user's hands (#502) guard typed entry: Excel types into its window, so it needs
+        // the app in the foreground and the user paused. Word writes through a detached Range
+        // and needs neither; the editor re-checks IME and the span inside the undo record.
+        if protocols::api::OfficeContentReader::needs_foreground(&self.context)
+            && let Err(issue) = write_ready(
+                self.driver.focused_app(),
+                self.driver.idle_time(),
+                self.context.app.as_ref().and_then(|app| app.id.as_deref()),
+                user_initiated,
+            )
+        {
             return ContentApply::NotDone(issue);
         }
-        let edit = protocols::api::OfficeContentEdit {
-            reference: request.reference.0.clone(),
-            op: request.op,
-            value: request.value.clone(),
-            position: request.position,
-            expected: request.expected_version.clone(),
-            user_initiated,
-        };
         match self.content.apply(
             &self.context,
             &self.word_editor,
@@ -467,6 +482,15 @@ fn word_content_apply(applied: protocols::api::WordContentApply) -> ContentApply
             } else {
                 ContentApply::NotDone(issue)
             }
+        }
+        protocols::api::WordContentApply::TargetChanged { current } => {
+            ContentApply::Conflict(Issue::new(
+                IssueKind::Failed,
+                format!(
+                    "the referenced text is no longer in the document; nothing was written. \
+                     The target now reads:\n{current}"
+                ),
+            ))
         }
         protocols::api::WordContentApply::NotWord => ContentApply::NotDone(Issue::new(
             IssueKind::Unsupported,
@@ -958,13 +982,17 @@ pub(crate) fn pending_view(pending: &PendingCard) -> ActionView {
 /// The card for a content write waiting for authorization. The target is structural — the ref
 /// and its anchor — never document text or the proposed value.
 fn content_view(offer: &ContentOffer) -> ActionView {
+    let target = match &offer.request.expected_version {
+        Some(version) => format!(
+            "{} · {}",
+            offer.request.reference.0, version.target_anchor.0
+        ),
+        None => offer.request.reference.0.clone(),
+    };
     ActionView {
         app: offer.app.clone(),
         verb: "content.edit".into(),
-        target: format!(
-            "{} · {}",
-            offer.request.reference.0, offer.request.expected_version.target_anchor.0
-        ),
+        target,
         steps: Vec::new(),
         mode: "inline".into(),
         ticket: None,
@@ -5337,12 +5365,12 @@ mod tests {
                 op: contracts::EditOp::Replace,
                 value: "secret replacement".into(),
                 position: contracts::InsertPosition::Before,
-                expected_version: TargetVersion {
+                expected_version: Some(TargetVersion {
                     workspace_id: WorkspaceId("word".into()),
                     document_id: DocumentId("C:/docs/report.docx".into()),
                     target_anchor: TargetAnchor("selection:120".into()),
                     target_hash: TargetHash("sha1:raw".into()),
-                },
+                }),
             },
             app: "Word".into(),
         };
@@ -6032,12 +6060,12 @@ mod tests {
                     op: contracts::EditOp::Replace,
                     value: "replacement".into(),
                     position: contracts::InsertPosition::Before,
-                    expected_version: TargetVersion {
+                    expected_version: Some(TargetVersion {
                         workspace_id: WorkspaceId("word".into()),
                         document_id: DocumentId("doc".into()),
                         target_anchor: TargetAnchor("anchor".into()),
                         target_hash: TargetHash("hash".into()),
-                    },
+                    }),
                 },
             },
             write: Arc::new(NoWrite),

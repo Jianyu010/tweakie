@@ -99,7 +99,7 @@ impl WordContentBackend for FakeContentBackend {
             path_hint: r"C:\docs".into(),
             name: "Report.docx".into(),
             saved: self.saved,
-            start: self.start,
+            start: self.start(),
             end: self.end(),
             from,
             text,
@@ -1056,19 +1056,6 @@ impl edit::WordEditBackend for FakeEditBackend {
     }
 }
 
-fn version_of(slice: &WordContentSlice) -> contracts::TargetVersion {
-    contracts::TargetVersion {
-        workspace_id: contracts::WorkspaceId(super::super::WORD_WORKSPACE_ID.into()),
-        document_id: contracts::DocumentId(slice.document.id.clone()),
-        target_anchor: contracts::TargetAnchor(format!(
-            "{}:{}",
-            slice.target.as_str(),
-            slice.chunk_start
-        )),
-        target_hash: contracts::TargetHash(slice.hash.clone()),
-    }
-}
-
 fn apply_setup(
     text: &str,
 ) -> (
@@ -1089,14 +1076,13 @@ fn apply_setup(
 }
 
 #[test]
-fn an_apply_with_a_matching_version_writes_the_slice_and_returns_the_new_version() {
+fn an_apply_writes_the_slice_the_ref_names_and_returns_the_new_version() {
     let (reader, content, editor, backend, slice, reference) = apply_setup("hello");
     let request = WordContentEdit {
         reference: reference.clone(),
         op: contracts::EditOp::Replace,
         value: "world".into(),
         position: contracts::InsertPosition::Before,
-        expected: version_of(&slice),
     };
     let outcome = reader
         .apply(
@@ -1142,51 +1128,21 @@ fn an_apply_with_a_matching_version_writes_the_slice_and_returns_the_new_version
 }
 
 #[test]
-fn a_stale_version_or_anchor_is_not_done_before_any_write() {
-    let (reader, _, editor, backend, slice, reference) = apply_setup("hello");
-    let mut stale = version_of(&slice);
-    stale.target_hash = contracts::TargetHash("sha1:old".into());
-    let outcome = reader
-        .apply(
-            &word_context(),
-            &editor,
-            &WordContentEdit {
-                reference: reference.clone(),
-                op: contracts::EditOp::Replace,
-                value: "world".into(),
-                position: contracts::InsertPosition::Before,
-                expected: stale,
-            },
-            None,
-            &common::Cancel::default(),
-        )
-        .expect("a refusal is not an error");
-    assert_eq!(
-        outcome,
-        WordContentApply::NotDone(edit::WordEditReason::TargetChanged)
+fn a_ref_this_reader_did_not_issue_is_refused_before_any_write() {
+    let (reader, _, editor, backend, _, _) = apply_setup("hello");
+    let outcome = reader.apply(
+        &word_context(),
+        &editor,
+        &WordContentEdit {
+            reference: "word:0000000000000000000000000000000000000000:selection:120".into(),
+            op: contracts::EditOp::Replace,
+            value: "world".into(),
+            position: contracts::InsertPosition::Before,
+        },
+        None,
+        &common::Cancel::default(),
     );
-
-    let mut wrong_anchor = version_of(&slice);
-    wrong_anchor.target_anchor = contracts::TargetAnchor("selection:7".into());
-    let outcome = reader
-        .apply(
-            &word_context(),
-            &editor,
-            &WordContentEdit {
-                reference,
-                op: contracts::EditOp::Replace,
-                value: "world".into(),
-                position: contracts::InsertPosition::Before,
-                expected: wrong_anchor,
-            },
-            None,
-            &common::Cancel::default(),
-        )
-        .expect("a refusal is not an error");
-    assert_eq!(
-        outcome,
-        WordContentApply::NotDone(edit::WordEditReason::TargetChanged)
-    );
+    assert!(outcome.is_err(), "an unknown ref is a read failure");
     assert_eq!(
         backend.calls.load(Ordering::SeqCst),
         0,
@@ -1195,8 +1151,8 @@ fn a_stale_version_or_anchor_is_not_done_before_any_write() {
 }
 
 #[test]
-fn a_target_that_moved_between_the_read_and_the_apply_is_not_done_without_a_write() {
-    let (reader, content, editor, backend, slice, reference) = apply_setup("hello");
+fn a_target_that_moved_between_the_read_and_the_apply_is_located_by_text_and_written() {
+    let (reader, content, editor, backend, _, reference) = apply_setup("hello");
     content.start_shift.store(10, Ordering::SeqCst);
     let outcome = reader
         .apply(
@@ -1207,21 +1163,127 @@ fn a_target_that_moved_between_the_read_and_the_apply_is_not_done_without_a_writ
                 op: contracts::EditOp::Replace,
                 value: "world".into(),
                 position: contracts::InsertPosition::Before,
-                expected: version_of(&slice),
             },
             None,
             &common::Cancel::default(),
         )
+        .expect("the relocated write");
+    let WordContentApply::Applied(applied) = outcome else {
+        panic!("expected an applied edit, got {outcome:?}");
+    };
+    assert_eq!(applied.chunk_start, 130);
+    assert_eq!(content.current(), "world");
+    let seen = backend
+        .seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the editor saw");
+    assert_eq!((seen.start, seen.end), (130, 135));
+    assert_eq!((seen.check_start, seen.check_end), (130, 135));
+}
+
+#[test]
+fn text_that_shifted_earlier_in_the_target_is_located_by_text() {
+    let (reader, content, editor, backend, _, reference) = apply_setup("hello");
+    // The user typed two units before the slice between the read and the apply.
+    *content.applied.lock().unwrap() = Some("xxhello".into());
+    let outcome = reader
+        .apply(
+            &word_context(),
+            &editor,
+            &WordContentEdit {
+                reference,
+                op: contracts::EditOp::Replace,
+                value: "world".into(),
+                position: contracts::InsertPosition::Before,
+            },
+            None,
+            &common::Cancel::default(),
+        )
+        .expect("the relocated write");
+    let WordContentApply::Applied(applied) = outcome else {
+        panic!("expected an applied edit, got {outcome:?}");
+    };
+    assert_eq!(applied.chunk_start, 122);
+    let seen = backend
+        .seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the editor saw");
+    assert_eq!((seen.start, seen.end), (122, 127));
+    assert_eq!(
+        seen.expected_hash,
+        super::super::selection_hash(&seen.document_id, "hello", 122, 127, false)
+    );
+}
+
+#[test]
+fn text_removed_from_the_target_is_target_changed_with_the_current_text() {
+    let (reader, content, editor, backend, _, reference) = apply_setup("hello");
+    *content.applied.lock().unwrap() = Some("goodbye".into());
+    let edit = WordContentEdit {
+        reference,
+        op: contracts::EditOp::Replace,
+        value: "world".into(),
+        position: contracts::InsertPosition::Before,
+    };
+    let outcome = reader
+        .check(&word_context(), &edit, None, &common::Cancel::default())
         .expect("a refusal is not an error");
+    let current = "goodbye".to_string();
     assert_eq!(
         outcome,
-        WordContentApply::NotDone(edit::WordEditReason::TargetChanged)
+        Some(WordContentApply::TargetChanged {
+            current: current.clone()
+        })
     );
+    let outcome = reader
+        .apply(
+            &word_context(),
+            &editor,
+            &edit,
+            None,
+            &common::Cancel::default(),
+        )
+        .expect("a refusal is not an error");
+    assert_eq!(outcome, WordContentApply::TargetChanged { current });
     assert_eq!(
         backend.calls.load(Ordering::SeqCst),
         0,
         "nothing was written"
     );
+}
+
+#[test]
+fn check_passes_an_apply_that_would_write() {
+    let (reader, _, _, _, _, reference) = apply_setup("hello");
+    let edit = WordContentEdit {
+        reference,
+        op: contracts::EditOp::Replace,
+        value: "world".into(),
+        position: contracts::InsertPosition::Before,
+    };
+    let outcome = reader
+        .check(&word_context(), &edit, None, &common::Cancel::default())
+        .expect("a pre-flight read");
+    assert_eq!(outcome, None);
+}
+
+#[test]
+fn the_nearest_of_repeated_slice_text_is_chosen_and_utf16_offsets_are_counted() {
+    assert_eq!(utf16_find_all("hello hello", "hello"), vec![0, 6]);
+    // A surrogate pair is two UTF-16 units.
+    assert_eq!(utf16_find_all("\u{1F600}a\u{1F600}a", "a"), vec![2, 5]);
+    assert_eq!(pick_match(&[0, 6], 5, 0), Some(6));
+    assert_eq!(
+        pick_match(&[0, 6], 3, 0),
+        Some(0),
+        "the earliest wins a tie"
+    );
+    assert_eq!(pick_match(&[10], 120, 112), Some(10));
+    assert_eq!(pick_match(&[], 120, 0), None);
 }
 
 #[test]
@@ -1246,7 +1308,6 @@ fn a_read_only_slice_and_a_gate_refusal_are_not_done() {
                 op: contracts::EditOp::Replace,
                 value: "world".into(),
                 position: contracts::InsertPosition::Before,
-                expected: version_of(&read_only_slice),
             },
             None,
             &common::Cancel::default(),
@@ -1278,7 +1339,6 @@ fn a_read_only_slice_and_a_gate_refusal_are_not_done() {
                 op: contracts::EditOp::Replace,
                 value: "world".into(),
                 position: contracts::InsertPosition::Before,
-                expected: version_of(&composing_slice),
             },
             None,
             &common::Cancel::default(),
@@ -1298,7 +1358,6 @@ fn an_insert_writes_an_empty_span_before_the_slice_text() {
         op: contracts::EditOp::Insert,
         value: "> ".into(),
         position: contracts::InsertPosition::Before,
-        expected: version_of(&slice),
     };
     let outcome = reader
         .apply(
@@ -1331,14 +1390,57 @@ fn an_insert_writes_an_empty_span_before_the_slice_text() {
 }
 
 #[test]
-fn an_insert_after_the_slice_writes_at_its_end_and_still_hashes_the_slice() {
-    let (reader, content, editor, backend, slice, reference) = apply_setup("hello");
+fn an_insert_after_a_relocated_slice_writes_at_its_relocated_end() {
+    let (reader, content, editor, backend, _, reference) = apply_setup("hello");
+    content.start_shift.store(10, Ordering::SeqCst);
     let request = WordContentEdit {
         reference,
         op: contracts::EditOp::Insert,
         value: " world".into(),
         position: contracts::InsertPosition::After,
-        expected: version_of(&slice),
+    };
+    let outcome = reader
+        .apply(
+            &word_context(),
+            &editor,
+            &request,
+            None,
+            &common::Cancel::default(),
+        )
+        .expect("the relocated insert");
+    let WordContentApply::Applied(applied) = outcome else {
+        panic!("expected an applied insert, got {outcome:?}");
+    };
+    assert!(applied.verified);
+    assert_eq!(content.current(), "hello world");
+    assert_eq!(applied.chunk_start, 130);
+    let seen = backend
+        .seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the editor saw");
+    assert_eq!(
+        (seen.start, seen.end),
+        (135, 135),
+        "an after insert writes an empty span at the relocated slice's end"
+    );
+    assert_eq!(
+        (seen.check_start, seen.check_end),
+        (130, 135),
+        "the gate verifies the relocated slice"
+    );
+    assert_eq!(seen.replacement, " world");
+}
+
+#[test]
+fn an_insert_after_the_slice_writes_at_its_end_and_still_hashes_the_slice() {
+    let (reader, content, editor, backend, _, reference) = apply_setup("hello");
+    let request = WordContentEdit {
+        reference,
+        op: contracts::EditOp::Insert,
+        value: " world".into(),
+        position: contracts::InsertPosition::After,
     };
     let outcome = reader
         .apply(
@@ -1369,7 +1471,7 @@ fn an_insert_after_the_slice_writes_at_its_end_and_still_hashes_the_slice() {
     assert_eq!(
         (seen.check_start, seen.check_end),
         (120, 125),
-        "the gate still verifies the slice the version named"
+        "the gate still verifies the slice the ref named"
     );
     assert_eq!(seen.replacement, " world");
 }
@@ -1377,7 +1479,7 @@ fn an_insert_after_the_slice_writes_at_its_end_and_still_hashes_the_slice() {
 #[test]
 fn a_failed_re_read_after_an_insert_names_the_ref_the_reader_issued() {
     // The post-write re-read can fail (Word busy). The receipt's ref must still name the
-    // position the reader recorded; an insert-after write starts at the slice's end, which no
+    // position the reader issued; an insert-after write starts at the slice's end, which no
     // read issued, so handing that back would make the next read refuse the ref (#546 review F2).
     let (reader, content, editor, backend, slice, reference) = apply_setup("hello");
     backend.unreadable_after.store(true, Ordering::SeqCst);
@@ -1386,7 +1488,6 @@ fn a_failed_re_read_after_an_insert_names_the_ref_the_reader_issued() {
         op: contracts::EditOp::Insert,
         value: " world".into(),
         position: contracts::InsertPosition::After,
-        expected: version_of(&slice),
     };
     let outcome = reader
         .apply(

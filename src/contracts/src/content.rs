@@ -337,8 +337,9 @@ impl InsertPosition {
     }
 }
 
-/// One edit request as the model sent it. An apply must name the read it is based on, either as
-/// `expected_version` or as a runtime-held `proposal_id`; a request naming neither is refused.
+/// One edit request as the model sent it. An apply writes to the slice its `ref` names: the
+/// runtime remembers the read each ref was issued from and checks freshness against that, not
+/// against anything the model echoes. `expected_version` and `proposal_id` are optional.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContentEditRequest {
     #[serde(rename = "ref")]
@@ -349,58 +350,11 @@ pub struct ContentEditRequest {
     /// For `insert`: where the value lands relative to the slice. Ignored by `replace`.
     #[serde(default)]
     pub position: InsertPosition,
+    /// Accepted for compatibility and never required: the ref carries the read it came from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_version: Option<TargetVersion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal_id: Option<String>,
-}
-
-/// Why an edit request cannot run. A refusal is an outcome the model reads, not an error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum EditRequestRefusal {
-    /// An apply names neither `expected_version` nor a non-blank `proposal_id`.
-    MissingVersion,
-    /// An apply carries an `expected_version` with a blank part. It is refused wherever the
-    /// request was built, not only where the JSON was parsed.
-    MalformedVersion,
-}
-
-impl EditRequestRefusal {
-    pub fn message(self) -> &'static str {
-        match self {
-            Self::MissingVersion => {
-                "an apply edit must name the read it is based on, as expected_version or \
-                 proposal_id"
-            }
-            Self::MalformedVersion => {
-                "the expected_version of an apply edit must name a workspace, document, anchor \
-                 and hash"
-            }
-        }
-    }
-}
-
-impl ContentEditRequest {
-    /// The first reason this request cannot run, if any.
-    pub fn refusal(&self) -> Option<EditRequestRefusal> {
-        if self.mode != EditMode::Apply {
-            return None;
-        }
-        if let Some(version) = &self.expected_version
-            && !version.is_well_formed()
-        {
-            return Some(EditRequestRefusal::MalformedVersion);
-        }
-        if self.expected_version.is_none()
-            && !self
-                .proposal_id
-                .as_deref()
-                .is_some_and(|id| !id.trim().is_empty())
-        {
-            return Some(EditRequestRefusal::MissingVersion);
-        }
-        None
-    }
 }
 
 #[cfg(test)]
@@ -490,7 +444,7 @@ mod tests {
     }
 
     #[test]
-    fn an_apply_must_name_the_read_it_is_based_on() {
+    fn an_apply_needs_no_echoed_version() {
         let base = ContentEditRequest {
             reference: ContentRef("r-1".into()),
             op: EditOp::Replace,
@@ -500,38 +454,13 @@ mod tests {
             expected_version: None,
             proposal_id: None,
         };
-        assert_eq!(base.refusal(), Some(EditRequestRefusal::MissingVersion));
-        let blank = ContentEditRequest {
-            proposal_id: Some("  ".into()),
-            ..base.clone()
-        };
-        assert_eq!(blank.refusal(), Some(EditRequestRefusal::MissingVersion));
-        let staged = ContentEditRequest {
-            proposal_id: Some("proposal-1".into()),
-            ..base.clone()
-        };
-        assert_eq!(staged.refusal(), None);
-        let named = ContentEditRequest {
-            expected_version: Some(version("p:1", "h-1")),
-            ..base.clone()
-        };
-        assert_eq!(named.refusal(), None);
-        // A malformed version is refused wherever the request was built, not only when parsed.
-        let malformed = ContentEditRequest {
-            expected_version: Some(version("", "h-1")),
-            proposal_id: Some("proposal-1".into()),
-            ..base.clone()
-        };
-        assert_eq!(
-            malformed.refusal(),
-            Some(EditRequestRefusal::MalformedVersion)
+        let json = serde_json::to_value(&base).unwrap();
+        assert!(
+            serde_json::from_value::<ContentEditRequest>(json).is_ok(),
+            "an apply naming only its ref round-trips"
         );
-        // A proposal has no external effect, so it needs no prior read.
-        let propose = ContentEditRequest {
-            mode: EditMode::Propose,
-            ..base
-        };
-        assert_eq!(propose.refusal(), None);
+        assert_eq!(base.expected_version, None);
+        assert_eq!(base.proposal_id, None);
     }
 
     #[test]

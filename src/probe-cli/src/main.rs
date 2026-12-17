@@ -844,7 +844,6 @@ fn excel_gate(args: Vec<String>) -> ExitCode {
             reference: cell.reference.0.clone(),
             op: EditOp::Replace,
             value: replacement.clone(),
-            expected: cell.version.clone(),
             user_initiated: accept,
         };
         match gate_authorize("excel gate", &guard, &excel.id, EXCEL_GATE_VERB, accept) {

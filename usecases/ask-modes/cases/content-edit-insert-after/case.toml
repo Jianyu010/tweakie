@@ -12,8 +12,9 @@ use `content.edit` with `op=insert` and `position=after` against the ref `conten
 the new text must follow the read slice, not precede it. The runner cannot drive a tool round yet
 (the same blocker as `agent-loop-tool`), so the case is recorded but not yet replayable. Unblocks
 with the runner's tool-round support; then assert that the inserted text sits after the slice,
-that the receipt names `position: after`, that a stale expected_version is refused before any
-write, and that omitting `position` still inserts before. Windows only until the Word content
+that the receipt names `position: after`, that an apply still lands on the read slice after
+the target moved or text shifted around it, that an apply whose slice text is gone is refused as
+a conflict carrying the target's current text, and that omitting `position` still inserts before. Windows only until the Word content
 adapter has a macOS channel.
 """
 
