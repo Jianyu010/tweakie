@@ -9,7 +9,7 @@
 //! `cargo run -p probe-cli -- desktop-ref`
 //! `cargo run -p probe-cli -- node-actions`
 //! `cargo run -p probe-cli -- look-replay <timeline.jsonl>`
-//! `cargo run -p probe-cli -- loop-summary <events.jsonl>`
+//! `cargo run -p probe-cli -- tool-summary <events.jsonl>`
 //! `cargo run -p probe-cli -- intrusion [--seconds <1-600>] [--pid <pid>]`
 //!
 //! Captures context through this platform's driver and prints what the model would see,
@@ -39,8 +39,8 @@ use std::time::{Duration, Instant, SystemTime};
 use ambient_rt::api::{
     ContentApply, ContentApplyRequest, ContentRead, ContentReadPort, ContentReadRequest,
     ContentReadResult, ContentTools, ContentWritePort, DesktopBinding, DesktopTools, LookReplay,
-    ToolDispatchPort, WorkspaceRead, WorkspaceReadPort, decode_loop, decode_timeline, render_loop,
-    render_replay, summarize_loop,
+    ToolDispatchPort, WorkspaceRead, WorkspaceReadPort, decode_timeline, decode_tool_calls,
+    render_replay, render_tool_calls, summarize_tool_calls,
 };
 use common::Cancel;
 use contracts::{
@@ -136,9 +136,9 @@ fn main() -> ExitCode {
         args.next();
         return look_replay(args.collect());
     }
-    if args.peek().is_some_and(|arg| arg == "loop-summary") {
+    if args.peek().is_some_and(|arg| arg == "tool-summary") {
         args.next();
-        return loop_summary(args.collect());
+        return tool_summary(args.collect());
     }
     if args.peek().is_some_and(|arg| arg == "intrusion") {
         args.next();
@@ -3472,9 +3472,9 @@ fn look_replay(args: Vec<String>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Summarizes a saved Word-loop timeline: rates, conflicts, undo coverage, latencies and the
-/// authorization cards. Metadata only, like the file it reads.
-fn loop_summary(args: Vec<String>) -> ExitCode {
+/// Summarizes a saved tool-call timeline: outcomes and latencies per tool, write conflicts,
+/// undo coverage and the authorization cards. Metadata only, like the file it reads.
+fn tool_summary(args: Vec<String>) -> ExitCode {
     let Some(path) = args.first() else {
         return usage();
     };
@@ -3488,15 +3488,15 @@ fn loop_summary(args: Vec<String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let events = match decode_loop(&text) {
+    let events = match decode_tool_calls(&text) {
         Ok(events) => events,
         Err(error) => {
             eprintln!("probe-cli: {error}");
             return ExitCode::FAILURE;
         }
     };
-    println!("loop eval: {} retained lines", events.len());
-    print!("{}", render_loop(&summarize_loop(&events)));
+    println!("tool calls: {} retained lines", events.len());
+    print!("{}", render_tool_calls(&summarize_tool_calls(&events)));
     ExitCode::SUCCESS
 }
 
@@ -3585,7 +3585,7 @@ fn usage() -> ExitCode {
          \x20      probe-cli node-actions\n\
          \x20      probe-cli node-state\n\
          \x20      probe-cli look-replay <timeline.jsonl>\n\
-         \x20      probe-cli loop-summary <events.jsonl>\n\
+         \x20      probe-cli tool-summary <events.jsonl>\n\
          \x20      probe-cli intrusion [--seconds <1-600>] [--pid <pid>]"
     );
     ExitCode::from(2)

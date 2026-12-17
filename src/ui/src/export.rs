@@ -1,4 +1,4 @@
-//! Where the Proactive page's evaluation exports are written (#534): the default
+//! Where the Diagnostics page's evaluation exports are written (#534): the default
 //! `Tweakie` folder inside the user's download folder, or one the user chose. Every export
 //! gets a timestamped name, and a chosen folder is never created or silently replaced.
 
@@ -206,7 +206,7 @@ fn write_error(dir: &Path, error: &dyn std::fmt::Display) -> String {
 #[cfg(target_os = "windows")]
 fn pick_directory_impl() -> Result<Option<PathBuf>, String> {
     let title = tr(
-        "settings.proactive.eval.choose-title",
+        "settings.diagnostics.eval.choose-title",
         "Choose the export folder",
     );
     // A fresh thread can own its COM apartment; the shell dialog wants STA, and the caller's
@@ -297,7 +297,7 @@ fn pick_directory_impl() -> Result<Option<PathBuf>, String> {
     panel.setAllowsMultipleSelection(false);
     panel.setCanCreateDirectories(true);
     let title = tr(
-        "settings.proactive.eval.choose-title",
+        "settings.diagnostics.eval.choose-title",
         "Choose the export folder",
     );
     panel.setMessage(Some(&NSString::from_str(&title)));
