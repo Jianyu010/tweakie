@@ -17,6 +17,12 @@ pub const MAX_BODY_BUDGET: TextBudget = TextBudget::from_tokens(8_000);
 /// The default estimated-token budget for the ask timeline of recent activity.
 pub const DEFAULT_RECENT_ACTIVITY_TOKENS: TextBudget = TextBudget::from_tokens(300);
 
+/// The default estimated-token budget stored per text-ring span (`text-span-tokens`).
+pub const DEFAULT_TEXT_SPAN_TOKENS: TextBudget = TextBudget::from_tokens(400);
+
+/// The default number of text-ring spans sent with an ask's recorder text (#602).
+pub const DEFAULT_TEXT_SPAN_SENT: usize = 2;
+
 /// An estimated token budget for model-bound text.
 ///
 /// The value is the estimate `common::tokens` produces, not a provider tokenizer count. It

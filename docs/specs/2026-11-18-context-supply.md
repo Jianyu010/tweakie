@@ -151,7 +151,7 @@ pub struct TextSpan {
 
 **采样器（#384，2026-11-26）**：生产写入端落在 `probe::text_sampler`，UI 进程启动一个写自己的 Recorder；Probe daemon 在启动参数允许时（`--remember-text` / `TWEAKIE_PROBE_REMEMBER_TEXT`，默认关——它读不到 `settings.json`）才启动，写 daemon 自己的 Recorder。判定用三条同时成立的静默——前台窗口、事件环（focus/click/scroll）无新事件、`driver.idle_time()` ≥ `text-span-settle-secs`——然后走与捕获相同的 `read_reader_context` + `ReaderRegistry::capture(..., body = text-span-tokens)`；正文取自 `capture.parts` 的结构化记录（`ReaderReport::part()`，同一份 body 账目，不再把渲染块解析回来，也不再在采样器里做第二道从头截断），截断方向跟随 reader 的锚点（tail 从后保留）。`TargetKey` 从 reader 的 locator 取（URL 取 host、文件/未保存文档取 path/名字；kind 为 `url` 但解析不出 host 时两项都留空），并带上 driver 给出的 app 显示名（`app_name`，旧 payload 缺省为空；`app_id` 仍是身份/去重键）。同一段静默只读一次（`SampleGate` 记已处理的最新事件时刻），新的焦点/点击/滚动才开启下一段；环在没有新事件的情况下被清空（切换会话、`remember_text` 开关）时 Recorder 的清空计数前进，采样器据此重读当前页。Tweakie 自己的窗口不读，也不消耗这段静默——录制器不为自己的窗口记焦点事件，关掉面板回到同一页时不会有新事件。读取前后都核对 `capture_policy_revision`，期间变了就丢弃正文；pause 不可读、app 被排除、Tweakie 自己的窗口都不读；`remember_text` 关闭时不读。排除判定跟随 driver 的实时 allowlist（设置页已把 never-captured 并进去），不另存一份快照。循环挂在 Recorder 的 focus source 上（事件立刻唤醒，1 s 兜底只查开关与静默时钟），不做内容轮询。`text-span-settle-secs` 在每次等待前从 Recorder 的原子量读取，设置保存即刻生效。
 
-**消费端派生（#599，2026-12-17）**：`ambient_rt::text_ring::ring_items` 把 `(since, at]` 内的 span 派生为 `RingItem`（时间、短来源标签：host → document → app 显示名，都不存在时为空、不回落原始 app id；锚点；按锚点方向截断的摘录；仅在摘录短于来源时的 `total_chars`；不含 hash），`RingItem::render` 渲染成一行。本次只留接口，尚未接到任何 prompt；proactive digest 的摘录与 Recorder 的二次截断也改为按锚点方向（tail 留末尾）。去重仍只比身份字段（`app_id`/`host`/`document` + `hash`）；`set_max_tokens` 改变预算后已有条目视为过期，同一目标和 anchor 的下一次采样直接替换它，`app_name` 只是标签。
+**消费端派生（#599，2026-12-17；#602 接入提问）**：`probe::ring_text`（`ambient_rt::api` 继续再导出）的 `ring_items` 把 `(since, at]` 内的 span 派生为 `RingItem`（时间、短来源标签：host → document → app 显示名，都不存在时为空、不回落原始 app id；锚点；按锚点方向截断的摘录；仅在摘录短于来源时的 `total_chars`；不含 hash），`RingItem::render` 渲染成一行（`HH:MM (source, anchor): "text" [N chars in all]`，head 锚点省略）。**#602（2026-12-17）**起，提问时 Recorder 给模型的文字（`attention_packet::attach_attention` 写入的 `recent_activity`，经 `v0` 渲染为 `<item tool="recorder">`）在事件时间线之后追加最新的若干份环内正文（`RingItem::render()`，最新在前，份数由 `proactive.text-span-send` 控制，默认 2、范围 0–6 且不超过 `text-span-keep`，每份摘录预算复用 `text-span-tokens` 默认 400；时间线预算仍为 `recent-activity-tokens`）。环内 span 本身已受 keep 与清空规则约束，全部在候选范围内；没有事件但环里有 span 时该 item 仍存在；该文字仍不进 `describe_for_history()`。`attach_attention` 通过 `ActivityLimits { tokens, spans, span_tokens }` 接收三项限制，`LocalSense` / `ProbeSense` 用 `with_activity_limits` 注入（`with_activity_budget` 保留，只改时间线预算），daemon、probe-cli 与 usecase 使用默认值。proactive digest 的摘录与 Recorder 的二次截断也改为按锚点方向（tail 留末尾）。去重仍只比身份字段（`app_id`/`host`/`document` + `hash`）；`set_max_tokens` 改变预算后已有条目视为过期，同一目标和 anchor 的下一次采样直接替换它，`app_name` 只是标签。
 - **环的份数要盖住一个判读间隔**：K=3 是按 30 秒级切换写的；判读间隔 900 s 时，一个间隔内可能有 3–6 个不同页面，所以 `text-span-keep` 默认 **6**（§11 已不再待定此项）。
 
 **清空时机**（任一发生即整环清空；D6 在 v2 的 pause/allowlist/策略 revision 之外补全了后两条）：
@@ -336,7 +336,7 @@ v1 稿的 `jpeg: Vec<u8>` 与 §6"字节走 `FetchMedia`"直接矛盾（内联�
 
 ### 2.6 这些数字归用户：设置面
 
-正文长度、判读间隔、历史深度这类"成本 × 体验"的权衡，进设置由用户调。**本表是 `[proactive]` 的 17 个键**（§7.1 的 `[usage]` 另有 6 键），S0-2 按此冻结、S1-3 按此落地，后面三个 PR 不再改字段名。S6-6 按 #338（2026-11-24 修订）曾把 §4.1 的三个提前触发阈值定名入表（`dwell-first-mins` / `dwell-second-mins` / `idle-return-mins`），扩到 19 键；**#417（2026-11-30）删除全部提前触发，这三个键随之出表，回到 16 键**（旧 `rules.toml` 里的它们由迁移逻辑剥离，不报错）；**#593（2026-12-16）加入 `recent-activity-tokens`，共 17 个键**。
+正文长度、判读间隔、历史深度这类"成本 × 体验"的权衡，进设置由用户调。**本表是 `[proactive]` 的 18 个键**（§7.1 的 `[usage]` 另有 6 键），S0-2 按此冻结、S1-3 按此落地，后面三个 PR 不再改字段名。S6-6 按 #338（2026-11-24 修订）曾把 §4.1 的三个提前触发阈值定名入表（`dwell-first-mins` / `dwell-second-mins` / `idle-return-mins`），扩到 19 键；**#417（2026-11-30）删除全部提前触发，这三个键随之出表，回到 16 键**（旧 `rules.toml` 里的它们由迁移逻辑剥离，不报错）；**#593（2026-12-16）加入 `recent-activity-tokens`，共 17 个键**；**#602（2026-12-17）加入 `text-span-send`，共 18 个键**。
 
 **可调（软请求）**。正文相关的五个键与最近活动时间线键都是**估算 token 数**（`contracts::TextBudget`），用 `common::tokens` 的同一基准计量：Latin 约 4 字符/token，CJK 约 1 字/token，所以同一个数对两种文字携带的信息量相当；字符只用作物理安全上限。
 
@@ -348,6 +348,7 @@ v1 稿的 `jpeg: Vec<u8>` 与 §6"字节走 `FetchMedia`"直接矛盾（内联�
 | 对话正文 `dialogue-body-tokens` | 3000 | 300–6000 | 对话输入量 |
 | 正文环 `text-span-tokens` | 400 | 200–800 | 环内每份上限 |
 | 正文环 `text-span-keep` | 6 | 3–12 | 环份数（盖住一个判读间隔） |
+| 正文环 `text-span-send` | 2 | 0–6（≤ `text-span-keep`） | 提问时附带的环内片段数（#602） |
 | 正文环 `text-span-settle-secs` | 5 | 2–30 | 稳定窗口 |
 | 判读片段 `digest-span-tokens` | 250 | 100–500 | 每段发的估算 token 数 |
 | 判读片段 `digest-spans-per-call` | 2 | 0–4 | 每次发几段 |
@@ -365,6 +366,8 @@ v1 稿的 `jpeg: Vec<u8>` 与 §6"字节走 `FetchMedia`"直接矛盾（内联�
 **#585（2026-12-15）**：五个正文键从字符改成估算 token，默认值与范围数字不变：`body-tokens`(400, 200–2000)、`dialogue-body-tokens`(3000, 300–6000)、`text-span-tokens`(400, 200–800)、`digest-span-tokens`(250, 100–500)、`text-floor-tokens`(200, 0–600)。范围由 `TEXT_LIMITS` 一张表给出。旧键（`body-chars` / `dialogue-body-chars` / `text-span-chars` / `digest-span-chars` / `text-floor`）加入 `REMOVED_KEYS`：加载时剥离并采用新默认值，**不做别名、不做换算**——旧值是字符数，直接搬成 token 会静默改变实际大小。`estimated_tokens_per_call` 不变，因为 §4.2 的估算本来就把这些数当 token。设置卡片的标签写"estimated tokens"。
 
 **#593（2026-12-16）**：提问时送给模型的最近活动时间线（`attention_packet::attach_attention` 写入的 `recent_activity`，经 `v0` 渲染为 `<item tool="recorder">`）改为按窗口切换分组的格式：切换行 `N s ago: switched to <app> — "<title>"` 作锚点，其下的点击缩进为 `N s ago: clicked <元素>`（UIA/AX 标签，例如 `Button "最小化"`；无名容器只留角色；无元素只有 `clicked`）；同一目标的连续点击 2 s 内合并为 `double-clicked`（2 次）或 `clicked N×`（≥3 次，时间取最后一次），与滚动合并同约定；首个切换之前的点击归入 `earlier:` 块；与切换同一时刻的点击归上一个块。不再渲染坐标与滚动（记录器的 clip、事件、正文环、帧和摘要都不变，点击坐标仍本地记录）。多屏时切换行带 `(display N)`，点击只在跨屏时带显示后缀。每个切换块最多 6 条动作行，更早的折叠为 `…and N more clicks (last: <元素>)`。时间线不再按 12 行截断，而按 `common::tokens` 的估算 token 预算（默认 300，设置键 `recent-activity-tokens`，范围 100–2000，归属活动页"最近活动"卡片）从最新块向前填充，放不下的旧块折叠为 `…and N earlier events (M windows)`，不再静默丢弃。提问链路通过 `LocalSense` / `ProbeSense` 的 `with_activity_budget` 接收该预算；daemon、probe-cli 与 usecase 使用默认值。系统提示中"clicks and scrolls"相应改为"clicks made in each window"。
+
+**#602（2026-12-17）**：提问时 Recorder 的 `<item tool="recorder">` 文本在最近活动时间线之后追加最新保留的 `text-span-send` 份正文环片段（`RingItem::render()`，最新在前，每份按 `text-span-tokens` 与其锚点方向截断）；设置项在活动页"页面文本"卡片，标为"发送的页面片段数"（Page spans sent），默认 2、范围 0–6、不得超过"保留的页面片段数"，下一次提问生效。时间线预算 `recent-activity-tokens` 与片段预算互相独立。主动判读的片段选择未改（`digest-spans-per-call` 仍未接入，digest 仍用 `MAX_SPANS = 2`）。
 
 其中 `dialogue-body-tokens`、`text-floor-tokens`、`image-consent` 自 2026-11-26（#385）起真正影响提问链路：正文上限进入 reader，后两者在最终请求上决定是否随图。其余判读项仍只落盘，等宿主循环接入后才生效；设置界面必须把"已保存"和"正在运行"分开说。
 
@@ -416,7 +419,7 @@ N=900、body=400、片段 2×250、history=6 → 每次 ≈1.66k（预算按 1.7
 
 放 `rules` 的 `[proactive]` 表。**加载路径已补（S6-6 / #338）**：启动时读应用配置目录的 `rules.toml`（解析或校验失败时回退到默认值，并在设置里明确标注缺了哪张表，而不是静默放宽），设置页保存时先 `validate()` 再写回文件（临时文件 + rename）并立刻替换内存表的同一份数据，所以"改完设置立刻生效"成立；手改文件后由设置页的 Reload 走同一条校验与替换路径。文件里的其他表（`[apps]`、`[privacy]` 等）走同一条加载与保存路径。界面的数字（每次/每小时/占比）由 Rust 的 `preview_proactive_patch` 返回，错误按字段 key 高亮，不在 JS 里复制 §4.2 公式。总开关的权威是 `BubbleGate`：首次开启先问一次，拒绝后开关不能绕过；保存数值不会回答或绕过这个问句。
 
-`text-span-keep` / `text-span-tokens` / `text-span-settle-secs` 与事件窗口只有 `[proactive]` 一个来源：`RecorderConfig` 从 `RuleSet` 派生，不另留一份默认值；保存或 Reload 时把新值直接推给运行中的 Recorder（关小正文上限会立刻截断已存正文；判读间隔变长时事件窗口按 `max(30 分钟, 1.5 × look-every-secs)` 跟着变长）。活动页另有 `remember_text`（`settings.json`，默认开）决定正文环是否记录；关闭时立即清空。这三项只在活动页的“页面文本”卡片有一个入口，也是它们唯一的保存路径（一次卡片保存同时写三项）；主动页不再显示、也不在补丁里携带这些值，因此已保存的值会被保留，不会被重写。活动页的事件保留时长只读，由 Rust 返回派生值。
+`text-span-keep` / `text-span-send` / `text-span-tokens` / `text-span-settle-secs` 与事件窗口只有 `[proactive]` 一个来源：`RecorderConfig` 从 `RuleSet` 派生，不另留一份默认值；保存或 Reload 时把新值直接推给运行中的 Recorder（关小正文上限会立刻截断已存正文；判读间隔变长时事件窗口按 `max(30 分钟, 1.5 × look-every-secs)` 跟着变长）。活动页另有 `remember_text`（`settings.json`，默认开）决定正文环是否记录；关闭时立即清空。这四项只在活动页的“页面文本”卡片有一个入口，也是它们唯一的保存路径（一次卡片保存同时写四项）；主动页不再显示、也不在补丁里携带这些值，因此已保存的值会被保留，不会被重写。活动页的事件保留时长只读，由 Rust 返回派生值。
 
 没有专属页面的表（`[budgets]`、`[debounce]`、`[persona]`、`[activation]` 的开关、`[apps] visual`）集中在设置 → Advanced（S6-6 第 3 片 / #367）：分组折叠，每行显示默认值与范围（改过的行 Reset），每个数值组可整组恢复默认；行、默认值和范围由 Rust 的 `advanced_state` 生成，页面不复制。车道预算、allowlist、`capture_pause`、降温等不变量不出现。`[privacy] denied-apps` 不再属于 Advanced：它归设置 → Access 的“永不捕获”卡片（`save_privacy_rules`），与它所覆盖的应用开关同页，Advanced 只保留 `[apps] visual`。`denied-apps` 不是只落盘的清单：驱动与 Recorder 的实际允许集合是 allowlist 减去它（匹配忽略大小写与空白，Windows 路径分隔符归一），所以命中项无论 allowlist 开关如何都不进画面、焦点事件、点击/滚轮热度、reader 上下文或截图存储；保存或 Reload 后立即重算。设置页打开（以及切到 Advanced）时比对 `rules.toml` 的 mtime：与上次加载或保存不同即在 Access 与 Advanced 提示 Reload；在 Reload 之前，所有会写该文件的保存（主动/用量/模型提问/活动页面文本/Access 永不捕获/Advanced/主动开关）都直接拒绝并说明原因，不再静默覆盖手改。
 

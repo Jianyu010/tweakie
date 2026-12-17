@@ -70,9 +70,18 @@ Updated 2026-12-17. This page is mutable current guidance, not a history log.
   the head. Truncation follows the slice anchor (a tail body keeps its end) in the samplers,
   the Recorder's re-cap and the proactive digest excerpts. `TargetKey` records the app display
   name (`app_name`, old payloads default to `None`) beside the identity `app_id`. The derived
-  interface `ambient_rt::text_ring::ring_items` / `RingItem::render` (short source label,
-  anchor, anchor-aware excerpt, source length only when cut, no hash) exists without a caller
-  yet.
+  interface `probe::ring_text` / `RingItem::render` (short source label, anchor, anchor-aware
+  excerpt, source length only when cut, no hash) is re-exported from `ambient_rt::api` and now
+  feeds the ask recorder text (#602).
+- **Ring spans in the ask recorder text (#602)**: `attach_attention` appends the newest held
+  text-ring spans (`RingItem::render()`, newest first) after the event timeline in
+  `recent_activity`, under an `ActivityLimits { tokens, spans, span_tokens }` limit. The count
+  is `proactive.text-span-send` (default 2, range 0–6, at most `text-span-keep`), shown as
+  "Page spans sent" / "发送的页面片段数" in the Activity page's Page text card; each excerpt uses
+  `text-span-tokens` and the span's anchor direction. The item exists without events when spans
+  are held, and the recorder text still stays out of `describe_for_history()`. The ring model
+  view moved from `ambient-rt` to `probe::ring_text` so probe can render it; `ambient_rt::api`
+  keeps the re-exports. The proactive digest keeps its own constant span cap.
 - **Ask timeline grouped by window switch (#593)**: `probe::attention_packet::attach_attention`
   renders recent activity as switch-anchored blocks with clicks indented underneath
   (`clicked <element>`, same-target clicks coalesced into `double-clicked` / `clicked N×`), no

@@ -1,6 +1,6 @@
 //! The text ring's model-facing view (issue #599): a derived item per stored span, not the raw
-//! entry. It is an interface only — no prompt consumes it yet — so the derivation has one owner
-//! when a consumer decides what to send.
+//! entry. The ask's recorder text consumes it (issue #602); the proactive digest shares the
+//! anchor-aware excerpt and label helpers.
 //!
 //! An item keeps what a model can use: when the span was sampled, a short source label, the
 //! anchor (when it is not the head) and an excerpt cut in the anchor's direction, plus the
@@ -10,10 +10,9 @@
 use std::time::SystemTime;
 
 use common::one_line;
+use common::rfc3339_utc;
 use common::tokens::{take_prefix, take_suffix};
 use contracts::{BodyAnchor, TargetKey, TextBudget, TextSpan};
-
-use crate::digest::{anchor_label, hhmm};
 
 /// Longest source label rendered from an untrusted locator or app name.
 const MAX_SOURCE_CHARS: usize = 200;
@@ -97,7 +96,7 @@ pub fn ring_items(
 
 /// Cut `text` to `tokens` estimated tokens in the anchor's direction: a tail-anchored body keeps
 /// its end (its newest text), everything else keeps its start. The ellipsis marks the cut side.
-pub(crate) fn excerpt(text: &str, anchor: BodyAnchor, tokens: usize) -> (String, bool) {
+pub fn excerpt(text: &str, anchor: BodyAnchor, tokens: usize) -> (String, bool) {
     if matches!(anchor, BodyAnchor::Tail) {
         let (kept, cut) = take_suffix(text, tokens);
         if cut {
@@ -131,6 +130,26 @@ fn source_label(target: &TargetKey) -> String {
     .find(|value| !value.is_empty())
     .map(|value| one_line(value, MAX_SOURCE_CHARS))
     .unwrap_or_default()
+}
+
+/// `10:32` in UTC. The date is in the heading the caller adds from `since`/`at`, so episodes stay
+/// short.
+pub fn hhmm(at: SystemTime) -> String {
+    let stamp = rfc3339_utc(at);
+    stamp.get(11..16).unwrap_or(&stamp).to_owned()
+}
+
+/// Short label for a body anchor: the head is the default and omitted by callers that render it.
+pub fn anchor_label(anchor: BodyAnchor) -> String {
+    match anchor {
+        BodyAnchor::Selection => "selection".into(),
+        BodyAnchor::Viewport { scroll_pct } => format!("scroll {:.0}%", scroll_pct * 100.0),
+        BodyAnchor::Page { page } => format!("page {page}"),
+        BodyAnchor::Line { line } => format!("line {line}"),
+        BodyAnchor::Timecode { anchor_s } => format!("at {anchor_s:.0}s"),
+        BodyAnchor::Tail => "end".into(),
+        BodyAnchor::Head => "start".into(),
+    }
 }
 
 #[cfg(test)]

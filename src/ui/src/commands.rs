@@ -3359,6 +3359,7 @@ pub struct ProactiveView {
     dialogue_body_tokens: usize,
     text_span_tokens: usize,
     text_span_keep: usize,
+    text_span_send: usize,
     text_span_settle_secs: u64,
     digest_span_tokens: usize,
     digest_spans_per_call: usize,
@@ -3385,6 +3386,7 @@ impl ProactiveView {
             dialogue_body_tokens: rules.dialogue_body_tokens.tokens(),
             text_span_tokens: rules.text_span_tokens.tokens(),
             text_span_keep: rules.text_span_keep,
+            text_span_send: rules.text_span_send,
             text_span_settle_secs: rules.text_span_settle_secs,
             digest_span_tokens: rules.digest_span_tokens.tokens(),
             digest_spans_per_call: rules.digest_spans_per_call,
@@ -3421,6 +3423,7 @@ pub struct AskContentInput {
 pub struct RecorderMemoryInput {
     text_span_tokens: Option<usize>,
     text_span_keep: Option<usize>,
+    text_span_send: Option<usize>,
     text_span_settle_secs: Option<u64>,
     recent_activity_tokens: Option<usize>,
 }
@@ -3482,6 +3485,9 @@ impl ProactivePatch {
             }
             if let Some(value) = memory.text_span_keep {
                 proactive.text_span_keep = value;
+            }
+            if let Some(value) = memory.text_span_send {
+                proactive.text_span_send = value;
             }
             if let Some(value) = memory.text_span_settle_secs {
                 proactive.text_span_settle_secs = value;
@@ -5676,10 +5682,13 @@ mod tests {
         let mut set = rules::RuleSet::default();
         set.proactive.text_span_settle_secs = 7;
         set.proactive.text_span_keep = 4;
-        patch_json(r#"{"memory":{"textSpanTokens":1200,"recentActivityTokens":500}}"#)
-            .apply(&mut set.proactive);
+        patch_json(
+            r#"{"memory":{"textSpanTokens":1200,"recentActivityTokens":500,"textSpanSend":3}}"#,
+        )
+        .apply(&mut set.proactive);
         assert_eq!(set.proactive.text_span_tokens.tokens(), 1200);
         assert_eq!(set.proactive.recent_activity_tokens.tokens(), 500);
+        assert_eq!(set.proactive.text_span_send, 3);
         assert_eq!(
             set.proactive.text_span_keep, 4,
             "a field the page does not carry is preserved, not re-sent as a default"

@@ -14,14 +14,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use contracts::{
-    AttentionClip, CapturePolicySnapshot, ContextPacket, ContextPayload,
-    DEFAULT_RECENT_ACTIVITY_TOKENS, FetchMediaRequest, FreezeRequest, FreezeResponse, ImagePart,
-    Issue, IssueKind, ProbeMessage, TextBudget,
+    AttentionClip, CapturePolicySnapshot, ContextPacket, ContextPayload, FetchMediaRequest,
+    FreezeRequest, FreezeResponse, ImagePart, Issue, IssueKind, ProbeMessage, TextBudget,
 };
 use driver::OsDriver;
 use protocols::api::LiveHandle;
 
-use crate::attention_packet::attach_attention;
+use crate::attention_packet::{ActivityLimits, attach_attention};
 use crate::server::{MAX_MEDIA_CHUNK_BYTES, read_frame, write_frame};
 
 /// What one look gave: the packet, the clip, and whether a policy refused it.
@@ -65,20 +64,26 @@ pub trait SensePort {
 /// The in-process sensors: today's implementation, behind [`SensePort`].
 pub struct LocalSense<'a> {
     driver: &'a dyn OsDriver,
-    activity_budget: TextBudget,
+    limits: ActivityLimits,
 }
 
 impl<'a> LocalSense<'a> {
     pub fn new(driver: &'a dyn OsDriver) -> Self {
         Self {
             driver,
-            activity_budget: DEFAULT_RECENT_ACTIVITY_TOKENS,
+            limits: ActivityLimits::default(),
         }
     }
 
     /// The token budget for the ask timeline of recent activity.
     pub fn with_activity_budget(mut self, budget: TextBudget) -> Self {
-        self.activity_budget = budget;
+        self.limits.tokens = budget;
+        self
+    }
+
+    /// The full recorder-text limits: timeline budget, text-ring span count and per-span budget.
+    pub fn with_activity_limits(mut self, limits: ActivityLimits) -> Self {
+        self.limits = limits;
         self
     }
 }
@@ -95,7 +100,7 @@ impl SensePort for LocalSense<'_> {
             protocols::api::capture_context_with_binding_traced(self.driver, trace);
         if let Some(clip) = &clip {
             trace("attach_attention");
-            attach_attention(&mut packet, clip, self.activity_budget);
+            attach_attention(&mut packet, clip, self.limits);
         }
         Scene {
             packet,
@@ -156,7 +161,7 @@ pub struct ProbeSense<'a> {
     deadline: Duration,
     image_timeout: Duration,
     next_request: AtomicU64,
-    activity_budget: TextBudget,
+    limits: ActivityLimits,
     fallback: LocalSense<'a>,
 }
 
@@ -174,7 +179,7 @@ impl<'a> ProbeSense<'a> {
             deadline: FREEZE_DEADLINE,
             image_timeout: IMAGE_FETCH_TIMEOUT,
             next_request: AtomicU64::new(0),
-            activity_budget: DEFAULT_RECENT_ACTIVITY_TOKENS,
+            limits: ActivityLimits::default(),
             fallback: LocalSense::new(driver),
         }
     }
@@ -182,8 +187,15 @@ impl<'a> ProbeSense<'a> {
     /// The token budget for the ask timeline of recent activity, for both the Probe path and
     /// the local fallback.
     pub fn with_activity_budget(mut self, budget: TextBudget) -> Self {
-        self.activity_budget = budget;
+        self.limits.tokens = budget;
         self.fallback = self.fallback.with_activity_budget(budget);
+        self
+    }
+
+    /// The full recorder-text limits: timeline budget, text-ring span count and per-span budget.
+    pub fn with_activity_limits(mut self, limits: ActivityLimits) -> Self {
+        self.limits = limits;
+        self.fallback = self.fallback.with_activity_limits(limits);
         self
     }
 
@@ -482,7 +494,7 @@ impl SensePort for ProbeSense<'_> {
             None => None,
         };
         let (mut packet, clip) = look_from_payload(&payload, screenshot);
-        attach_attention(&mut packet, &clip, self.activity_budget);
+        attach_attention(&mut packet, &clip, self.limits);
         Scene {
             packet,
             clip: Some(clip),

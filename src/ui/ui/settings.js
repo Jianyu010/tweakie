@@ -37,7 +37,8 @@ const UI = SettingsUI;
  *   exportDir: { dir: string | null, isDefault: boolean, exists: boolean } }} SettingsState
  * @typedef {{ enabled: boolean, lookEverySecs: number, bodyTokens: number,
  *   dialogueBodyTokens: number, textSpanTokens: number, textSpanKeep: number,
- *   textSpanSettleSecs: number, digestSpanTokens: number, digestSpansPerCall: number,
+ *   textSpanSend: number, textSpanSettleSecs: number, digestSpanTokens: number,
+ *   digestSpansPerCall: number,
  *   historyLooks: number, maxCallsPerHour: number, maxBubblesPerDay: number,
  *   dedupTopicMins: number, maxTokensPerHour: number, textFloorTokens: number,
  *   imageConsent: string, tokensPerCall: number, looksPerHour: number,
