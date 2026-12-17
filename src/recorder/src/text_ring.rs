@@ -69,10 +69,16 @@ impl TextRing {
             span.anchor,
             self.max_tokens.tokens(),
         );
-        if let Some(index) = self.spans.iter().enumerate().position(|(index, old)| {
-            same_target(&old.target, &span.target)
-                && (old.hash == span.hash || (self.stale[index] && old.anchor == span.anchor))
-        }) {
+        // An exact hash match wins over a stale entry, or a stale entry could preempt the entry
+        // the sample really repeats and leave two entries for one page.
+        let hash_match = self
+            .spans
+            .iter()
+            .position(|old| same_target(&old.target, &span.target) && old.hash == span.hash);
+        let stale_match = self.spans.iter().enumerate().rposition(|(index, old)| {
+            self.stale[index] && same_target(&old.target, &span.target) && old.anchor == span.anchor
+        });
+        if let Some(index) = hash_match.or(stale_match) {
             let mut existing = self.spans.remove(index).expect("found by position");
             self.stale.remove(index);
             existing.at = span.at;
@@ -263,6 +269,34 @@ mod tests {
         );
         assert_eq!(ring.len(), 1);
         assert_eq!(ring.spans()[0].text, "abcdefgh");
+    }
+
+    #[test]
+    fn an_exact_hash_match_wins_over_a_stale_entry_on_the_same_target() {
+        let mut ring = TextRing::new(TextBudget::from_tokens(4));
+        ring.record(span("example.com", "first body", 1));
+        ring.record(span("example.com", "second body", 2));
+        ring.set_max_tokens(TextBudget::from_tokens(2));
+        // The sample repeats the older body exactly: it refreshes that entry, not the newer
+        // stale one, so the newer entry stays as its own body.
+        assert!(!ring.record(span("example.com", "first body", 1)));
+        assert_eq!(ring.len(), 2);
+        let hashes: Vec<_> = ring.spans().iter().map(|s| s.hash).collect();
+        assert_eq!(hashes, [2, 1]);
+    }
+
+    #[test]
+    fn a_stale_sample_without_a_hash_match_replaces_the_newest_stale_entry() {
+        let mut ring = TextRing::new(TextBudget::from_tokens(4));
+        ring.record(span("example.com", "first body", 1));
+        ring.record(span("example.com", "second body", 2));
+        ring.set_max_tokens(TextBudget::from_tokens(2));
+        // The fresh window at the new budget carries a new hash and replaces the newest stale
+        // entry only; the earlier body stays.
+        assert!(!ring.record(span("example.com", "second", 3)));
+        assert_eq!(ring.len(), 2);
+        let hashes: Vec<_> = ring.spans().iter().map(|s| s.hash).collect();
+        assert_eq!(hashes, [1, 3]);
     }
 
     #[test]
