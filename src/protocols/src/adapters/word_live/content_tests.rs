@@ -20,6 +20,9 @@ struct FakeContentBackend {
     /// Absolute bounds the live selection reports instead of the body bounds, as a selection
     /// that moved or collapsed after the read.
     selection_bounds: Mutex<Option<(u32, u32)>>,
+    /// Text of another story (a header or text box) the live selection reads from, with
+    /// offsets relative to the selection bounds.
+    selection_text: Mutex<Option<String>>,
     /// Extra UTF-16 units the reported end covers beyond the text, for an empty fetch.
     end_extra: u32,
     story: AtomicI32,
@@ -43,6 +46,7 @@ impl FakeContentBackend {
             start_shift: AtomicU32::new(0),
             shift_at: Mutex::new(None),
             selection_bounds: Mutex::new(None),
+            selection_text: Mutex::new(None),
             end_extra: 0,
             story: AtomicI32::new(edit::BODY_STORY),
             protected: false,
@@ -95,7 +99,6 @@ impl WordContentBackend for FakeContentBackend {
             }
         }
         *self.last.lock().unwrap() = Some((target, from));
-        let current = self.current();
         let (start, end) = if target == WordTarget::Selection {
             self.selection_bounds
                 .lock()
@@ -105,7 +108,16 @@ impl WordContentBackend for FakeContentBackend {
             (self.start(), self.end())
         };
         let from = from.unwrap_or(start).clamp(start, end);
-        let offset = (from - self.start()) as usize;
+        let other_story = if target == WordTarget::Selection {
+            self.selection_text.lock().unwrap().clone()
+        } else {
+            None
+        };
+        let (current, origin) = match other_story {
+            Some(text) => (text, start),
+            None => (self.current(), self.start()),
+        };
+        let offset = (from - origin) as usize;
         let limit = (end - from) as usize;
         let text: String = current
             .chars()
@@ -1659,6 +1671,107 @@ fn a_caret_moved_into_a_header_still_locates_the_body_slice() {
         .expect("the editor saw");
     assert_eq!((seen.start, seen.end), (120, 125));
     assert_eq!(content.current(), "world");
+}
+
+#[test]
+fn a_header_selection_is_not_scanned_as_body_offsets() {
+    let (reader, content, editor, backend, _, reference) = apply_setup("hello");
+    // The caret moved into a header whose text holds the slice near the recorded offset, while
+    // the body slice moved to 320; header offsets must not be compared with body offsets.
+    content.story.store(6, Ordering::SeqCst);
+    *content.applied.lock().unwrap() = Some(format!("{}hello", "x".repeat(200)));
+    *content.selection_text.lock().unwrap() = Some("Xhello".into());
+    *content.selection_bounds.lock().unwrap() = Some((121, 127));
+    let outcome = reader
+        .apply(
+            &word_context(),
+            &editor,
+            &WordContentEdit {
+                reference,
+                op: contracts::EditOp::Replace,
+                value: "world".into(),
+                position: contracts::InsertPosition::Before,
+            },
+            None,
+            &common::Cancel::default(),
+        )
+        .expect("the relocated write");
+    assert!(matches!(outcome, WordContentApply::Applied(_)));
+    let seen = backend
+        .seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the editor saw");
+    assert_eq!((seen.start, seen.end), (320, 325));
+}
+
+#[test]
+fn a_nearer_earlier_duplicate_wins_over_a_farther_later_one() {
+    let (reader, content, editor, backend, _, reference) = apply_setup("hello");
+    // The user deleted a hundred units before the slice: the body now starts at 20 and holds
+    // `hello` at 50 (70 before the recorded 120) and at 200 (80 after).
+    content
+        .start_shift
+        .store((-100i32) as u32, Ordering::SeqCst);
+    *content.applied.lock().unwrap() =
+        Some(format!("{}hello{}hello", "x".repeat(30), "y".repeat(145)));
+    *content.selection_bounds.lock().unwrap() = Some((205, 205));
+    let outcome = reader
+        .apply(
+            &word_context(),
+            &editor,
+            &WordContentEdit {
+                reference,
+                op: contracts::EditOp::Replace,
+                value: "world".into(),
+                position: contracts::InsertPosition::Before,
+            },
+            None,
+            &common::Cancel::default(),
+        )
+        .expect("the relocated write");
+    assert!(matches!(outcome, WordContentApply::Applied(_)));
+    let seen = backend
+        .seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the editor saw");
+    assert_eq!((seen.start, seen.end), (50, 55));
+}
+
+#[test]
+fn a_target_whose_bounds_change_mid_scan_restarts_from_its_new_start() {
+    let (reader, content, editor, backend, _, reference) = apply_setup("hello");
+    // The slice moved to 3110 after a paste; the target start then moves right by 10 while the
+    // scan's second chunk is read (call 4), shifting the slice to 3120. The requested position
+    // stays inside the new bounds, so only the changed bounds reveal the move.
+    *content.applied.lock().unwrap() =
+        Some(format!("{}hello{}", "x".repeat(2990), "y".repeat(100)));
+    *content.shift_at.lock().unwrap() = Some((4, 10));
+    let outcome = reader
+        .apply(
+            &word_context(),
+            &editor,
+            &WordContentEdit {
+                reference,
+                op: contracts::EditOp::Replace,
+                value: "world".into(),
+                position: contracts::InsertPosition::Before,
+            },
+            None,
+            &common::Cancel::default(),
+        )
+        .expect("the restarted scan");
+    assert!(matches!(outcome, WordContentApply::Applied(_)));
+    let seen = backend
+        .seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the editor saw");
+    assert_eq!((seen.start, seen.end), (3120, 3125));
 }
 
 #[test]

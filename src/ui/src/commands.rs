@@ -400,20 +400,6 @@ impl LiveWorkspace {
             }
             Err(issue) => return ContentApply::NotDone(issue),
         }
-        // The user's hands (#502) guard typed entry: Excel types into its window, so it needs
-        // the app in the foreground and the user paused. Word writes through a detached Range
-        // and needs neither; the editor re-checks IME and the span inside the undo record. The
-        // gate runs before Guard so a hands refusal neither pops a card nor spends a grant.
-        if protocols::api::OfficeContentReader::needs_foreground(&self.context)
-            && let Err(issue) = write_ready(
-                self.driver.focused_app(),
-                self.driver.idle_time(),
-                self.context.app.as_ref().and_then(|app| app.id.as_deref()),
-                user_initiated,
-            )
-        {
-            return ContentApply::NotDone(issue);
-        }
         // Guard comes first: an unauthorized apply makes no write. NeedsAuthorization is the
         // panel's card, and a granted card reruns the held request.
         let action = ActionRequest {
@@ -440,6 +426,21 @@ impl LiveWorkspace {
                 ));
             }
             Err(issue) => return ContentApply::NotDone(issue),
+        }
+        // The user's hands (#502) guard typed entry: Excel types into its window, so it needs
+        // the app in the foreground and the user paused. Word writes through a detached Range
+        // and needs neither; the editor re-checks IME and the span inside the undo record. The
+        // gate runs after Guard so a pending authorization still offers its card — the card's
+        // click is exempt and brings Excel forward to type.
+        if protocols::api::OfficeContentReader::needs_foreground(&self.context)
+            && let Err(issue) = write_ready(
+                self.driver.focused_app(),
+                self.driver.idle_time(),
+                self.context.app.as_ref().and_then(|app| app.id.as_deref()),
+                user_initiated,
+            )
+        {
+            return ContentApply::NotDone(issue);
         }
         match self.content.apply(
             &self.context,

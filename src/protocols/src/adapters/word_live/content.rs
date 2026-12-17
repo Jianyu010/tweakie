@@ -826,6 +826,7 @@ impl WordContentReader {
             let mut base = start;
             let mut from = start;
             let mut before: Option<(String, bool)> = None;
+            let mut bounds: Option<(u32, u32)> = None;
             let mut restarted = false;
             while from < end && from < cap {
                 let Some(snapshot) = self.read_target(target, Some(from), deadline, cancel)? else {
@@ -833,10 +834,11 @@ impl WordContentReader {
                 };
                 if text.is_empty() {
                     base = snapshot.from;
-                } else if snapshot.from != from {
+                    bounds = Some((snapshot.start, snapshot.end));
+                } else if snapshot.from != from || bounds != Some((snapshot.start, snapshot.end)) {
                     // The live target moved while it was scanned; restart at its new start so
-                    // offsets after the gap still name absolute positions, even when the
-                    // requested position was clamped to the new end.
+                    // chunks from two states of the target are never concatenated and every
+                    // offset still names an absolute position.
                     start = snapshot.start;
                     restarted = true;
                     break;
@@ -985,7 +987,10 @@ impl WordContentReader {
         // offset.
         let mut matches: Vec<u32> = Vec::new();
         let mut current: Option<String> = None;
-        if first.end > first.start
+        // Only a live target in the body story shares the body's offsets; a caret moved into a
+        // header or text box has its own coordinate space and is judged by its issued story.
+        if first.story == edit::BODY_STORY
+            && first.end > first.start
             && let Some((base, text)) =
                 self.target_text(target, first.start, u32::MAX, deadline, cancel)?
         {
@@ -1005,18 +1010,16 @@ impl WordContentReader {
             );
             current = Some(text);
         }
-        if matches.is_empty() {
-            let back = recorded_start.saturating_sub(RELOCATE_BACK_UNITS);
-            if back < recorded_start
-                && let Some((base, text)) =
-                    self.target_text(WordTarget::Body, back, recorded_start, deadline, cancel)?
-            {
-                matches.extend(
-                    utf16_find_all(&text, &receipt.raw)
-                        .into_iter()
-                        .map(|offset| base.saturating_add(offset)),
-                );
-            }
+        let back = recorded_start.saturating_sub(RELOCATE_BACK_UNITS);
+        if back < recorded_start
+            && let Some((base, text)) =
+                self.target_text(WordTarget::Body, back, recorded_start, deadline, cancel)?
+        {
+            matches.extend(
+                utf16_find_all(&text, &receipt.raw)
+                    .into_iter()
+                    .map(|offset| base.saturating_add(offset)),
+            );
         }
         let Some(start) = pick_match(&matches, recorded_start, 0) else {
             let Some(current) = current else {
