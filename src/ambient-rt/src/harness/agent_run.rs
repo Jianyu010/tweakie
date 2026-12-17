@@ -60,13 +60,13 @@ optional: content.read and content.edit already target this ask's workspace, so 
 when you need the workspace id, the selection or caret metadata, or the supported actions.
 
 To change text, call content.read once, then call content.edit with mode=apply using a node's \
-ref and its expected_version copied exactly from that read. target=page finds the text in the \
-document; target=paragraph reads only the paragraph the caret is in, which may be empty. A \
-collapsed selection has no text to read, and the empty selection falls back to the page; do \
-not call content.read for a selection you know is empty. If the user has not said what text to \
-write, ask them instead of calling a tool. Do not repeat a read you already have. A successful \
-or waiting apply ends the run. Each tool result reports how many tool calls remain in this \
-run; when none remain, answer with what you have.";
+ref unchanged, with the op and value you want; no version needs to be copied. target=page \
+finds the text in the document; target=paragraph reads only the paragraph the caret is in, \
+which may be empty. A collapsed selection has no text to read, and the empty selection falls \
+back to the page; do not call content.read for a selection you know is empty. If the user has \
+not said what text to write, ask them instead of calling a tool. Do not repeat a read you \
+already have. A successful or waiting apply ends the run. Each tool result reports how many \
+tool calls remain in this run; when none remain, answer with what you have.";
 
 /// Does this call write outside the conversation? `desktop.act` and `content.edit(mode=apply)`
 /// share the run's one-write budget (#502); reads, proposals and drafts do not.

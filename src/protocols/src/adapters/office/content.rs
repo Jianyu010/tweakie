@@ -173,14 +173,13 @@ pub enum ExcelContentRead {
     NotExcel,
 }
 
-/// One bounded cell edit: the cell a read named, the op, the value and the version that read
-/// returned. Excel replaces a cell; it has no insert.
+/// One bounded cell edit: the cell a read named and the op. Excel replaces a cell; it has no
+/// insert.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExcelContentEdit {
     pub reference: String,
     pub op: EditOp,
     pub value: String,
-    pub expected: TargetVersion,
     /// Whether the user's own action authorized this write. It only decides whether Excel may be
     /// brought to the foreground for the typed entry; the gates apply either way.
     pub user_initiated: bool,
@@ -226,7 +225,7 @@ pub struct ExcelContentRoundTrip {
     pub undo_time: Duration,
 }
 
-/// One cell position this reader handed out.
+/// One cell position this reader handed out, with the hash of the cell it showed.
 struct IssuedCell {
     digest: String,
     target: ExcelTarget,
@@ -234,6 +233,8 @@ struct IssuedCell {
     row: u32,
     col: u32,
     bounds: (u32, u32, u32, u32),
+    /// `None` for a cursor position no page has shown yet.
+    hash: Option<String>,
 }
 
 /// How many issued positions a reader remembers; enough for a long session, bounded so a model
@@ -264,6 +265,7 @@ impl ExcelContentReader {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn remember(
         &self,
         digest: &str,
@@ -272,19 +274,23 @@ impl ExcelContentReader {
         row: u32,
         col: u32,
         bounds: (u32, u32, u32, u32),
+        hash: Option<&str>,
     ) {
         let mut issued = self
             .issued
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if issued.iter().any(|issued| {
+        if let Some(existing) = issued.iter_mut().find(|issued| {
             issued.digest == digest
                 && issued.target == target
                 && issued.sheet == sheet
                 && issued.row == row
                 && issued.col == col
-                && issued.bounds == bounds
         }) {
+            existing.bounds = bounds;
+            if hash.is_some() {
+                existing.hash = hash.map(str::to_owned);
+            }
             return;
         }
         if issued.len() == MAX_ISSUED_CELLS {
@@ -297,7 +303,60 @@ impl ExcelContentReader {
             row,
             col,
             bounds,
+            hash: hash.map(str::to_owned),
         });
+    }
+
+    /// The hash of the cell as the read that issued `reference` showed it.
+    fn issued_hash(
+        &self,
+        digest: &str,
+        target: ExcelTarget,
+        sheet: &str,
+        row: u32,
+        col: u32,
+    ) -> Option<String> {
+        let issued = self
+            .issued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        issued
+            .iter()
+            .find(|issued| {
+                issued.digest == digest
+                    && issued.target == target
+                    && issued.sheet == sheet
+                    && issued.row == row
+                    && issued.col == col
+            })
+            .and_then(|issued| issued.hash.clone())
+    }
+
+    /// Sets the issued hash for a cell after it changed under this reader (a write, or a
+    /// pre-flight read that saw different content and must not refresh the stale ref).
+    #[allow(clippy::too_many_arguments)]
+    fn set_issued_hash(
+        &self,
+        digest: &str,
+        target: ExcelTarget,
+        sheet: &str,
+        row: u32,
+        col: u32,
+        hash: &str,
+    ) {
+        let mut issued = self
+            .issued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = issued.iter_mut().find(|issued| {
+            issued.digest == digest
+                && issued.target == target
+                && issued.sheet == sheet
+                && issued.row == row
+                && issued.col == col
+        }) {
+            existing.hash = Some(hash.to_owned());
+        }
     }
 
     fn was_issued(
@@ -378,6 +437,37 @@ impl ExcelContentReader {
         cursor: Option<&str>,
         deadline: Option<Instant>,
         cancel: &Cancel,
+    ) -> Result<ExcelContentRead, Issue> {
+        self.read_inner(context, target, reference, cursor, deadline, cancel, true)
+    }
+
+    /// [`Self::read`] for an internal validation read (building a proposal diff): it must not
+    /// refresh the issued hash of a sibling cell the model never saw.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_validation(
+        &self,
+        context: &ReaderContext,
+        target: Option<ExcelTarget>,
+        reference: Option<&str>,
+        cursor: Option<&str>,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<ExcelContentRead, Issue> {
+        self.read_inner(context, target, reference, cursor, deadline, cancel, false)
+    }
+
+    /// One page read. `remember` is false for a validation read, which must not refresh the
+    /// issued hashes of sibling cells the model did not see.
+    #[allow(clippy::too_many_arguments)]
+    fn read_inner(
+        &self,
+        context: &ReaderContext,
+        target: Option<ExcelTarget>,
+        reference: Option<&str>,
+        cursor: Option<&str>,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+        remember: bool,
     ) -> Result<ExcelContentRead, Issue> {
         if office_app(context) != Some(OfficeApp::Excel) {
             return Ok(ExcelContentRead::NotExcel);
@@ -496,6 +586,7 @@ impl ExcelContentReader {
             }
         }
         let mut nodes = Vec::with_capacity(snapshot.cells.len());
+        let mut hashes = Vec::with_capacity(snapshot.cells.len());
         let mut redacted = false;
         let mut spent = 0u64;
         for cell in &snapshot.cells {
@@ -523,6 +614,7 @@ impl ExcelContentReader {
                 break;
             }
             spent += cost;
+            hashes.push(hash.clone());
             // A cell can be proposed against only when the workbook confirmed it accepts
             // changes; a read-only or protected workbook offers no write capability at all.
             let mut actions = vec![ContentAction::Read];
@@ -554,18 +646,29 @@ impl ExcelContentReader {
         };
         let cursor =
             cursor_position.map(|(row, col)| excel_cursor(target, &snapshot.sheet, row, col));
-        for cell in &snapshot.cells[..nodes.len()] {
-            self.remember(
-                &current_digest,
-                target,
-                &snapshot.sheet,
-                cell.row,
-                cell.col,
-                bounds,
-            );
-        }
-        if let Some((row, col)) = cursor_position {
-            self.remember(&current_digest, target, &snapshot.sheet, row, col, bounds);
+        if remember {
+            for (cell, hash) in snapshot.cells[..nodes.len()].iter().zip(&hashes) {
+                self.remember(
+                    &current_digest,
+                    target,
+                    &snapshot.sheet,
+                    cell.row,
+                    cell.col,
+                    bounds,
+                    Some(hash),
+                );
+            }
+            if let Some((row, col)) = cursor_position {
+                self.remember(
+                    &current_digest,
+                    target,
+                    &snapshot.sheet,
+                    row,
+                    col,
+                    bounds,
+                    None,
+                );
+            }
         }
         if nodes.is_empty() && cursor.is_none() {
             return Ok(ExcelContentRead::Empty);
@@ -582,7 +685,7 @@ impl ExcelContentReader {
     }
 
     /// Applies an edit to the cell `edit.reference` names. The cell is re-read first, and its
-    /// workbook, anchor, bounds and hash are compared with `edit.expected`; a mismatch is a
+    /// hash is compared with the hash the read that issued the ref showed; a mismatch is a
     /// refusal, not a retry. The write goes through [`ExcelEditor`], which re-checks everything
     /// inside its worker and types the value into the selected cell as one native edit.
     pub fn apply(
@@ -597,8 +700,39 @@ impl ExcelContentReader {
             PreparedExcel::Refused(outcome) => Ok(outcome),
             PreparedExcel::Ready { edit, target } => {
                 let outcome = editor.apply(context, &edit, deadline, cancel)?;
-                Ok(content_applied(target, outcome))
+                let outcome = content_applied(target, outcome);
+                // The read-back hash is what the cell holds now, so a follow-up apply with the
+                // same ref validates against it instead of the pre-write hash.
+                if let ExcelContentApply::Applied(applied) = &outcome
+                    && let Some(hash) = &applied.hash
+                {
+                    self.set_issued_hash(
+                        &digest_of(&applied.document_id),
+                        applied.target,
+                        &applied.sheet,
+                        applied.row,
+                        applied.col,
+                        hash,
+                    );
+                }
+                Ok(outcome)
             }
+        }
+    }
+
+    /// Read-only pre-flight for an apply: `Ok(None)` when the edit would write,
+    /// `Ok(Some(outcome))` with the refusal otherwise. A doomed edit returns before Guard
+    /// offers a card or spends an authorization.
+    pub fn check(
+        &self,
+        context: &ReaderContext,
+        edit: &ExcelContentEdit,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<ExcelContentApply>, Issue> {
+        match self.prepare(context, edit, deadline, cancel)? {
+            PreparedExcel::Refused(outcome) => Ok(Some(outcome)),
+            PreparedExcel::Ready { .. } => Ok(None),
         }
     }
 
@@ -634,7 +768,8 @@ impl ExcelContentReader {
     }
 
     /// The checks before any COM write: the app, the op, the value, and a fresh read of the ref
-    /// whose version must still match. A refusal keeps the proposal unspent.
+    /// whose cell hash must still match the hash the read that issued the ref showed. A refusal
+    /// keeps the proposal unspent and the stale ref stale.
     fn prepare(
         &self,
         context: &ReaderContext,
@@ -651,9 +786,33 @@ impl ExcelContentReader {
                 "Excel replaces one cell; it does not insert text",
             ));
         }
+        let Some((ref_digest, ref_target, ref_sheet, ref_row, ref_col)) =
+            parse_ref(&edit.reference)
+        else {
+            return Ok(PreparedExcel::Refused(ExcelContentApply::NotDone(
+                ExcelEditReason::TargetChanged,
+            )));
+        };
+        let Some(issued_hash) =
+            self.issued_hash(&ref_digest, ref_target, &ref_sheet, ref_row, ref_col)
+        else {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                "the ref was not one content.read returned; read again without a ref",
+            ));
+        };
         // A target whose bounds moved is a refusal, not a read failure: the apply's contract is
-        // one `NotDone` channel for every kind of move.
-        let read = match self.read(context, None, Some(&edit.reference), None, deadline, cancel) {
+        // one `NotDone` channel for every kind of move. The validation read does not refresh the
+        // issued hashes of cells the model did not see.
+        let read = match self.read_inner(
+            context,
+            None,
+            Some(&edit.reference),
+            None,
+            deadline,
+            cancel,
+            false,
+        ) {
             Ok(read) => read,
             Err(issue) if is_ref_target_moved(&issue) => {
                 return Ok(PreparedExcel::Refused(ExcelContentApply::NotDone(
@@ -700,29 +859,24 @@ impl ExcelContentReader {
                 ExcelEditReason::ReadOnly,
             )));
         }
-        if !edit.expected.matches(&cell.version) {
+        if cell.version.target_hash.0 != issued_hash {
             return Ok(PreparedExcel::Refused(ExcelContentApply::NotDone(
                 ExcelEditReason::TargetChanged,
             )));
         }
-        let Some((_digest, target, sheet, row, col)) = parse_ref(&edit.reference) else {
-            return Ok(PreparedExcel::Refused(ExcelContentApply::NotDone(
-                ExcelEditReason::TargetChanged,
-            )));
-        };
         Ok(PreparedExcel::Ready {
             edit: ExcelEdit {
                 document_id: cell.version.document_id.0.clone(),
-                target,
-                sheet,
-                row,
-                col,
+                target: ref_target,
+                sheet: ref_sheet,
+                row: ref_row,
+                col: ref_col,
                 bounds,
                 expected_hash: cell.version.target_hash.0.clone(),
                 replacement: edit.value.clone(),
                 user_initiated: edit.user_initiated,
             },
-            target,
+            target: ref_target,
         })
     }
 }
@@ -1547,7 +1701,6 @@ mod tests {
             reference: node.reference.0.clone(),
             op: EditOp::Replace,
             value: value.into(),
-            expected: node.version.clone(),
             user_initiated: false,
         }
     }
@@ -1597,20 +1750,133 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_version_is_refused_before_the_write() {
+    fn a_stale_issued_hash_is_refused_before_the_write_and_stays_stale() {
         let snap = snapshot(&[(1, 1, "alpha")], None, (1, 1, 1, 1));
-        let (reader, _, node) = primed(vec![Some(snap.clone()), Some(snap)]);
+        let (reader, _, node) = primed(vec![Some(snap.clone()), Some(snap.clone()), Some(snap)]);
+        // The ref was issued when the cell held other content.
+        reader.issued.lock().unwrap()[0].hash = Some("sha1:stale".into());
         let edit_backend = FakeEdit::new(ExcelEditOutcome::Applied(edit_receipt(Some(
             "sha1:written",
         ))));
         let editor = ExcelEditor::with_backend(edit_backend.clone());
-        let mut edit = edit_for(&node, "beta");
-        edit.expected.target_hash.0 = "sha1:stale".into();
+        let edit = edit_for(&node, "beta");
+        assert_eq!(
+            reader
+                .check(&context(), &edit, None, &Cancel::default())
+                .unwrap(),
+            Some(ExcelContentApply::NotDone(ExcelEditReason::TargetChanged))
+        );
         assert_eq!(
             apply(&reader, &editor, &edit),
             ExcelContentApply::NotDone(ExcelEditReason::TargetChanged)
         );
         assert!(edit_backend.edits().is_empty());
+        assert_eq!(
+            reader.issued.lock().unwrap()[0].hash.as_deref(),
+            Some("sha1:stale"),
+            "the pre-flight read does not refresh a stale ref"
+        );
+    }
+
+    #[test]
+    fn the_read_back_hash_is_what_a_follow_up_apply_validates_against() {
+        let snap = snapshot(&[(1, 1, "alpha")], None, (1, 1, 1, 1));
+        let after = snapshot(&[(1, 1, "beta")], None, (1, 1, 1, 1));
+        let (reader, _, node) = primed(vec![Some(snap.clone()), Some(snap), Some(after)]);
+        let written_hash = cell_hash(
+            &node.version.document_id.0,
+            "Data",
+            "A1",
+            "beta",
+            false,
+            (1, 1, 1, 1),
+        );
+        let edit_backend =
+            FakeEdit::new(ExcelEditOutcome::Applied(edit_receipt(Some(&written_hash))));
+        let editor = ExcelEditor::with_backend(edit_backend.clone());
+        let edit = edit_for(&node, "beta");
+        assert!(matches!(
+            apply(&reader, &editor, &edit),
+            ExcelContentApply::Applied(_)
+        ));
+        assert!(matches!(
+            apply(&reader, &editor, &edit),
+            ExcelContentApply::Applied(_)
+        ));
+        assert_eq!(edit_backend.edits().len(), 2);
+    }
+
+    #[test]
+    fn a_validation_read_does_not_refresh_a_sibling_cells_issued_hash() {
+        let before = snapshot(&[(1, 1, "alpha"), (2, 1, "beta")], None, (1, 1, 2, 1));
+        let changed = snapshot(&[(1, 1, "alpha"), (2, 1, "changed")], None, (1, 1, 2, 1));
+        let backend = FakeExcel::new(vec![Some(before), Some(changed.clone()), Some(changed)]);
+        let reader = ExcelContentReader::with_backend(backend);
+        let page = cells(read(&reader, None, None, None).unwrap());
+        let a1 = page.nodes[0].clone();
+        let a2 = page.nodes[1].clone();
+        let edit_backend = FakeEdit::new(ExcelEditOutcome::Applied(edit_receipt(Some(
+            "sha1:written",
+        ))));
+        let editor = ExcelEditor::with_backend(edit_backend);
+        assert!(matches!(
+            apply(&reader, &editor, &edit_for(&a1, "new")),
+            ExcelContentApply::Applied(_)
+        ));
+        assert_eq!(
+            apply(&reader, &editor, &edit_for(&a2, "new")),
+            ExcelContentApply::NotDone(ExcelEditReason::TargetChanged),
+            "the sibling's stale ref stays refused after an internal read of the page"
+        );
+    }
+
+    #[test]
+    fn a_proposal_validation_read_keeps_a_sibling_cells_issued_hash() {
+        let before = snapshot(&[(1, 1, "alpha"), (2, 1, "beta")], None, (1, 1, 2, 1));
+        let changed = snapshot(&[(1, 1, "alpha"), (2, 1, "changed")], None, (1, 1, 2, 1));
+        let backend = FakeExcel::new(vec![
+            Some(before),
+            Some(changed.clone()),
+            Some(changed.clone()),
+        ]);
+        let reader = ExcelContentReader::with_backend(backend);
+        let page = cells(read(&reader, None, None, None).unwrap());
+        let a1 = page.nodes[0].clone();
+        let a2 = page.nodes[1].clone();
+        // The proposal's re-read of the page from A1 sees A2's new text but must not refresh A2.
+        let validation = reader
+            .read_validation(
+                &context(),
+                None,
+                Some(&a1.reference.0),
+                None,
+                None,
+                &Cancel::default(),
+            )
+            .unwrap();
+        assert_eq!(cells(validation).nodes.len(), 2);
+        let edit_backend = FakeEdit::new(ExcelEditOutcome::Applied(edit_receipt(Some(
+            "sha1:written",
+        ))));
+        let editor = ExcelEditor::with_backend(edit_backend);
+        assert_eq!(
+            apply(&reader, &editor, &edit_for(&a2, "new")),
+            ExcelContentApply::NotDone(ExcelEditReason::TargetChanged),
+            "a validation read leaves a sibling's stale ref refused"
+        );
+    }
+
+    #[test]
+    fn check_passes_a_writable_edit_without_writing() {
+        let snap = snapshot(&[(1, 1, "alpha")], None, (1, 1, 1, 1));
+        let (reader, _, node) = primed(vec![Some(snap.clone()), Some(snap)]);
+        let edit = edit_for(&node, "beta");
+        assert_eq!(
+            reader
+                .check(&context(), &edit, None, &Cancel::default())
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

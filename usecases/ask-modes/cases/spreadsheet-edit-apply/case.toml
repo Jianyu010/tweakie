@@ -19,8 +19,8 @@ edit, and an empty replacement clears the cell. The receipt must say the write w
 that it is one undo step. The runner cannot drive a tool round yet (the same blocker as
 `agent-loop-tool`), so the case is recorded but not yet replayable. Unblocks with the runner's
 tool-round support; then assert that the selection holds the value once accepted, that one undo
-restores every cell, that a declined card writes nothing, that a stale expected version is
-refused as a conflict without writing, that a formula-like value is stored as text rather than
+restores every cell, that a declined card writes nothing, that a cell whose content changed
+since the read is refused as a conflict without writing, that a formula-like value is stored as text rather than
 evaluated, that a value a typed entry cannot hold is refused, that a read-only, protected or
 validation-guarded cell never offers the write, and that a target which moved or changed after
 the read is refused instead of clamped. Excel automation is Windows-only; other platforms refuse

@@ -192,25 +192,49 @@ impl ContentReadPort for LiveWorkspace {
         // Word-compatible channel. Any other app with a captured window goes through the generic
         // live-text read, so its channel never guesses at another app's document.
         if protocols::api::OfficeContentReader::applies(&self.context) {
-            return self.read_office(request, cancel);
+            return self.read_office(request, cancel, true);
+        }
+        self.read_live_text(request, cancel)
+    }
+
+    fn validate(&self, request: &ContentReadRequest, cancel: &Cancel) -> ContentRead {
+        if protocols::api::OfficeContentReader::applies(&self.context) {
+            return self.read_office(request, cancel, false);
         }
         self.read_live_text(request, cancel)
     }
 }
 
 impl LiveWorkspace {
-    fn read_office(&self, request: &ContentReadRequest, cancel: &Cancel) -> ContentRead {
-        let read = self.content.read(
-            &self.context,
-            request.target,
-            request
-                .reference
-                .as_ref()
-                .map(|reference| reference.0.as_str()),
-            request.cursor.as_deref(),
-            None,
-            cancel,
-        );
+    fn read_office(
+        &self,
+        request: &ContentReadRequest,
+        cancel: &Cancel,
+        remember: bool,
+    ) -> ContentRead {
+        let reference = request
+            .reference
+            .as_ref()
+            .map(|reference| reference.0.as_str());
+        let read = if remember {
+            self.content.read(
+                &self.context,
+                request.target,
+                reference,
+                request.cursor.as_deref(),
+                None,
+                cancel,
+            )
+        } else {
+            self.content.read_validation(
+                &self.context,
+                request.target,
+                reference,
+                request.cursor.as_deref(),
+                None,
+                cancel,
+            )
+        };
         match read {
             Ok(protocols::api::OfficeContentRead::Word(
                 protocols::api::WordContentRead::Slice(slice),
@@ -355,6 +379,47 @@ impl LiveWorkspace {
                  was written",
             ));
         }
+        let edit = protocols::api::OfficeContentEdit {
+            reference: request.reference.0.clone(),
+            op: request.op,
+            value: request.value.clone(),
+            position: request.position,
+            user_initiated,
+        };
+        // Pre-flight: a doomed edit is refused before Guard offers a card or spends a grant.
+        match self.content.check(&self.context, &edit, None, cancel) {
+            Ok(None) => {}
+            Ok(Some(protocols::api::OfficeContentApply::Word(applied))) => {
+                return word_content_apply(applied);
+            }
+            Ok(Some(protocols::api::OfficeContentApply::Excel(applied))) => {
+                return excel_content_apply(applied);
+            }
+            Ok(Some(protocols::api::OfficeContentApply::NotWorkspace)) => {
+                return ContentApply::NotWorkspace;
+            }
+            Err(issue) => return ContentApply::NotDone(issue),
+        }
+        // The user's hands (#502) guard typed entry: Excel types into its window, so it needs
+        // the app in the foreground and the user paused. Word writes through a detached Range
+        // and needs neither; the editor re-checks IME and the span inside the undo record.
+        let needs_foreground = protocols::api::OfficeContentReader::needs_foreground(&self.context);
+        let ready = |user_initiated: bool| {
+            write_ready(
+                self.driver.focused_app(),
+                self.driver.idle_time(),
+                self.context.app.as_ref().and_then(|app| app.id.as_deref()),
+                user_initiated,
+            )
+        };
+        // A model-initiated typed write that cannot start neither asks Guard (which would spend
+        // a grant on a write refused before it begins) nor refuses flat: the authorization card
+        // still comes up, and its click rerun is exempt and brings Excel forward to type.
+        if needs_foreground && !user_initiated && ready(false).is_err() {
+            return ContentApply::NeedsAuthorization {
+                app: app.to_owned(),
+            };
+        }
         // Guard comes first: an unauthorized apply makes no write. NeedsAuthorization is the
         // panel's card, and a granted card reruns the held request.
         let action = ActionRequest {
@@ -382,25 +447,9 @@ impl LiveWorkspace {
             }
             Err(issue) => return ContentApply::NotDone(issue),
         }
-        // The user's hands (#502): write only into the app they are actually in, and only after
-        // they have paused. Both checks run before the document is read, and the editor
-        // re-checks IME and the span inside the undo record.
-        if let Err(issue) = write_ready(
-            self.driver.focused_app(),
-            self.driver.idle_time(),
-            self.context.app.as_ref().and_then(|app| app.id.as_deref()),
-            user_initiated,
-        ) {
+        if needs_foreground && let Err(issue) = ready(user_initiated) {
             return ContentApply::NotDone(issue);
         }
-        let edit = protocols::api::OfficeContentEdit {
-            reference: request.reference.0.clone(),
-            op: request.op,
-            value: request.value.clone(),
-            position: request.position,
-            expected: request.expected_version.clone(),
-            user_initiated,
-        };
         match self.content.apply(
             &self.context,
             &self.word_editor,
@@ -467,6 +516,15 @@ fn word_content_apply(applied: protocols::api::WordContentApply) -> ContentApply
             } else {
                 ContentApply::NotDone(issue)
             }
+        }
+        protocols::api::WordContentApply::TargetChanged { current } => {
+            ContentApply::Conflict(Issue::new(
+                IssueKind::Failed,
+                format!(
+                    "the referenced text is no longer in the document; nothing was written. \
+                     The target now reads:\n{current}"
+                ),
+            ))
         }
         protocols::api::WordContentApply::NotWord => ContentApply::NotDone(Issue::new(
             IssueKind::Unsupported,
@@ -958,13 +1016,17 @@ pub(crate) fn pending_view(pending: &PendingCard) -> ActionView {
 /// The card for a content write waiting for authorization. The target is structural — the ref
 /// and its anchor — never document text or the proposed value.
 fn content_view(offer: &ContentOffer) -> ActionView {
+    let target = match &offer.request.expected_version {
+        Some(version) => format!(
+            "{} · {}",
+            offer.request.reference.0, version.target_anchor.0
+        ),
+        None => offer.request.reference.0.clone(),
+    };
     ActionView {
         app: offer.app.clone(),
         verb: "content.edit".into(),
-        target: format!(
-            "{} · {}",
-            offer.request.reference.0, offer.request.expected_version.target_anchor.0
-        ),
+        target,
         steps: Vec::new(),
         mode: "inline".into(),
         ticket: None,
@@ -5343,12 +5405,12 @@ mod tests {
                 op: contracts::EditOp::Replace,
                 value: "secret replacement".into(),
                 position: contracts::InsertPosition::Before,
-                expected_version: TargetVersion {
+                expected_version: Some(TargetVersion {
                     workspace_id: WorkspaceId("word".into()),
                     document_id: DocumentId("C:/docs/report.docx".into()),
                     target_anchor: TargetAnchor("selection:120".into()),
                     target_hash: TargetHash("sha1:raw".into()),
-                },
+                }),
             },
             app: "Word".into(),
         };
@@ -6041,12 +6103,12 @@ mod tests {
                     op: contracts::EditOp::Replace,
                     value: "replacement".into(),
                     position: contracts::InsertPosition::Before,
-                    expected_version: TargetVersion {
+                    expected_version: Some(TargetVersion {
                         workspace_id: WorkspaceId("word".into()),
                         document_id: DocumentId("doc".into()),
                         target_anchor: TargetAnchor("anchor".into()),
                         target_hash: TargetHash("hash".into()),
-                    },
+                    }),
                 },
             },
             write: Arc::new(NoWrite),

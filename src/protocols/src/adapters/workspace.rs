@@ -10,9 +10,7 @@
 use std::time::Instant;
 
 use common::Cancel;
-use contracts::{
-    ContentTarget, EditOp, InsertPosition, Issue, IssueKind, TargetVersion, WorkspaceInfo,
-};
+use contracts::{ContentTarget, EditOp, InsertPosition, Issue, IssueKind, WorkspaceInfo};
 
 use super::office::{
     ExcelContentApply, ExcelContentEdit, ExcelContentRead, ExcelContentReader, ExcelEditor,
@@ -114,7 +112,6 @@ pub struct OfficeContentEdit {
     /// Where an insert lands relative to the slice. Excel has no insert and refuses it, so the
     /// field is passed through only to the Word channel.
     pub position: InsertPosition,
-    pub expected: TargetVersion,
     /// Whether the user's own action authorized this write. Excel may then bring its window
     /// forward to type the value; Word's write does not need the foreground.
     pub user_initiated: bool,
@@ -171,6 +168,30 @@ impl OfficeContentReader {
         )
     }
 
+    /// Whether the channel types into its window and so needs it in the foreground at write
+    /// time. Excel types cell values; Word writes through a detached `Range` and does not.
+    pub fn needs_foreground(context: &ReaderContext) -> bool {
+        matches!(office_app(context), Some(OfficeApp::Excel))
+    }
+
+    fn word_edit(edit: &OfficeContentEdit) -> WordContentEdit {
+        WordContentEdit {
+            reference: edit.reference.clone(),
+            op: edit.op,
+            value: edit.value.clone(),
+            position: edit.position,
+        }
+    }
+
+    fn excel_edit(edit: &OfficeContentEdit) -> ExcelContentEdit {
+        ExcelContentEdit {
+            reference: edit.reference.clone(),
+            op: edit.op,
+            value: edit.value.clone(),
+            user_initiated: edit.user_initiated,
+        }
+    }
+
     fn word_target(target: Option<ContentTarget>) -> Result<Option<WordTarget>, Issue> {
         match target {
             Some(ContentTarget::Selection) => Ok(Some(WordTarget::Selection)),
@@ -197,12 +218,46 @@ impl OfficeContentReader {
         deadline: Option<Instant>,
         cancel: &Cancel,
     ) -> Result<OfficeContentRead, Issue> {
+        self.read_with(context, target, reference, cursor, deadline, cancel, true)
+    }
+
+    /// [`Self::read`] for an internal validation read (building a proposal diff): it must not
+    /// refresh the refs or hashes a model-facing read issued.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_validation(
+        &self,
+        context: &ReaderContext,
+        target: Option<ContentTarget>,
+        reference: Option<&str>,
+        cursor: Option<&str>,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<OfficeContentRead, Issue> {
+        self.read_with(context, target, reference, cursor, deadline, cancel, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_with(
+        &self,
+        context: &ReaderContext,
+        target: Option<ContentTarget>,
+        reference: Option<&str>,
+        cursor: Option<&str>,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+        remember: bool,
+    ) -> Result<OfficeContentRead, Issue> {
         match office_app(context) {
             Some(OfficeApp::Word) => {
                 let target = Self::word_target(target)?;
-                self.word
-                    .read(context, target, reference, cursor, deadline, cancel)
-                    .map(OfficeContentRead::Word)
+                let read = if remember {
+                    self.word
+                        .read(context, target, reference, cursor, deadline, cancel)
+                } else {
+                    self.word
+                        .read_validation(context, target, reference, cursor, deadline, cancel)
+                };
+                read.map(OfficeContentRead::Word)
             }
             Some(OfficeApp::Excel) => {
                 let target = match target {
@@ -217,16 +272,26 @@ impl OfficeContentReader {
                     }
                     None => None,
                 };
-                self.excel
-                    .read(context, target, reference, cursor, deadline, cancel)
-                    .map(OfficeContentRead::Excel)
+                let read = if remember {
+                    self.excel
+                        .read(context, target, reference, cursor, deadline, cancel)
+                } else {
+                    self.excel
+                        .read_validation(context, target, reference, cursor, deadline, cancel)
+                };
+                read.map(OfficeContentRead::Excel)
             }
             Some(OfficeApp::PowerPoint) => Ok(OfficeContentRead::NotWorkspace),
             None if matches!(wps_app(context), Some(WpsApp::Writer)) => {
                 let target = Self::word_target(target)?;
-                self.wps
-                    .read(context, target, reference, cursor, deadline, cancel)
-                    .map(OfficeContentRead::Wps)
+                let read = if remember {
+                    self.wps
+                        .read(context, target, reference, cursor, deadline, cancel)
+                } else {
+                    self.wps
+                        .read_validation(context, target, reference, cursor, deadline, cancel)
+                };
+                read.map(OfficeContentRead::Wps)
             }
             None => Ok(OfficeContentRead::NotWorkspace),
         }
@@ -234,6 +299,29 @@ impl OfficeContentReader {
 }
 
 impl OfficeContentReader {
+    /// Read-only pre-flight for an apply: `Ok(None)` when the edit would write,
+    /// `Ok(Some(outcome))` with the refusal otherwise. A doomed edit returns before Guard
+    /// offers a card or spends an authorization.
+    pub fn check(
+        &self,
+        context: &ReaderContext,
+        edit: &OfficeContentEdit,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<OfficeContentApply>, Issue> {
+        match office_app(context) {
+            Some(OfficeApp::Word) => self
+                .word
+                .check(context, &Self::word_edit(edit), deadline, cancel)
+                .map(|found| found.map(OfficeContentApply::Word)),
+            Some(OfficeApp::Excel) => self
+                .excel
+                .check(context, &Self::excel_edit(edit), deadline, cancel)
+                .map(|found| found.map(OfficeContentApply::Excel)),
+            Some(OfficeApp::PowerPoint) | None => Ok(Some(OfficeContentApply::NotWorkspace)),
+        }
+    }
+
     /// Applies one edit through the captured app's channel. The shared edit shape keeps the
     /// caller from choosing a channel; the context does, exactly as the read does.
     pub fn apply(
@@ -246,30 +334,26 @@ impl OfficeContentReader {
         cancel: &Cancel,
     ) -> Result<OfficeContentApply, Issue> {
         match office_app(context) {
-            Some(OfficeApp::Word) => {
-                let word_edit = WordContentEdit {
-                    reference: edit.reference.clone(),
-                    op: edit.op,
-                    value: edit.value.clone(),
-                    position: edit.position,
-                    expected: edit.expected.clone(),
-                };
-                self.word
-                    .apply(context, word_editor, &word_edit, deadline, cancel)
-                    .map(OfficeContentApply::Word)
-            }
-            Some(OfficeApp::Excel) => {
-                let excel_edit = ExcelContentEdit {
-                    reference: edit.reference.clone(),
-                    op: edit.op,
-                    value: edit.value.clone(),
-                    expected: edit.expected.clone(),
-                    user_initiated: edit.user_initiated,
-                };
-                self.excel
-                    .apply(context, excel_editor, &excel_edit, deadline, cancel)
-                    .map(OfficeContentApply::Excel)
-            }
+            Some(OfficeApp::Word) => self
+                .word
+                .apply(
+                    context,
+                    word_editor,
+                    &Self::word_edit(edit),
+                    deadline,
+                    cancel,
+                )
+                .map(OfficeContentApply::Word),
+            Some(OfficeApp::Excel) => self
+                .excel
+                .apply(
+                    context,
+                    excel_editor,
+                    &Self::excel_edit(edit),
+                    deadline,
+                    cancel,
+                )
+                .map(OfficeContentApply::Excel),
             // WPS Writer and every other app are read-only through this channel; the caller
             // refuses before Guard, so this is only a second line.
             Some(OfficeApp::PowerPoint) | None => Ok(OfficeContentApply::NotWorkspace),
