@@ -41,8 +41,9 @@
   locks, replaces the look through `Session::replace_look`: the conversation, its turns and the
   previous turn's tails stay; the look's image, reader notes and retained read go. A generation
   counter discards a capture after the panel closed, a new conversation, resume or cancel started,
-  the ask rules changed or reloaded, or a submit began. A capture pause or a behind-own read with
-  no usable app window keeps the current look. The reader job is restarted for the new look under
+  the ask rules or the interval setting changed or reloaded, or a submit began; the interval
+  counts from the moment the panel takes focus. A capture pause or a behind-own read with no
+  usable app window keeps the current look. The reader job is restarted for the new look under
   the reader-job and session locks, so a submit sees either the old look or the new job, and the
   desktop binding follows the refreshed capture. The “What a question sends” card carries the new setting and a note that
   “Never send” now means no screenshot is taken.

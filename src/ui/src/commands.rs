@@ -3874,12 +3874,15 @@ fn checked_rules(
     crate::settings::save_rules(&state.rules_path, &set).map_err(RuleSaveError::plain)?;
     mark_rules_mtime(state);
     let ask_changed = ask_rules_changed(&before_ask, &set.proactive);
+    let look_refresh_changed = before_ask.look_refresh_ms != set.proactive.look_refresh_ms;
     *lock(&state.rules) = set.clone();
+    if ask_changed || look_refresh_changed {
+        state.look_refresh.discard();
+    }
     if ask_changed {
         // The look's pending or finished read was windowed under the old body budget; drop the
         // job too so neither completion nor submit can re-apply or re-retain it.
         state.cancel_reader_job();
-        state.look_refresh.discard();
         lock(&state.session).clear_retained_read();
         emit_panel(app);
     }
@@ -4200,9 +4203,12 @@ pub fn reload_rules(app: AppHandle, state: State<'_, App>) -> SettingsState {
         clear_proactive_auto_off(&state);
     }
     let ask_changed = ask_rules_changed(&before_ask, &loaded.proactive);
+    let look_refresh_changed = before_ask.look_refresh_ms != loaded.proactive.look_refresh_ms;
     *lock(&state.rules) = loaded.clone();
-    if ask_changed {
+    if ask_changed || look_refresh_changed {
         state.look_refresh.discard();
+    }
+    if ask_changed {
         state.cancel_reader_job();
         lock(&state.session).clear_retained_read();
         emit_panel(&app);

@@ -48,6 +48,12 @@ impl LookRefresh {
         state.last_capture = Some(Instant::now());
     }
 
+    /// The look was just installed and the panel is about to take focus: the interval counts
+    /// from here so the panel's own focus event falls inside the gap, even after a slow open.
+    pub fn note_look_installed(&self) {
+        lock(&self.state).last_capture = Some(Instant::now());
+    }
+
     /// The conversation's look ended or is being submitted: an in-flight refresh must not
     /// install.
     pub fn discard(&self) {
@@ -281,6 +287,17 @@ mod tests {
     fn opening_a_look_holds_the_gap_from_the_open() {
         let refresh = LookRefresh::new();
         refresh.new_look();
+        assert!(refresh.begin_capture(Duration::from_millis(500)).is_none());
+    }
+
+    #[test]
+    fn installing_the_look_restarts_the_gap() {
+        let refresh = LookRefresh::new();
+        let generation = refresh
+            .begin_capture(Duration::from_millis(500))
+            .expect("an earlier capture can start");
+        refresh.finish_capture(generation);
+        refresh.note_look_installed();
         assert!(refresh.begin_capture(Duration::from_millis(500)).is_none());
     }
 

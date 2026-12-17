@@ -1462,6 +1462,7 @@ fn show_panel_opened(app: &AppHandle, prefill: Option<String>, draft: Option<Dra
     place_chatbox(app);
     let _ = panel.set_size(LogicalSize::new(PANEL_WIDTH, size.1));
     let _ = panel.show();
+    state.look_refresh.note_look_installed();
     let _ = panel.set_focus();
 }
 
