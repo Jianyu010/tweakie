@@ -27,8 +27,9 @@
 
   `OsDriver::app_behind_own` names the frontmost application window that is not Tweakie's own:
   the Windows driver enumerates top-level windows in Z-order and skips invisible, minimized, tool,
-  system, cloaked and own-process windows; the macOS driver scans the CoreGraphics window list for
-  the first visible layer-0 window of another process and resolves its app. `protocols::sensors`
+  system, cloaked, owned-popup, own-process and sub-160×120-logical-pixel windows; the macOS driver
+  scans the CoreGraphics window list for the first visible layer-0 window of another process and
+  resolves its app. `protocols::sensors`
   reads focus through a `FocusSource` so `capture_context_behind_own_traced` applies the same
   allowlist, permission, focus-stability and policy-revision checks to the app behind the panel;
   `LocalSense::behind_own()` selects it without a screenshot.
@@ -39,10 +40,11 @@
   0 disables) has passed, a capture runs on a blocking worker and, still under the rule and policy
   locks, replaces the look through `Session::replace_look`: the conversation, its turns and the
   previous turn's tails stay; the look's image, reader notes and retained read go. A generation
-  counter discards a capture after the panel closed, a new conversation or resume started, the
-  ask policy changed, or a submit began. The reader job is restarted for the new look through the
-  helper extracted from `open_ask` (`install_reader_job`), and the desktop binding follows the
-  refreshed capture. The “What a question sends” card carries the new setting and a note that
+  counter discards a capture after the panel closed, a new conversation, resume or cancel started,
+  the ask rules changed or reloaded, or a submit began. A capture pause or a behind-own read with
+  no usable app window keeps the current look. The reader job is restarted for the new look under
+  the reader-job and session locks, so a submit sees either the old look or the new job, and the
+  desktop binding follows the refreshed capture. The “What a question sends” card carries the new setting and a note that
   “Never send” now means no screenshot is taken.
 
   ADR-0013 (proposed) records the decision and amends ADR-0003 when accepted; the privacy

@@ -1208,22 +1208,23 @@ fn open_ask(app: AppHandle, open: AskOpen) {
     });
 }
 
-/// Starts the look's reader read and installs the result into `session.payload` when it lands.
-/// Shared by the open capture and the focus-return refresh (#605).
-pub(crate) fn install_reader_job(
-    app: &AppHandle,
+/// Starts the look's reader read on its worker.
+pub(crate) fn start_reader_job(
     state: &App,
     reader_context: protocols::api::ReaderContext,
     reader_context_issues: Vec<Issue>,
     dialogue_body: TextBudget,
-) {
-    let job = ReaderJob::start(
+) -> Arc<ReaderJob> {
+    ReaderJob::start(
         Arc::clone(&state.readers),
         reader_context,
         reader_context_issues,
         dialogue_body,
-    );
-    *lock(&state.reader_job) = Some(Arc::clone(&job));
+    )
+}
+
+/// Wires a started job: its read fills an empty reader part in `session.payload` and emits state.
+pub(crate) fn wire_reader_job(app: &AppHandle, job: Arc<ReaderJob>) {
     // A read that outlives the completion task's wait still has to end `reading…`, and
     // only an emitted state does that. The worker runs this right after it stores, but
     // the emit must come after the read reaches the payload: before that the panel
@@ -1307,6 +1308,20 @@ pub(crate) fn install_reader_job(
         drop(slot);
         commands::emit_panel(&handle);
     });
+}
+
+/// Starts the look's reader read and installs the result into `session.payload` when it lands.
+/// Shared by the open capture and the focus-return refresh (#605).
+pub(crate) fn install_reader_job(
+    app: &AppHandle,
+    state: &App,
+    reader_context: protocols::api::ReaderContext,
+    reader_context_issues: Vec<Issue>,
+    dialogue_body: TextBudget,
+) {
+    let job = start_reader_job(state, reader_context, reader_context_issues, dialogue_body);
+    *lock(&state.reader_job) = Some(Arc::clone(&job));
+    wire_reader_job(app, job);
 }
 
 fn panel_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {

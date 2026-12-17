@@ -14,7 +14,7 @@ use tauri::{AppHandle, Manager};
 
 use probe::api::{LocalSense, SensePort};
 
-use crate::{App, PANEL, attention_window, commands, install_reader_job, lock};
+use crate::{App, PANEL, attention_window, commands, lock, start_reader_job, wire_reader_job};
 
 /// The minimum-interval state for the focus-return refresh. One per app.
 pub struct LookRefresh {
@@ -86,11 +86,13 @@ impl LookRefresh {
 }
 
 fn panel_open_and_focused(app: &AppHandle, state: &App) -> bool {
-    lock(&state.companion).is_chatbox_open()
-        && app
-            .get_webview_window(PANEL)
-            .and_then(|panel| panel.is_focused().ok())
-            .unwrap_or(false)
+    // Drop the companion guard before the window call: Tauri dispatches window getters to the
+    // main thread, and a command handler there may be waiting on the same mutex.
+    let open = lock(&state.companion).is_chatbox_open();
+    open && app
+        .get_webview_window(PANEL)
+        .and_then(|panel| panel.is_focused().ok())
+        .unwrap_or(false)
 }
 
 fn idle_session(state: &App) -> bool {
@@ -133,6 +135,11 @@ async fn run_refresh(handle: AppHandle, generation: u64) {
         }
     };
     let captured = tauri::async_runtime::spawn_blocking(move || {
+        // A capture pause keeps the current look, as does a behind-own read with no usable app
+        // window (#605 review F4).
+        if protocols::api::capture_pause_issue(&*driver).is_some() {
+            return None;
+        }
         let mut snapshot = || recorder.is_recording().then(|| recorder.snapshot(window));
         let scene = LocalSense::new(&*driver)
             .with_activity_limits(activity_limits)
@@ -141,36 +148,25 @@ async fn run_refresh(handle: AppHandle, generation: u64) {
         let refused = scene.refused;
         let live = scene.live.clone();
         let (context, clip) = scene.into_parts();
-        let (reader_context, reader_context_issues) = if refused {
-            (protocols::api::ReaderContext::default(), Vec::new())
-        } else if let Some(issue) = protocols::api::capture_pause_issue(&*driver) {
-            (protocols::api::ReaderContext::default(), vec![issue])
-        } else {
-            (
-                protocols::api::context_from_capture(&context, live),
-                Vec::new(),
-            )
-        };
-        (
-            context,
-            clip,
-            reader_context,
-            reader_context_issues,
-            refused,
-        )
+        if refused || context.app_id.is_none() {
+            return None;
+        }
+        let reader_context = protocols::api::context_from_capture(&context, live);
+        Some((context, clip, reader_context))
     })
     .await;
     state.look_refresh.finish_capture(generation);
-    let (mut context, clip, reader_context, reader_context_issues, refused) = match captured {
+    let Some((mut context, clip, reader_context)) = (match captured {
         Ok(captured) => captured,
         Err(error) => {
             eprintln!("tweakie: look refresh panicked: {error}");
-            return;
+            None
         }
+    }) else {
+        return;
     };
-    // A refused capture keeps the current look; a stale generation belongs to a conversation or
-    // look that has ended.
-    if refused || !state.look_refresh.is_current(generation) {
+    // A stale generation belongs to a conversation or look that has ended.
+    if !state.look_refresh.is_current(generation) {
         return;
     }
     // The refreshed look carries no image: like the open capture, the screenshot is taken at
@@ -184,46 +180,53 @@ async fn run_refresh(handle: AppHandle, generation: u64) {
     }
     let clip = clip.unwrap_or_default();
     let payload = probe::api::assemble_payload(&context, &clip, None, None);
+    // Focus is checked before taking any lock: the window getter must not run under a mutex.
+    if !panel_open_and_focused(&handle, &state) || !idle_session(&state) {
+        return;
+    }
     // Same lock order as the open capture and the rule saves: `rules_save`, then `policy_change`.
     let save = lock(&state.rules_save);
     let change = lock(&state.policy_change);
     if state.driver.capture_policy_revision() != policy_revision
         || !state.look_refresh.is_current(generation)
-        || !panel_open_and_focused(&handle, &state)
-        || !idle_session(&state)
     {
         return;
     }
+    let dialogue_body = lock(&state.rules).proactive.dialogue_body_tokens;
     let desktop = reader_context.live.as_ref().map(|live| DesktopBinding {
         app_id: live.app_id.clone(),
         pid: live.pid,
         window: live.window,
         started_at: live.process_started_at,
     });
+    // `reader_job` then `session`, the completion tasks' order. The slot stays locked across the
+    // swap so a submit sees either the old look or the new job, never the gap between (F2).
+    let mut slot = lock(&state.reader_job);
+    let mut session = lock(&state.session);
+    if session.is_busy() || session.is_read_only() || !state.look_refresh.is_current(generation) {
+        return;
+    }
     // Dropping the old job before the look is replaced keeps its completion from filling the
     // fresh payload with the old look's reader part.
-    state.cancel_reader_job();
-    {
-        let mut session = lock(&state.session);
-        if session.is_busy() || session.is_read_only() || !state.look_refresh.is_current(generation)
-        {
-            return;
-        }
-        session.replace_look(context, clip, payload);
-        session.set_desktop_binding(desktop);
+    if let Some(old) = slot.take() {
+        old.cancel();
     }
-    if !state.readers.is_empty() {
-        let dialogue_body = lock(&state.rules).proactive.dialogue_body_tokens;
-        install_reader_job(
-            &handle,
-            &state,
-            reader_context,
-            reader_context_issues,
-            dialogue_body,
-        );
-    }
+    session.replace_look(context, clip, payload);
+    session.set_desktop_binding(desktop);
+    let job = if state.readers.is_empty() {
+        None
+    } else {
+        let job = start_reader_job(&state, reader_context, Vec::new(), dialogue_body);
+        *slot = Some(Arc::clone(&job));
+        Some(job)
+    };
+    drop(session);
+    drop(slot);
     drop(change);
     drop(save);
+    if let Some(job) = job {
+        wire_reader_job(&handle, job);
+    }
     commands::emit_panel(&handle);
 }
 

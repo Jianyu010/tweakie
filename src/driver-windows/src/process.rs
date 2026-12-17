@@ -92,6 +92,13 @@ unsafe extern "system" fn collect_behind(window: HWND, param: LPARAM) -> BOOL {
     {
         return BOOL(1);
     }
+    // An owned popup (a dialog or helper of another window) and a window under the app-size
+    // floor are not the app behind the panel.
+    // SAFETY: plain query on the enumerated window; no borrowed state.
+    let owned = unsafe { GetWindow(window, GW_OWNER) }.map_or(true, |owner| !owner.0.is_null());
+    if owned || !crate::screen::is_app_sized(window) {
+        return BOOL(1);
+    }
     search.found = Some(window);
     BOOL(0)
 }

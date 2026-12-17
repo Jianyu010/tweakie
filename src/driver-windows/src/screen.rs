@@ -415,6 +415,19 @@ fn window_frame(window: HWND) -> Option<RECT> {
         .map(|()| rect)
 }
 
+/// Whether `window` reaches the smallest size counted as an app window (160x120 logical pixels),
+/// the floor `visible_windows` and the macOS behind-own scan share (#605).
+pub(crate) fn is_app_sized(window: HWND) -> bool {
+    let Some(frame) = window_frame(window) else {
+        return false;
+    };
+    // SAFETY: a plain window-to-monitor lookup; no borrowed state.
+    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+    let scale = monitor_scale(monitor);
+    f64::from(frame.right - frame.left) / scale >= 160.0
+        && f64::from(frame.bottom - frame.top) / scale >= 120.0
+}
+
 /// The monitor to capture: the requested one when it still exists, otherwise the one under the
 /// cursor, otherwise the primary. Returns the monitor and its full rect in physical pixels.
 pub(crate) fn monitor_rect(display: Option<DisplayId>) -> Option<(HMONITOR, RECT)> {

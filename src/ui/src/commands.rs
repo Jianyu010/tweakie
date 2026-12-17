@@ -17,9 +17,9 @@ use common::tokens::text_tokens;
 use contracts::{
     ActMode, ActionBatchReport, ActionOutcome, ActionPolicy, ActionReport, ActionRequest,
     ActionTarget, Budget, ConfirmTicket, ContentAction, ContentNode, ContentRef, ContentSource,
-    ContextBundle, DocumentId, EvidenceContent, ImageConsent, Issue, IssueKind, NodeVerb,
-    TargetAnchor, TargetHash, TargetModel, TargetVersion, TextBudget, ToolCall, ToolName,
-    ToolResult, UsageMode, UsageOutcome, UsageTrigger, WorkspaceId,
+    ContextBundle, ContextPacket, DocumentId, EvidenceContent, ImageConsent, ImagePart, Issue,
+    IssueKind, NodeVerb, TargetAnchor, TargetHash, TargetModel, TargetVersion, TextBudget,
+    ToolCall, ToolName, ToolResult, UsageMode, UsageOutcome, UsageTrigger, WorkspaceId,
 };
 use driver::{Permission, PermissionState};
 use engines::api::Engines;
@@ -1947,6 +1947,12 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             .app_id
             .as_deref()
             .is_some_and(|id| state.capture_allows(id));
+        // The hunt's capture lives here too, so a panicking hunt still sends and records the
+        // submit-time screenshot (#605 review F5).
+        type SavedCapture = (Option<ImagePart>, Vec<String>, Arc<ContextPacket>);
+        let saved_capture: Arc<std::sync::Mutex<Option<SavedCapture>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let capture_slot = Arc::clone(&saved_capture);
         let hunt = tauri::async_runtime::spawn_blocking(move || {
             // Join the read started before the panel appeared (spec §3.0); an empty pre-read
             // leaves the ladder bound to the pre-UI context. A follow-up serves the look's
@@ -2011,10 +2017,18 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                     captured_packet = Some(updated);
                 }
             }
-            let hunt_packet = captured_packet.as_ref().unwrap_or(&hunting);
+            let hunt_packet: Arc<ContextPacket> = match captured_packet {
+                Some(packet) => Arc::new(packet),
+                None => Arc::clone(&hunting),
+            };
+            *crate::lock(&capture_slot) = Some((
+                captured_image.clone(),
+                shot_issues.clone(),
+                Arc::clone(&hunt_packet),
+            ));
             let outcome = hunt(
                 HuntInput {
-                    packet: hunt_packet,
+                    packet: &hunt_packet,
                     clip,
                     question: &asked,
                     lane: Lane::Quick,
@@ -2095,17 +2109,24 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             Ok(four) => four,
             // A panicked or cancelled hunt must not cost the ask its context: send the capture
             // unfiltered and say why (#4).
-            Err(e) => (
-                fallback(
-                    &packet,
-                    Issue::new(IssueKind::Failed, format!("the hunt did not finish: {e}")),
-                    state.evidence_cache.as_ref(),
-                    cache_session,
-                ),
-                None,
-                None,
-                Vec::new(),
-            ),
+            Err(e) => {
+                let saved = crate::lock(&saved_capture).take();
+                let (image, issues, saved_packet) = match saved {
+                    Some((image, issues, packet)) => (image, issues, Some(packet)),
+                    None => (None, Vec::new(), None),
+                };
+                (
+                    fallback(
+                        saved_packet.as_deref().unwrap_or(&packet),
+                        Issue::new(IssueKind::Failed, format!("the hunt did not finish: {e}")),
+                        state.evidence_cache.as_ref(),
+                        cache_session,
+                    ),
+                    None,
+                    image,
+                    issues,
+                )
+            }
         };
         // The payload's reader part follows the hunt's bundle even when no rung ran, so the
         // panel never advertises a reader the request lacks. The rung's own notes are the only
@@ -2579,6 +2600,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
 
 #[tauri::command]
 pub fn cancel(app: AppHandle, state: State<'_, App>) {
+    state.look_refresh.discard();
     state.cancel_tails();
     state.cancel_tools();
     abort_task(&state);
@@ -4180,6 +4202,7 @@ pub fn reload_rules(app: AppHandle, state: State<'_, App>) -> SettingsState {
     let ask_changed = ask_rules_changed(&before_ask, &loaded.proactive);
     *lock(&state.rules) = loaded.clone();
     if ask_changed {
+        state.look_refresh.discard();
         state.cancel_reader_job();
         lock(&state.session).clear_retained_read();
         emit_panel(&app);
