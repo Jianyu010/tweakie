@@ -68,6 +68,13 @@ pub trait OsDriver: Send + Sync {
     /// The app and window the user is looking at.
     fn focused_app(&self) -> Result<FocusedApp>;
 
+    /// The frontmost application window that is not Tweakie's own: the app the user was in
+    /// before focus returned to Tweakie's open panel (#605). Read-only, like
+    /// [`Self::focused_app`]. The default reports [`DriverError::Unsupported`].
+    fn app_behind_own(&self) -> Result<FocusedApp> {
+        Err(DriverError::unsupported("app_behind_own", self.platform()))
+    }
+
     /// What the OS still knows about `pid`, read fresh. `None` means no process has that pid.
     ///
     /// A live reader handle stores the pid and creation stamp when it is minted and calls this

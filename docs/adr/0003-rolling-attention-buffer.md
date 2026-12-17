@@ -2,7 +2,9 @@
 
 - Status: Accepted (2026-10-22, #79); amended 2026-10-29 (#164: an excluded app is masked, not
   a pause), 2026-10-30 (#177: default-deny app access) and 2026-11-23 (#309) by
-  [ADR-0010](0010-text-first-attention.md) (text-first payload)
+  [ADR-0010](0010-text-first-attention.md) (text-first payload); amended by
+  [ADR-0013](0013-capture-at-submit-and-refresh-on-focus-return.md) (proposed: the screenshot is
+  taken at submit and the look refreshes on focus return)
 - Date: 2026-10-22 (revised 2026-10-22, #79: tiers, cursor crops, the tail after submit; revised
   2026-10-29, #164: capture-level exclusion; revised 2026-10-30, #177: explicit allowances;
   amended 2026-11-23, #309, by ADR-0010: a text-first payload replaces the dense/sparse frame
@@ -10,6 +12,13 @@
 - Supersedes: AGENTS.md §4 invariant 6 ("Capture on demand, before any Tweakie UI
   appears")
 - Spec: `docs/specs/2026-10-22-layered-architecture.md` (issue #50)
+
+> **Amendment (proposed, ADR-0013, #605).** Takes effect only when ADR-0013 is accepted. The
+> clip's "before" part still starts at the hotkey: the sensors are sampled then, before any
+> Tweakie UI appears, but the screenshot is not. The screen image is captured at submit, only
+> when the ask will send an image, with Tweakie's own windows excluded, and the look (sensors,
+> reader, recorder) refreshes when focus returns to the open panel, at most once per
+> `proactive.look-refresh-ms`. The privacy rules above are unchanged.
 
 > **Amendment 2026-11-23 (ADR-0010, accepted 2026-11-23, #309).** The rolling, in-memory buffer,
 > its tails and its privacy rules stay in force, but the evidence changes: an event track plus an

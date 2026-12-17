@@ -41,7 +41,7 @@ const UI = SettingsUI;
  *   digestSpansPerCall: number,
  *   historyLooks: number, maxCallsPerHour: number, maxBubblesPerDay: number,
  *   dedupTopicMins: number, maxTokensPerHour: number, textFloorTokens: number,
- *   imageConsent: string, tokensPerCall: number, looksPerHour: number,
+ *   imageConsent: string, lookRefreshMs: number, tokensPerCall: number, looksPerHour: number,
  *   estimatedTokensPerHour: number, cappedTokensPerHour: number }} ProactiveSettings
  * @typedef {{ view: ProactiveSettings, consent: string, looksActive: boolean,
  *   looksReason: string | null }} ProactiveState

@@ -275,6 +275,10 @@ while Tweakie is up), so a follow-up's description is the previous turn's and th
 "unchanged" note. Per-turn re-capture is not built; the changed-description paths are covered by
 the runtime's tests.
 
+Since #605 (ADR-0013, proposed) the look refreshes when focus returns to the open panel: the
+session's packet is a fresh sensor/reader capture, while the screenshot is taken at submit when
+the ask sends an image. A follow-up turn still sends the last refreshed packet.
+
 ## 9. Producer obligations
 
 1. State `tier`, `trust`, `redaction`, `provenance.method` and `provenance.confidence`; none has

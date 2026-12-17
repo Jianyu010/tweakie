@@ -14,7 +14,7 @@ Format: copy `template.md`, next number, kebab-case title.
 |---|---|---|
 | [0001](0001-ci-runs-make-check.md) | CI runs `make check` and nothing else | Accepted; amended by 0002, 0006 |
 | [0002](0002-merge-gate-and-merger.md) | A merge gate and an automatic merger | Accepted; amended by 0005 |
-| [0003](0003-rolling-attention-buffer.md) | A rolling, in-memory attention buffer | Accepted; amended 2026-10-29 (#164), 2026-10-30 (#177), and 2026-11-23 (#309) by 0010 |
+| [0003](0003-rolling-attention-buffer.md) | A rolling, in-memory attention buffer | Accepted; amended 2026-10-29 (#164), 2026-10-30 (#177), and 2026-11-23 (#309) by 0010; amended by 0013 (proposed) |
 | [0004](0004-agents-act-only-through-tweakie.md) | Agents act only through Tweakie's `act` tool, behind Guard | Proposed |
 | [0005](0005-ai-review-gate.md) | The AI review gates the automatic merge | Accepted; amended by 0006; amended by 0014 (proposed) |
 | [0006](0006-rust-only.md) | Rust is the only codebase; the Swift app is removed | Accepted |
@@ -24,4 +24,5 @@ Format: copy `template.md`, next number, kebab-case title.
 | [0010](0010-text-first-attention.md) | A text-first attention payload; an event ring and a text ring replace dense frames | Accepted; amends 0003; corrected 2026-12-01 (#426) |
 | [0011](0011-static-model-modes-and-call-origins.md) | Static model-call modes and separate call origins | Proposed; amended 2026-12-01 (#425/#426) |
 | [0012](0012-background-cua-on-a-bound-window.md) | Background CUA acts only on a bound window, behind an explicit mode | Accepted |
+| [0013](0013-capture-at-submit-and-refresh-on-focus-return.md) | Capture the screenshot at submit and refresh the look when focus returns to the panel | Proposed |
 | [0014](0014-gate-docs-exemption-trust.md) | The docs-only review exemption covers record docs and trusted authors only | Proposed |

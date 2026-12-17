@@ -90,6 +90,10 @@ pub struct FreezeRequest {
     /// issue, instead of failing to parse and closing the connection. The default grants no app.
     #[serde(default)]
     pub policy: CapturePolicySnapshot,
+    /// Take the screenshot now. False is a deferred capture (#605): sensors and the display under
+    /// the cursor are read, no pixels are taken; default true for older senders.
+    #[serde(default = "default_true")]
+    pub screenshot: bool,
 }
 
 /// The frozen look and why parts of it are missing. `screen` is present when a fallback image
@@ -107,6 +111,9 @@ pub struct FreezeResponse {
     /// same window after Tweakie's own panel becomes frontmost.
     #[serde(default)]
     pub live: Option<LiveTarget>,
+    /// The display a deferred capture recorded for a later submit-time screenshot (#605).
+    #[serde(default)]
+    pub screenshot_display: Option<u64>,
 }
 
 /// The platform ids of the target a freeze sampled, as plain wire data (#418).
@@ -450,6 +457,7 @@ mod tests {
                     revision: 7,
                     respect_pause: true,
                 },
+                screenshot: true,
             }),
             ProbeMessage::Frozen(Box::new(FreezeResponse {
                 request_id: "r".into(),
@@ -461,6 +469,7 @@ mod tests {
                 }),
                 issues: vec![],
                 live: None,
+                screenshot_display: None,
             })),
         ];
         for message in messages {
@@ -545,6 +554,7 @@ mod tests {
                 revision: 7,
                 respect_pause: true,
             },
+            screenshot: true,
         });
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains(r#""type":"freeze""#), "{json}");
@@ -571,6 +581,11 @@ mod tests {
         assert!(lenient.policy.allow.is_empty());
         assert_eq!(lenient.policy.revision, 0);
         assert!(lenient.policy.respect_pause);
+        // An older sender that never heard of the deferred capture still gets the screenshot.
+        assert!(lenient.screenshot);
+        let deferred: FreezeRequest =
+            serde_json::from_str(r#"{"request_id":"r","screenshot":false}"#).unwrap();
+        assert!(!deferred.screenshot);
         // A partial policy object keeps the same defaults per field.
         let partial: FreezeRequest =
             serde_json::from_str(r#"{"request_id":"r","policy":{"allow":["msedge"]}}"#).unwrap();

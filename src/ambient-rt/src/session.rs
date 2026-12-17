@@ -401,6 +401,40 @@ impl Session {
         self.payload = Some(payload);
     }
 
+    /// Replaces the look with a fresh capture of the app behind the open panel (#605). The
+    /// conversation, its turns and the previous turn's tails stay; the look's image, reader
+    /// notes and retained read belong to the old look and go with it.
+    pub fn replace_look(
+        &mut self,
+        mut context: ContextPacket,
+        clip: AttentionClip,
+        mut payload: ContextPayload,
+    ) {
+        context.return_tail = self.context.return_tail.clone();
+        context.post_tail = self.context.post_tail.clone();
+        payload.tail = context.return_tail.clone().map(events_only);
+        payload.recorder.tail = context.post_tail.clone().map(events_only);
+        self.context = context;
+        self.clip = Arc::new(clip);
+        self.payload = Some(payload);
+        self.look_image = None;
+        self.image_kept = false;
+        self.reader_notes.clear();
+        self.retained_read = None;
+        self.read_epoch = self.read_epoch.wrapping_add(1);
+        self.desktop = None;
+    }
+
+    /// Installs the look's image when the screenshot is taken at submit (#605): the mirror the
+    /// request restore reads and the payload's image part.
+    pub fn set_look_image(&mut self, image: Option<ImagePart>) {
+        self.look_image = image.clone();
+        self.image_kept = false;
+        if let Some(payload) = self.payload.as_mut() {
+            payload.image = image;
+        }
+    }
+
     /// The look's captured image, kept even after a policy cleared the payload's mirror.
     pub fn look_image(&self) -> Option<&ImagePart> {
         self.look_image.as_ref()
@@ -2240,6 +2274,69 @@ mod tests {
             s.retained_read().is_none(),
             "a reader policy change drops it"
         );
+    }
+
+    #[test]
+    fn replace_look_keeps_the_conversation_and_tails_but_drops_the_old_look() {
+        let mut s = Session::default();
+        s.reset_with_payload(
+            ContextPacket {
+                app_name: Some("Old".into()),
+                ..Default::default()
+            },
+            AttentionClip::default(),
+            ContextPayload {
+                reader: Some(reader_part("old look body")),
+                image: Some(image_part()),
+                ..ContextPayload::default()
+            },
+        );
+        s.retain_read(retained_read("old look body"));
+        let run = s.begin("What is this?").unwrap();
+        s.apply(run, AgentOutput::Text("An answer.".into()));
+        s.finish(run).unwrap();
+        s.context.post_tail = Some(AttentionTail {
+            kind: TailKind::Post,
+            left_at: SystemTime::now(),
+            returned_to: None,
+            frames: Vec::new(),
+            events: Vec::new(),
+            issues: Vec::new(),
+        });
+        let epoch = s.read_epoch();
+
+        s.replace_look(
+            ContextPacket {
+                app_name: Some("New".into()),
+                ..Default::default()
+            },
+            AttentionClip::default(),
+            ContextPayload::default(),
+        );
+
+        assert_eq!(s.context().app_name.as_deref(), Some("New"));
+        assert_eq!(
+            s.context().post_tail.as_ref().map(|tail| tail.kind),
+            Some(TailKind::Post),
+            "the previous turn's post tail stays with the conversation"
+        );
+        let payload = s.payload_mut().unwrap();
+        assert!(payload.reader.is_none(), "the old look's reader goes");
+        assert_eq!(
+            payload.recorder.tail.as_ref().map(|tail| tail.kind),
+            Some(TailKind::Post),
+            "the payload mirrors the kept tail"
+        );
+        assert!(payload.image.is_none());
+        assert!(s.retained_read().is_none());
+        assert!(s.look_image().is_none());
+        assert_ne!(s.read_epoch(), epoch, "an in-flight old read is refused");
+        assert_eq!(
+            s.snapshot(Vec::new()).turns.len(),
+            1,
+            "the conversation stays"
+        );
+        assert!(!s.is_busy());
     }
 
     #[test]

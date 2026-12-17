@@ -65,6 +65,8 @@ pub trait SensePort {
 pub struct LocalSense<'a> {
     driver: &'a dyn OsDriver,
     limits: ActivityLimits,
+    screenshot: bool,
+    behind_own: bool,
 }
 
 impl<'a> LocalSense<'a> {
@@ -72,6 +74,8 @@ impl<'a> LocalSense<'a> {
         Self {
             driver,
             limits: ActivityLimits::default(),
+            screenshot: true,
+            behind_own: false,
         }
     }
 
@@ -86,6 +90,21 @@ impl<'a> LocalSense<'a> {
         self.limits = limits;
         self
     }
+
+    /// Defer the screenshot to submit (#605): the packet records the display under the cursor
+    /// but carries no pixels.
+    pub fn without_screenshot(mut self) -> Self {
+        self.screenshot = false;
+        self
+    }
+
+    /// Read the app behind Tweakie's own frontmost window, without a screenshot (#605): the
+    /// look refresh when focus returns to the open panel.
+    pub fn behind_own(mut self) -> Self {
+        self.behind_own = true;
+        self.screenshot = false;
+        self
+    }
 }
 
 impl SensePort for LocalSense<'_> {
@@ -96,8 +115,13 @@ impl SensePort for LocalSense<'_> {
     ) -> Scene {
         trace("snapshot");
         let clip = snapshot();
-        let (mut packet, live) =
-            protocols::api::capture_context_with_binding_traced(self.driver, trace);
+        let (mut packet, live) = if self.behind_own {
+            protocols::api::capture_context_behind_own_traced(self.driver, trace)
+        } else if self.screenshot {
+            protocols::api::capture_context_with_binding_traced(self.driver, trace)
+        } else {
+            protocols::api::capture_context_deferred_with_binding_traced(self.driver, trace)
+        };
         if let Some(clip) = &clip {
             trace("attach_attention");
             attach_attention(&mut packet, clip, self.limits);
@@ -162,6 +186,7 @@ pub struct ProbeSense<'a> {
     image_timeout: Duration,
     next_request: AtomicU64,
     limits: ActivityLimits,
+    screenshot: bool,
     fallback: LocalSense<'a>,
 }
 
@@ -180,6 +205,7 @@ impl<'a> ProbeSense<'a> {
             image_timeout: IMAGE_FETCH_TIMEOUT,
             next_request: AtomicU64::new(0),
             limits: ActivityLimits::default(),
+            screenshot: true,
             fallback: LocalSense::new(driver),
         }
     }
@@ -196,6 +222,13 @@ impl<'a> ProbeSense<'a> {
     pub fn with_activity_limits(mut self, limits: ActivityLimits) -> Self {
         self.limits = limits;
         self.fallback = self.fallback.with_activity_limits(limits);
+        self
+    }
+
+    /// Defer the screenshot to submit (#605), on the Probe path and the local fallback alike.
+    pub fn without_screenshot(mut self) -> Self {
+        self.screenshot = false;
+        self.fallback = self.fallback.without_screenshot();
         self
     }
 
@@ -224,6 +257,7 @@ impl<'a> ProbeSense<'a> {
                 request_id: request_id.into(),
                 token: self.token.clone(),
                 policy: self.policy.clone(),
+                screenshot: self.screenshot,
             }),
         )?;
         let mut stream = locked(&framed);
@@ -459,6 +493,7 @@ impl SensePort for ProbeSense<'_> {
         // The Probe sampled the focus before the panel appeared; carry its binding so a reader
         // that runs after the panel is up can still read the captured window (#418).
         let live = response.live.clone().map(LiveHandle::from_target);
+        let screenshot_display = response.screenshot_display;
         let payload = match classify(response) {
             Look::Frozen(payload) => *payload,
             Look::Refused(issue) => {
@@ -493,7 +528,7 @@ impl SensePort for ProbeSense<'_> {
             }
             None => None,
         };
-        let (mut packet, clip) = look_from_payload(&payload, screenshot);
+        let (mut packet, clip) = look_from_payload(&payload, screenshot, screenshot_display);
         attach_attention(&mut packet, &clip, self.limits);
         Scene {
             packet,
@@ -510,6 +545,7 @@ impl SensePort for ProbeSense<'_> {
 fn look_from_payload(
     payload: &ContextPayload,
     screenshot: Option<Vec<u8>>,
+    screenshot_display: Option<u64>,
 ) -> (ContextPacket, AttentionClip) {
     let sensors = &payload.sensors;
     let mut packet = ContextPacket {
@@ -524,7 +560,7 @@ fn look_from_payload(
         screenshot_jpeg: screenshot,
         screenshot_width: 0,
         screenshot_height: 0,
-        screenshot_display: None,
+        screenshot_display,
         idle_ms: sensors.idle_ms,
         recent_activity: None,
         earlier_frames: Vec::new(),
@@ -863,6 +899,7 @@ mod tests {
                         "this Probe cannot freeze the senses",
                     )],
                     live: None,
+                    screenshot_display: None,
                 },
             }
         }
@@ -945,6 +982,7 @@ mod tests {
             screen: None,
             issues: vec![],
             live: None,
+            screenshot_display: None,
         }
     }
 
@@ -1007,7 +1045,7 @@ mod tests {
             ..ContextPayload::default()
         };
 
-        let (packet, clip) = look_from_payload(&payload, None);
+        let (packet, clip) = look_from_payload(&payload, None, None);
         assert_eq!(packet.post_tail, Some(post));
         assert!(
             packet.return_tail.is_none(),
@@ -1053,6 +1091,7 @@ mod tests {
             screen: None,
             issues: vec![Issue::new(IssueKind::PermissionDenied, "paused")],
             live: None,
+            screenshot_display: None,
         });
         assert!(
             matches!(refused, Look::Refused(_)),
@@ -1401,6 +1440,7 @@ mod tests {
                     "capture is paused while Secure Input is active",
                 )],
                 live: None,
+                screenshot_display: None,
             })),
             "secret",
             CapturePolicySnapshot::default(),
@@ -1443,6 +1483,7 @@ mod tests {
                     "the capture policy revision is stale",
                 )],
                 live: None,
+                screenshot_display: None,
             })),
             "secret",
             CapturePolicySnapshot {

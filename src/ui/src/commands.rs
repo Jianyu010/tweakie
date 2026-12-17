@@ -17,9 +17,9 @@ use common::tokens::text_tokens;
 use contracts::{
     ActMode, ActionBatchReport, ActionOutcome, ActionPolicy, ActionReport, ActionRequest,
     ActionTarget, Budget, ConfirmTicket, ContentAction, ContentNode, ContentRef, ContentSource,
-    ContextBundle, DocumentId, EvidenceContent, ImageConsent, Issue, IssueKind, NodeVerb,
-    TargetAnchor, TargetHash, TargetModel, TargetVersion, TextBudget, ToolCall, ToolName,
-    ToolResult, UsageMode, UsageOutcome, UsageTrigger, WorkspaceId,
+    ContextBundle, ContextPacket, DocumentId, EvidenceContent, ImageConsent, ImagePart, Issue,
+    IssueKind, NodeVerb, TargetAnchor, TargetHash, TargetModel, TargetVersion, TextBudget,
+    ToolCall, ToolName, ToolResult, UsageMode, UsageOutcome, UsageTrigger, WorkspaceId,
 };
 use driver::{Permission, PermissionState};
 use engines::api::Engines;
@@ -1812,6 +1812,34 @@ pub fn dismiss_action(app: AppHandle, state: State<'_, App>) {
     emit_panel(&app);
 }
 
+/// The screenshot taken at submit, only when the ask sends an image (#605). No pixels are read
+/// when capture is paused or the app-access policy changed since the look was captured; the note
+/// says why the image is missing.
+fn submit_screenshot(
+    driver: &dyn driver::OsDriver,
+    packet: &contracts::ContextPacket,
+    policy_revision: u64,
+) -> (Option<driver::Screenshot>, Vec<String>) {
+    if let Some(issue) = protocols::api::capture_pause_issue(driver) {
+        return (None, vec![issue.message]);
+    }
+    if driver.capture_policy_revision() != policy_revision {
+        return (
+            None,
+            vec!["app access changed before the screenshot; it was not taken".into()],
+        );
+    }
+    let request = driver::ScreenshotRequest {
+        display: packet.screenshot_display.map(driver::DisplayId),
+        include_cursor: packet.cursor_in_screenshot.is_some(),
+        ..Default::default()
+    };
+    match driver.screenshot(&request) {
+        Ok(screenshot) => (Some(screenshot), Vec::new()),
+        Err(error) => (None, vec![error.to_string()]),
+    }
+}
+
 #[tauri::command]
 pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
     let policy_revision = state.driver.capture_policy_revision();
@@ -1829,6 +1857,8 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
     }) else {
         return;
     };
+    // An in-flight look refresh belongs to the look before this question and must not land.
+    state.look_refresh.discard();
     // The action card describes the previous ask; this one starts with none.
     clear_action(&state);
     // The execution shape is this conversation's static choice, read once per submit: a switch
@@ -1910,6 +1940,19 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         // No built-in Visual class remains after #417; the screen follows the text floor.
         let visual_app = false;
         let payload_rules = rules;
+        // The screenshot is taken at submit, only when the ask sends an image (#605).
+        let driver = state.driver.clone();
+        let media = ambient_rt::api::media_port(Arc::clone(&state.media));
+        let app_allowed = packet
+            .app_id
+            .as_deref()
+            .is_some_and(|id| state.capture_allows(id));
+        // The hunt's capture lives here too, so a panicking hunt still sends and records the
+        // submit-time screenshot (#605 review F5).
+        type SavedCapture = (Option<ImagePart>, Vec<String>, Arc<ContextPacket>);
+        let saved_capture: Arc<std::sync::Mutex<Option<SavedCapture>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let capture_slot = Arc::clone(&saved_capture);
         let hunt = tauri::async_runtime::spawn_blocking(move || {
             // Join the read started before the panel appeared (spec §3.0); an empty pre-read
             // leaves the ladder bound to the pre-UI context. A follow-up serves the look's
@@ -1936,9 +1979,56 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             // The opening ask serves a pre-read and keeps the screen; a follow-up has no
             // pre-read and takes the ladder's usual replacement rule.
             let keep_screen = readers.is_some();
+            // #605: the hotkey capture kept no pixels; take the screenshot now, only when the
+            // ask sends an image, and hunt the packet that carries it.
+            let mut captured_packet = None;
+            let mut captured_image = None;
+            let mut shot_issues = Vec::new();
+            if hunt_images && hunting.screenshot_jpeg.is_none() {
+                let (screenshot, issues) = submit_screenshot(&*driver, &hunting, policy_revision);
+                shot_issues.extend(issues);
+                if let Some(screenshot) = screenshot {
+                    let mut updated = (*hunting).clone();
+                    updated.screenshot_width = screenshot.width;
+                    updated.screenshot_height = screenshot.height;
+                    updated.screenshot_display = Some(screenshot.display.0);
+                    updated.screenshot_jpeg = Some(screenshot.jpeg);
+                    let capture = probe::api::CapturePolicy {
+                        paused: false,
+                        app_excluded: !app_allowed,
+                        frontmost_app: updated.app_id.as_deref(),
+                    };
+                    let reason = probe::api::dialogue_image_reason(
+                        rung.as_ref()
+                            .and_then(crate::reader_job::ReaderRung::body_tokens),
+                        text_floor,
+                        visual_app,
+                    );
+                    let (image, issues) = probe::api::image_part(
+                        &updated,
+                        &*media,
+                        &capture,
+                        reason,
+                        image_consent,
+                        probe::api::SCREENSHOT_TTL,
+                    );
+                    shot_issues.extend(issues.into_iter().map(|issue| issue.message));
+                    captured_image = image;
+                    captured_packet = Some(updated);
+                }
+            }
+            let hunt_packet: Arc<ContextPacket> = match captured_packet {
+                Some(packet) => Arc::new(packet),
+                None => Arc::clone(&hunting),
+            };
+            *crate::lock(&capture_slot) = Some((
+                captured_image.clone(),
+                shot_issues.clone(),
+                Arc::clone(&hunt_packet),
+            ));
             let outcome = hunt(
                 HuntInput {
-                    packet: &hunting,
+                    packet: &hunt_packet,
                     clip,
                     question: &asked,
                     lane: Lane::Quick,
@@ -1955,7 +2045,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 hunt_cancel,
             );
             // The rung comes back so the payload takes only its notes, and only if it ran.
-            (outcome, rung)
+            (outcome, rung, captured_image, shot_issues)
         });
         // The grace and the tail block; keep them off the async workers.
         let tail = if recording {
@@ -2015,19 +2105,28 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         }
         // Build the fallback only for a run that still owns its slot: an abandoned run's bundle
         // is never sent, so it must not spend the cache's room or copy its images (#4).
-        let (mut outcome, rung) = match hunted {
-            Ok(pair) => pair,
+        let (mut outcome, rung, captured_image, shot_issues) = match hunted {
+            Ok(four) => four,
             // A panicked or cancelled hunt must not cost the ask its context: send the capture
             // unfiltered and say why (#4).
-            Err(e) => (
-                fallback(
-                    &packet,
-                    Issue::new(IssueKind::Failed, format!("the hunt did not finish: {e}")),
-                    state.evidence_cache.as_ref(),
-                    cache_session,
-                ),
-                None,
-            ),
+            Err(e) => {
+                let saved = crate::lock(&saved_capture).take();
+                let (image, issues, saved_packet) = match saved {
+                    Some((image, issues, packet)) => (image, issues, Some(packet)),
+                    None => (None, Vec::new(), None),
+                };
+                (
+                    fallback(
+                        saved_packet.as_deref().unwrap_or(&packet),
+                        Issue::new(IssueKind::Failed, format!("the hunt did not finish: {e}")),
+                        state.evidence_cache.as_ref(),
+                        cache_session,
+                    ),
+                    None,
+                    image,
+                    issues,
+                )
+            }
         };
         // The payload's reader part follows the hunt's bundle even when no rung ran, so the
         // panel never advertises a reader the request lacks. The rung's own notes are the only
@@ -2046,7 +2145,17 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 {
                     session.retain_read_if(read_epoch, read);
                 }
+                if policy_current {
+                    // The submit-time screenshot becomes the look's image before the bundle's
+                    // reader decision can keep or clear it (#605).
+                    session.set_look_image(captured_image);
+                }
                 if let Some(payload) = session.payload_mut() {
+                    for issue in &shot_issues {
+                        if !payload.sensors.capture_issues.contains(issue) {
+                            payload.sensors.capture_issues.push(issue.clone());
+                        }
+                    }
                     if policy_current {
                         applied_issues = rung
                             .as_ref()
@@ -2491,6 +2600,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
 
 #[tauri::command]
 pub fn cancel(app: AppHandle, state: State<'_, App>) {
+    state.look_refresh.discard();
     state.cancel_tails();
     state.cancel_tools();
     abort_task(&state);
@@ -2528,6 +2638,7 @@ pub fn new_conversation(app: AppHandle, state: State<'_, App>) {
 
 fn start_new_conversation(app: &AppHandle, state: &App) {
     state.cancel_tails();
+    state.look_refresh.discard();
     state.cancel_tools();
     abort_task(state);
     // The previous hunt's notes and trace describe a context this conversation no longer has.
@@ -2713,6 +2824,7 @@ pub fn resume(app: AppHandle, state: State<'_, App>, id: String) -> Result<(), S
         &lock(&state.settings).allowed_apps,
     );
     state.cancel_tails();
+    state.look_refresh.discard();
     state.cancel_tools();
     abort_task(&state);
     // A resumed conversation brings its own context; the previous hunt's notes do not apply.
@@ -3433,6 +3545,7 @@ pub struct ProactiveView {
     text_floor_tokens: usize,
     recent_activity_tokens: usize,
     image_consent: ImageConsent,
+    look_refresh_ms: u64,
     tokens_per_call: usize,
     looks_per_hour: usize,
     estimated_tokens_per_hour: usize,
@@ -3460,6 +3573,7 @@ impl ProactiveView {
             text_floor_tokens: rules.text_floor_tokens.tokens(),
             recent_activity_tokens: rules.recent_activity_tokens.tokens(),
             image_consent: rules.image_consent,
+            look_refresh_ms: rules.look_refresh_ms,
             tokens_per_call: rules.estimated_tokens_per_call(),
             looks_per_hour: rules.looks_per_hour(),
             estimated_tokens_per_hour: rules.estimated_tokens_per_hour(),
@@ -3476,6 +3590,7 @@ pub struct AskContentInput {
     dialogue_body_tokens: Option<usize>,
     text_floor_tokens: Option<usize>,
     image_consent: Option<ImageConsent>,
+    look_refresh_ms: Option<u64>,
 }
 
 /// The Recorder's text ring. The card that owns the ring does not show the settle interval, and
@@ -3539,6 +3654,9 @@ impl ProactivePatch {
             }
             if let Some(value) = ask.image_consent {
                 proactive.image_consent = value;
+            }
+            if let Some(value) = ask.look_refresh_ms {
+                proactive.look_refresh_ms = value;
             }
         }
         if let Some(memory) = self.memory {
@@ -3756,7 +3874,11 @@ fn checked_rules(
     crate::settings::save_rules(&state.rules_path, &set).map_err(RuleSaveError::plain)?;
     mark_rules_mtime(state);
     let ask_changed = ask_rules_changed(&before_ask, &set.proactive);
+    let look_refresh_changed = before_ask.look_refresh_ms != set.proactive.look_refresh_ms;
     *lock(&state.rules) = set.clone();
+    if ask_changed || look_refresh_changed {
+        state.look_refresh.discard();
+    }
     if ask_changed {
         // The look's pending or finished read was windowed under the old body budget; drop the
         // job too so neither completion nor submit can re-apply or re-retain it.
@@ -4081,7 +4203,11 @@ pub fn reload_rules(app: AppHandle, state: State<'_, App>) -> SettingsState {
         clear_proactive_auto_off(&state);
     }
     let ask_changed = ask_rules_changed(&before_ask, &loaded.proactive);
+    let look_refresh_changed = before_ask.look_refresh_ms != loaded.proactive.look_refresh_ms;
     *lock(&state.rules) = loaded.clone();
+    if ask_changed || look_refresh_changed {
+        state.look_refresh.discard();
+    }
     if ask_changed {
         state.cancel_reader_job();
         lock(&state.session).clear_retained_read();
@@ -5721,12 +5847,13 @@ mod tests {
         set.proactive.text_span_tokens = TextBudget::from_tokens(777);
         set.proactive.body_tokens = TextBudget::from_tokens(999);
         patch_json(
-            r#"{"ask":{"dialogueBodyTokens":1200,"textFloorTokens":40,"imageConsent":"always"}}"#,
+            r#"{"ask":{"dialogueBodyTokens":1200,"textFloorTokens":40,"imageConsent":"always","lookRefreshMs":0}}"#,
         )
         .apply(&mut set.proactive);
         assert_eq!(set.proactive.dialogue_body_tokens.tokens(), 1200);
         assert_eq!(set.proactive.text_floor_tokens.tokens(), 40);
         assert_eq!(set.proactive.image_consent, ImageConsent::Always);
+        assert_eq!(set.proactive.look_refresh_ms, 0);
         assert_eq!(
             set.proactive.text_span_tokens.tokens(),
             777,

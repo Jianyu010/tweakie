@@ -88,6 +88,7 @@ fn unsupported_freeze(request: &FreezeRequest) -> FreezeResponse {
             "this Probe cannot freeze the senses",
         )],
         live: None,
+        screenshot_display: None,
     }
 }
 
@@ -541,6 +542,7 @@ impl<S: ProbeService> ProbeDaemon<S> {
                                     "freeze requires the daemon's bearer token",
                                 )],
                                 live: None,
+                                screenshot_display: None,
                             })),
                         )?;
                     }
@@ -755,6 +757,7 @@ impl<S: ProbeService> ProbeDaemon<S> {
                     "freeze panicked; the daemon is unaffected",
                 )],
                 live: None,
+                screenshot_display: None,
             },
         };
         // The response is correlated by the request id, never by whatever a service put there.
@@ -1229,6 +1232,7 @@ mod tests {
                     }),
                     issues: vec![],
                     live: None,
+                    screenshot_display: None,
                 },
             ),
         );
@@ -1257,6 +1261,7 @@ mod tests {
             request_id: "f".into(),
             token: token.into(),
             policy: contracts::CapturePolicySnapshot::default(),
+            screenshot: true,
         }));
         match client.recv() {
             ProbeMessage::Frozen(response) => *response,

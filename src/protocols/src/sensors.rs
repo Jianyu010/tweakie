@@ -32,6 +32,52 @@ pub fn capture_context_with_binding_traced(
     driver: &dyn OsDriver,
     trace: &mut dyn FnMut(&'static str),
 ) -> (ContextPacket, Option<LiveHandle>) {
+    capture_with_binding(driver, trace, true, FocusSource::Foreground)
+}
+
+/// [`capture_context_with_binding_traced`] without the screenshot step (#605): the sensors, the
+/// cursor and the display under it are recorded and a missing screen permission is still noted,
+/// but no pixels are taken. `screenshot_display` names the display a submit-time capture should
+/// use.
+pub fn capture_context_deferred_with_binding_traced(
+    driver: &dyn OsDriver,
+    trace: &mut dyn FnMut(&'static str),
+) -> (ContextPacket, Option<LiveHandle>) {
+    capture_with_binding(driver, trace, false, FocusSource::Foreground)
+}
+
+/// [`capture_context_deferred_with_binding_traced`] reading the app behind Tweakie's own
+/// frontmost window (#605): used when focus returns to the open panel, which is excluded from
+/// capture. Policy, permission and focus-stability checks are the same.
+pub fn capture_context_behind_own_traced(
+    driver: &dyn OsDriver,
+    trace: &mut dyn FnMut(&'static str),
+) -> (ContextPacket, Option<LiveHandle>) {
+    capture_with_binding(driver, trace, false, FocusSource::BehindOwn)
+}
+
+/// Which focus read names the app a capture describes.
+#[derive(Clone, Copy)]
+enum FocusSource {
+    /// Whatever app is in front.
+    Foreground,
+    /// The frontmost app that is not Tweakie's own.
+    BehindOwn,
+}
+
+fn read_focus(driver: &dyn OsDriver, source: FocusSource) -> driver::Result<FocusedApp> {
+    match source {
+        FocusSource::Foreground => driver.focused_app(),
+        FocusSource::BehindOwn => driver.app_behind_own(),
+    }
+}
+
+fn capture_with_binding(
+    driver: &dyn OsDriver,
+    trace: &mut dyn FnMut(&'static str),
+    take_screenshot: bool,
+    focus_source: FocusSource,
+) -> (ContextPacket, Option<LiveHandle>) {
     let mut packet = ContextPacket::default();
     let mut issues = Issues::default();
     let policy_revision = driver.capture_policy_revision();
@@ -59,7 +105,7 @@ pub fn capture_context_with_binding_traced(
     // not carry it (macOS) name it with one extra call here, not in every focus poll (#418).
     let mut window_at_read = None;
     trace("focused_app");
-    let focus = driver.focused_app();
+    let focus = read_focus(driver, focus_source);
     match focus {
         Ok(app) if !has_identity(&app) => {
             identified = false;
@@ -118,7 +164,7 @@ pub fn capture_context_with_binding_traced(
         match read_from.as_ref().filter(|app| has_identity(app)) {
             Some(before) => {
                 trace("focused_app");
-                match driver.focused_app() {
+                match read_focus(driver, focus_source) {
                     Ok(now) if same_identity(before, &now) => {
                         if driver.is_excluded(&now) {
                             excluded = true;
@@ -208,7 +254,7 @@ pub fn capture_context_with_binding_traced(
     }
     if screen_off {
         issues.push(DriverError::PermissionDenied(Permission::ScreenCapture));
-    } else {
+    } else if take_screenshot {
         let request = ScreenshotRequest {
             display: cursor.map(|c| c.display),
             // The cursor may be over the excluded app: do not draw it into a model-bound image.
@@ -222,6 +268,9 @@ pub fn capture_context_with_binding_traced(
             packet.screenshot_display = Some(screenshot.display.0);
             packet.screenshot_jpeg = Some(screenshot.jpeg);
         }
+    } else if let Some(c) = cursor {
+        // Deferred (#605): name the display the submit-time capture will use.
+        packet.screenshot_display = Some(c.display.0);
     }
 
     if driver.capture_policy_revision() != policy_revision {
@@ -323,6 +372,8 @@ mod tests {
         policy: CapturePolicy,
         /// Replaces the allowlist during the next focus read, as a Settings change would.
         allow_during_focus: Mutex<Option<Vec<String>>>,
+        /// What `app_behind_own` answers.
+        behind: Result<FocusedApp>,
     }
 
     impl Default for FakeDriver {
@@ -357,6 +408,10 @@ mod tests {
                 screenshot_requests: Mutex::new(vec![]),
                 policy,
                 allow_during_focus: Mutex::new(None),
+                behind: Err(DriverError::unsupported(
+                    "app_behind_own",
+                    Platform::Windows,
+                )),
             }
         }
     }
@@ -381,6 +436,9 @@ mod tests {
                 return Ok(next);
             }
             self.app.clone()
+        }
+        fn app_behind_own(&self) -> Result<FocusedApp> {
+            self.behind.clone()
         }
         fn front_window(&self, _pid: u32) -> Result<Option<WindowId>> {
             self.front_window.lock().unwrap().clone()
@@ -458,6 +516,62 @@ mod tests {
             driver.screenshot_requests.lock().unwrap()[0].display,
             Some(DisplayId(7))
         );
+    }
+
+    /// #605: a deferred capture reads the sensors and the display under the cursor but takes no
+    /// pixels, so the ask can capture only when it sends an image.
+    #[test]
+    fn a_deferred_capture_records_the_display_without_taking_a_screenshot() {
+        let driver = FakeDriver::default();
+        let (packet, _) = capture_context_deferred_with_binding_traced(&driver, &mut |_| {});
+        assert_eq!(packet.app_id.as_deref(), Some("MSEdge"));
+        assert_eq!(packet.selected_text.as_deref(), Some("hello"));
+        assert_eq!(packet.cursor_in_screenshot, Some((0.25, 0.5)));
+        assert_eq!(packet.screenshot_display, Some(7));
+        assert_eq!(packet.screenshot_jpeg, None);
+        assert!(packet.capture_issues.is_empty());
+        assert!(driver.screenshot_requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_behind_own_capture_reads_the_app_under_tweakies_panel() {
+        let own = std::process::id();
+        let driver = FakeDriver {
+            app: Ok(FocusedApp {
+                name: Some("Tweakie".into()),
+                id: Some("tweakie".into()),
+                pid: Some(own),
+                ..Default::default()
+            }),
+            behind: Ok(FocusedApp {
+                name: Some("Edge".into()),
+                id: Some("MSEdge".into()),
+                pid: Some(42),
+                window_title: Some("Tweakie - GitHub".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (packet, live) = capture_context_behind_own_traced(&driver, &mut |_| {});
+        assert_eq!(packet.app_name.as_deref(), Some("Edge"));
+        assert_eq!(packet.window_title.as_deref(), Some("Tweakie - GitHub"));
+        assert_eq!(packet.selected_text.as_deref(), Some("hello"));
+        assert!(packet.screenshot_jpeg.is_none());
+        assert!(packet.screenshot_display.is_some());
+        assert!(live.is_some());
+        assert!(driver.screenshot_requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_deferred_capture_still_notes_a_missing_screen_permission() {
+        let driver = FakeDriver {
+            permissions: vec![denied(Permission::ScreenCapture)],
+            ..Default::default()
+        };
+        let (packet, _) = capture_context_deferred_with_binding_traced(&driver, &mut |_| {});
+        assert_eq!(packet.screenshot_jpeg, None);
+        assert_eq!(packet.screenshot_display, None);
+        assert_eq!(packet.capture_issues, ["Screen Recording off"]);
     }
 
     #[test]

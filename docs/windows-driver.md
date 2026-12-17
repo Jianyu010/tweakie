@@ -223,8 +223,10 @@ RGB, scales the long edge to `max_dimension` (never upscaling) and encodes JPEG 
 - The D3D11 device is hardware first with a WARP fallback. `E_ACCESSDENIED` maps to
   `PermissionDenied(ScreenCapture)`; other failures are short `Os` notes.
 - Tweakie's visible top-level windows get `WDA_EXCLUDEFROMCAPTURE` before the capture. That needs
-  Windows 10 2004 or later and is best effort; the ask flow also captures before showing the panel.
-  There is no DXGI Desktop Duplication fallback.
+  Windows 10 2004 or later. Since #605 the capture runs at submit, when the panel may be in front,
+  so exclusion is enforced: if any own visible window cannot be excluded the capture returns an
+  `Os` error and the ask sends no image (ADR-0013, proposed). There is no DXGI Desktop Duplication
+  fallback.
 - Default-deny app access (#177): Windows.Graphics.Capture has no per-window exclusion for another
   process, so after the capture and before the crop, `screenshot.rs` walks the top-level windows
   in Z order, matches only executable paths (`ApplicationFrameHost.exe` resolves to the hosted
