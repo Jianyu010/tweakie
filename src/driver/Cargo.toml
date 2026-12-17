@@ -4,6 +4,7 @@ description = "The OS-driver interface: one trait, one implementation per platfo
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

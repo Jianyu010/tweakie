@@ -4,6 +4,7 @@ description = "L4 session runtime: runs one ask end to end; today the ask panel'
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

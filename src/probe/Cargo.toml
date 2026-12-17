@@ -4,6 +4,7 @@ description = "L3 Probe sub-system (#194): the Connector's capture lifecycle, at
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

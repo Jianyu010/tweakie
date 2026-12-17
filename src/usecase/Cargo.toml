@@ -4,6 +4,7 @@ description = "L5 use-case runner: runs the usecases/ tree end to end on a Mac (
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

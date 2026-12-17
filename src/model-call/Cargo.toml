@@ -4,6 +4,7 @@ description = "L3 Agent Bridge: Anthropic Messages API, OpenAI-compatible endpoi
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

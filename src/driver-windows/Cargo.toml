@@ -4,6 +4,7 @@ description = "Windows implementation of the Tweakie OS driver (see docs/windows
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

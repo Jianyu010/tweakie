@@ -4,6 +4,7 @@ description = "L3 Tweaker: routes the agent's act requests to engines behind Gua
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

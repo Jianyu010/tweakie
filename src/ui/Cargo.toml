@@ -4,6 +4,7 @@ description = "The Tweakie tray app: Tauri shell over the OS driver, context cap
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [[bin]]

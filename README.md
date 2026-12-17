@@ -144,3 +144,7 @@ API keys (or Anthropic's sanctioned auth); check Anthropic's terms first.
 
 See [AGENTS.md](AGENTS.md) for the repo's guide. Run `make check-mac` (on a Mac: the scripts tests,
 the layer check and the full Rust build) before opening a PR.
+
+## License
+
+[Apache-2.0](LICENSE).
