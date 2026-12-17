@@ -118,14 +118,28 @@ impl WordContentBackend for FakeContentBackend {
             None => (self.current(), self.start()),
         };
         let offset = (from - origin) as usize;
-        let limit = (end - from) as usize;
-        let text: String = current
-            .chars()
-            .skip(offset)
-            .take((CHUNK_UNITS as usize).min(limit))
-            .collect();
+        let limit = (CHUNK_UNITS as usize).min((end - from) as usize);
+        let mut text = String::new();
+        let mut units = 0usize;
+        for ch in current.chars() {
+            let width = ch.len_utf16();
+            if units + width > offset + limit {
+                break;
+            }
+            if units >= offset {
+                text.push(ch);
+            }
+            units += width;
+        }
         let mut before: String = self.story_before.clone();
-        before.extend(current.chars().take(offset.min(current.chars().count())));
+        let mut prefix = 0usize;
+        for ch in current.chars() {
+            if prefix >= offset {
+                break;
+            }
+            before.push(ch);
+            prefix += ch.len_utf16();
+        }
         let count = before.chars().count();
         let before_story_start = count <= LOOKBACK_UNITS as usize;
         if count > LOOKBACK_UNITS as usize {
@@ -1615,7 +1629,7 @@ fn a_scan_restarts_from_the_requested_start_after_the_target_shrinks() {
     // The scan's second chunk (call 2) sees the target moved left by 100 units, so the requested
     // 3120 lies past the new end 3025 and the backend clamps it there.
     *content.shift_at.lock().unwrap() = Some((2, -100));
-    let (base, text) = reader
+    let scan = reader
         .target_text(
             WordTarget::Selection,
             120,
@@ -1625,12 +1639,12 @@ fn a_scan_restarts_from_the_requested_start_after_the_target_shrinks() {
         )
         .expect("the scan reads")
         .expect("a target");
-    assert_eq!(base, 120);
-    assert!(!text.is_empty(), "the restart keeps the target's text");
-    assert!(text.ends_with("hello"));
+    assert_eq!(scan.base, 120);
+    assert!(!scan.text.is_empty(), "the restart keeps the target's text");
+    assert!(scan.text.ends_with("hello"));
     assert_eq!(
-        utf16_find_all(&text, "hello"),
-        vec![text.encode_utf16().count() as u32 - 5],
+        utf16_find_all(&scan.text, "hello"),
+        vec![scan.text.encode_utf16().count() as u32 - 5],
         "the match is found in the restarted scan"
     );
 }
@@ -1642,7 +1656,7 @@ fn a_body_scan_that_moves_mid_scan_restarts_from_its_window_start() {
     // The body runs 120..10120. The scan starts at 5000 and reads 3000 units; call 2 shifts the
     // body start right by 10, leaving the requested 8000 inside the new bounds.
     *content.shift_at.lock().unwrap() = Some((2, 10));
-    let (base, text) = reader
+    let scan = reader
         .target_text(
             WordTarget::Body,
             5_000,
@@ -1653,10 +1667,71 @@ fn a_body_scan_that_moves_mid_scan_restarts_from_its_window_start() {
         .expect("the scan reads")
         .expect("a body");
     assert_eq!(
-        base, 5_000,
+        scan.base, 5_000,
         "the window start is kept, not the body's own start"
     );
-    assert_eq!(text.encode_utf16().count() as u32, 10_130 - 5_000);
+    assert_eq!(scan.text.encode_utf16().count() as u32, 10_130 - 5_000);
+}
+
+#[test]
+fn a_window_ending_inside_a_surrogate_pair_stops_cleanly() {
+    let content = FakeContentBackend::with("abcd\u{1F600}efgh");
+    let reader = WordContentReader::with_backend(content.clone());
+    // The window ends after four BMP units; the next character is a two-unit surrogate pair
+    // that must not trigger a re-read at end - 1 and a no-progress error.
+    let scan = reader
+        .target_text(WordTarget::Body, 120, 125, None, &common::Cancel::default())
+        .expect("the scan reads")
+        .expect("a body");
+    assert_eq!(scan.base, 120);
+    assert_eq!(scan.text, "abcd");
+}
+
+#[test]
+fn a_backward_scan_covers_the_overlap_tail_of_a_long_slice() {
+    let slice_text = "\u{1F600}".repeat(1_000);
+    let recorded_start = 120 + 262_144;
+    let content = FakeContentBackend::with(&format!("{}{slice_text}", "x".repeat(262_144)));
+    *content.selection_bounds.lock().unwrap() = Some((recorded_start, recorded_start + 2_000));
+    let reader = WordContentReader::with_backend(content.clone());
+    let issued = slice(&reader, None, None);
+    assert_eq!(issued.text.chars().count(), 1_000);
+    let reference = word_ref(&issued.document.id, issued.target, issued.chunk_start);
+    let backend = FakeEditBackend::for_content(&content);
+    let editor = edit::WordEditor::with_backend(backend.clone());
+    // The slice now starts 100 units before the recorded offset, straddling it with a
+    // 2000-unit tail past the 256 K cap.
+    *content.applied.lock().unwrap() = Some(format!(
+        "{}{slice_text}{}",
+        "a".repeat(262_044),
+        "b".repeat(100)
+    ));
+    *content.selection_bounds.lock().unwrap() = Some((264_264, 264_264));
+    let outcome = reader
+        .apply(
+            &word_context(),
+            &editor,
+            &WordContentEdit {
+                reference,
+                op: contracts::EditOp::Replace,
+                value: "world".into(),
+                position: contracts::InsertPosition::Before,
+            },
+            None,
+            &common::Cancel::default(),
+        )
+        .expect("the relocated write");
+    assert!(matches!(outcome, WordContentApply::Applied(_)));
+    let seen = backend
+        .seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the editor saw");
+    assert_eq!(
+        (seen.start, seen.end),
+        (recorded_start - 100, recorded_start - 100 + 2_000)
+    );
 }
 
 #[test]
@@ -1833,6 +1908,45 @@ fn a_target_whose_bounds_change_mid_scan_restarts_from_its_new_start() {
         .clone()
         .expect("the editor saw");
     assert_eq!((seen.start, seen.end), (3120, 3125));
+}
+
+#[test]
+fn a_conflict_window_starting_inside_a_private_key_is_refused_without_echoing_it() {
+    let (reader, content, editor, backend, _, reference) = apply_setup("hello");
+    // The body now starts at 20 and a private key spans the recorded 120; the slice text is
+    // gone, so the conflict window would otherwise start inside the key body.
+    content
+        .start_shift
+        .store((-100i32) as u32, Ordering::SeqCst);
+    let secret = "A".repeat(200);
+    *content.applied.lock().unwrap() = Some(format!(
+        "-----BEGIN PRIVATE KEY-----\n{secret}\n-----END PRIVATE KEY-----"
+    ));
+    let edit = WordContentEdit {
+        reference,
+        op: contracts::EditOp::Replace,
+        value: "world".into(),
+        position: contracts::InsertPosition::Before,
+    };
+    for error in [
+        reader
+            .check(&word_context(), &edit, None, &common::Cancel::default())
+            .unwrap_err(),
+        reader
+            .apply(
+                &word_context(),
+                &editor,
+                &edit,
+                None,
+                &common::Cancel::default(),
+            )
+            .unwrap_err(),
+    ] {
+        assert_eq!(error.kind, IssueKind::Failed);
+        assert!(error.message.contains("private key"));
+        assert!(!error.message.contains(&secret[..40]));
+    }
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
 }
 
 #[test]

@@ -289,6 +289,16 @@ struct IssuedSlice {
     story: i32,
 }
 
+/// One relocation scan's assembled text: the absolute position it starts at, the text, and the
+/// story lookback of its first chunk, so the caller can apply the private-key guard before the
+/// text leaves the module.
+struct ScannedText {
+    base: u32,
+    text: String,
+    before: String,
+    before_story_start: bool,
+}
+
 /// One issued position: document digest, target and chunk start, with the target's bounds at
 /// issue and, for a position returned as a node, the read receipt an apply checks against.
 #[derive(Clone)]
@@ -822,13 +832,14 @@ impl WordContentReader {
         end: u32,
         deadline: Option<Instant>,
         cancel: &common::Cancel,
-    ) -> Result<Option<(u32, String)>, Issue> {
+    ) -> Result<Option<ScannedText>, Issue> {
         let mut start = start;
         for _ in 0..=SCAN_RESTARTS {
             let mut cap = start.saturating_add(SEARCH_CAP_UNITS);
             let mut text = String::new();
             let mut base = start;
             let mut from = start;
+            let mut before: Option<(String, bool)> = None;
             let mut bounds: Option<(u32, u32)> = None;
             let mut restarted = false;
             while from < end && from < cap {
@@ -837,7 +848,12 @@ impl WordContentReader {
                 };
                 if text.is_empty() {
                     base = snapshot.from;
-                    cap = base.saturating_add(SEARCH_CAP_UNITS);
+                    // The chunk allowance past the search cap covers a backward window's
+                    // overlap with the forward window (a slice is at most one chunk wide).
+                    cap = base
+                        .saturating_add(SEARCH_CAP_UNITS)
+                        .saturating_add(CHUNK_UNITS);
+                    before = Some((snapshot.before.clone(), snapshot.before_story_start));
                     bounds = Some((snapshot.start, snapshot.end));
                 } else if snapshot.from != from || bounds != Some((snapshot.start, snapshot.end)) {
                     // The live target moved while it was scanned; restart at the requested
@@ -856,6 +872,7 @@ impl WordContentReader {
                     chunk.pop();
                 }
                 let allowed = end.saturating_sub(snapshot.from);
+                let mut window_end = false;
                 if chunk.encode_utf16().count() as u32 > allowed {
                     let mut used = 0u32;
                     let mut cut = chunk.len();
@@ -868,9 +885,13 @@ impl WordContentReader {
                         used += units;
                     }
                     chunk.truncate(cut);
+                    window_end = true;
                 }
                 let retained = chunk.encode_utf16().count() as u32;
                 if retained == 0 {
+                    if window_end {
+                        break;
+                    }
                     if snapshot.from < snapshot.end && allowed > 0 {
                         return Err(Issue::new(
                             IssueKind::Failed,
@@ -885,14 +906,20 @@ impl WordContentReader {
                 }
                 text.push_str(&chunk);
                 from = snapshot.from.saturating_add(retained);
-                if from >= snapshot.end || from >= end {
+                if window_end || from >= snapshot.end || from >= end {
                     break;
                 }
             }
             if restarted {
                 continue;
             }
-            return Ok(Some((base, text)));
+            let (before, before_story_start) = before.unwrap_or_default();
+            return Ok(Some(ScannedText {
+                base,
+                text,
+                before,
+                before_story_start,
+            }));
         }
         Err(Issue::new(
             IssueKind::Failed,
@@ -989,49 +1016,58 @@ impl WordContentReader {
         // absolute position its text starts at, so a clamped or moved target cannot shift an
         // offset.
         let mut matches: Vec<u32> = Vec::new();
-        let mut current: Option<String> = None;
+        let mut current: Option<ScannedText> = None;
         // Only a live target in the body story shares the body's offsets; a caret moved into a
         // header or text box has its own coordinate space and is judged by its issued story.
         if first.story == edit::BODY_STORY
             && first.end > first.start
-            && let Some((base, text)) =
-                self.target_text(target, first.start, u32::MAX, deadline, cancel)?
+            && let Some(scan) = self.target_text(target, first.start, u32::MAX, deadline, cancel)?
         {
             matches.extend(
-                utf16_find_all(&text, &receipt.raw)
+                utf16_find_all(&scan.text, &receipt.raw)
                     .into_iter()
-                    .map(|offset| base.saturating_add(offset)),
+                    .map(|offset| scan.base.saturating_add(offset)),
             );
         }
-        if let Some((base, text)) =
+        if let Some(scan) =
             self.target_text(WordTarget::Body, recorded_start, u32::MAX, deadline, cancel)?
         {
             matches.extend(
-                utf16_find_all(&text, &receipt.raw)
+                utf16_find_all(&scan.text, &receipt.raw)
                     .into_iter()
-                    .map(|offset| base.saturating_add(offset)),
+                    .map(|offset| scan.base.saturating_add(offset)),
             );
-            current = Some(text);
+            current = Some(scan);
         }
         let back = recorded_start.saturating_sub(RELOCATE_BACK_UNITS);
         // Overlap the forward window by the slice length so a relocated occurrence straddling
         // the recorded offset is still found.
         let back_end = recorded_start.saturating_add(units);
         if back < recorded_start
-            && let Some((base, text)) =
+            && let Some(scan) =
                 self.target_text(WordTarget::Body, back, back_end, deadline, cancel)?
         {
             matches.extend(
-                utf16_find_all(&text, &receipt.raw)
+                utf16_find_all(&scan.text, &receipt.raw)
                     .into_iter()
-                    .map(|offset| base.saturating_add(offset)),
+                    .map(|offset| scan.base.saturating_add(offset)),
             );
         }
         let Some(start) = pick_match(&matches, recorded_start, 0) else {
             let Some(current) = current else {
                 return Ok(Located::Refused(WordContentApply::NoDocument));
             };
-            let (mut text, _) = redact::redact_secrets(&current);
+            // The window can start inside an open private key whose BEGIN lies before it, where
+            // masking cannot see the marker; refuse rather than echo key material.
+            if begins_inside_private_key(&current.before, &current.text, current.before_story_start)
+            {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the node bound falls inside a private key or its header; read a target \
+                     that does not contain it",
+                ));
+            }
+            let (mut text, _) = redact::redact_secrets(&current.text);
             if text.chars().count() > MAX_CONTENT_NODE_CHARS {
                 text = cut_at_node_bound(&text);
             }

@@ -25,11 +25,14 @@
   Offsets are counted from the position each chunk reports, and a target that moves or whose
   bounds change mid-scan restarts the scan from the requested window start (or the target's new
   start when that moved right of it), so a clamped, moved or resized target cannot shift a match
-  or mix chunks from two states; chunks are trimmed to the requested window end. Searches are
-  bounded to 256 K units
-  and linear with overlapping matches; the internal search text is never sent to the model and
-  is not refused by the private-key rule (the conflict's current text is masked by the
-  redactor, and the bounded read's private-key guard still runs on assembled read text), and an
+  or mix chunks from two states; chunks are trimmed to the requested window end, and a window
+  that ends inside a surrogate pair stops cleanly instead of re-reading at the last unit.
+  Searches are bounded to 256 K units plus a chunk's allowance so a backward window's overlap
+  tail is always read, and linear with overlapping matches; the internal search text is never
+  sent to the model and is not refused by the private-key rule, while the conflict's current
+  text is masked by the redactor and refused when the window starts inside an open private key
+  (the scan's lookback shows the key before it, where masking cannot see the marker); the
+  bounded read's private-key guard still runs on assembled read text, and an
   empty chunk over a non-empty span fails as no progress. A zero-length slice is refused again,
   since its hash
   covers only its offset. When the text is gone the apply returns
@@ -60,10 +63,12 @@
   the requested start, a target whose bounds change mid-scan, a body scan restarting from its
   window start, a nearer earlier duplicate winning over
   a farther later one, a header selection not scanned as body offsets, a backward scan stopping
-  at its window over a later private key, text shifted more than
+  at its window over a later private key, a shorter text shifted more than
   8 KiB earlier, collapsed and moved selections, a caret moved into a header, a header-issued
   slice refused, a certificate header split across a fetch chunk, an empty slice refused), the not-found conflict
-  carrying the current text, the private key masked in that conflict, the pre-flight check, the
+  carrying the current text, the private key masked in that conflict, a conflict window
+  starting inside a private key refused, a window ending inside a surrogate pair stopping
+  cleanly, a backward scan covering the overlap tail of a long slice, the pre-flight check, the
   stale issued cell hash, the read-back update and a validation or proposal read leaving a
   sibling cell's hash alone, the proposal's validation port call, and the contract round trip
   without a version. The use-case notes for Word and Excel apply name the
