@@ -1335,6 +1335,11 @@ fn check_passes_an_apply_that_would_write() {
 #[test]
 fn the_nearest_of_repeated_slice_text_is_chosen_and_utf16_offsets_are_counted() {
     assert_eq!(utf16_find_all("hello hello", "hello"), vec![0, 6]);
+    assert_eq!(
+        utf16_find_all("aaaaa", "aaa"),
+        vec![0, 1, 2],
+        "overlapping occurrences are all reported"
+    );
     // A surrogate pair is two UTF-16 units.
     assert_eq!(utf16_find_all("\u{1F600}a\u{1F600}a", "a"), vec![2, 5]);
     assert_eq!(pick_match(&[0, 6], 5, 0), Some(6));

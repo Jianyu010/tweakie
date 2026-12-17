@@ -791,8 +791,28 @@ impl WordContentReader {
             if has_more && chunk.ends_with('\u{FFFD}') {
                 chunk.pop();
             }
+            // The same private-key refusal the bounded read applies to every node it returns.
+            if ends_inside_private_key(&chunk)
+                || begins_inside_private_key(&snapshot.before, &chunk, snapshot.before_story_start)
+            {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "the node bound falls inside a private key or its header; read a target \
+                     that does not contain it",
+                ));
+            }
             let retained = chunk.encode_utf16().count() as u32;
             if retained == 0 {
+                if snapshot.from < snapshot.end {
+                    return Err(Issue::new(
+                        IssueKind::Failed,
+                        format!(
+                            "{} returned no text at the requested position; the read made no \
+                             progress",
+                            self.channel.label()
+                        ),
+                    ));
+                }
                 break;
             }
             text.push_str(&chunk);
@@ -880,17 +900,6 @@ impl WordContentReader {
         else {
             return Ok(Located::Refused(WordContentApply::NoDocument));
         };
-        // The scan skips the bounded read's private-key check, so it runs the same refusal
-        // here rather than letting a target that begins or ends inside a key reach the model.
-        if ends_inside_private_key(&current)
-            || begins_inside_private_key(&first.before, &current, first.before_story_start)
-        {
-            return Err(Issue::new(
-                IssueKind::Failed,
-                "the node bound falls inside a private key or its header; read a target that \
-                 does not contain it",
-            ));
-        }
         let matches = utf16_find_all(&current, &receipt.raw);
         let Some(offset) = pick_match(&matches, recorded_start, first.start) else {
             let (mut text, _) = redact::redact_secrets(&current);
@@ -1050,23 +1059,56 @@ enum Located {
     Refused(WordContentApply),
 }
 
-/// Every UTF-16 offset in `haystack` where `needle` starts. Word positions count UTF-16 units,
-/// so the offsets are counted the same way.
+/// Every UTF-16 offset in `haystack` where `needle` starts, overlapping occurrences included.
+/// Word positions count UTF-16 units, so the offsets are counted the same way.
 fn utf16_find_all(haystack: &str, needle: &str) -> Vec<u32> {
     if needle.is_empty() {
         return Vec::new();
     }
     let mut found = Vec::new();
-    let mut matches = haystack.match_indices(needle).peekable();
+    let mut matches = kmp_matches(haystack, needle).into_iter().peekable();
     let mut units = 0u32;
     for (at, ch) in haystack.char_indices() {
-        while matches.peek().is_some_and(|&(byte, _)| byte == at) {
+        while matches.peek() == Some(&at) {
             found.push(units);
             matches.next();
         }
         units += ch.len_utf16() as u32;
     }
     found
+}
+
+/// Byte offsets of every occurrence of `needle` in `haystack`, overlapping ones included, in
+/// linear time. Both are valid UTF-8, so every byte match starts and ends on a char boundary.
+fn kmp_matches(haystack: &str, needle: &str) -> Vec<usize> {
+    let hay = haystack.as_bytes();
+    let pat = needle.as_bytes();
+    let mut prefix = vec![0usize; pat.len()];
+    let mut j = 0;
+    for i in 1..pat.len() {
+        while j > 0 && pat[i] != pat[j] {
+            j = prefix[j - 1];
+        }
+        if pat[i] == pat[j] {
+            j += 1;
+        }
+        prefix[i] = j;
+    }
+    let mut hits = Vec::new();
+    let mut j = 0;
+    for (i, &byte) in hay.iter().enumerate() {
+        while j > 0 && byte != pat[j] {
+            j = prefix[j - 1];
+        }
+        if byte == pat[j] {
+            j += 1;
+        }
+        if j == pat.len() {
+            hits.push(i + 1 - pat.len());
+            j = prefix[j - 1];
+        }
+    }
+    hits
 }
 
 /// The occurrence closest to the offset the read recorded; the earliest wins a tie. `matches`

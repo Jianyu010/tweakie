@@ -438,6 +438,22 @@ impl ExcelContentReader {
         deadline: Option<Instant>,
         cancel: &Cancel,
     ) -> Result<ExcelContentRead, Issue> {
+        self.read_inner(context, target, reference, cursor, deadline, cancel, true)
+    }
+
+    /// One page read. `remember` is false for a validation read, which must not refresh the
+    /// issued hashes of sibling cells the model did not see.
+    #[allow(clippy::too_many_arguments)]
+    fn read_inner(
+        &self,
+        context: &ReaderContext,
+        target: Option<ExcelTarget>,
+        reference: Option<&str>,
+        cursor: Option<&str>,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+        remember: bool,
+    ) -> Result<ExcelContentRead, Issue> {
         if office_app(context) != Some(OfficeApp::Excel) {
             return Ok(ExcelContentRead::NotExcel);
         }
@@ -615,27 +631,29 @@ impl ExcelContentReader {
         };
         let cursor =
             cursor_position.map(|(row, col)| excel_cursor(target, &snapshot.sheet, row, col));
-        for (cell, hash) in snapshot.cells[..nodes.len()].iter().zip(&hashes) {
-            self.remember(
-                &current_digest,
-                target,
-                &snapshot.sheet,
-                cell.row,
-                cell.col,
-                bounds,
-                Some(hash),
-            );
-        }
-        if let Some((row, col)) = cursor_position {
-            self.remember(
-                &current_digest,
-                target,
-                &snapshot.sheet,
-                row,
-                col,
-                bounds,
-                None,
-            );
+        if remember {
+            for (cell, hash) in snapshot.cells[..nodes.len()].iter().zip(&hashes) {
+                self.remember(
+                    &current_digest,
+                    target,
+                    &snapshot.sheet,
+                    cell.row,
+                    cell.col,
+                    bounds,
+                    Some(hash),
+                );
+            }
+            if let Some((row, col)) = cursor_position {
+                self.remember(
+                    &current_digest,
+                    target,
+                    &snapshot.sheet,
+                    row,
+                    col,
+                    bounds,
+                    None,
+                );
+            }
         }
         if nodes.is_empty() && cursor.is_none() {
             return Ok(ExcelContentRead::Empty);
@@ -769,8 +787,17 @@ impl ExcelContentReader {
             ));
         };
         // A target whose bounds moved is a refusal, not a read failure: the apply's contract is
-        // one `NotDone` channel for every kind of move.
-        let read = match self.read(context, None, Some(&edit.reference), None, deadline, cancel) {
+        // one `NotDone` channel for every kind of move. The validation read does not refresh the
+        // issued hashes of cells the model did not see.
+        let read = match self.read_inner(
+            context,
+            None,
+            Some(&edit.reference),
+            None,
+            deadline,
+            cancel,
+            false,
+        ) {
             Ok(read) => read,
             Err(issue) if is_ref_target_moved(&issue) => {
                 return Ok(PreparedExcel::Refused(ExcelContentApply::NotDone(
@@ -818,16 +845,6 @@ impl ExcelContentReader {
             )));
         }
         if cell.version.target_hash.0 != issued_hash {
-            // The pre-flight read refreshed the entry with the new content; put the stale hash
-            // back so the same ref keeps failing until a read hands out a new one.
-            self.set_issued_hash(
-                &ref_digest,
-                ref_target,
-                &ref_sheet,
-                ref_row,
-                ref_col,
-                &issued_hash,
-            );
             return Ok(PreparedExcel::Refused(ExcelContentApply::NotDone(
                 ExcelEditReason::TargetChanged,
             )));
@@ -1772,6 +1789,30 @@ mod tests {
             ExcelContentApply::Applied(_)
         ));
         assert_eq!(edit_backend.edits().len(), 2);
+    }
+
+    #[test]
+    fn a_validation_read_does_not_refresh_a_sibling_cells_issued_hash() {
+        let before = snapshot(&[(1, 1, "alpha"), (2, 1, "beta")], None, (1, 1, 2, 1));
+        let changed = snapshot(&[(1, 1, "alpha"), (2, 1, "changed")], None, (1, 1, 2, 1));
+        let backend = FakeExcel::new(vec![Some(before), Some(changed.clone()), Some(changed)]);
+        let reader = ExcelContentReader::with_backend(backend);
+        let page = cells(read(&reader, None, None, None).unwrap());
+        let a1 = page.nodes[0].clone();
+        let a2 = page.nodes[1].clone();
+        let edit_backend = FakeEdit::new(ExcelEditOutcome::Applied(edit_receipt(Some(
+            "sha1:written",
+        ))));
+        let editor = ExcelEditor::with_backend(edit_backend);
+        assert!(matches!(
+            apply(&reader, &editor, &edit_for(&a1, "new")),
+            ExcelContentApply::Applied(_)
+        ));
+        assert_eq!(
+            apply(&reader, &editor, &edit_for(&a2, "new")),
+            ExcelContentApply::NotDone(ExcelEditReason::TargetChanged),
+            "the sibling's stale ref stays refused after an internal read of the page"
+        );
     }
 
     #[test]

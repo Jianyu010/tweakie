@@ -711,6 +711,7 @@ impl ContentTools {
                         proposals.invalidate(version);
                     }
                     proposals.invalidate_reference(&applied.reference);
+                    proposals.invalidate_reference(&reference);
                 }
                 let text = apply_receipt(applied, op, position, proposal_id.as_deref());
                 let mut issues = Vec::new();
