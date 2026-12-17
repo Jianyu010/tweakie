@@ -190,6 +190,49 @@ fn scan_windows(
     })
 }
 
+/// The frontmost layer-0 window that is not Tweakie's own, as its owner pid and window name:
+/// the app the user was in before focus returned to Tweakie's panel (#605). Read-only and
+/// needs no Screen Recording permission.
+pub fn app_behind_own() -> Option<(i32, Option<String>)> {
+    autoreleasepool(|_| {
+        let options =
+            CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+        let raw_list = CGWindowListCopyWindowInfo(options, kCGNullWindowID)?;
+        // SAFETY: CGWindowListCopyWindowInfo returns a CFArray of CFDictionary<CFString, CFType>.
+        let list: &CFArray<CFDictionary<CFString, CFType>> = unsafe { raw_list.cast_unchecked() };
+        let own_pid = std::process::id() as i32;
+        for dict in list.iter() {
+            // SAFETY: reading immutable CoreGraphics dictionary keys.
+            let layer = dict_i64(&dict, unsafe { kCGWindowLayer }).unwrap_or(-1);
+            if layer != 0 {
+                continue;
+            }
+            let alpha = dict_f64(&dict, unsafe { kCGWindowAlpha }).unwrap_or(1.0);
+            if alpha <= 0.05 {
+                continue;
+            }
+            let Some(pid) =
+                dict_i64(&dict, unsafe { kCGWindowOwnerPID }).and_then(|p| i32::try_from(p).ok())
+            else {
+                continue;
+            };
+            if pid == own_pid {
+                continue;
+            }
+            let Some((_, _, width, height)) = dict_bounds(&dict) else {
+                continue;
+            };
+            if width < 160.0 || height < 120.0 {
+                continue;
+            }
+            let title =
+                dict_string(&dict, unsafe { kCGWindowName }).filter(|t| !t.trim().is_empty());
+            return Some((pid, title));
+        }
+        None
+    })
+}
+
 /// Lists visible layer-0 regular application windows in front-to-back Z-order via CoreGraphics
 /// `CGWindowListCopyWindowInfo`. Requires no Screen Recording permission, excludes desktop
 /// wallpaper/system overlays and Tweakie's own windows, and redacts `app`/`title` to `None`

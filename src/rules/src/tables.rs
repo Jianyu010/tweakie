@@ -274,6 +274,7 @@ fn validate_proactive(p: &ProactiveRules, v: &mut Violations) {
             20,
         ),
         ("proactive.dedup-topic-mins", p.dedup_topic_mins, 0, 60),
+        ("proactive.look-refresh-ms", p.look_refresh_ms, 0, 10_000),
     ] {
         if !(min..=max).contains(&value) {
             v.push(name, format!("must be in {min}..={max} (got {value})"));
@@ -573,6 +574,9 @@ pub struct ProactiveRules {
     pub recent_activity_tokens: TextBudget,
     /// Whether an image may be sent, and when. Default fallback.
     pub image_consent: ImageConsent,
+    /// Shortest gap between look refreshes when focus returns to the open panel; 0 disables
+    /// them. Default 500 ms (range 0–10 000).
+    pub look_refresh_ms: u64,
 }
 
 impl Default for ProactiveRules {
@@ -596,6 +600,7 @@ impl Default for ProactiveRules {
             text_floor_tokens: DEFAULT_TEXT_FLOOR,
             recent_activity_tokens: DEFAULT_RECENT_ACTIVITY_TOKENS,
             image_consent: ImageConsent::Fallback,
+            look_refresh_ms: 500,
         }
     }
 }
@@ -738,6 +743,25 @@ mod tests {
     }
 
     #[test]
+    fn look_refresh_ms_must_be_in_range() {
+        let mut set = RuleSet::default();
+        set.proactive.look_refresh_ms = 10_001;
+        assert!(
+            set.violations()
+                .iter()
+                .any(|violation| violation.key == "proactive.look-refresh-ms")
+        );
+        set.proactive.look_refresh_ms = 0;
+        assert!(
+            set.violations()
+                .iter()
+                .all(|violation| violation.key != "proactive.look-refresh-ms"),
+            "0 disables the refresh and is valid"
+        );
+        assert!(set.violations().is_empty());
+    }
+
+    #[test]
     fn proactive_defaults_match_the_frozen_table() {
         let p = ProactiveRules::default();
         assert!(!p.enabled);
@@ -758,6 +782,7 @@ mod tests {
         assert_eq!(p.text_floor_tokens.tokens(), 200);
         assert_eq!(p.recent_activity_tokens.tokens(), 300);
         assert_eq!(p.image_consent, ImageConsent::Fallback);
+        assert_eq!(p.look_refresh_ms, 500);
         assert_eq!(p.event_window_secs(), 1_800, "30 min is the floor");
         let long = ProactiveRules {
             look_every_secs: 3_600,

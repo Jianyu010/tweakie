@@ -7,9 +7,9 @@
 //! matching macOS. A `ScreenshotRequest::cursor_crop` is taken from the same full-resolution
 //! frame, so one capture yields both images (ADR-0003).
 //!
-//! Tweakie's own windows are marked `WDA_EXCLUDEFROMCAPTURE` before the capture. The call is best
-//! effort: it needs Windows 10 2004 or later, and the ask flow also captures before showing the
-//! panel, so older systems still produce a useful image.
+//! Tweakie's own windows are marked `WDA_EXCLUDEFROMCAPTURE` before the capture. Since the
+//! capture runs at submit, with the panel possibly in front (#605), any visible own window that
+//! cannot be excluded (Windows before 10 2004) fails the capture: the panel is never captured.
 //!
 //! Hardware D3D11 comes first with a WARP fallback. `E_ACCESSDENIED` is a real permission block and
 //! maps to `PermissionDenied`; every other failure is an `Os` note with a short message.
@@ -82,7 +82,7 @@ pub(crate) fn screenshot(
     let (monitor, monitor_rect) = screen::monitor_rect(request.display)
         .ok_or_else(|| os("screenshot", "no monitor to capture".into()))?;
 
-    exclude_own_windows();
+    exclude_own_windows()?;
     ensure_winrt();
 
     // Snapshot the windows on both sides of the frame and mask both, so a window that closes or
@@ -176,22 +176,40 @@ fn ensure_winrt() {
     }
 }
 
-/// Hide Tweakie's own top-level windows from capture. Best effort; the ask flow also captures
-/// before the panel appears.
-fn exclude_own_windows() {
-    // SAFETY: the callback only reads window state and sets a display affinity on our own windows.
+/// Hide Tweakie's own top-level windows from capture. Fails when a visible own window cannot be
+/// excluded (Windows before 10 2004), so the capture does not include the panel (#605).
+fn exclude_own_windows() -> Result<()> {
+    let mut excluded = true;
+    // SAFETY: the callback only reads window state and sets a display affinity on our own windows;
+    // `excluded` outlives the enumeration.
     unsafe {
-        let _ = EnumWindows(Some(exclude_window), LPARAM(0));
+        let _ = EnumWindows(
+            Some(exclude_window),
+            LPARAM((&mut excluded as *mut bool) as isize),
+        );
     }
+    if !excluded {
+        return Err(os(
+            "screenshot",
+            "own windows cannot be excluded from capture".into(),
+        ));
+    }
+    Ok(())
 }
 
-unsafe extern "system" fn exclude_window(window: HWND, _: LPARAM) -> BOOL {
+unsafe extern "system" fn exclude_window(window: HWND, excluded: LPARAM) -> BOOL {
     let mut pid = 0u32;
     // SAFETY: `pid` is a valid out-pointer.
     unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
     if pid == std::process::id() && unsafe { IsWindowVisible(window) }.as_bool() {
-        // SAFETY: best effort; older Windows builds do not support this affinity.
-        let _ = unsafe { SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE) };
+        // SAFETY: `excluded` points to the caller's live bool; older Windows builds do not
+        // support this affinity.
+        if unsafe { SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE) }.is_err() {
+            // SAFETY: the pointer is the caller's `excluded` bool, live for the enumeration.
+            if let Some(excluded) = unsafe { (excluded.0 as *mut bool).as_mut() } {
+                *excluded = false;
+            }
+        }
     }
     TRUE
 }

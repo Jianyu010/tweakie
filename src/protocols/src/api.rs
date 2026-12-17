@@ -74,7 +74,9 @@ pub use crate::readers::{
     context_from_capture, dirty_marker, freshness_for, issue_kind_name, read_reader_context,
 };
 pub use crate::sensors::{
-    capture_context, capture_context_traced, capture_context_with_binding_traced,
+    capture_context, capture_context_behind_own_traced,
+    capture_context_deferred_with_binding_traced, capture_context_traced,
+    capture_context_with_binding_traced,
 };
 pub use crate::ui_tree::{
     render_node_detail, render_snapshot_line, render_snapshot_tree, ui_tree_evidence,

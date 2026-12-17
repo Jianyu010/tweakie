@@ -474,7 +474,12 @@
             <div class="field-input"><input id="q-text-floor" type="number" min="0" max="600" step="50" data-default="200" data-field="textFloorTokens" data-group="ask" data-rule-key="proactive.text-floor-tokens"></div>
             <div class="field-note" data-i18n="settings.model.question-sends.floor-note">Only used with “When the text is thin”.</div>
           </div>
-          <div class="card-note" data-i18n="settings.model.question-sends.note">A question carries at most one screenshot: the current screen. Earlier screens travel as text. “Never send” means no screenshot is attached to the question, not that nothing was captured for it.</div>
+          <div class="field">
+            <label for="q-look-refresh" data-i18n="settings.model.question-sends.look-refresh">Refresh the look after switching back (ms)</label>
+            <div class="field-input"><input id="q-look-refresh" type="number" min="0" max="10000" step="100" data-default="500" data-field="lookRefreshMs" data-group="ask" data-rule-key="proactive.look-refresh-ms"></div>
+            <div class="field-note" data-i18n="settings.model.question-sends.look-refresh-note">Shortest gap between look refreshes when you return to the open panel. 0 turns them off.</div>
+          </div>
+          <div class="card-note" data-i18n="settings.model.question-sends.note">A question carries at most one screenshot: the current screen, taken when you press Send with Tweakie’s own windows left out. Earlier screens travel as text. “Never send” means no screenshot is taken at all.</div>
           <div class="save-bar">
             <span id="question-sends-status" class="status" data-status></span>
             <span class="form-state" data-form-state></span>

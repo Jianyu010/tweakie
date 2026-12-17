@@ -106,6 +106,10 @@ impl OsDriver for WindowsDriver {
         process::focused_app()
     }
 
+    fn app_behind_own(&self) -> Result<FocusedApp> {
+        process::app_behind_own()
+    }
+
     // A reader's live handle is validated at expand time: the pid must still name a running
     // process (an exit time catches a process object another handle keeps alive, and the
     // creation stamp catches reuse) and the window must still exist and belong to that pid

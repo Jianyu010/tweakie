@@ -11,6 +11,7 @@ mod commands;
 mod companion;
 mod export;
 mod i18n;
+mod look_refresh;
 mod proactive;
 mod reader_job;
 mod settings;
@@ -28,7 +29,7 @@ use ambient_rt::api::{
     ModelMode, ModelRouter, PanelState, Poll, PollReason, PostTail, Session, Tails, ToolMetrics,
     WindowFrame, current_body_hash, focus_started_at, system_proxy,
 };
-use contracts::{AttentionTail, ModelRouteKind, OutputGrade, ScreenRect};
+use contracts::{AttentionTail, Issue, ModelRouteKind, OutputGrade, ScreenRect, TextBudget};
 use driver::{DisplayId, DriverError, HotKey, HotKeyId, InputEvent, Key, Modifiers, OsDriver};
 use engines::api::Engines;
 use guard::api::{AuditLog, Guard, PolicyStore};
@@ -213,6 +214,8 @@ pub struct App {
     /// The look's reader read still running; submit joins it instead of reading a second time
     /// once the panel is frontmost (spec §3.0).
     pub reader_job: Mutex<Option<Arc<ReaderJob>>>,
+    /// The focus-return look refresh's minimum-interval state (#605).
+    pub look_refresh: look_refresh::LookRefresh,
     pub task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     /// The in-memory recent-activity buffer (ADR-0003); runs only while the setting is on.
     pub recorder: Arc<Recorder>,
@@ -744,6 +747,7 @@ impl App {
         self.recorder.set_allowed_apps(allowed);
         if self.driver.capture_policy_revision() != before {
             self.cancel_tails();
+            self.look_refresh.discard();
             self.cancel_tools();
             self.evidence_cache.clear();
             lock(&self.session).clear_for_policy_change();
@@ -987,6 +991,7 @@ fn open_ask(app: AppHandle, open: AskOpen) {
         // A new ask starts a new conversation: no tail from the previous one carries over.
         let policy_revision = state.driver.capture_policy_revision();
         state.cancel_tails();
+        state.look_refresh.new_look();
         // The conversation is being replaced: stop its tools before the capture below, so a pump
         // that is still running cannot dispatch an act for the old ask meanwhile.
         state.cancel_tools();
@@ -1043,10 +1048,12 @@ fn open_ask(app: AppHandle, open: AskOpen) {
                     Some((address, token, policy)) => {
                         probe::api::ProbeSense::new(address, token, policy, &*driver)
                             .with_activity_limits(activity_limits)
+                            .without_screenshot()
                             .capture_scene(&mut snapshot, &mut |_| {})
                     }
                     None => probe::api::LocalSense::new(&*driver)
                         .with_activity_limits(activity_limits)
+                        .without_screenshot()
                         .capture_scene(&mut snapshot, &mut |_| {}),
                 };
                 // A refused look stops every sensor, the body reads included: reading the
@@ -1150,53 +1157,10 @@ fn open_ask(app: AppHandle, open: AskOpen) {
         }
         // The payload is assembled from the same capture (spec §2). The request still reads the
         // packet in S3-5a; the panel's status line reads the payload, and the readers fill its
-        // one text part as the read finishes.
+        // one text part as the read finishes. The screenshot is taken at submit, only when the
+        // ask sends an image (#605), so the look carries no image yet.
         let clip = clip.unwrap_or_default();
-        let payload = {
-            let media = ambient_rt::api::media_port(Arc::clone(&state.media));
-            // The loaded rule table supplies the text floor and the image consent. The app gate
-            // is the same allowlist the Recorder enforces (#417): an app it cannot vouch for
-            // has its screenshot refused before the store.
-            let rules = lock(&state.rules).clone();
-            let app_allowed = context
-                .app_id
-                .as_deref()
-                .is_some_and(|id| state.capture_allows(id));
-            let capture = probe::api::CapturePolicy {
-                paused: false,
-                app_excluded: !app_allowed,
-                frontmost_app: context.app_id.as_deref(),
-            };
-            // `never` does not store the capture's bytes at all. The in-memory snapshot is still
-            // taken for the shared capture path; gating that itself is a separate Probe change.
-            let (image, image_issues) =
-                if rules.proactive.image_consent == contracts::ImageConsent::Never {
-                    (None, Vec::new())
-                } else {
-                    probe::api::image_part(
-                        &context,
-                        &*media,
-                        &capture,
-                        probe::api::dialogue_image_reason(
-                            None,
-                            rules.proactive.text_floor_tokens,
-                            false,
-                        ),
-                        rules.proactive.image_consent,
-                        probe::api::SCREENSHOT_TTL,
-                    )
-                };
-            let mut payload = probe::api::assemble_payload(&context, &clip, None, image);
-            // A store that refuses the put would otherwise be silent: the request still attaches
-            // the packet's screenshot in S3-5a, so the panel must be able to say why the payload
-            // has no image of its own.
-            for issue in &image_issues {
-                if !payload.sensors.capture_issues.contains(&issue.message) {
-                    payload.sensors.capture_issues.push(issue.message.clone());
-                }
-            }
-            payload
-        };
+        let payload = probe::api::assemble_payload(&context, &clip, None, None);
         // A bubble's continuation keeps the observation it was opened from as that turn's
         // history-safe description (no screenshot bytes), never as a user question. The next
         // question still sends the full capture with the conversation.
@@ -1230,101 +1194,118 @@ fn open_ask(app: AppHandle, open: AskOpen) {
         // frontmost and a second look would be refused (spec §3.0).
         if !refused && !state.readers.is_empty() {
             let dialogue_body = lock(&state.rules).proactive.dialogue_body_tokens;
-            let job = ReaderJob::start(
-                Arc::clone(&state.readers),
+            install_reader_job(
+                &app,
+                &state,
                 reader_context,
                 reader_context_issues,
                 dialogue_body,
             );
-            *lock(&state.reader_job) = Some(Arc::clone(&job));
-            // A read that outlives the completion task's wait still has to end `reading…`, and
-            // only an emitted state does that. The worker runs this right after it stores, but
-            // the emit must come after the read reaches the payload: before that the panel
-            // would show `Body 0` for a read it already has. A reader part submit's ladder
-            // already wrote is kept; the notice fills an empty one only.
-            let finished = Arc::downgrade(&job);
-            let finished_handle = app.clone();
-            job.on_finished(move || {
-                let Some(current) = finished.upgrade() else {
-                    return;
-                };
-                let state = finished_handle.state::<App>();
-                let slot = lock(&state.reader_job);
-                if !slot.as_ref().is_some_and(|job| Arc::ptr_eq(job, &current)) {
-                    return;
-                }
-                let rules = lock(&state.rules).clone();
-                let supports_images = lock(&state.provider)
-                    .as_ref()
-                    .is_some_and(|provider| provider.supports_images());
-                let mut session = lock(&state.session);
-                let applied = if let Some(payload) = session.payload_mut()
-                    && payload.reader.is_none()
-                    && let Some(read) = current.try_take()
-                {
-                    reader_job::apply_read(payload, &read, &rules, supports_images);
-                    Some(read.issues)
-                } else {
-                    None
-                };
-                if let Some(issues) = applied {
-                    session.note_reader_issues(&issues);
-                }
-                drop(session);
-                drop(slot);
-                commands::emit_panel(&finished_handle);
-            });
-            let handle = app.clone();
-            let wait = Arc::clone(&job);
-            let current = Arc::clone(&job);
-            tauri::async_runtime::spawn(async move {
-                let read = tauri::async_runtime::spawn_blocking(move || {
-                    wait.join_with_grace(LATE_READ_GRACE)
-                })
-                .await
-                .ok()
-                .flatten();
-                let Some(read) = read else {
-                    // A read that lands just past the grace still changes `reading`; emit once
-                    // more so the status line can leave `Body reading…` before the next look.
-                    commands::emit_panel(&handle);
-                    return;
-                };
-                let state = handle.state::<App>();
-                // Only the conversation this look opened still wants its read: a new look, a
-                // resume or a cancel has taken the slot by now. The slot is held across the
-                // payload write, so a look started between the check and the write cannot
-                // receive this one's reader part (#354 review F4).
-                let slot = lock(&state.reader_job);
-                if !slot.as_ref().is_some_and(|job| Arc::ptr_eq(job, &current)) {
-                    return;
-                }
-                let rules = lock(&state.rules).clone();
-                let supports_images = lock(&state.provider)
-                    .as_ref()
-                    .is_some_and(|provider| provider.supports_images());
-                let mut session = lock(&state.session);
-                // A reader part the ladder wrote is the one the hunt used for this ask; a
-                // grace-caught pre-read must not replace it behind the model's back.
-                let applied = if let Some(payload) = session.payload_mut()
-                    && payload.reader.is_none()
-                {
-                    reader_job::apply_read(payload, &read, &rules, supports_images);
-                    true
-                } else {
-                    false
-                };
-                if applied {
-                    session.note_reader_issues(&read.issues);
-                }
-                drop(session);
-                drop(slot);
-                commands::emit_panel(&handle);
-            });
         }
         drop(change);
         drop(save);
         show_panel_with_prefill(&app, prefill);
+    });
+}
+
+/// Starts the look's reader read and installs the result into `session.payload` when it lands.
+/// Shared by the open capture and the focus-return refresh (#605).
+pub(crate) fn install_reader_job(
+    app: &AppHandle,
+    state: &App,
+    reader_context: protocols::api::ReaderContext,
+    reader_context_issues: Vec<Issue>,
+    dialogue_body: TextBudget,
+) {
+    let job = ReaderJob::start(
+        Arc::clone(&state.readers),
+        reader_context,
+        reader_context_issues,
+        dialogue_body,
+    );
+    *lock(&state.reader_job) = Some(Arc::clone(&job));
+    // A read that outlives the completion task's wait still has to end `reading…`, and
+    // only an emitted state does that. The worker runs this right after it stores, but
+    // the emit must come after the read reaches the payload: before that the panel
+    // would show `Body 0` for a read it already has. A reader part submit's ladder
+    // already wrote is kept; the notice fills an empty one only.
+    let finished = Arc::downgrade(&job);
+    let finished_handle = app.clone();
+    job.on_finished(move || {
+        let Some(current) = finished.upgrade() else {
+            return;
+        };
+        let state = finished_handle.state::<App>();
+        let slot = lock(&state.reader_job);
+        if !slot.as_ref().is_some_and(|job| Arc::ptr_eq(job, &current)) {
+            return;
+        }
+        let rules = lock(&state.rules).clone();
+        let supports_images = lock(&state.provider)
+            .as_ref()
+            .is_some_and(|provider| provider.supports_images());
+        let mut session = lock(&state.session);
+        let applied = if let Some(payload) = session.payload_mut()
+            && payload.reader.is_none()
+            && let Some(read) = current.try_take()
+        {
+            reader_job::apply_read(payload, &read, &rules, supports_images);
+            Some(read.issues)
+        } else {
+            None
+        };
+        if let Some(issues) = applied {
+            session.note_reader_issues(&issues);
+        }
+        drop(session);
+        drop(slot);
+        commands::emit_panel(&finished_handle);
+    });
+    let handle = app.clone();
+    let wait = Arc::clone(&job);
+    let current = Arc::clone(&job);
+    tauri::async_runtime::spawn(async move {
+        let read =
+            tauri::async_runtime::spawn_blocking(move || wait.join_with_grace(LATE_READ_GRACE))
+                .await
+                .ok()
+                .flatten();
+        let Some(read) = read else {
+            // A read that lands just past the grace still changes `reading`; emit once
+            // more so the status line can leave `Body reading…` before the next look.
+            commands::emit_panel(&handle);
+            return;
+        };
+        let state = handle.state::<App>();
+        // Only the conversation this look opened still wants its read: a new look, a
+        // resume or a cancel has taken the slot by now. The slot is held across the
+        // payload write, so a look started between the check and the write cannot
+        // receive this one's reader part (#354 review F4).
+        let slot = lock(&state.reader_job);
+        if !slot.as_ref().is_some_and(|job| Arc::ptr_eq(job, &current)) {
+            return;
+        }
+        let rules = lock(&state.rules).clone();
+        let supports_images = lock(&state.provider)
+            .as_ref()
+            .is_some_and(|provider| provider.supports_images());
+        let mut session = lock(&state.session);
+        // A reader part the ladder wrote is the one the hunt used for this ask; a
+        // grace-caught pre-read must not replace it behind the model's back.
+        let applied = if let Some(payload) = session.payload_mut()
+            && payload.reader.is_none()
+        {
+            reader_job::apply_read(payload, &read, &rules, supports_images);
+            true
+        } else {
+            false
+        };
+        if applied {
+            session.note_reader_issues(&read.issues);
+        }
+        drop(session);
+        drop(slot);
+        commands::emit_panel(&handle);
     });
 }
 
@@ -2667,11 +2648,15 @@ fn start_companion_loop(app: AppHandle) {
         });
         let focus_watch = app.state::<App>().driver.watch_focus({
             let wake = geometry_wake.clone();
+            let focus_handle = app.clone();
             Arc::new(move |pid| {
                 // A foreground change to Tweakie's own window moves nothing that
                 // `visible_windows` lists; the geometry watch already skips own-process
-                // events, and this keeps the focus-driven wake as restricted.
-                if pid != Some(std::process::id()) {
+                // events, and this keeps the focus-driven wake as restricted. Focus returning
+                // to Tweakie's own window is where the open panel refreshes its look (#605).
+                if pid == Some(std::process::id()) {
+                    look_refresh::focus_returned(&focus_handle);
+                } else {
                     wake.wake();
                 }
             })
@@ -3564,6 +3549,7 @@ fn start_companion_loop(app: AppHandle) {
 pub fn hide_panel(app: &AppHandle) {
     let state = app.state::<App>();
     state.cancel_tails();
+    state.look_refresh.discard();
     state.cancel_tools();
     commands::abort_task(&state);
     lock(&state.session).cancel();
@@ -4067,6 +4053,7 @@ fn main() {
                 media: Arc::new(Mutex::new(MediaManager::new(media_base))),
                 readers,
                 reader_job: Mutex::new(None),
+                look_refresh: look_refresh::LookRefresh::new(),
                 task: Mutex::new(None),
                 recorder,
                 tails,

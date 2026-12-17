@@ -353,7 +353,7 @@ unsafe extern "system" fn collect_visible(window: HWND, param: LPARAM) -> BOOL {
 
 /// The desktop and the shell's own windows are always-present full-screen or edge surfaces, not
 /// application windows. They would otherwise dominate occlusion geometry without being "apps".
-fn is_system_window(window: HWND) -> bool {
+pub(crate) fn is_system_window(window: HWND) -> bool {
     // SAFETY: no arguments; returns the shell's desktop window or null.
     let shell = unsafe { GetShellWindow() };
     if !shell.0.is_null() && window == shell {
@@ -378,7 +378,7 @@ fn window_class(window: HWND) -> Option<String> {
     (length > 0).then(|| String::from_utf16_lossy(&buffer[..length as usize]))
 }
 
-fn is_cloaked(window: HWND) -> bool {
+pub(crate) fn is_cloaked(window: HWND) -> bool {
     let mut cloaked = 0u32;
     // SAFETY: `cloaked` is a valid out-pointer of the size the attribute expects.
     let ok = unsafe {

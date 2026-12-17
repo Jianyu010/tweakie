@@ -32,8 +32,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
     GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{BOOL, HRESULT, PCWSTR, PWSTR};
 
@@ -45,7 +45,58 @@ pub(crate) fn focused_app() -> Result<FocusedApp> {
     if window.0.is_null() {
         return Err(os("focused_app", "no foreground window".into()));
     }
+    focused_app_at(window)
+}
 
+/// The first visible app window behind Tweakie's own, in Z-order (#605): what the user was in
+/// before focus returned to the panel.
+pub(crate) fn app_behind_own() -> Result<FocusedApp> {
+    let mut search = BehindSearch {
+        own: std::process::id(),
+        found: None,
+    };
+    // SAFETY: the callback only touches `search` during this synchronous enumeration.
+    let _ = unsafe {
+        EnumWindows(
+            Some(collect_behind),
+            LPARAM(&mut search as *mut BehindSearch as isize),
+        )
+    };
+    match search.found {
+        Some(window) => focused_app_at(window),
+        None => Err(os("app_behind_own", "no app window behind Tweakie".into())),
+    }
+}
+
+struct BehindSearch {
+    own: u32,
+    found: Option<HWND>,
+}
+
+unsafe extern "system" fn collect_behind(window: HWND, param: LPARAM) -> BOOL {
+    // SAFETY: `app_behind_own` passes a live `BehindSearch` that outlives the synchronous
+    // enumeration.
+    let search = unsafe { &mut *(param.0 as *mut BehindSearch) };
+    // SAFETY: plain state queries on the enumerated window; no borrowed state.
+    if !unsafe { IsWindowVisible(window) }.as_bool() || unsafe { IsIconic(window) }.as_bool() {
+        return BOOL(1);
+    }
+    let owner = window_owner(window);
+    if owner == 0 || owner == search.own {
+        return BOOL(1);
+    }
+    let style = unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32;
+    if style & WS_EX_TOOLWINDOW.0 != 0
+        || crate::screen::is_system_window(window)
+        || crate::screen::is_cloaked(window)
+    {
+        return BOOL(1);
+    }
+    search.found = Some(window);
+    BOOL(0)
+}
+
+fn focused_app_at(window: HWND) -> Result<FocusedApp> {
     let title = window_title(window);
     let display = crate::screen::window_display(window);
     let mut foreground_pid = 0u32;

@@ -2784,6 +2784,7 @@ impl ProbeService for DaemonService {
             screen: None,
             issues: vec![issue],
             live: None,
+            screenshot_display: None,
         };
         // One freeze at a time: the policy must not change between applying it and the capture
         // that has to honour it.
@@ -2805,7 +2806,12 @@ impl ProbeService for DaemonService {
         // once the body and its rule table are known.
         // The capture also samples the process/window binding, so the client's readers can keep
         // reading this window after its own panel takes focus (#418).
-        let scene = probe::api::LocalSense::new(self.driver.as_ref()).capture_scene(
+        let mut sense = probe::api::LocalSense::new(self.driver.as_ref());
+        if !request.screenshot {
+            // A deferred capture (#605) reads the sensors and the display under the cursor only.
+            sense = sense.without_screenshot();
+        }
+        let scene = sense.capture_scene(
             &mut || Some(self.recorder.snapshot(Duration::from_secs(600))),
             &mut |_| {},
         );
@@ -2855,6 +2861,7 @@ impl ProbeService for DaemonService {
             screen,
             issues: image_issues,
             live,
+            screenshot_display: packet.screenshot_display,
         }
     }
 
@@ -4172,6 +4179,7 @@ mod tests {
                 request_id: format!("evidence-{n}"),
                 token: token.into(),
                 policy: policy.clone(),
+                screenshot: true,
             }),
         )
         .unwrap();

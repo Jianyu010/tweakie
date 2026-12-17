@@ -51,6 +51,42 @@ fn todo(operation: &'static str) -> DriverError {
     DriverError::unsupported(operation, Platform::MacOs)
 }
 
+/// The app fields shared by `focused_app` and `app_behind_own`. Window details need
+/// Accessibility; `fallback_title` is the CG window name to keep when AX gives none.
+fn app_details(app: &NSRunningApplication, fallback_title: Option<String>) -> FocusedApp {
+    let pid = app.processIdentifier();
+    let trusted = ax::trusted();
+    let mut focused = FocusedApp {
+        name: app.localizedName().map(|s| s.to_string()),
+        id: app.bundleIdentifier().map(|s| s.to_string()),
+        pid: u32::try_from(pid).ok(),
+        window_title: fallback_title,
+        // Without Accessibility the window's display is unknown; the cursor is the best
+        // available approximation. With it, a failed geometry read leaves it None rather
+        // than recording the cursor's monitor as the window's.
+        display: if trusted {
+            None
+        } else {
+            screen::cursor().ok().map(|c| c.display)
+        },
+        ..Default::default()
+    };
+    if trusted {
+        // A window that does not answer leaves the details empty; the app is still known.
+        if let Ok(Some(window)) = ax::focused_window(&ax::application(pid)) {
+            if let Some(title) = ax::title(&window).ok().flatten() {
+                focused.window_title = Some(title);
+            }
+            focused.document_path = ax::document_path(&window).ok().flatten();
+            focused.display = ax::window_display(&window).map(DisplayId);
+        }
+    }
+    // `window` stays empty here: the capture binding samples it with `front_window`,
+    // so the recorder's and the return-tail watcher's frequent focus polls do not pay
+    // for a CGWindowList enumeration (#418 review).
+    focused
+}
+
 fn granted(on: bool) -> PermissionState {
     if on {
         PermissionState::Granted
@@ -145,34 +181,28 @@ impl OsDriver for MacDriver {
                     message: "no frontmost app".into(),
                 });
             };
-            let pid = app.processIdentifier();
-            let trusted = ax::trusted();
-            let mut focused = FocusedApp {
-                name: app.localizedName().map(|s| s.to_string()),
-                id: app.bundleIdentifier().map(|s| s.to_string()),
-                pid: u32::try_from(pid).ok(),
-                // Without Accessibility the window's display is unknown; the cursor is the best
-                // available approximation. With it, a failed geometry read leaves it None rather
-                // than recording the cursor's monitor as the window's.
-                display: if trusted {
-                    None
-                } else {
-                    screen::cursor().ok().map(|c| c.display)
-                },
-                ..Default::default()
+            Ok(app_details(&app, None))
+        })
+    }
+
+    // The app the user was in before focus returned to Tweakie's panel (#605): the frontmost
+    // regular window that is not Tweakie's, resolved to its app.
+    fn app_behind_own(&self) -> Result<FocusedApp> {
+        autoreleasepool(|_| {
+            let Some((pid, title)) = screen::app_behind_own() else {
+                return Err(DriverError::Os {
+                    operation: "app_behind_own",
+                    message: "no app window behind Tweakie".into(),
+                });
             };
-            if trusted {
-                // A window that does not answer leaves the details empty; the app is still known.
-                if let Ok(Some(window)) = ax::focused_window(&ax::application(pid)) {
-                    focused.window_title = ax::title(&window).ok().flatten();
-                    focused.document_path = ax::document_path(&window).ok().flatten();
-                    focused.display = ax::window_display(&window).map(DisplayId);
-                }
-            }
-            // `window` stays empty here: the capture binding samples it with `front_window`,
-            // so the recorder's and the return-tail watcher's frequent focus polls do not pay
-            // for a CGWindowList enumeration (#418 review).
-            Ok(focused)
+            let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+            else {
+                return Err(DriverError::Os {
+                    operation: "app_behind_own",
+                    message: "the app behind Tweakie is gone".into(),
+                });
+            };
+            Ok(app_details(&app, title))
         })
     }
 
