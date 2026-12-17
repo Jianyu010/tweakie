@@ -64,11 +64,15 @@ impl TextRing {
     /// page the user came back to is the newest one, even though it was first seen earlier.
     /// Returns whether the ring now holds a new body.
     pub(crate) fn record(&mut self, mut span: TextSpan) -> bool {
+        let read_chars = span.text.chars().count();
         span.text = capped(
             std::mem::take(&mut span.text),
             span.anchor,
             self.max_tokens.tokens(),
         );
+        // The sampler hashed the body it read; if the budget shrank between that read and this
+        // call, the capped body no longer matches the hash, so the entry is stale like a re-cap.
+        let capped_new = span.text.chars().count() != read_chars;
         // An exact hash match wins over a stale entry, or a stale entry could preempt the entry
         // the sample really repeats and leave two entries for one page.
         let hash_match = self
@@ -95,11 +99,11 @@ impl TextRing {
             }
             existing.target = target;
             self.spans.push_back(existing);
-            self.stale.push_back(false);
+            self.stale.push_back(capped_new);
             return false;
         }
         self.spans.push_back(span);
-        self.stale.push_back(false);
+        self.stale.push_back(capped_new);
         while self.spans.len() > MAX_SPANS {
             self.spans.pop_front();
             self.stale.pop_front();
@@ -297,6 +301,21 @@ mod tests {
         assert_eq!(ring.len(), 2);
         let hashes: Vec<_> = ring.spans().iter().map(|s| s.hash).collect();
         assert_eq!(hashes, [1, 3]);
+    }
+
+    #[test]
+    fn a_body_capped_on_arrival_is_stale_and_the_next_sample_replaces_it() {
+        let mut ring = TextRing::new(TextBudget::from_tokens(1));
+        // The sampler read its body under a larger budget than the ring now honours.
+        ring.record(span("example.com", "abcdefgh", 1));
+        assert_eq!(ring.spans()[0].text, "abcd");
+        assert!(
+            !ring.record(span("example.com", "abcd", 2)),
+            "the fresh sample at the ring's budget replaces the capped one"
+        );
+        assert_eq!(ring.len(), 1);
+        assert_eq!(ring.spans()[0].hash, 2);
+        assert_eq!(ring.spans()[0].text, "abcd");
     }
 
     #[test]

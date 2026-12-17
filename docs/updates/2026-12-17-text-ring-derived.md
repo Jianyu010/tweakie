@@ -18,9 +18,10 @@
   payloads load) beside `app_id`, which stays the identity/dedupe key: `TextRing::record`
   compares only `app_id`, `host` and `document` plus the hash, so a display name that appears
   or changes between samples neither duplicates an entry nor is lost on refresh. A budget change
-  moves the reader's slice of the same page: `set_max_tokens` marks the held entries stale, and
-  the next sample of the same target and anchor replaces one whatever its body says, so shrink
-  and grow refresh one entry and its hash. The app name is not shown in labels as an identity; `ambient_rt::text_ring::ring_items` derives model-facing
+  moves the reader's slice of the same page: `set_max_tokens` marks the held entries stale (and a
+  sample `record` has to cap on arrival is stored stale too), and the next sample of the same
+  target and anchor replaces one whatever its body says, so shrink and grow refresh one entry
+  and its hash. The app name is not shown in labels as an identity; `ambient_rt::text_ring::ring_items` derives model-facing
   `RingItem`s for spans in `(since, at]`, newest first, up to a count and token budget: a short
   source label (host, then document, then app display name; empty when none is known, never the
   raw app id), the anchor, an anchor-aware excerpt, and the source length only when the excerpt
@@ -33,7 +34,7 @@
   and does not inspect ring targets).
 
   The local gates pass: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets
-  --locked -- -D warnings`; `cargo test --workspace --locked` (2,694 passed, 19 ignored); and,
+  --locked -- -D warnings`; `cargo test --workspace --locked` (2,695 passed, 19 ignored); and,
   with `PYTHONUTF8=1 py -3.12`, `scripts/tests` (382 passed), `scripts/ci_layers.py` (19 crates)
   and `scripts/ci_usecases.py` (7 scenarios, 64 cases).
   - Closes [#599](https://github.com/Jianyu010/tweakie/issues/599).
