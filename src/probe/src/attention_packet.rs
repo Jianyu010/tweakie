@@ -10,7 +10,7 @@
 use std::time::{Duration, SystemTime};
 
 use crate::attention::{Visit, visits};
-use crate::ring_text::ring_items_except;
+use crate::ring_text::ring_items;
 use common::one_line;
 use common::tokens::{take_prefix, text_tokens};
 use contracts::{
@@ -73,20 +73,18 @@ pub fn attach_attention(packet: &mut ContextPacket, clip: &AttentionClip, limits
         .filter(|e| now.duration_since(e.at).is_ok_and(|age| age <= TIMELINE))
         .collect();
     let timeline = timeline(now, &recent, &displays, limits.tokens);
-    let text = recent_text(timeline, &clip.events, &clip.spans, packet, now, limits);
-    packet.recent_activity = text;
+    packet.recent_activity = recent_text(timeline, &clip.spans, now, limits);
     packet.earlier_frames = earlier_frames(clip, now, &displays);
 }
 
 /// The recorder item's text: the event timeline followed by the newest held ring spans. The ring
-/// is already bounded by its own keep and clearing rules, so every held span is eligible except
-/// the page the user is still on — the ask sends that page as the live reader body, and the
-/// proactive digest skips it the same way. The item exists even when the timeline has no events.
+/// is already bounded by its own keep and clearing rules, so every held span is eligible; the
+/// item exists even when the timeline has no events. The newest span can be the page the ask's
+/// reader item carries too; the duplicate is accepted because attach_attention runs before the
+/// reader outcome exists (spec §2.2).
 fn recent_text(
     timeline: Option<String>,
-    events: &[AttentionEvent],
     spans: &[TextSpan],
-    packet: &ContextPacket,
     now: SystemTime,
     limits: ActivityLimits,
 ) -> Option<String> {
@@ -94,13 +92,12 @@ fn recent_text(
         .iter()
         .map(|span| span.at)
         .fold(now, |latest, at| latest.max(at));
-    let lines: Vec<String> = ring_items_except(
+    let lines: Vec<String> = ring_items(
         spans,
         SystemTime::UNIX_EPOCH,
         at,
         limits.spans,
         limits.span_tokens,
-        current_span_hash(events, spans, packet),
     )
     .into_iter()
     .map(|item| item.render())
@@ -111,52 +108,6 @@ fn recent_text(
         (None, false) => Some(lines.join("\n")),
         (None, true) => None,
     }
-}
-
-/// The body hash of the current page: the newest span read after the latest focus change began,
-/// kept only when its target is the page this capture is actually on. The Recorder records no
-/// focus change for Tweakie's own windows or excluded apps, so the last recorded focus can name
-/// a page the user has already left; without a matching capture target that span stays in.
-fn current_span_hash(
-    events: &[AttentionEvent],
-    spans: &[TextSpan],
-    packet: &ContextPacket,
-) -> Option<u64> {
-    let focus_since = events
-        .iter()
-        .filter(|event| matches!(event.kind, AttentionEventKind::FocusChanged { .. }))
-        .map(|event| event.at)
-        .max();
-    spans
-        .iter()
-        .filter(|span| focus_since.is_none_or(|focus| span.at >= focus))
-        .max_by_key(|span| span.at)
-        .filter(|span| matches_capture(&span.target, packet))
-        .map(|span| span.hash)
-}
-
-/// Whether a span's target is the page this capture is on: the same app, and the same host or
-/// document when the span names one. A capture with no app identity matches nothing.
-fn matches_capture(target: &contracts::TargetKey, packet: &ContextPacket) -> bool {
-    let app = match (&target.app_id, &packet.app_id) {
-        (Some(span), Some(captured)) => span == captured,
-        _ => return false,
-    };
-    if !app {
-        return false;
-    }
-    if let Some(host) = &target.host {
-        let current = packet.url.as_deref().and_then(common::url_host);
-        if current != Some(host.as_str()) {
-            return false;
-        }
-    }
-    if let Some(document) = &target.document
-        && packet.document_path.as_deref() != Some(document.as_str())
-    {
-        return false;
-    }
-    true
 }
 
 /// The displays mentioned by a clip, in id order. They are named "display 1", "display 2" only
@@ -1574,99 +1525,6 @@ mod tests {
         assert!(activity.contains("example.com"), "{activity}");
         assert!(activity.contains("\"abcd…\""), "{activity}");
         assert!(activity.contains("[8 chars in all]"), "{activity}");
-    }
-
-    fn edge_packet() -> ContextPacket {
-        ContextPacket {
-            app_id: Some("C:\\Program Files\\Edge\\msedge.exe".into()),
-            url: Some("https://example.com/doc".into()),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn the_current_page_span_is_skipped_because_the_reader_body_carries_it() {
-        let clip = AttentionClip {
-            hotkey_at: Some(t(10)),
-            events: vec![focus(0, "Notes", "a.txt")],
-            spans: vec![
-                span(1, "previous page", contracts::BodyAnchor::Head),
-                span(5, "current page", contracts::BodyAnchor::Head),
-            ],
-            ..Default::default()
-        };
-        let mut packet = edge_packet();
-        attach(&mut packet, &clip);
-        let activity = packet.recent_activity.unwrap();
-        assert!(activity.contains("previous page"), "{activity}");
-        assert!(
-            !activity.contains("current page"),
-            "the newest span read since the focus change matches the capture: {activity}"
-        );
-
-        // A focus change after every span: none of the held spans is the current page.
-        let moved = AttentionClip {
-            hotkey_at: Some(t(10)),
-            events: vec![focus(0, "Notes", "a.txt"), focus(8, "Other", "b.txt")],
-            spans: vec![
-                span(1, "previous page", contracts::BodyAnchor::Head),
-                span(5, "older page", contracts::BodyAnchor::Head),
-            ],
-            ..Default::default()
-        };
-        let mut packet = edge_packet();
-        attach(&mut packet, &moved);
-        let activity = packet.recent_activity.unwrap();
-        assert!(activity.contains("previous page"), "{activity}");
-        assert!(activity.contains("older page"), "{activity}");
-    }
-
-    #[test]
-    fn a_span_stays_when_the_capture_is_an_excluded_window_or_another_page() {
-        // The user left the page for Tweakie's own window or an excluded app: no focus event was
-        // recorded, so the last recorded focus still names the page in the ring, but the capture
-        // has another (or no) identity and the page is sent.
-        let clip = AttentionClip {
-            hotkey_at: Some(t(10)),
-            events: vec![focus(0, "Notes", "a.txt")],
-            spans: vec![span(5, "just left page", contracts::BodyAnchor::Head)],
-            ..Default::default()
-        };
-        let mut own_window = ContextPacket {
-            app_id: Some("tweakie".into()),
-            ..Default::default()
-        };
-        attach(&mut own_window, &clip);
-        let activity = own_window.recent_activity.unwrap();
-        assert!(activity.contains("just left page"), "{activity}");
-
-        let mut no_identity = ContextPacket::default();
-        attach(&mut no_identity, &clip);
-        let activity = no_identity.recent_activity.unwrap();
-        assert!(activity.contains("just left page"), "{activity}");
-
-        let mut other_page = edge_packet();
-        other_page.url = Some("https://another.example/page".into());
-        attach(&mut other_page, &clip);
-        let activity = other_page.recent_activity.unwrap();
-        assert!(activity.contains("just left page"), "{activity}");
-    }
-
-    #[test]
-    fn without_a_focus_event_the_newest_span_matching_the_capture_is_skipped() {
-        let clip = AttentionClip {
-            hotkey_at: Some(t(10)),
-            spans: vec![
-                span(1, "previous page", contracts::BodyAnchor::Head),
-                span(5, "current page", contracts::BodyAnchor::Head),
-            ],
-            ..Default::default()
-        };
-        let mut packet = edge_packet();
-        attach(&mut packet, &clip);
-        let activity = packet.recent_activity.unwrap();
-        assert!(activity.contains("previous page"), "{activity}");
-        assert!(!activity.contains("current page"), "{activity}");
     }
 
     #[test]

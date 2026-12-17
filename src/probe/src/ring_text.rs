@@ -82,23 +82,9 @@ pub fn ring_items(
     max_items: usize,
     tokens: TextBudget,
 ) -> Vec<RingItem> {
-    ring_items_except(spans, since, at, max_items, tokens, None)
-}
-
-/// [`ring_items`], leaving out spans whose body hash is `except` (the page the user is still on,
-/// which the ask already carries as the live reader body).
-pub fn ring_items_except(
-    spans: &[TextSpan],
-    since: SystemTime,
-    at: SystemTime,
-    max_items: usize,
-    tokens: TextBudget,
-    except: Option<u64>,
-) -> Vec<RingItem> {
     let mut in_interval: Vec<&TextSpan> = spans
         .iter()
         .filter(|span| span.at > since && span.at <= at)
-        .filter(|span| except != Some(span.hash))
         .collect();
     in_interval.sort_by_key(|span| std::cmp::Reverse(span.at));
     in_interval
