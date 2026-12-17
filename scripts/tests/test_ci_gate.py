@@ -1243,16 +1243,44 @@ def test_a_review_older_than_a_base_change_does_not_count() -> None:
     assert "predates the PR's base change" in _reason(gh)
 
 
-def test_docs_only_prs_need_no_review_but_adrs_do() -> None:
+def test_record_docs_of_a_member_need_no_review() -> None:
     gh = FakeGitHub()
     gh.review_list, gh.review_run_list = [], []
-    gh.paths = ["docs/status/2026-10-22-x.md", "docs/windows-driver.md"]
+    gh.paths = [
+        "docs/updates/2026-10-22-x.md",
+        "docs/status/2026-10-22-x.md",
+        "docs/lessons/x.md",
+        "docs/research/x.md",
+    ]
     assert _state(gh) == "success"
+    assert gh.dispatched == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "README.md",
+        "docs/adr/0003-x.md",
+        "docs/current-status.md",
+        "docs/protocols/invariants-and-privacy.md",
+        "docs/procedures/verification.md",
+        "docs/windows-driver.md",
+    ],
+)
+def test_other_docs_of_a_member_are_reviewed(path: str) -> None:
     gh = FakeGitHub()
     gh.review_list, gh.review_run_list = [], []
-    gh.paths = ["docs/status/2026-10-22-x.md", "docs/adr/0003-x.md"]
+    gh.paths = ["docs/status/2026-10-22-x.md", path]
     assert _state(gh) == "pending"
     assert gh.dispatched == [(7, SHA)]
+
+
+def test_an_outsiders_docs_only_pr_waits_for_a_maintainer() -> None:
+    gh = FakeGitHub({"author_association": "CONTRIBUTOR"})
+    gh.review_list, gh.review_run_list = [], []
+    gh.paths = ["docs/updates/2026-10-22-x.md", "docs/status/2026-10-22-x.md"]
+    assert _reason(gh) == f"{AUTO_PENDING}{UNTRUSTED}"
+    assert gh.dispatched == []
 
 
 def test_open_findings_need_an_answer() -> None:

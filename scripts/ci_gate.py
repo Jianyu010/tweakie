@@ -29,8 +29,9 @@ open while it fails.
 required tier-1 check (``REQUIRED_CHECKS``) passed on the head, the OpenCode review of that head
 reports no blocking findings and every finding it left open was answered, the PR is not a draft,
 has no ``pr/hold`` label, does not conflict with its base, and no other open PR has the same head.
-Anything missing keeps the gate pending (fail closed). A PR that changes only files under
-``docs/`` outside ``docs/adr/`` needs no review (``review_exempt``).
+Anything missing keeps the gate pending (fail closed). A member's PR that changes only record docs
+(``docs/updates/``, ``docs/status/``, ``docs/lessons/``, ``docs/research/``) needs no review
+(``review_exempt``); an outsider's docs-only PR still waits for a maintainer's ``ready``.
 
 The review is started by the gate, not by the PR (ADR-0005): once tier 1 passed on a head that
 has no review run yet, ``auto`` dispatches main's ``opencode-review.yml`` for it, so drafts and red
@@ -497,11 +498,19 @@ REVIEW_RERUNS = 3
 REVIEW_RERUN_AFTER_S = 600
 
 
+# Record-type docs whose change needs no AI review. Normative docs (protocols, procedures, specs,
+# plans, ops, i18n, ADRs, current status, guides) are reviewed.
+REVIEW_EXEMPT_PREFIXES = (
+    "docs/updates/",
+    "docs/status/",
+    "docs/lessons/",
+    "docs/research/",
+)
+
+
 def review_exempt(paths: list[str]) -> bool:
-    """Whether the PR changes only docs that need no AI review: ``docs/`` outside ``docs/adr/``."""
-    return bool(paths) and all(
-        p.startswith("docs/") and not p.startswith("docs/adr/") for p in paths
-    )
+    """Whether the PR changes only record-type docs: updates, status, lessons or research."""
+    return bool(paths) and all(p.startswith(REVIEW_EXEMPT_PREFIXES) for p in paths)
 
 
 def _epoch(stamp: str) -> float | None:
@@ -741,7 +750,8 @@ def auto_problems(gh: GitHub, pull: dict[str, Any], required: list[str]) -> list
     ):
         return ["tier 1 ran before the PR's base changed; push to run it again"]
     problems = tier1_problems(runs, required)
-    if review_exempt(gh.files(number)):
+    trusted = str(pull.get("author_association") or "") in TRUSTED_AUTHORS
+    if trusted and review_exempt(gh.files(number)):
         return problems
     reviews = gh.reviews(number)
     review_runs = gh.review_runs(sha) if _own_reviews(sha, reviews) else []
