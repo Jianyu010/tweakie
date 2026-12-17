@@ -15,16 +15,18 @@
   whether the target continued — in its issued table. An apply re-reads the target from the
   recorded offset: when the same slice text still starts there it takes the fast path with the
   recorded hash; otherwise it relocates by text. The body around the recorded offset is searched
-  independently of the live caret or selection, so a moved caret, collapsed selection or moved
-  paragraph still finds the slice; the live target and a bounded window before the recorded
-  offset are searched too, and the occurrence nearest the recorded offset wins. Offsets are
-  counted from the position each chunk reports, and a target that moves mid-scan restarts the
-  scan from its new position, so a clamped or moved target cannot shift a match. Searches are
-  bounded to 256 K units and linear with overlapping matches; the private-key guard runs on the
-  assembled text (a key or header split across fetch chunks is not mistaken for a cut, and a
-  partial header label only counts while it can still become a private-key label), and an empty
-  chunk over a non-empty span fails as no progress. A zero-length slice is refused again, since
-  its hash covers only its offset. When the text is gone the apply returns
+  independently of the live caret or selection, so a moved caret, collapsed selection, moved
+  paragraph or a caret moved into a header still finds a body slice; the live target and a
+  window up to 256 K units before the recorded offset are searched too, and the occurrence
+  nearest the recorded offset wins. The story is judged where the slice was issued: a slice
+  issued in a header story is still refused as not body text. Offsets are counted from the
+  position each chunk reports, and a target that moves mid-scan restarts the scan from its new
+  start, so a clamped or moved target cannot shift a match. Searches are bounded to 256 K units
+  and linear with overlapping matches; the private-key guard runs on the assembled text (a key
+  or header split across fetch chunks is not mistaken for a cut, and a partial header label
+  only counts while it can still become a private-key label), and an empty chunk over a
+  non-empty span fails as no progress. A zero-length slice is refused again, since its hash
+  covers only its offset. When the text is gone the apply returns
   `WordContentApply::TargetChanged { current }`, with the target's current text masked and
   bounded, which the write port reports as a conflict whose message carries that text. The
   editor's in-undo-record gate (document, span hash, IME) is unchanged.
@@ -46,8 +48,10 @@
 
   Unit tests cover the relocated word apply (moved target bounds, text shifted earlier in the
   target, text appended after the slice, repeated text, UTF-16 offsets, insert after a relocated
-  slice, a clamped scan start, a target that moves mid-scan, collapsed and moved selections, a
-  certificate header split across a fetch chunk, an empty slice refused), the not-found conflict
+  slice, a clamped scan start, a target that moves mid-scan, a shrinking target restarting at
+  its new start, text shifted more than 8 KiB earlier, collapsed and moved selections, a caret
+  moved into a header, a header-issued slice refused, a certificate header split across a fetch
+  chunk, an empty slice refused), the not-found conflict
   carrying the current text, the private-key refusal in the scan, the pre-flight check, the
   stale issued cell hash, the read-back update and a validation or proposal read leaving a
   sibling cell's hash alone, the proposal's validation port call, and the contract round trip

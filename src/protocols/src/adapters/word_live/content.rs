@@ -285,6 +285,8 @@ struct IssuedSlice {
     hash: String,
     raw: String,
     continues: bool,
+    /// The story the read was issued in; only body slices may be edited.
+    story: i32,
 }
 
 /// One issued position: document digest, target and chunk start, with the target's bounds at
@@ -318,7 +320,7 @@ const MAX_ISSUED_POSITIONS: usize = 256;
 const SEARCH_CAP_UNITS: u32 = 256 * 1024;
 
 /// How far before the recorded offset an apply searches the body for a shifted slice.
-const RELOCATE_BACK_UNITS: u32 = 8 * 1024;
+const RELOCATE_BACK_UNITS: u32 = SEARCH_CAP_UNITS;
 
 /// How many times a relocation scan restarts when the live target moves under it.
 const SCAN_RESTARTS: usize = 2;
@@ -745,6 +747,7 @@ impl WordContentReader {
                     hash: hash.clone(),
                     raw,
                     continues,
+                    story: snapshot.story,
                 }),
             );
             if let Some(next) = next {
@@ -831,9 +834,10 @@ impl WordContentReader {
                 if text.is_empty() {
                     base = snapshot.from;
                 } else if snapshot.from != from {
-                    // The live target moved while it was scanned; restart at its new position so
-                    // offsets after the gap still name absolute positions.
-                    start = snapshot.from;
+                    // The live target moved while it was scanned; restart at its new start so
+                    // offsets after the gap still name absolute positions, even when the
+                    // requested position was clamped to the new end.
+                    start = snapshot.start;
                     restarted = true;
                     break;
                 }
@@ -949,7 +953,9 @@ impl WordContentReader {
                 edit::WordEditReason::ReadOnly,
             )));
         }
-        if first.story != edit::BODY_STORY {
+        // The story is judged where the slice was issued: a live selection that moved into a
+        // header or text box does not stop a body slice from being relocated in the body.
+        if receipt.story != edit::BODY_STORY {
             return Ok(Located::Refused(WordContentApply::NotDone(
                 edit::WordEditReason::NotBodyText,
             )));
@@ -981,7 +987,7 @@ impl WordContentReader {
         let mut current: Option<String> = None;
         if first.end > first.start
             && let Some((base, text)) =
-                self.target_text(target, first.start, first.end, deadline, cancel)?
+                self.target_text(target, first.start, u32::MAX, deadline, cancel)?
         {
             matches.extend(
                 utf16_find_all(&text, &receipt.raw)

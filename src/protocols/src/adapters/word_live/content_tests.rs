@@ -1,5 +1,5 @@
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 use super::*;
 use crate::readers::ReaderApp;
@@ -14,14 +14,15 @@ struct FakeContentBackend {
     start: u32,
     /// The target's bounds moving after a read, as a moved selection or a new page does.
     start_shift: AtomicU32,
-    /// The read call (1-based) that applies a start shift, for a target that moves mid-apply.
-    shift_at: Mutex<Option<(usize, u32)>>,
+    /// The read call (1-based) that applies a start shift, for a target that moves mid-apply;
+    /// a negative delta moves the start left.
+    shift_at: Mutex<Option<(usize, i64)>>,
     /// Absolute bounds the live selection reports instead of the body bounds, as a selection
     /// that moved or collapsed after the read.
     selection_bounds: Mutex<Option<(u32, u32)>>,
     /// Extra UTF-16 units the reported end covers beyond the text, for an empty fetch.
     end_extra: u32,
-    story: i32,
+    story: AtomicI32,
     protected: bool,
     read_only: bool,
     saved: Option<bool>,
@@ -43,7 +44,7 @@ impl FakeContentBackend {
             shift_at: Mutex::new(None),
             selection_bounds: Mutex::new(None),
             end_extra: 0,
-            story: edit::BODY_STORY,
+            story: AtomicI32::new(edit::BODY_STORY),
             protected: false,
             read_only: false,
             saved: Some(true),
@@ -54,7 +55,8 @@ impl FakeContentBackend {
     }
 
     fn start(&self) -> u32 {
-        self.start + self.start_shift.load(Ordering::SeqCst)
+        self.start
+            .wrapping_add(self.start_shift.load(Ordering::SeqCst))
     }
 
     fn end(&self) -> u32 {
@@ -85,7 +87,12 @@ impl WordContentBackend for FakeContentBackend {
         if let Some((at, delta)) = *self.shift_at.lock().unwrap()
             && at == call
         {
-            self.start_shift.fetch_add(delta, Ordering::SeqCst);
+            if delta >= 0 {
+                self.start_shift.fetch_add(delta as u32, Ordering::SeqCst);
+            } else {
+                self.start_shift
+                    .fetch_sub((-delta) as u32, Ordering::SeqCst);
+            }
         }
         *self.last.lock().unwrap() = Some((target, from));
         let current = self.current();
@@ -126,7 +133,7 @@ impl WordContentBackend for FakeContentBackend {
             text,
             before,
             before_story_start,
-            story: self.story,
+            story: self.story.load(Ordering::SeqCst),
             protected: self.protected,
             read_only: self.read_only,
         }))
@@ -882,7 +889,10 @@ fn a_protected_or_non_body_document_offers_no_edit_capability() {
     assert!(!slice(&reader, None, None).editable);
 
     let mut backend = FakeContentBackend::with("hello");
-    Arc::get_mut(&mut backend).unwrap().story = 6;
+    Arc::get_mut(&mut backend)
+        .unwrap()
+        .story
+        .store(6, Ordering::SeqCst);
     let reader = WordContentReader::with_backend(backend);
     assert!(!slice(&reader, None, None).editable);
 }
@@ -1547,6 +1557,142 @@ fn a_certificate_header_split_across_a_fetch_chunk_is_not_taken_for_a_private_ke
         .clone()
         .expect("the editor saw");
     assert_eq!((seen.start, seen.end), (expected, expected + 5));
+}
+
+#[test]
+fn a_scan_restarts_at_the_targets_new_start_after_it_shrinks() {
+    let content = FakeContentBackend::with(&format!("{}hello", "x".repeat(CHUNK_UNITS as usize)));
+    let reader = WordContentReader::with_backend(content.clone());
+    // The scan's second chunk (call 2) sees the target moved left by 100 units, so the requested
+    // 3120 lies past the new end 3025 and the backend clamps it there.
+    *content.shift_at.lock().unwrap() = Some((2, -100));
+    let (base, text) = reader
+        .target_text(
+            WordTarget::Selection,
+            120,
+            u32::MAX,
+            None,
+            &common::Cancel::default(),
+        )
+        .expect("the scan reads")
+        .expect("a target");
+    assert_eq!(base, 20);
+    assert!(!text.is_empty(), "the restart keeps the target's text");
+    assert!(text.ends_with("hello"));
+    assert_eq!(
+        utf16_find_all(&text, "hello"),
+        vec![text.encode_utf16().count() as u32 - 5],
+        "the match is found in the restarted scan"
+    );
+}
+
+#[test]
+fn text_shifted_more_than_eight_kib_earlier_is_still_located() {
+    let content = FakeContentBackend::with(&format!("{}hello", "x".repeat(20_000)));
+    *content.selection_bounds.lock().unwrap() = Some((20_120, 20_125));
+    let reader = WordContentReader::with_backend(content.clone());
+    let slice = slice(&reader, None, None);
+    assert_eq!(slice.text, "hello");
+    let reference = word_ref(&slice.document.id, slice.target, slice.chunk_start);
+    let backend = FakeEditBackend::for_content(&content);
+    let editor = edit::WordEditor::with_backend(backend.clone());
+    // The user deleted ten thousand units before the slice and clicked elsewhere.
+    *content.applied.lock().unwrap() = Some(format!("{}hello", "x".repeat(10_000)));
+    *content.selection_bounds.lock().unwrap() = Some((20_125, 20_125));
+    let outcome = reader
+        .apply(
+            &word_context(),
+            &editor,
+            &WordContentEdit {
+                reference,
+                op: contracts::EditOp::Replace,
+                value: "world".into(),
+                position: contracts::InsertPosition::Before,
+            },
+            None,
+            &common::Cancel::default(),
+        )
+        .expect("the relocated write");
+    let WordContentApply::Applied(applied) = outcome else {
+        panic!("expected an applied edit, got {outcome:?}");
+    };
+    assert!(applied.verified);
+    let seen = backend
+        .seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the editor saw");
+    assert_eq!((seen.start, seen.end), (10_120, 10_125));
+}
+
+#[test]
+fn a_caret_moved_into_a_header_still_locates_the_body_slice() {
+    let (reader, content, editor, backend, _, reference) = apply_setup("hello");
+    // The user clicked into a header after the read: the live selection is now empty and in a
+    // non-body story, while the body slice is unchanged.
+    content.story.store(6, Ordering::SeqCst);
+    *content.selection_bounds.lock().unwrap() = Some((125, 125));
+    let outcome = reader
+        .apply(
+            &word_context(),
+            &editor,
+            &WordContentEdit {
+                reference,
+                op: contracts::EditOp::Replace,
+                value: "world".into(),
+                position: contracts::InsertPosition::Before,
+            },
+            None,
+            &common::Cancel::default(),
+        )
+        .expect("the relocated write");
+    let WordContentApply::Applied(applied) = outcome else {
+        panic!("expected an applied edit, got {outcome:?}");
+    };
+    assert!(applied.verified);
+    let seen = backend
+        .seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the editor saw");
+    assert_eq!((seen.start, seen.end), (120, 125));
+    assert_eq!(content.current(), "world");
+}
+
+#[test]
+fn a_slice_issued_in_a_header_story_is_refused_as_not_body_text() {
+    let mut content = FakeContentBackend::with("hello");
+    Arc::get_mut(&mut content)
+        .unwrap()
+        .story
+        .store(6, Ordering::SeqCst);
+    let reader = WordContentReader::with_backend(content.clone());
+    let slice = slice(&reader, None, None);
+    assert!(!slice.editable);
+    let reference = word_ref(&slice.document.id, slice.target, slice.chunk_start);
+    let backend = FakeEditBackend::for_content(&content);
+    let editor = edit::WordEditor::with_backend(backend.clone());
+    let outcome = reader
+        .apply(
+            &word_context(),
+            &editor,
+            &WordContentEdit {
+                reference,
+                op: contracts::EditOp::Replace,
+                value: "world".into(),
+                position: contracts::InsertPosition::Before,
+            },
+            None,
+            &common::Cancel::default(),
+        )
+        .expect("a refusal is not an error");
+    assert_eq!(
+        outcome,
+        WordContentApply::NotDone(edit::WordEditReason::NotBodyText)
+    );
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
 }
 
 #[test]
