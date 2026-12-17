@@ -120,16 +120,22 @@ impl AnthropicProvider {
         ));
         Self::tool_turns(&mut messages, &round.messages, self.supports_images);
         // Runtime notices (remaining tool calls, or why no tools are declared) join the last
-        // tool-result user message so the two roles still alternate (#579).
+        // user turn — the question or a tool-result turn — so the two roles still alternate
+        // (#579, #595 review F3).
         for notice in round.runtime_notices() {
             let block = json!({
                 "type": "text",
                 "text": format!("Runtime notice: {notice}"),
             });
             match messages.last_mut() {
-                Some(last) if Self::is_tool_result_message(last) => {
-                    if let Some(content) = last.get_mut("content").and_then(Value::as_array_mut) {
-                        content.push(block);
+                Some(last) if last.get("role").and_then(Value::as_str) == Some("user") => {
+                    match last.get_mut("content") {
+                        Some(Value::Array(blocks)) => blocks.push(block),
+                        Some(content) => {
+                            let text = content.as_str().unwrap_or_default().to_owned();
+                            *content = json!([{ "type": "text", "text": text }, block]);
+                        }
+                        None => last["content"] = json!([block]),
                     }
                 }
                 _ => messages.push(json!({ "role": "user", "content": [block] })),
@@ -1421,6 +1427,52 @@ mod tests {
                 .unwrap()
                 .contains("The tool budget is spent."),
             "{notice}"
+        );
+    }
+
+    #[test]
+    fn a_closing_round_without_a_tool_result_joins_the_question_turn() {
+        let mut round = round(vec![]);
+        round.tools = Arc::new(Vec::new());
+        round.notice = Some("The time limit is reached. Answer with what you have.".into());
+        let request = AnthropicProvider::new("k").make_round_request(&round);
+
+        let messages = request.body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1, "the notice joins the question turn");
+        let content = messages[0]["content"].as_array().unwrap();
+        let notice = content.last().expect("the notice block");
+        assert_eq!(notice["type"], "text");
+        assert!(
+            notice["text"]
+                .as_str()
+                .unwrap()
+                .contains("The time limit is reached."),
+            "{notice}"
+        );
+        let question = content[content.len() - 2]["text"].as_str().unwrap();
+        assert!(question.ends_with("Where is this?"), "{question}");
+    }
+
+    #[test]
+    fn two_notices_join_one_user_turn() {
+        let mut round = round(vec![]);
+        round.tools = Arc::new(Vec::new());
+        round.notice = Some("The tool budget is spent. Answer with what you have.".into());
+        round.tool_calls_remaining = Some(0);
+        let request = AnthropicProvider::new("k").make_round_request(&round);
+
+        let messages = request.body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1, "both notices join the question turn");
+        let roles: Vec<_> = messages.iter().map(|m| m["role"].as_str()).collect();
+        assert_eq!(roles, [Some("user")]);
+        let content = messages[0]["content"].as_array().unwrap();
+        assert_eq!(
+            content[content.len() - 2]["text"],
+            "Runtime notice: Tool calls remaining in this run: 0."
+        );
+        assert_eq!(
+            content[content.len() - 1]["text"],
+            "Runtime notice: The tool budget is spent. Answer with what you have."
         );
     }
 

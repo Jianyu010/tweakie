@@ -14,8 +14,10 @@
   the two backends keep the question as the first user message. Both backends render the same
   notices: the Chat Completions request appends the guidance to the system message and the
   remaining count as a user notice after the tool turns; the Messages API appends the guidance
-  to the system prompt and the notices beside the last tool result. `TweakiePrompt::
-  system_with_guidance` builds the system text so the single-turn prompt is unchanged.
+  to the system prompt and the notices beside the last user turn, the tool result or the
+  question, so a closing round before any tool result never sends two user turns in a row.
+  `TweakiePrompt: system_with_guidance` builds the system text so the single-turn prompt is
+  unchanged.
 
   The tool descriptions now say what the handlers do. `workspace.current` is named optional;
   `content.read` states that the default is the selection with an empty selection falling back
