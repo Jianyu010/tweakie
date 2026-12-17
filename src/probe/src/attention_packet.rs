@@ -10,7 +10,7 @@
 use std::time::{Duration, SystemTime};
 
 use crate::attention::{Visit, visits};
-use crate::ring_text::ring_items;
+use crate::ring_text::ring_items_except;
 use common::one_line;
 use common::tokens::{take_prefix, text_tokens};
 use contracts::{
@@ -73,15 +73,17 @@ pub fn attach_attention(packet: &mut ContextPacket, clip: &AttentionClip, limits
         .filter(|e| now.duration_since(e.at).is_ok_and(|age| age <= TIMELINE))
         .collect();
     let timeline = timeline(now, &recent, &displays, limits.tokens);
-    packet.recent_activity = recent_text(timeline, &clip.spans, now, limits);
+    packet.recent_activity = recent_text(timeline, &clip.events, &clip.spans, now, limits);
     packet.earlier_frames = earlier_frames(clip, now, &displays);
 }
 
 /// The recorder item's text: the event timeline followed by the newest held ring spans. The ring
-/// is already bounded by its own keep and clearing rules, so every held span is eligible; the
-/// item exists even when the timeline has no events.
+/// is already bounded by its own keep and clearing rules, so every held span is eligible except
+/// the page the user is still on — the ask sends that page as the live reader body, and the
+/// proactive digest skips it the same way. The item exists even when the timeline has no events.
 fn recent_text(
     timeline: Option<String>,
+    events: &[AttentionEvent],
     spans: &[TextSpan],
     now: SystemTime,
     limits: ActivityLimits,
@@ -90,12 +92,13 @@ fn recent_text(
         .iter()
         .map(|span| span.at)
         .fold(now, |latest, at| latest.max(at));
-    let lines: Vec<String> = ring_items(
+    let lines: Vec<String> = ring_items_except(
         spans,
         SystemTime::UNIX_EPOCH,
         at,
         limits.spans,
         limits.span_tokens,
+        current_span_hash(events, spans),
     )
     .into_iter()
     .map(|item| item.render())
@@ -106,6 +109,21 @@ fn recent_text(
         (None, false) => Some(lines.join("\n")),
         (None, true) => None,
     }
+}
+
+/// The body hash of the current page: the newest span read after the latest focus change began.
+/// `None` when no focus change is known or no span was read for it.
+fn current_span_hash(events: &[AttentionEvent], spans: &[TextSpan]) -> Option<u64> {
+    let focus_since = events
+        .iter()
+        .filter(|event| matches!(event.kind, AttentionEventKind::FocusChanged { .. }))
+        .map(|event| event.at)
+        .max()?;
+    spans
+        .iter()
+        .filter(|span| span.at >= focus_since)
+        .max_by_key(|span| span.at)
+        .map(|span| span.hash)
 }
 
 /// The displays mentioned by a clip, in id order. They are named "display 1", "display 2" only
@@ -1447,15 +1465,15 @@ mod tests {
             text: text.into(),
             total_chars: text.chars().count(),
             anchor,
-            hash: 0xDEADBEEF,
+            hash: at + 100,
         }
     }
 
     #[test]
     fn held_ring_spans_follow_the_timeline_newest_first_and_capped() {
         let clip = AttentionClip {
-            hotkey_at: Some(t(10)),
-            events: vec![focus(0, "Notes", "a.txt")],
+            hotkey_at: Some(t(20)),
+            events: vec![focus(10, "Notes", "a.txt")],
             spans: vec![
                 span(1, "oldest page", contracts::BodyAnchor::Head),
                 span(5, "middle page", contracts::BodyAnchor::Page { page: 2 }),
@@ -1497,7 +1515,7 @@ mod tests {
         assert!(
             !activity.contains("msedge.exe")
                 && !activity.contains("Microsoft Edge")
-                && !activity.contains(&format!("{}", 0xDEADBEEFu64)),
+                && !activity.contains(&format!("{}", 108u64 + 100)),
             "no raw app id, display name or hash: {activity}"
         );
     }
@@ -1523,6 +1541,43 @@ mod tests {
         assert!(activity.contains("example.com"), "{activity}");
         assert!(activity.contains("\"abcd…\""), "{activity}");
         assert!(activity.contains("[8 chars in all]"), "{activity}");
+    }
+
+    #[test]
+    fn the_current_page_span_is_skipped_because_the_reader_body_carries_it() {
+        let clip = AttentionClip {
+            hotkey_at: Some(t(10)),
+            events: vec![focus(0, "Notes", "a.txt")],
+            spans: vec![
+                span(1, "previous page", contracts::BodyAnchor::Head),
+                span(5, "current page", contracts::BodyAnchor::Head),
+            ],
+            ..Default::default()
+        };
+        let mut packet = ContextPacket::default();
+        attach(&mut packet, &clip);
+        let activity = packet.recent_activity.unwrap();
+        assert!(activity.contains("previous page"), "{activity}");
+        assert!(
+            !activity.contains("current page"),
+            "the newest span read since the focus change is the current page: {activity}"
+        );
+
+        // A focus change after every span: none of the held spans is the current page.
+        let moved = AttentionClip {
+            hotkey_at: Some(t(10)),
+            events: vec![focus(0, "Notes", "a.txt"), focus(8, "Other", "b.txt")],
+            spans: vec![
+                span(1, "previous page", contracts::BodyAnchor::Head),
+                span(5, "older page", contracts::BodyAnchor::Head),
+            ],
+            ..Default::default()
+        };
+        let mut packet = ContextPacket::default();
+        attach(&mut packet, &moved);
+        let activity = packet.recent_activity.unwrap();
+        assert!(activity.contains("previous page"), "{activity}");
+        assert!(activity.contains("older page"), "{activity}");
     }
 
     #[test]
