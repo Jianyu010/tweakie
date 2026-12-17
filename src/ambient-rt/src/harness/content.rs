@@ -564,53 +564,34 @@ impl ContentTools {
                 reference: None,
                 cursor: None,
             };
-            return match self.content.read(&page, cancel) {
-                ContentRead::Nodes(result) => nodes_result(
+            let read = self.content.read(&page, cancel);
+            if let ContentRead::Nodes(result) = read {
+                return nodes_result(
                     call,
                     result,
                     Some("the selection is empty; the current page was read instead"),
+                );
+            }
+            if let Some(result) = read_failure(call, &read) {
+                return result;
+            }
+            return ToolResult::failed(
+                call.id.clone(),
+                Issue::new(
+                    IssueKind::Unsupported,
+                    "the selection is empty and the current page has no text; read \
+                     target=paragraph for the caret's paragraph, or target=region for a \
+                     spreadsheet",
                 ),
-                ContentRead::Empty => ToolResult::failed(
-                    call.id.clone(),
-                    Issue::new(
-                        IssueKind::Unsupported,
-                        "the selection is empty and the current page has no text; read \
-                         target=paragraph for the caret's paragraph, or target=region for a \
-                         spreadsheet",
-                    ),
-                ),
-                _ => ToolResult::failed(
-                    call.id.clone(),
-                    Issue::new(
-                        IssueKind::Unsupported,
-                        "the selection is empty; read target=page for a document, target=region \
-                         for a spreadsheet, or select text and read again",
-                    ),
-                ),
-            };
+            );
         }
         match read {
             ContentRead::Nodes(result) => nodes_result(call, result, None),
             ContentRead::Empty => ToolResult::failed(
                 call.id.clone(),
-                Issue::new(IssueKind::Unsupported, empty_target_message(request.target)),
+                Issue::new(IssueKind::Unsupported, empty_read_message(&request)),
             ),
-            ContentRead::NoDocument => ToolResult::failed(
-                call.id.clone(),
-                Issue::new(
-                    IssueKind::Unsupported,
-                    "the bound workspace has no open document",
-                ),
-            ),
-            ContentRead::NotWorkspace => ToolResult::failed(
-                call.id.clone(),
-                Issue::new(
-                    IssueKind::Unsupported,
-                    "this ask was not captured over a document workspace; the desktop tools still \
-                     read the captured window",
-                ),
-            ),
-            ContentRead::Failed(issue) => ToolResult::failed(call.id.clone(), issue),
+            other => read_failure(call, &other).expect("a non-node, non-empty read has a refusal"),
         }
     }
 
@@ -1392,7 +1373,45 @@ fn nodes_result(call: &ToolCall, result: ContentReadResult, note: Option<&str>) 
     }
 }
 
-/// The refusal for a read that came back empty, naming what to read instead.
+/// The refusal for a read that did not return nodes and is not an empty result: no document,
+/// not a workspace, or the adapter's own failure (including cancellation). `None` for `Nodes`
+/// and `Empty`, which the caller answers itself.
+fn read_failure(call: &ToolCall, read: &ContentRead) -> Option<ToolResult> {
+    match read {
+        ContentRead::NoDocument => Some(ToolResult::failed(
+            call.id.clone(),
+            Issue::new(
+                IssueKind::Unsupported,
+                "the bound workspace has no open document",
+            ),
+        )),
+        ContentRead::NotWorkspace => Some(ToolResult::failed(
+            call.id.clone(),
+            Issue::new(
+                IssueKind::Unsupported,
+                "this ask was not captured over a document workspace; the desktop tools still \
+                 read the captured window",
+            ),
+        )),
+        ContentRead::Failed(issue) => Some(ToolResult::failed(call.id.clone(), issue.clone())),
+        ContentRead::Nodes(_) | ContentRead::Empty => None,
+    }
+}
+
+/// The refusal for a read that came back empty, naming what the model asked for and what to
+/// read instead.
+fn empty_read_message(request: &ContentReadRequest) -> &'static str {
+    if request.cursor.is_some() {
+        "the cursor has no more text to read"
+    } else if request.reference.is_some() {
+        "the referenced node has no text; read target=page for a document, target=region for a \
+         spreadsheet, or read the selection again"
+    } else {
+        empty_target_message(request.target)
+    }
+}
+
+/// The refusal for a target read that came back empty, naming what to read instead.
 fn empty_target_message(target: Option<ContentTarget>) -> &'static str {
     match target {
         None | Some(ContentTarget::Selection) => {
@@ -1580,6 +1599,7 @@ fn workspace_evidence(info: &WorkspaceInfo) -> Evidence {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::sync::Mutex;
 
     use contracts::{
@@ -1627,6 +1647,32 @@ mod tests {
                 }),
                 _ => ContentRead::Empty,
             }
+        }
+    }
+
+    /// Scripted answers in call order, so the selection read and the page probe can differ.
+    struct SequenceContent {
+        answers: Mutex<VecDeque<ContentRead>>,
+        seen: Mutex<Vec<ContentReadRequest>>,
+    }
+
+    impl SequenceContent {
+        fn new(answers: Vec<ContentRead>) -> Arc<Self> {
+            Arc::new(Self {
+                answers: Mutex::new(answers.into()),
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl ContentReadPort for SequenceContent {
+        fn read(&self, request: &ContentReadRequest, _: &Cancel) -> ContentRead {
+            self.seen.lock().unwrap().push(request.clone());
+            self.answers
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(ContentRead::Empty)
         }
     }
 
@@ -2086,6 +2132,75 @@ mod tests {
             );
             assert!(evidence_text(&result).contains("page text"));
         }
+    }
+
+    #[test]
+    fn a_failed_page_probe_keeps_the_adapters_own_outcome() {
+        for (page_read, expected_kind, expected) in [
+            (
+                ContentRead::Failed(Issue::new(IssueKind::Failed, "Word is busy")),
+                IssueKind::Failed,
+                "Word is busy",
+            ),
+            (
+                ContentRead::NoDocument,
+                IssueKind::Unsupported,
+                "no open document",
+            ),
+            (
+                ContentRead::NotWorkspace,
+                IssueKind::Unsupported,
+                "not captured over a document workspace",
+            ),
+        ] {
+            let port = SequenceContent::new(vec![ContentRead::Empty, page_read]);
+            let tools = ContentTools::new(
+                Arc::new(FakeWorkspace(WorkspaceRead::NotWorkspace)),
+                port.clone(),
+                FakeWrite::unreachable(),
+            );
+            let result = tools.call(&read_call(None, None), &Cancel::default());
+            assert_eq!(result.issues.len(), 1, "{:?}", result.issues);
+            assert_eq!(result.issues[0].kind, expected_kind);
+            assert!(
+                result.issues[0].message.contains(expected),
+                "the adapter's outcome survives: {:?}",
+                result.issues[0].message
+            );
+            assert!(
+                !result.issues[0].message.contains("target=page"),
+                "the refusal does not send the model back to the failed call: {:?}",
+                result.issues[0].message
+            );
+            let seen = port.seen.lock().unwrap().clone();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[1].target, Some(ContentTarget::Page));
+        }
+    }
+
+    #[test]
+    fn a_ref_or_cursor_read_that_is_empty_is_not_called_a_selection() {
+        let by_ref = content_tools(ContentRead::Empty).call(
+            &read_call(Some("word:ref:page:0"), None),
+            &Cancel::default(),
+        );
+        assert_eq!(by_ref.issues[0].kind, IssueKind::Unsupported);
+        assert!(
+            by_ref.issues[0].message.contains("referenced node"),
+            "{:?}",
+            by_ref.issues[0].message
+        );
+        assert!(!by_ref.issues[0].message.contains("selection is empty"));
+
+        let by_cursor = content_tools(ContentRead::Empty)
+            .call(&read_call(None, Some("page:1")), &Cancel::default());
+        assert_eq!(by_cursor.issues[0].kind, IssueKind::Unsupported);
+        assert!(
+            by_cursor.issues[0].message.contains("cursor"),
+            "{:?}",
+            by_cursor.issues[0].message
+        );
+        assert!(!by_cursor.issues[0].message.contains("selection"));
     }
 
     #[test]

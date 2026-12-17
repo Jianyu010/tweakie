@@ -24,9 +24,10 @@
   ends the run. `desktop.snapshot`, `desktop.read` and `desktop.act` name themselves the
   fallback for apps without a content adapter. In `ContentTools`, an empty default-selection
   read retries with `target=page` inside the same call and returns the page with a `Downgraded`
-  note when it has text; an empty page or paragraph now refuses with the target that would
-  answer instead. A blank paragraph node is rendered as "(empty paragraph; read target=page to
-  see the surrounding text)" and keeps its ref.
+  note when it has text; a failed page probe keeps the adapter's own outcome; an empty
+  paragraph, page or ref/cursor read refuses with what would answer instead, and a blank
+  paragraph node is rendered as "(empty paragraph; read target=page to see the surrounding
+  text)" and keeps its ref.
 
   `RunLimits::max_rounds` rises from 4 to 6, which allows five executable tool calls and one
   closing round. The closing round's notice is chosen by the limit that closed the tools
