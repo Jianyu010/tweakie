@@ -68,7 +68,17 @@ impl TextRing {
         {
             let mut existing = self.spans.remove(index).expect("found by position");
             existing.at = span.at;
-            existing.target = span.target;
+            // The body may have been re-read at a different budget or length since the entry was
+            // stored; the fresh sample is the current one. A label that is known now replaces the
+            // old one, and a sample without a name keeps it.
+            existing.text = span.text;
+            existing.total_chars = span.total_chars;
+            existing.anchor = span.anchor;
+            let mut target = span.target;
+            if target.app_name.is_none() {
+                target.app_name = existing.target.app_name.take();
+            }
+            existing.target = target;
             self.spans.push_back(existing);
             return false;
         }
@@ -170,9 +180,24 @@ mod tests {
         );
         assert_eq!(ring.len(), 1);
         assert_eq!(
-            ring.spans()[0].target.app_name,
-            None,
-            "the refreshed entry carries the latest label"
+            ring.spans()[0].target.app_name.as_deref(),
+            Some("Microsoft Edge"),
+            "a sample without a name keeps the known label"
+        );
+    }
+
+    #[test]
+    fn a_duplicate_refresh_restores_the_current_body_after_a_budget_change() {
+        let mut ring = TextRing::new(TextBudget::from_tokens(4));
+        ring.record(span("example.com", "abcdefgh", 1));
+        ring.set_max_tokens(TextBudget::from_tokens(1));
+        assert_eq!(ring.spans()[0].text, "abcd");
+        ring.set_max_tokens(TextBudget::from_tokens(4));
+        assert!(!ring.record(span("example.com", "abcdefgh", 1)));
+        assert_eq!(
+            ring.spans()[0].text,
+            "abcdefgh",
+            "the fresh sample is the current body"
         );
     }
 

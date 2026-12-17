@@ -31,7 +31,7 @@
   and does not inspect ring targets).
 
   The local gates pass: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets
-  --locked -- -D warnings`; `cargo test --workspace --locked` (2,687 passed, 19 ignored); and,
+  --locked -- -D warnings`; `cargo test --workspace --locked` (2,688 passed, 19 ignored); and,
   with `PYTHONUTF8=1 py -3.12`, `scripts/tests` (382 passed), `scripts/ci_layers.py` (19 crates)
   and `scripts/ci_usecases.py` (7 scenarios, 64 cases).
   - Closes [#599](https://github.com/Jianyu010/tweakie/issues/599).
