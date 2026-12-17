@@ -4,6 +4,7 @@ description = "L0 boundary data types: the values that cross from one component 
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

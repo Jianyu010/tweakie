@@ -4,6 +4,7 @@ description = "L1 data boundary (#193): ephemeral memory media with TTL/lease GC
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]
