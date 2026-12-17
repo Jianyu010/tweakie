@@ -807,10 +807,14 @@ impl WordContentReader {
     }
 
     /// The target's current text from `start` up to `end` (or the target's end), bounded by
-    /// [`SEARCH_CAP_UNITS`], read in backend-sized chunks. Returns the absolute position the
-    /// assembled text starts at and the text: a backend clamps a start outside the live target
-    /// bounds to them, and a target that moves mid-scan restarts the scan from the chunk's real
-    /// position, so every offset in the text names an absolute position.
+    /// [`SEARCH_CAP_UNITS`], read in backend-sized chunks and trimmed to `end`. Returns the
+    /// absolute position the assembled text starts at and the text: a backend clamps a start
+    /// outside the live target bounds to them, and a target that moves mid-scan restarts the
+    /// scan from the requested window start (or the target's new start when that moved right of
+    /// it), so chunks from two target states are never concatenated and every offset in the text
+    /// names an absolute position. The text stays inside this module for searching, so the
+    /// model-facing private-key rule is not applied here; the one text that leaves it is redacted
+    /// by the caller.
     fn target_text(
         &self,
         target: WordTarget,
@@ -821,11 +825,10 @@ impl WordContentReader {
     ) -> Result<Option<(u32, String)>, Issue> {
         let mut start = start;
         for _ in 0..=SCAN_RESTARTS {
-            let cap = start.saturating_add(SEARCH_CAP_UNITS);
+            let mut cap = start.saturating_add(SEARCH_CAP_UNITS);
             let mut text = String::new();
             let mut base = start;
             let mut from = start;
-            let mut before: Option<(String, bool)> = None;
             let mut bounds: Option<(u32, u32)> = None;
             let mut restarted = false;
             while from < end && from < cap {
@@ -834,17 +837,15 @@ impl WordContentReader {
                 };
                 if text.is_empty() {
                     base = snapshot.from;
+                    cap = base.saturating_add(SEARCH_CAP_UNITS);
                     bounds = Some((snapshot.start, snapshot.end));
                 } else if snapshot.from != from || bounds != Some((snapshot.start, snapshot.end)) {
-                    // The live target moved while it was scanned; restart at its new start so
-                    // chunks from two states of the target are never concatenated and every
-                    // offset still names an absolute position.
-                    start = snapshot.start;
+                    // The live target moved while it was scanned; restart at the requested
+                    // window start, or the target's new start when the target moved right past
+                    // it, so a body scan never falls back to the body's start.
+                    start = start.max(snapshot.start);
                     restarted = true;
                     break;
-                }
-                if before.is_none() {
-                    before = Some((snapshot.before, snapshot.before_story_start));
                 }
                 let fetched = snapshot.text.encode_utf16().count() as u32;
                 let has_more = snapshot.from.saturating_add(fetched) < snapshot.end;
@@ -854,9 +855,23 @@ impl WordContentReader {
                 if has_more && chunk.ends_with('\u{FFFD}') {
                     chunk.pop();
                 }
+                let allowed = end.saturating_sub(snapshot.from);
+                if chunk.encode_utf16().count() as u32 > allowed {
+                    let mut used = 0u32;
+                    let mut cut = chunk.len();
+                    for (at, ch) in chunk.char_indices() {
+                        let units = ch.len_utf16() as u32;
+                        if used + units > allowed {
+                            cut = at;
+                            break;
+                        }
+                        used += units;
+                    }
+                    chunk.truncate(cut);
+                }
                 let retained = chunk.encode_utf16().count() as u32;
                 if retained == 0 {
-                    if snapshot.from < snapshot.end {
+                    if snapshot.from < snapshot.end && allowed > 0 {
                         return Err(Issue::new(
                             IssueKind::Failed,
                             format!(
@@ -870,24 +885,12 @@ impl WordContentReader {
                 }
                 text.push_str(&chunk);
                 from = snapshot.from.saturating_add(retained);
-                if from >= snapshot.end {
+                if from >= snapshot.end || from >= end {
                     break;
                 }
             }
             if restarted {
                 continue;
-            }
-            // The same private-key refusal the bounded read applies, judged on the assembled
-            // text so a key or header split across fetch chunks is not mistaken for a cut.
-            let (before, before_story_start) = before.unwrap_or_default();
-            if ends_inside_private_key(&text)
-                || begins_inside_private_key(&before, &text, before_story_start)
-            {
-                return Err(Issue::new(
-                    IssueKind::Failed,
-                    "the node bound falls inside a private key or its header; read a target \
-                     that does not contain it",
-                ));
             }
             return Ok(Some((base, text)));
         }
@@ -1011,9 +1014,12 @@ impl WordContentReader {
             current = Some(text);
         }
         let back = recorded_start.saturating_sub(RELOCATE_BACK_UNITS);
+        // Overlap the forward window by the slice length so a relocated occurrence straddling
+        // the recorded offset is still found.
+        let back_end = recorded_start.saturating_add(units);
         if back < recorded_start
             && let Some((base, text)) =
-                self.target_text(WordTarget::Body, back, recorded_start, deadline, cancel)?
+                self.target_text(WordTarget::Body, back, back_end, deadline, cancel)?
         {
             matches.extend(
                 utf16_find_all(&text, &receipt.raw)

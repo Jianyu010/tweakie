@@ -18,16 +18,20 @@
   independently of the live caret or selection, so a moved caret, collapsed selection, moved
   paragraph or a caret moved into a header still finds a body slice; the live target (when it
   is in the body story, so another story's offsets are never mixed with body offsets) and a
-  window up to 256 K units before the recorded offset are always searched too, and the
-  occurrence nearest the recorded offset wins over both directions. The story is judged where
+  window up to 256 K units before the recorded offset (overlapping the forward window by the
+  slice length) are always searched too, and the occurrence nearest the recorded offset wins
+  over both directions. The story is judged where
   the slice was issued: a slice issued in a header story is still refused as not body text.
   Offsets are counted from the position each chunk reports, and a target that moves or whose
-  bounds change mid-scan restarts the scan from its new start, so a clamped, moved or resized
-  target cannot shift a match or mix chunks from two states. Searches are bounded to 256 K units
-  and linear with overlapping matches; the private-key guard runs on the assembled text (a key
-  or header split across fetch chunks is not mistaken for a cut, and a partial header label
-  only counts while it can still become a private-key label), and an empty chunk over a
-  non-empty span fails as no progress. A zero-length slice is refused again, since its hash
+  bounds change mid-scan restarts the scan from the requested window start (or the target's new
+  start when that moved right of it), so a clamped, moved or resized target cannot shift a match
+  or mix chunks from two states; chunks are trimmed to the requested window end. Searches are
+  bounded to 256 K units
+  and linear with overlapping matches; the internal search text is never sent to the model and
+  is not refused by the private-key rule (the conflict's current text is masked by the
+  redactor, and the bounded read's private-key guard still runs on assembled read text), and an
+  empty chunk over a non-empty span fails as no progress. A zero-length slice is refused again,
+  since its hash
   covers only its offset. When the text is gone the apply returns
   `WordContentApply::TargetChanged { current }`, with the target's current text masked and
   bounded, which the write port reports as a conflict whose message carries that text. The
@@ -44,19 +48,22 @@
   `OfficeContentReader::check` is a read-only pre-flight for both channels. `LiveWorkspace::write`
   runs it before `guard.check`, so an apply that cannot write neither shows an authorization
   card nor spends a grant. The foreground and idle gate (`write_ready`) guards Excel's typed
-  entry only (`OfficeContentReader::needs_foreground`) and runs after Guard allows the write:
-  a pending authorization still offers its card, and the card's click rerun is exempt and brings
-  Excel forward to type. Word writes through a detached `Range` and starts without the
-  foreground or an idle pause.
+  entry only (`OfficeContentReader::needs_foreground`): a model-initiated typed write that
+  cannot start returns `NeedsAuthorization` before Guard is asked, so no grant is spent and its
+  card still comes up; the card's click rerun is exempt and brings Excel forward to type, and
+  an allowed write re-checks the gate before applying. Word writes through a detached `Range`
+  and starts without the foreground or an idle pause.
 
   Unit tests cover the relocated word apply (moved target bounds, text shifted earlier in the
   target, text appended after the slice, repeated text, UTF-16 offsets, insert after a relocated
-  slice, a clamped scan start, a target that moves mid-scan, a shrinking target restarting at
-  its new start, a target whose bounds change mid-scan, a nearer earlier duplicate winning over
-  a farther later one, a header selection not scanned as body offsets, text shifted more than
+  slice, a clamped scan start, a target that moves mid-scan, a shrinking target restarting from
+  the requested start, a target whose bounds change mid-scan, a body scan restarting from its
+  window start, a nearer earlier duplicate winning over
+  a farther later one, a header selection not scanned as body offsets, a backward scan stopping
+  at its window over a later private key, text shifted more than
   8 KiB earlier, collapsed and moved selections, a caret moved into a header, a header-issued
   slice refused, a certificate header split across a fetch chunk, an empty slice refused), the not-found conflict
-  carrying the current text, the private-key refusal in the scan, the pre-flight check, the
+  carrying the current text, the private key masked in that conflict, the pre-flight check, the
   stale issued cell hash, the read-back update and a validation or proposal read leaving a
   sibling cell's hash alone, the proposal's validation port call, and the contract round trip
   without a version. The use-case notes for Word and Excel apply name the

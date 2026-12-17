@@ -1294,8 +1294,8 @@ fn text_appended_after_the_slice_keeps_the_recorded_offset() {
 }
 
 #[test]
-fn a_relocation_scan_that_ends_inside_a_private_key_is_refused_without_echoing_it() {
-    let (reader, content, editor, _, _, reference) = apply_setup("hello");
+fn a_relocation_over_a_private_key_masks_it_instead_of_echoing_it() {
+    let (reader, content, editor, backend, _, reference) = apply_setup("hello");
     *content.applied.lock().unwrap() = Some("-----BEGIN PRIVATE KEY----- secret".into());
     let edit = WordContentEdit {
         reference,
@@ -1303,24 +1303,61 @@ fn a_relocation_scan_that_ends_inside_a_private_key_is_refused_without_echoing_i
         value: "world".into(),
         position: contracts::InsertPosition::Before,
     };
-    for error in [
-        reader
-            .check(&word_context(), &edit, None, &common::Cancel::default())
-            .unwrap_err(),
-        reader
-            .apply(
-                &word_context(),
-                &editor,
-                &edit,
-                None,
-                &common::Cancel::default(),
-            )
-            .unwrap_err(),
-    ] {
-        assert_eq!(error.kind, IssueKind::Failed);
-        assert!(error.message.contains("private key"));
-        assert!(!error.message.contains("secret"));
-    }
+    let checked = reader
+        .check(&word_context(), &edit, None, &common::Cancel::default())
+        .expect("a refusal is not an error");
+    let Some(WordContentApply::TargetChanged { current }) = checked else {
+        panic!("expected a conflict, got {checked:?}");
+    };
+    assert!(current.contains("[redacted private key]"));
+    assert!(!current.contains("secret"));
+    let outcome = reader
+        .apply(
+            &word_context(),
+            &editor,
+            &edit,
+            None,
+            &common::Cancel::default(),
+        )
+        .expect("a refusal is not an error");
+    assert_eq!(outcome, WordContentApply::TargetChanged { current });
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_backward_relocation_scan_stops_at_its_window_and_ignores_a_later_key() {
+    let (reader, content, editor, backend, _, reference) = apply_setup("hello");
+    // The slice moved to 20; a private-key block sits after the recorded 120, and the backend's
+    // chunk fetch overruns the backward window into it.
+    content
+        .start_shift
+        .store((-100i32) as u32, Ordering::SeqCst);
+    *content.applied.lock().unwrap() = Some(format!(
+        "hello{}-----BEGIN PRIVATE KEY-----\nMIIB",
+        "x".repeat(200)
+    ));
+    let outcome = reader
+        .apply(
+            &word_context(),
+            &editor,
+            &WordContentEdit {
+                reference,
+                op: contracts::EditOp::Replace,
+                value: "world".into(),
+                position: contracts::InsertPosition::Before,
+            },
+            None,
+            &common::Cancel::default(),
+        )
+        .expect("the relocated write");
+    assert!(matches!(outcome, WordContentApply::Applied(_)));
+    let seen = backend
+        .seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the editor saw");
+    assert_eq!((seen.start, seen.end), (20, 25));
 }
 
 #[test]
@@ -1572,7 +1609,7 @@ fn a_certificate_header_split_across_a_fetch_chunk_is_not_taken_for_a_private_ke
 }
 
 #[test]
-fn a_scan_restarts_at_the_targets_new_start_after_it_shrinks() {
+fn a_scan_restarts_from_the_requested_start_after_the_target_shrinks() {
     let content = FakeContentBackend::with(&format!("{}hello", "x".repeat(CHUNK_UNITS as usize)));
     let reader = WordContentReader::with_backend(content.clone());
     // The scan's second chunk (call 2) sees the target moved left by 100 units, so the requested
@@ -1588,7 +1625,7 @@ fn a_scan_restarts_at_the_targets_new_start_after_it_shrinks() {
         )
         .expect("the scan reads")
         .expect("a target");
-    assert_eq!(base, 20);
+    assert_eq!(base, 120);
     assert!(!text.is_empty(), "the restart keeps the target's text");
     assert!(text.ends_with("hello"));
     assert_eq!(
@@ -1596,6 +1633,30 @@ fn a_scan_restarts_at_the_targets_new_start_after_it_shrinks() {
         vec![text.encode_utf16().count() as u32 - 5],
         "the match is found in the restarted scan"
     );
+}
+
+#[test]
+fn a_body_scan_that_moves_mid_scan_restarts_from_its_window_start() {
+    let content = FakeContentBackend::with(&format!("{}{}", "p".repeat(4_880), "q".repeat(5_120)));
+    let reader = WordContentReader::with_backend(content.clone());
+    // The body runs 120..10120. The scan starts at 5000 and reads 3000 units; call 2 shifts the
+    // body start right by 10, leaving the requested 8000 inside the new bounds.
+    *content.shift_at.lock().unwrap() = Some((2, 10));
+    let (base, text) = reader
+        .target_text(
+            WordTarget::Body,
+            5_000,
+            u32::MAX,
+            None,
+            &common::Cancel::default(),
+        )
+        .expect("the scan reads")
+        .expect("a body");
+    assert_eq!(
+        base, 5_000,
+        "the window start is kept, not the body's own start"
+    );
+    assert_eq!(text.encode_utf16().count() as u32, 10_130 - 5_000);
 }
 
 #[test]
