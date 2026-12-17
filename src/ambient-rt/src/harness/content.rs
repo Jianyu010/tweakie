@@ -313,6 +313,12 @@ fn same_cell(left: &TargetVersion, right: &TargetVersion) -> bool {
 /// per-node cap; the tool owns the token cap and the evidence wording.
 pub trait ContentReadPort: Send + Sync {
     fn read(&self, request: &ContentReadRequest, cancel: &Cancel) -> ContentRead;
+
+    /// A validation read backs an internal check (such as building a proposal diff) and must not
+    /// refresh the refs or hashes a model-facing read issued. Defaults to [`Self::read`].
+    fn validate(&self, request: &ContentReadRequest, cancel: &Cancel) -> ContentRead {
+        self.read(request, cancel)
+    }
 }
 
 /// The provider-facing declaration of `workspace.current`.
@@ -879,7 +885,7 @@ impl ContentTools {
                 ),
             );
         }
-        let read = self.content.read(
+        let read = self.content.validate(
             &ContentReadRequest {
                 workspace: None,
                 target: None,
@@ -1644,6 +1650,29 @@ mod tests {
         }
     }
 
+    /// Counts which port method a proposal's re-read used.
+    struct ValidateContent {
+        reads: Mutex<usize>,
+        validates: Mutex<usize>,
+    }
+
+    impl ContentReadPort for ValidateContent {
+        fn read(&self, _: &ContentReadRequest, _: &Cancel) -> ContentRead {
+            *self.reads.lock().unwrap() += 1;
+            ContentRead::Empty
+        }
+
+        fn validate(&self, _: &ContentReadRequest, _: &Cancel) -> ContentRead {
+            *self.validates.lock().unwrap() += 1;
+            ContentRead::Nodes(ContentReadResult {
+                nodes: vec![node("hello world")],
+                cursor: None,
+                redacted: false,
+                dirty: Some(true),
+            })
+        }
+    }
+
     struct FakeWrite {
         answer: ContentApply,
         seen: Mutex<Option<ContentApplyRequest>>,
@@ -2268,6 +2297,27 @@ mod tests {
             FakeWrite::unreachable(),
         );
         (tools, port)
+    }
+
+    #[test]
+    fn a_proposal_re_reads_through_the_validation_port() {
+        let port = Arc::new(ValidateContent {
+            reads: Mutex::new(0),
+            validates: Mutex::new(0),
+        });
+        let tools = ContentTools::new(
+            Arc::new(FakeWorkspace(WorkspaceRead::NotWorkspace)),
+            port.clone(),
+            FakeWrite::unreachable(),
+        );
+        let result = tools.call(&edit(propose_request("hello there")), &Cancel::default());
+        assert!(result.issues.is_empty());
+        assert_eq!(
+            *port.reads.lock().unwrap(),
+            0,
+            "a model-facing read would refresh the refs the model holds"
+        );
+        assert_eq!(*port.validates.lock().unwrap(), 1);
     }
 
     #[test]

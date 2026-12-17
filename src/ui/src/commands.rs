@@ -192,25 +192,49 @@ impl ContentReadPort for LiveWorkspace {
         // Word-compatible channel. Any other app with a captured window goes through the generic
         // live-text read, so its channel never guesses at another app's document.
         if protocols::api::OfficeContentReader::applies(&self.context) {
-            return self.read_office(request, cancel);
+            return self.read_office(request, cancel, true);
+        }
+        self.read_live_text(request, cancel)
+    }
+
+    fn validate(&self, request: &ContentReadRequest, cancel: &Cancel) -> ContentRead {
+        if protocols::api::OfficeContentReader::applies(&self.context) {
+            return self.read_office(request, cancel, false);
         }
         self.read_live_text(request, cancel)
     }
 }
 
 impl LiveWorkspace {
-    fn read_office(&self, request: &ContentReadRequest, cancel: &Cancel) -> ContentRead {
-        let read = self.content.read(
-            &self.context,
-            request.target,
-            request
-                .reference
-                .as_ref()
-                .map(|reference| reference.0.as_str()),
-            request.cursor.as_deref(),
-            None,
-            cancel,
-        );
+    fn read_office(
+        &self,
+        request: &ContentReadRequest,
+        cancel: &Cancel,
+        remember: bool,
+    ) -> ContentRead {
+        let reference = request
+            .reference
+            .as_ref()
+            .map(|reference| reference.0.as_str());
+        let read = if remember {
+            self.content.read(
+                &self.context,
+                request.target,
+                reference,
+                request.cursor.as_deref(),
+                None,
+                cancel,
+            )
+        } else {
+            self.content.read_validation(
+                &self.context,
+                request.target,
+                reference,
+                request.cursor.as_deref(),
+                None,
+                cancel,
+            )
+        };
         match read {
             Ok(protocols::api::OfficeContentRead::Word(
                 protocols::api::WordContentRead::Slice(slice),

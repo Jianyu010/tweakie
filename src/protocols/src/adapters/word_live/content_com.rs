@@ -82,6 +82,7 @@ impl WordContentBackend for ComBackend {
             WordTarget::Paragraph => paragraph_range(&base)?,
             WordTarget::ParagraphWindow => paragraph_window(&document, &base)?,
             WordTarget::Page => page_range(&document, label)?,
+            WordTarget::Body => document.object("Content")?,
         };
         // The edit gate follows the selection, but the lookback must read the story of the range
         // actually read: a page target lives in the body even when the caret sits in a header.

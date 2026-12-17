@@ -441,6 +441,21 @@ impl ExcelContentReader {
         self.read_inner(context, target, reference, cursor, deadline, cancel, true)
     }
 
+    /// [`Self::read`] for an internal validation read (building a proposal diff): it must not
+    /// refresh the issued hash of a sibling cell the model never saw.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_validation(
+        &self,
+        context: &ReaderContext,
+        target: Option<ExcelTarget>,
+        reference: Option<&str>,
+        cursor: Option<&str>,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<ExcelContentRead, Issue> {
+        self.read_inner(context, target, reference, cursor, deadline, cancel, false)
+    }
+
     /// One page read. `remember` is false for a validation read, which must not refresh the
     /// issued hashes of sibling cells the model did not see.
     #[allow(clippy::too_many_arguments)]
@@ -1812,6 +1827,42 @@ mod tests {
             apply(&reader, &editor, &edit_for(&a2, "new")),
             ExcelContentApply::NotDone(ExcelEditReason::TargetChanged),
             "the sibling's stale ref stays refused after an internal read of the page"
+        );
+    }
+
+    #[test]
+    fn a_proposal_validation_read_keeps_a_sibling_cells_issued_hash() {
+        let before = snapshot(&[(1, 1, "alpha"), (2, 1, "beta")], None, (1, 1, 2, 1));
+        let changed = snapshot(&[(1, 1, "alpha"), (2, 1, "changed")], None, (1, 1, 2, 1));
+        let backend = FakeExcel::new(vec![
+            Some(before),
+            Some(changed.clone()),
+            Some(changed.clone()),
+        ]);
+        let reader = ExcelContentReader::with_backend(backend);
+        let page = cells(read(&reader, None, None, None).unwrap());
+        let a1 = page.nodes[0].clone();
+        let a2 = page.nodes[1].clone();
+        // The proposal's re-read of the page from A1 sees A2's new text but must not refresh A2.
+        let validation = reader
+            .read_validation(
+                &context(),
+                None,
+                Some(&a1.reference.0),
+                None,
+                None,
+                &Cancel::default(),
+            )
+            .unwrap();
+        assert_eq!(cells(validation).nodes.len(), 2);
+        let edit_backend = FakeEdit::new(ExcelEditOutcome::Applied(edit_receipt(Some(
+            "sha1:written",
+        ))));
+        let editor = ExcelEditor::with_backend(edit_backend);
+        assert_eq!(
+            apply(&reader, &editor, &edit_for(&a2, "new")),
+            ExcelContentApply::NotDone(ExcelEditReason::TargetChanged),
+            "a validation read leaves a sibling's stale ref refused"
         );
     }
 

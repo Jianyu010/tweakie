@@ -127,6 +127,9 @@ pub enum WordTarget {
     /// proactive packet reads. Internal to a caller that passes the target directly; it is not
     /// parsed from a tool argument, a ref or a cursor, so a model cannot steer the window.
     ParagraphWindow,
+    /// The document's main body story, independent of the live caret or selection. Internal to
+    /// an apply's relocation scan; never parsed from a tool argument, a ref or a cursor.
+    Body,
 }
 
 impl WordTarget {
@@ -136,6 +139,7 @@ impl WordTarget {
             Self::Paragraph => "paragraph",
             Self::Page => "page",
             Self::ParagraphWindow => "window",
+            Self::Body => "body",
         }
     }
 
@@ -144,14 +148,14 @@ impl WordTarget {
             "selection" => Some(Self::Selection),
             "paragraph" => Some(Self::Paragraph),
             "page" => Some(Self::Page),
-            // Not a parseable target: the window is only ever requested directly.
+            // Not parseable targets: the window and the body are only ever requested directly.
             _ => None,
         }
     }
 
     pub const fn kind(self) -> contracts::ContentKind {
         match self {
-            Self::Selection => contracts::ContentKind::TextRange,
+            Self::Selection | Self::Body => contracts::ContentKind::TextRange,
             Self::Paragraph | Self::ParagraphWindow => contracts::ContentKind::Paragraph,
             Self::Page => contracts::ContentKind::Page,
         }
@@ -312,6 +316,12 @@ const MAX_ISSUED_POSITIONS: usize = 256;
 
 /// How far an apply searches a target for the slice text a read handed out.
 const SEARCH_CAP_UNITS: u32 = 256 * 1024;
+
+/// How far before the recorded offset an apply searches the body for a shifted slice.
+const RELOCATE_BACK_UNITS: u32 = 8 * 1024;
+
+/// How many times a relocation scan restarts when the live target moves under it.
+const SCAN_RESTARTS: usize = 2;
 
 /// The refusal a follow-up read gets when the ref's target bounds changed.
 const REF_TARGET_MOVED: &str = "the ref's target moved since that read; read again without a ref";
@@ -495,12 +505,40 @@ impl WordContentReader {
             deadline,
             cancel,
             false,
+            true,
+        )
+    }
+
+    /// [`Self::read`] for an internal validation read (building a proposal diff): it must not
+    /// refresh the slice text or hash an earlier model-facing read issued.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_validation(
+        &self,
+        context: &ReaderContext,
+        target: Option<WordTarget>,
+        reference: Option<&str>,
+        cursor: Option<&str>,
+        deadline: Option<Instant>,
+        cancel: &common::Cancel,
+    ) -> Result<WordContentRead, Issue> {
+        self.read_inner(
+            context,
+            ReadFrom {
+                target,
+                reference,
+                cursor,
+            },
+            deadline,
+            cancel,
+            false,
+            false,
         )
     }
 
     /// [`Self::read`] with the post-write exception: the tool's own apply changes the target's
     /// length, so its verification read meets bounds that no longer match those issued while
     /// still reading from the position it wrote. Any other caller gets the moved-target refusal.
+    #[allow(clippy::too_many_arguments)]
     fn read_inner(
         &self,
         context: &ReaderContext,
@@ -508,6 +546,7 @@ impl WordContentReader {
         deadline: Option<Instant>,
         cancel: &common::Cancel,
         after_write: bool,
+        remember: bool,
     ) -> Result<WordContentRead, Issue> {
         let ReadFrom {
             target,
@@ -696,19 +735,21 @@ impl WordContentReader {
         let read_only = snapshot.read_only;
         let bounds = (snapshot.start, snapshot.end);
         let continues = next.is_some();
-        self.remember(
-            &current_digest,
-            target,
-            snapshot.from,
-            bounds,
-            Some(IssuedSlice {
-                hash: hash.clone(),
-                raw,
-                continues,
-            }),
-        );
-        if let Some(next) = next {
-            self.remember(&current_digest, target, next, bounds, None);
+        if remember {
+            self.remember(
+                &current_digest,
+                target,
+                snapshot.from,
+                bounds,
+                Some(IssuedSlice {
+                    hash: hash.clone(),
+                    raw,
+                    continues,
+                }),
+            );
+            if let Some(next) = next {
+                self.remember(&current_digest, target, next, bounds, None);
+            }
         }
         Ok(WordContentRead::Slice(WordContentSlice {
             document,
@@ -762,8 +803,11 @@ impl WordContentReader {
         raw
     }
 
-    /// The target's current text from `start` to `end`, bounded by [`SEARCH_CAP_UNITS`], read
-    /// in backend-sized chunks.
+    /// The target's current text from `start` up to `end` (or the target's end), bounded by
+    /// [`SEARCH_CAP_UNITS`], read in backend-sized chunks. Returns the absolute position the
+    /// assembled text starts at and the text: a backend clamps a start outside the live target
+    /// bounds to them, and a target that moves mid-scan restarts the scan from the chunk's real
+    /// position, so every offset in the text names an absolute position.
     fn target_text(
         &self,
         target: WordTarget,
@@ -771,29 +815,67 @@ impl WordContentReader {
         end: u32,
         deadline: Option<Instant>,
         cancel: &common::Cancel,
-    ) -> Result<Option<String>, Issue> {
-        let cap = start.saturating_add(SEARCH_CAP_UNITS);
-        let mut text = String::new();
-        let mut from = start;
-        while from < end && from < cap {
-            let Some(snapshot) = self.read_target(target, Some(from), deadline, cancel)? else {
-                return Ok(None);
-            };
-            // A backend clamps a start before the target bounds to the target's start.
-            if snapshot.from < from {
-                break;
+    ) -> Result<Option<(u32, String)>, Issue> {
+        let mut start = start;
+        for _ in 0..=SCAN_RESTARTS {
+            let cap = start.saturating_add(SEARCH_CAP_UNITS);
+            let mut text = String::new();
+            let mut base = start;
+            let mut from = start;
+            let mut before: Option<(String, bool)> = None;
+            let mut restarted = false;
+            while from < end && from < cap {
+                let Some(snapshot) = self.read_target(target, Some(from), deadline, cancel)? else {
+                    return Ok(None);
+                };
+                if text.is_empty() {
+                    base = snapshot.from;
+                } else if snapshot.from != from {
+                    // The live target moved while it was scanned; restart at its new position so
+                    // offsets after the gap still name absolute positions.
+                    start = snapshot.from;
+                    restarted = true;
+                    break;
+                }
+                if before.is_none() {
+                    before = Some((snapshot.before, snapshot.before_story_start));
+                }
+                let fetched = snapshot.text.encode_utf16().count() as u32;
+                let has_more = snapshot.from.saturating_add(fetched) < snapshot.end;
+                let mut chunk = snapshot.text;
+                // A fetch bound can split a surrogate pair; drop the replacement character and
+                // resume at its position, as the bounded read does.
+                if has_more && chunk.ends_with('\u{FFFD}') {
+                    chunk.pop();
+                }
+                let retained = chunk.encode_utf16().count() as u32;
+                if retained == 0 {
+                    if snapshot.from < snapshot.end {
+                        return Err(Issue::new(
+                            IssueKind::Failed,
+                            format!(
+                                "{} returned no text at the requested position; the read made \
+                                 no progress",
+                                self.channel.label()
+                            ),
+                        ));
+                    }
+                    break;
+                }
+                text.push_str(&chunk);
+                from = snapshot.from.saturating_add(retained);
+                if from >= snapshot.end {
+                    break;
+                }
             }
-            let fetched = snapshot.text.encode_utf16().count() as u32;
-            let has_more = snapshot.from.saturating_add(fetched) < snapshot.end;
-            let mut chunk = snapshot.text;
-            // A fetch bound can split a surrogate pair; drop the replacement character and
-            // resume at its position, as the bounded read does.
-            if has_more && chunk.ends_with('\u{FFFD}') {
-                chunk.pop();
+            if restarted {
+                continue;
             }
-            // The same private-key refusal the bounded read applies to every node it returns.
-            if ends_inside_private_key(&chunk)
-                || begins_inside_private_key(&snapshot.before, &chunk, snapshot.before_story_start)
+            // The same private-key refusal the bounded read applies, judged on the assembled
+            // text so a key or header split across fetch chunks is not mistaken for a cut.
+            let (before, before_story_start) = before.unwrap_or_default();
+            if ends_inside_private_key(&text)
+                || begins_inside_private_key(&before, &text, before_story_start)
             {
                 return Err(Issue::new(
                     IssueKind::Failed,
@@ -801,24 +883,15 @@ impl WordContentReader {
                      that does not contain it",
                 ));
             }
-            let retained = chunk.encode_utf16().count() as u32;
-            if retained == 0 {
-                if snapshot.from < snapshot.end {
-                    return Err(Issue::new(
-                        IssueKind::Failed,
-                        format!(
-                            "{} returned no text at the requested position; the read made no \
-                             progress",
-                            self.channel.label()
-                        ),
-                    ));
-                }
-                break;
-            }
-            text.push_str(&chunk);
-            from = snapshot.from.saturating_add(retained);
+            return Ok(Some((base, text)));
         }
-        Ok(Some(text))
+        Err(Issue::new(
+            IssueKind::Failed,
+            format!(
+                "the {} target moved while it was being read; read it again",
+                self.channel.label()
+            ),
+        ))
     }
 
     /// Finds where the edit `edit.reference` names would land, without writing. The read the ref
@@ -854,6 +927,13 @@ impl WordContentReader {
                 "the ref was not one content.read returned; read again without a ref",
             ));
         };
+        // A zero-length slice's hash covers only its offset, so it cannot tell which target sits
+        // there now; refuse rather than write into a target the read never named.
+        if receipt.raw.is_empty() {
+            return Ok(Located::Refused(WordContentApply::NotDone(
+                edit::WordEditReason::EmptyTarget,
+            )));
+        }
         let Some(first) = self.read_target(target, Some(recorded_start), deadline, cancel)? else {
             return Ok(Located::Refused(WordContentApply::NoDocument));
         };
@@ -874,18 +954,13 @@ impl WordContentReader {
                 edit::WordEditReason::NotBodyText,
             )));
         }
-        if target == WordTarget::Selection && first.start >= first.end {
-            return Ok(Located::Refused(WordContentApply::NotDone(
-                edit::WordEditReason::EmptyTarget,
-            )));
-        }
+        let units = receipt.raw.encode_utf16().count() as u32;
         // Fast path: the slice text is still at the offset the read recorded.
         let candidate = Self::snapshot_slice_text(&first);
         if first.from == recorded_start
-            && (candidate == receipt.raw
-                || (!receipt.raw.is_empty() && candidate.starts_with(&receipt.raw)))
+            && (candidate == receipt.raw || candidate.starts_with(&receipt.raw))
         {
-            let end = recorded_start.saturating_add(receipt.raw.encode_utf16().count() as u32);
+            let end = recorded_start.saturating_add(units);
             return Ok(Located::Ready(LocatedSlice {
                 document_id,
                 target,
@@ -896,12 +971,51 @@ impl WordContentReader {
                 continues: receipt.continues,
             }));
         }
-        let Some(current) = self.target_text(target, first.start, first.end, deadline, cancel)?
-        else {
-            return Ok(Located::Refused(WordContentApply::NoDocument));
-        };
-        let matches = utf16_find_all(&current, &receipt.raw);
-        let Some(offset) = pick_match(&matches, recorded_start, first.start) else {
+        // Relocate by text. The body around the recorded offset is anchored to the document, so
+        // a moved caret, collapsed selection or moved paragraph still finds the slice the read
+        // named; the live target and a bounded window before the recorded offset are searched
+        // too, and the occurrence nearest the recorded offset wins. Every scan returns the
+        // absolute position its text starts at, so a clamped or moved target cannot shift an
+        // offset.
+        let mut matches: Vec<u32> = Vec::new();
+        let mut current: Option<String> = None;
+        if first.end > first.start
+            && let Some((base, text)) =
+                self.target_text(target, first.start, first.end, deadline, cancel)?
+        {
+            matches.extend(
+                utf16_find_all(&text, &receipt.raw)
+                    .into_iter()
+                    .map(|offset| base.saturating_add(offset)),
+            );
+        }
+        if let Some((base, text)) =
+            self.target_text(WordTarget::Body, recorded_start, u32::MAX, deadline, cancel)?
+        {
+            matches.extend(
+                utf16_find_all(&text, &receipt.raw)
+                    .into_iter()
+                    .map(|offset| base.saturating_add(offset)),
+            );
+            current = Some(text);
+        }
+        if matches.is_empty() {
+            let back = recorded_start.saturating_sub(RELOCATE_BACK_UNITS);
+            if back < recorded_start
+                && let Some((base, text)) =
+                    self.target_text(WordTarget::Body, back, recorded_start, deadline, cancel)?
+            {
+                matches.extend(
+                    utf16_find_all(&text, &receipt.raw)
+                        .into_iter()
+                        .map(|offset| base.saturating_add(offset)),
+                );
+            }
+        }
+        let Some(start) = pick_match(&matches, recorded_start, 0) else {
+            let Some(current) = current else {
+                return Ok(Located::Refused(WordContentApply::NoDocument));
+            };
             let (mut text, _) = redact::redact_secrets(&current);
             if text.chars().count() > MAX_CONTENT_NODE_CHARS {
                 text = cut_at_node_bound(&text);
@@ -910,8 +1024,7 @@ impl WordContentReader {
                 current: text,
             }));
         };
-        let start = first.start.saturating_add(offset);
-        let end = start.saturating_add(receipt.raw.encode_utf16().count() as u32);
+        let end = start.saturating_add(units);
         let hash = super::selection_hash(&document_id, &receipt.raw, start, end, receipt.continues);
         Ok(Located::Ready(LocatedSlice {
             document_id,
@@ -1012,6 +1125,7 @@ impl WordContentReader {
             },
             deadline,
             cancel,
+            true,
             true,
         ) {
             Ok(WordContentRead::Slice(slice)) => (
@@ -1314,7 +1428,10 @@ fn ends_inside_private_key(text: &str) -> bool {
     while let Some(begin) = rest.find(PEM_BEGIN) {
         let label_at = begin + PEM_BEGIN.len();
         let Some(label_len) = rest[label_at..].find("-----") else {
-            return true;
+            // The text ends inside a header still being written. Only a partial label that can
+            // still become a private-key label counts, so a certificate or PGP header split
+            // across a fetch boundary is not mistaken for a key.
+            return is_private_label_prefix(&rest[label_at..]);
         };
         if label_len > PEM_LABEL_LEN {
             return true;
@@ -1338,6 +1455,28 @@ fn ends_inside_private_key(text: &str) -> bool {
         rest = &rest[end_label_at + end_label_len + "-----".len()..];
     }
     false
+}
+
+/// Whether a PEM header label cut before its closing dashes can still become a private-key
+/// label.
+fn is_private_label_prefix(partial: &str) -> bool {
+    const PRIVATE_LABELS: [&str; 8] = [
+        "PRIVATE KEY-----",
+        "RSA PRIVATE KEY-----",
+        "EC PRIVATE KEY-----",
+        "DSA PRIVATE KEY-----",
+        "OPENSSH PRIVATE KEY-----",
+        "ENCRYPTED PRIVATE KEY-----",
+        "PRIVATE KEY BLOCK-----",
+        "PGP PRIVATE KEY BLOCK-----",
+    ];
+    let partial = partial.trim_end_matches(['\r', '\n', '\u{b}']);
+    if partial.contains(['\r', '\n', '\u{b}']) {
+        return false;
+    }
+    PRIVATE_LABELS
+        .iter()
+        .any(|label| label.starts_with(partial))
 }
 
 /// The ref a read returns for one slice. Opaque to the model; parsed only here. The channel

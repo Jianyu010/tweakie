@@ -218,12 +218,46 @@ impl OfficeContentReader {
         deadline: Option<Instant>,
         cancel: &Cancel,
     ) -> Result<OfficeContentRead, Issue> {
+        self.read_with(context, target, reference, cursor, deadline, cancel, true)
+    }
+
+    /// [`Self::read`] for an internal validation read (building a proposal diff): it must not
+    /// refresh the refs or hashes a model-facing read issued.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_validation(
+        &self,
+        context: &ReaderContext,
+        target: Option<ContentTarget>,
+        reference: Option<&str>,
+        cursor: Option<&str>,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<OfficeContentRead, Issue> {
+        self.read_with(context, target, reference, cursor, deadline, cancel, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_with(
+        &self,
+        context: &ReaderContext,
+        target: Option<ContentTarget>,
+        reference: Option<&str>,
+        cursor: Option<&str>,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+        remember: bool,
+    ) -> Result<OfficeContentRead, Issue> {
         match office_app(context) {
             Some(OfficeApp::Word) => {
                 let target = Self::word_target(target)?;
-                self.word
-                    .read(context, target, reference, cursor, deadline, cancel)
-                    .map(OfficeContentRead::Word)
+                let read = if remember {
+                    self.word
+                        .read(context, target, reference, cursor, deadline, cancel)
+                } else {
+                    self.word
+                        .read_validation(context, target, reference, cursor, deadline, cancel)
+                };
+                read.map(OfficeContentRead::Word)
             }
             Some(OfficeApp::Excel) => {
                 let target = match target {
@@ -238,16 +272,26 @@ impl OfficeContentReader {
                     }
                     None => None,
                 };
-                self.excel
-                    .read(context, target, reference, cursor, deadline, cancel)
-                    .map(OfficeContentRead::Excel)
+                let read = if remember {
+                    self.excel
+                        .read(context, target, reference, cursor, deadline, cancel)
+                } else {
+                    self.excel
+                        .read_validation(context, target, reference, cursor, deadline, cancel)
+                };
+                read.map(OfficeContentRead::Excel)
             }
             Some(OfficeApp::PowerPoint) => Ok(OfficeContentRead::NotWorkspace),
             None if matches!(wps_app(context), Some(WpsApp::Writer)) => {
                 let target = Self::word_target(target)?;
-                self.wps
-                    .read(context, target, reference, cursor, deadline, cancel)
-                    .map(OfficeContentRead::Wps)
+                let read = if remember {
+                    self.wps
+                        .read(context, target, reference, cursor, deadline, cancel)
+                } else {
+                    self.wps
+                        .read_validation(context, target, reference, cursor, deadline, cancel)
+                };
+                read.map(OfficeContentRead::Wps)
             }
             None => Ok(OfficeContentRead::NotWorkspace),
         }
