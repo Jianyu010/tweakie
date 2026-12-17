@@ -79,9 +79,11 @@ Updated 2026-12-17. This page is mutable current guidance, not a history log.
   is `proactive.text-span-send` (default 2, range 0–6, at most `text-span-keep`), shown as
   "Page spans sent" / "发送的页面片段数" in the Activity page's Page text card; each excerpt uses
   `text-span-tokens` and the span's anchor direction. The item exists without events when spans
-  are held; the current page's span (the newest read after the last focus change) is skipped
-  because the ask's reader body carries it, matching the digest's filter. The recorder text
-  still stays out of `describe_for_history()`. The ring model
+  are held; the current page's span (the newest read after the last focus change, only when its
+  target matches the captured app and URL host/document) is skipped because the ask's reader
+  body carries it, matching the digest's filter. Excluded or own-window captures match nothing,
+  so the page the user just left is still sent. The recorder text still stays out of
+  `describe_for_history()`. The ring model
   view moved from `ambient-rt` to `probe::ring_text` so probe can render it; `ambient_rt::api`
   keeps the re-exports. The proactive digest keeps its own constant span cap.
 - **Ask timeline grouped by window switch (#593)**: `probe::attention_packet::attach_attention`
