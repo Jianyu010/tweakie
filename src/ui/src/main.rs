@@ -1028,18 +1028,25 @@ fn open_ask(app: AppHandle, open: AskOpen) {
             )
         });
         let window = attention_window(&lock(&state.rules));
-        let activity_budget = lock(&state.rules).proactive.recent_activity_tokens;
+        let activity_limits = {
+            let proactive = &lock(&state.rules).proactive;
+            probe::api::ActivityLimits {
+                tokens: proactive.recent_activity_tokens,
+                spans: proactive.text_span_send,
+                span_tokens: proactive.text_span_tokens,
+            }
+        };
         let (mut context, clip, reader_context, reader_context_issues, refused) =
             match tauri::async_runtime::spawn_blocking(move || {
                 let mut snapshot = || recorder.is_recording().then(|| recorder.snapshot(window));
                 let scene = match probe {
                     Some((address, token, policy)) => {
                         probe::api::ProbeSense::new(address, token, policy, &*driver)
-                            .with_activity_budget(activity_budget)
+                            .with_activity_limits(activity_limits)
                             .capture_scene(&mut snapshot, &mut |_| {})
                     }
                     None => probe::api::LocalSense::new(&*driver)
-                        .with_activity_budget(activity_budget)
+                        .with_activity_limits(activity_limits)
                         .capture_scene(&mut snapshot, &mut |_| {}),
                 };
                 // A refused look stops every sensor, the body reads included: reading the
@@ -1087,7 +1094,7 @@ fn open_ask(app: AppHandle, open: AskOpen) {
                         Ok(clip) => {
                             let mut context = contracts::ContextPacket::default();
                             if let Some(clip) = &clip {
-                                probe::api::attach_attention(&mut context, clip, activity_budget);
+                                probe::api::attach_attention(&mut context, clip, activity_limits);
                             }
                             (
                                 context,

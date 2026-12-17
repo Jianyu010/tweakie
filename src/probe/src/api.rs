@@ -13,7 +13,7 @@ pub use crate::attention_extractor::{
     Candidate, ExtractorEvent, VideoAction, extract as extract_candidates,
     from_clip as extractor_events,
 };
-pub use crate::attention_packet::attach_attention;
+pub use crate::attention_packet::{ActivityLimits, attach_attention};
 pub use crate::connector::{
     COMPLETED_CAP, Connector, Decision, HighCost, InFlight, MAX_SCREENSHOT_AGE_MINS,
     MAX_VIDEO_DURATION_SECS, mint_observation_id,
@@ -31,6 +31,7 @@ pub use crate::readers::{
     READERS_TOOL, ReaderExtraction, ReaderToolPort, body_tokens, capture_readers,
     capture_readers_from,
 };
+pub use crate::ring_text::{RingItem, anchor_label, excerpt, hhmm, ring_items};
 pub use crate::sensing::{
     FREEZE_DEADLINE, LocalSense, ProbeSense, Scene, SensePort, capture_scene, capture_scene_traced,
 };

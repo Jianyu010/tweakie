@@ -72,7 +72,10 @@ pub use probe::{
 pub use router::{
     ModelCallOrigin, ModelMode, ModelRouteKind, RouteDecision, RoutingEvidence, ThemeSessionId,
 };
-pub use text::{DEFAULT_RECENT_ACTIVITY_TOKENS, MAX_BODY_BUDGET, TextBudget};
+pub use text::{
+    DEFAULT_RECENT_ACTIVITY_TOKENS, DEFAULT_TEXT_SPAN_SENT, DEFAULT_TEXT_SPAN_TOKENS,
+    MAX_BODY_BUDGET, TextBudget,
+};
 pub use tool::{
     CONTENT_EDIT, CONTENT_READ, DESKTOP_ACT, DESKTOP_READ, DESKTOP_SNAPSHOT, DESKTOP_WINDOWS,
     SideEffect, SnapshotScope, ToolCall, ToolCallId, ToolManifest, ToolName, ToolResult,

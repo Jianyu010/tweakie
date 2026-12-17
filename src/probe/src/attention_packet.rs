@@ -10,11 +10,13 @@
 use std::time::{Duration, SystemTime};
 
 use crate::attention::{Visit, visits};
+use crate::ring_text::ring_items;
 use common::one_line;
 use common::tokens::{take_prefix, text_tokens};
 use contracts::{
-    AttentionClip, AttentionEvent, AttentionEventKind, ContextPacket, EarlierFrame, FrameTier,
-    TextBudget,
+    AttentionClip, AttentionEvent, AttentionEventKind, ContextPacket,
+    DEFAULT_RECENT_ACTIVITY_TOKENS, DEFAULT_TEXT_SPAN_SENT, DEFAULT_TEXT_SPAN_TOKENS, EarlierFrame,
+    FrameTier, TextBudget, TextSpan,
 };
 
 /// How far back the timeline reaches.
@@ -29,14 +31,35 @@ const CLICK_SLOP: f64 = 0.02;
 /// Action lines shown under one switch before the older ones fold into one line.
 const MAX_BLOCK_ACTIONS: usize = 6;
 
+/// What the Recorder contributes to the model on an ask: the event timeline's token budget, and
+/// how many text-ring spans are appended after it with their per-span token budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActivityLimits {
+    pub tokens: TextBudget,
+    pub spans: usize,
+    pub span_tokens: TextBudget,
+}
+
+impl Default for ActivityLimits {
+    fn default() -> Self {
+        Self {
+            tokens: DEFAULT_RECENT_ACTIVITY_TOKENS,
+            spans: DEFAULT_TEXT_SPAN_SENT,
+            span_tokens: DEFAULT_TEXT_SPAN_TOKENS,
+        }
+    }
+}
+
 /// Adds the clip's recent activity and earlier screens to `packet`, and its issues to the
 /// packet's capture notes. A clip with no events or frames adds only its notes.
 ///
 /// The timeline is grouped by window switch: each switch line anchors the clicks made while
 /// that window was in front. Scrolls stay in the Recorder's clip but are not rendered here, and
-/// click coordinates are omitted. The newest blocks are kept up to `budget` estimated tokens;
-/// older ones fold into one explicit line so nothing disappears silently.
-pub fn attach_attention(packet: &mut ContextPacket, clip: &AttentionClip, budget: TextBudget) {
+/// click coordinates are omitted. The newest blocks are kept up to `limits.tokens` estimated
+/// tokens; older ones fold into one explicit line so nothing disappears silently. Up to
+/// `limits.spans` text-ring spans are appended after the timeline as their model-facing lines
+/// (newest first), each cut to `limits.span_tokens` in its anchor's direction.
+pub fn attach_attention(packet: &mut ContextPacket, clip: &AttentionClip, limits: ActivityLimits) {
     for issue in &clip.issues {
         if !packet.capture_issues.contains(&issue.message) {
             packet.capture_issues.push(issue.message.clone());
@@ -49,8 +72,42 @@ pub fn attach_attention(packet: &mut ContextPacket, clip: &AttentionClip, budget
         .iter()
         .filter(|e| now.duration_since(e.at).is_ok_and(|age| age <= TIMELINE))
         .collect();
-    packet.recent_activity = timeline(now, &recent, &displays, budget);
+    let timeline = timeline(now, &recent, &displays, limits.tokens);
+    packet.recent_activity = recent_text(timeline, &clip.spans, now, limits);
     packet.earlier_frames = earlier_frames(clip, now, &displays);
+}
+
+/// The recorder item's text: the event timeline followed by the newest held ring spans. The ring
+/// is already bounded by its own keep and clearing rules, so every held span is eligible; the
+/// item exists even when the timeline has no events. The newest span can be the page the ask's
+/// reader item carries too; the duplicate is accepted because attach_attention runs before the
+/// reader outcome exists (spec §2.2).
+fn recent_text(
+    timeline: Option<String>,
+    spans: &[TextSpan],
+    now: SystemTime,
+    limits: ActivityLimits,
+) -> Option<String> {
+    let at = spans
+        .iter()
+        .map(|span| span.at)
+        .fold(now, |latest, at| latest.max(at));
+    let lines: Vec<String> = ring_items(
+        spans,
+        SystemTime::UNIX_EPOCH,
+        at,
+        limits.spans,
+        limits.span_tokens,
+    )
+    .into_iter()
+    .map(|item| item.render())
+    .collect();
+    match (timeline, lines.is_empty()) {
+        (Some(timeline), false) => Some(format!("{timeline}\n{}", lines.join("\n"))),
+        (Some(timeline), true) => Some(timeline),
+        (None, false) => Some(lines.join("\n")),
+        (None, true) => None,
+    }
 }
 
 /// The displays mentioned by a clip, in id order. They are named "display 1", "display 2" only
@@ -621,7 +678,7 @@ mod tests {
     }
 
     fn attach(packet: &mut ContextPacket, clip: &AttentionClip) {
-        attach_attention(packet, clip, contracts::DEFAULT_RECENT_ACTIVITY_TOKENS);
+        attach_attention(packet, clip, ActivityLimits::default());
     }
 
     fn click(at: u64, display: u64, element: Option<&str>) -> AttentionEvent {
@@ -1250,7 +1307,14 @@ mod tests {
         };
         let budget = TextBudget::from_tokens(45);
         let mut packet = ContextPacket::default();
-        attach_attention(&mut packet, &clip, budget);
+        attach_attention(
+            &mut packet,
+            &clip,
+            ActivityLimits {
+                tokens: budget,
+                ..ActivityLimits::default()
+            },
+        );
         let activity = packet.recent_activity.unwrap();
         assert!(
             text_tokens(&activity) <= budget.tokens() as u64,
@@ -1308,7 +1372,14 @@ mod tests {
         };
         let budget = TextBudget::from_tokens(55);
         let mut packet = ContextPacket::default();
-        attach_attention(&mut packet, &clip, budget);
+        attach_attention(
+            &mut packet,
+            &clip,
+            ActivityLimits {
+                tokens: budget,
+                ..ActivityLimits::default()
+            },
+        );
         let activity = packet.recent_activity.unwrap();
         assert!(
             text_tokens(&activity) <= budget.tokens() as u64,
@@ -1364,5 +1435,124 @@ mod tests {
         attach(&mut packet, &AttentionClip::default());
         assert_eq!(packet.recent_activity, None);
         assert!(packet.earlier_frames.is_empty() && packet.capture_issues.is_empty());
+    }
+
+    fn span(at: u64, text: &str, anchor: contracts::BodyAnchor) -> TextSpan {
+        TextSpan {
+            at: t(at),
+            target: contracts::TargetKey {
+                app_id: Some("C:\\Program Files\\Edge\\msedge.exe".into()),
+                app_name: Some("Microsoft Edge".into()),
+                host: Some("example.com".into()),
+                document: None,
+            },
+            text: text.into(),
+            total_chars: text.chars().count(),
+            anchor,
+            hash: at + 100,
+        }
+    }
+
+    #[test]
+    fn held_ring_spans_follow_the_timeline_newest_first_and_capped() {
+        let clip = AttentionClip {
+            hotkey_at: Some(t(20)),
+            events: vec![focus(10, "Notes", "a.txt")],
+            spans: vec![
+                span(1, "oldest page", contracts::BodyAnchor::Head),
+                span(5, "middle page", contracts::BodyAnchor::Page { page: 2 }),
+                span(8, "newest page", contracts::BodyAnchor::Tail),
+            ],
+            ..Default::default()
+        };
+        let mut packet = ContextPacket::default();
+        attach_attention(
+            &mut packet,
+            &clip,
+            ActivityLimits {
+                spans: 2,
+                ..ActivityLimits::default()
+            },
+        );
+        let activity = packet.recent_activity.unwrap();
+        let lines: Vec<&str> = activity.lines().collect();
+        assert_eq!(
+            lines[0], "10 s ago: switched to Notes — \"a.txt\"",
+            "the timeline stays first: {activity}"
+        );
+        assert_eq!(
+            lines[1],
+            format!(
+                "{} (example.com, end): \"newest page\"",
+                crate::ring_text::hhmm(t(8))
+            )
+        );
+        assert_eq!(
+            lines[2],
+            format!(
+                "{} (example.com, page 2): \"middle page\"",
+                crate::ring_text::hhmm(t(5))
+            )
+        );
+        assert_eq!(lines.len(), 3, "the cap keeps the newest spans: {activity}");
+        assert!(!activity.contains("oldest page"), "{activity}");
+        assert!(
+            !activity.contains("msedge.exe")
+                && !activity.contains("Microsoft Edge")
+                && !activity.contains(&format!("{}", 108u64 + 100)),
+            "no raw app id, display name or hash: {activity}"
+        );
+    }
+
+    #[test]
+    fn ring_spans_alone_form_the_recorder_text() {
+        let clip = AttentionClip {
+            hotkey_at: Some(t(10)),
+            spans: vec![span(5, "abcdefgh", contracts::BodyAnchor::Head)],
+            ..Default::default()
+        };
+        let mut packet = ContextPacket::default();
+        attach_attention(
+            &mut packet,
+            &clip,
+            ActivityLimits {
+                span_tokens: TextBudget::from_tokens(1),
+                ..ActivityLimits::default()
+            },
+        );
+        let activity = packet.recent_activity.unwrap();
+        assert_eq!(activity.lines().count(), 1, "{activity}");
+        assert!(activity.contains("example.com"), "{activity}");
+        assert!(activity.contains("\"abcd…\""), "{activity}");
+        assert!(activity.contains("[8 chars in all]"), "{activity}");
+    }
+
+    #[test]
+    fn zero_spans_sent_drops_the_ring_lines_only() {
+        let clip = AttentionClip {
+            hotkey_at: Some(t(10)),
+            events: vec![focus(0, "Notes", "a.txt")],
+            spans: vec![span(5, "page text", contracts::BodyAnchor::Head)],
+            ..Default::default()
+        };
+        let limits = ActivityLimits {
+            spans: 0,
+            ..ActivityLimits::default()
+        };
+        let mut packet = ContextPacket::default();
+        attach_attention(&mut packet, &clip, limits);
+        assert_eq!(
+            packet.recent_activity.as_deref(),
+            Some("10 s ago: switched to Notes — \"a.txt\"")
+        );
+
+        let no_events = AttentionClip {
+            hotkey_at: Some(t(10)),
+            spans: vec![span(5, "page text", contracts::BodyAnchor::Head)],
+            ..Default::default()
+        };
+        let mut packet = ContextPacket::default();
+        attach_attention(&mut packet, &no_events, limits);
+        assert_eq!(packet.recent_activity, None);
     }
 }

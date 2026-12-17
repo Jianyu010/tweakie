@@ -21,6 +21,7 @@ mod payload;
 mod plan;
 mod ports;
 mod readers;
+mod ring_text;
 mod sensing;
 mod server;
 mod strategist;

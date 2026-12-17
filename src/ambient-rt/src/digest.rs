@@ -20,11 +20,11 @@
 
 use std::time::{Duration, SystemTime};
 
-use common::{one_line, rfc3339_utc};
+use common::one_line;
 use contracts::{AttentionEvent, AttentionEventKind, BodyAnchor, TextBudget, TextSpan};
+use probe::api::{anchor_label, excerpt, hhmm};
 
 use crate::judge_schedule::Digest;
-use crate::text_ring::excerpt;
 
 /// At most this many episode lines. More segments are folded, never dropped.
 pub const MAX_EPISODES: usize = 20;
@@ -391,25 +391,6 @@ fn excerpts(
         out.drain(..out.len() - MAX_SPANS);
     }
     out
-}
-
-/// `10:32` in UTC. The date is in the heading the caller adds from `since`/`at`, so episodes stay
-/// short.
-pub(crate) fn hhmm(at: SystemTime) -> String {
-    let stamp = rfc3339_utc(at);
-    stamp.get(11..16).unwrap_or(&stamp).to_owned()
-}
-
-pub(crate) fn anchor_label(anchor: BodyAnchor) -> String {
-    match anchor {
-        BodyAnchor::Selection => "selection".into(),
-        BodyAnchor::Viewport { scroll_pct } => format!("scroll {:.0}%", scroll_pct * 100.0),
-        BodyAnchor::Page { page } => format!("page {page}"),
-        BodyAnchor::Line { line } => format!("line {line}"),
-        BodyAnchor::Timecode { anchor_s } => format!("at {anchor_s:.0}s"),
-        BodyAnchor::Tail => "end".into(),
-        BodyAnchor::Head => "start".into(),
-    }
 }
 
 fn window_name(app: &Option<String>, title: &Option<String>) -> Option<String> {

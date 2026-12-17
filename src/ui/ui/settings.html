@@ -603,7 +603,11 @@
             <label for="a-span-keep" data-i18n="settings.activity.page-text.keep">Page spans kept</label>
             <div class="field-input"><input id="a-span-keep" type="number" min="3" max="12" data-default="6" data-field="textSpanKeep" data-group="memory" data-rule-key="proactive.text-span-keep"></div>
           </div>
-          <div class="card-note" data-i18n="settings.activity.page-text.note">New pages are read only after they have stayed still this long, then kept up to the span limit.</div>
+          <div class="field">
+            <label for="a-span-send" data-i18n="settings.activity.page-text.send">Page spans sent</label>
+            <div class="field-input"><input id="a-span-send" type="number" min="0" max="6" data-default="2" data-field="textSpanSend" data-group="memory" data-rule-key="proactive.text-span-send"></div>
+          </div>
+          <div class="card-note" data-i18n="settings.activity.page-text.note">New pages are read only after they have stayed still this long, then kept up to the span limit. Each question sends the newest kept spans.</div>
           <div id="remember-status" class="status" role="status"></div>
           <div class="save-bar">
             <span id="page-text-status" class="status" data-status></span>

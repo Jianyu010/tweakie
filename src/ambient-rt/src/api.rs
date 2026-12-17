@@ -71,7 +71,6 @@ pub use crate::session::{
     Session, TurnView, UsageSummary,
 };
 pub use crate::tails::{GRACE, PostTail, TAIL_LENGTH, TailSource, Tails, WATCH_LIMIT};
-pub use crate::text_ring::{RingItem, ring_items};
 pub use crate::theme_router::{
     AMBIGUITY_MARGIN, AmbiguityResolver, MAX_STORED_CONTENT_REFS, MatchExplanation, ThemeRouter,
     evidence_from_event,
@@ -99,3 +98,4 @@ pub use crate::working_set::{
 pub use common::Cancel;
 pub use contracts::{ModelCallOrigin, ModelMode};
 pub use driver::UiSnapshot;
+pub use probe::api::{RingItem, ring_items};

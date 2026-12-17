@@ -6,7 +6,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use contracts::{
-    DEFAULT_RECENT_ACTIVITY_TOKENS, DEFAULT_TEXT_FLOOR, ImageConsent, ProbeTrigger, TextBudget,
+    DEFAULT_RECENT_ACTIVITY_TOKENS, DEFAULT_TEXT_FLOOR, DEFAULT_TEXT_SPAN_SENT,
+    DEFAULT_TEXT_SPAN_TOKENS, ImageConsent, ProbeTrigger, TextBudget,
 };
 
 /// The whole `Rules (Data)` configuration: one table per concern.
@@ -246,6 +247,7 @@ fn validate_proactive(p: &ProactiveRules, v: &mut Violations) {
     for (name, value, min, max) in [
         ("proactive.look-every-secs", p.look_every_secs, 60, 3600),
         ("proactive.text-span-keep", p.text_span_keep as u64, 3, 12),
+        ("proactive.text-span-send", p.text_span_send as u64, 0, 6),
         (
             "proactive.text-span-settle-secs",
             p.text_span_settle_secs,
@@ -276,6 +278,15 @@ fn validate_proactive(p: &ProactiveRules, v: &mut Violations) {
         if !(min..=max).contains(&value) {
             v.push(name, format!("must be in {min}..={max} (got {value})"));
         }
+    }
+    if p.text_span_send > p.text_span_keep {
+        v.push(
+            "proactive.text-span-send",
+            format!(
+                "must not exceed proactive.text-span-keep {} (got {})",
+                p.text_span_keep, p.text_span_send
+            ),
+        );
     }
     let text_values = [
         p.body_tokens.tokens() as u64,
@@ -536,6 +547,8 @@ pub struct ProactiveRules {
     pub text_span_tokens: TextBudget,
     /// Spans kept in the ring; must cover one look interval. Default 6 (range 3–12).
     pub text_span_keep: usize,
+    /// Page spans sent with an ask's recorder text. Default 2 (range 0–6, at most `text-span-keep`).
+    pub text_span_send: usize,
     /// A window must stay stable this long before its body is read. Default 5 s (range 2–30).
     pub text_span_settle_secs: u64,
     /// Estimated tokens sent per digest span. Default 250 (range 100–500).
@@ -569,8 +582,9 @@ impl Default for ProactiveRules {
             look_every_secs: 900,
             body_tokens: TextBudget::from_tokens(400),
             dialogue_body_tokens: TextBudget::from_tokens(3_000),
-            text_span_tokens: TextBudget::from_tokens(400),
+            text_span_tokens: DEFAULT_TEXT_SPAN_TOKENS,
             text_span_keep: 6,
+            text_span_send: DEFAULT_TEXT_SPAN_SENT,
             text_span_settle_secs: 5,
             digest_span_tokens: TextBudget::from_tokens(250),
             digest_spans_per_call: 2,
@@ -732,6 +746,7 @@ mod tests {
         assert_eq!(p.dialogue_body_tokens.tokens(), 3000);
         assert_eq!(p.text_span_tokens.tokens(), 400);
         assert_eq!(p.text_span_keep, 6);
+        assert_eq!(p.text_span_send, 2);
         assert_eq!(p.text_span_settle_secs, 5);
         assert_eq!(p.digest_span_tokens.tokens(), 250);
         assert_eq!(p.digest_spans_per_call, 2);
@@ -790,6 +805,7 @@ mod tests {
             ("look-every-secs", "59"),
             ("body-tokens", "199"),
             ("text-span-keep", "2"),
+            ("text-span-send", "7"),
             ("digest-spans-per-call", "5"),
             ("text-floor-tokens", "601"),
         ] {
@@ -799,6 +815,19 @@ mod tests {
                 "{key}={value} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn sending_more_spans_than_kept_is_rejected() {
+        let err = RuleSet::from_toml("[proactive]\ntext-span-keep = 3\ntext-span-send = 4\n")
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("proactive.text-span-send"), "{text}");
+        assert!(text.contains("text-span-keep"), "{text}");
+        assert!(
+            RuleSet::from_toml("[proactive]\ntext-span-keep = 3\ntext-span-send = 3\n").is_ok()
+        );
+        assert!(RuleSet::from_toml("[proactive]\ntext-span-send = 0\n").is_ok());
     }
 
     #[test]
