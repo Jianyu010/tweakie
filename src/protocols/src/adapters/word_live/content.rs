@@ -329,6 +329,11 @@ const MAX_ISSUED_POSITIONS: usize = 256;
 /// How far an apply searches a target for the slice text a read handed out.
 const SEARCH_CAP_UNITS: u32 = 256 * 1024;
 
+/// Longest slice a read issues, in UTF-16 units: at most [`MAX_CONTENT_NODE_CHARS`]
+/// characters, each at most two units. The backward window overlaps the forward one by this
+/// much, so the search cap allows it past the 256 K bound.
+const MAX_SLICE_UNITS: u32 = MAX_CONTENT_NODE_CHARS as u32 * 2;
+
 /// How far before the recorded offset an apply searches the body for a shifted slice.
 const RELOCATE_BACK_UNITS: u32 = SEARCH_CAP_UNITS;
 
@@ -848,11 +853,11 @@ impl WordContentReader {
                 };
                 if text.is_empty() {
                     base = snapshot.from;
-                    // The chunk allowance past the search cap covers a backward window's
-                    // overlap with the forward window (a slice is at most one chunk wide).
+                    // The slice allowance past the search cap covers a backward window's
+                    // overlap with the forward window.
                     cap = base
                         .saturating_add(SEARCH_CAP_UNITS)
-                        .saturating_add(CHUNK_UNITS);
+                        .saturating_add(MAX_SLICE_UNITS);
                     before = Some((snapshot.before.clone(), snapshot.before_story_start));
                     bounds = Some((snapshot.start, snapshot.end));
                 } else if snapshot.from != from || bounds != Some((snapshot.start, snapshot.end)) {
