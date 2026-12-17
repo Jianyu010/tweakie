@@ -85,6 +85,19 @@ impl LookRefresh {
     }
 }
 
+/// Holds a refresh's capture reservation until the refresh installs or abandons, so no second
+/// capture can start while the first is still installing.
+struct CaptureGuard<'a> {
+    refresh: &'a LookRefresh,
+    generation: u64,
+}
+
+impl Drop for CaptureGuard<'_> {
+    fn drop(&mut self) {
+        self.refresh.finish_capture(self.generation);
+    }
+}
+
 fn panel_open_and_focused(app: &AppHandle, state: &App) -> bool {
     // Drop the companion guard before the window call: Tauri dispatches window getters to the
     // main thread, and a command handler there may be waiting on the same mutex.
@@ -122,6 +135,10 @@ pub fn focus_returned(app: &AppHandle) {
 
 async fn run_refresh(handle: AppHandle, generation: u64) {
     let state = handle.state::<App>();
+    let _guard = CaptureGuard {
+        refresh: &state.look_refresh,
+        generation,
+    };
     let policy_revision = state.driver.capture_policy_revision();
     let driver = state.driver.clone();
     let recorder = Arc::clone(&state.recorder);
@@ -155,7 +172,6 @@ async fn run_refresh(handle: AppHandle, generation: u64) {
         Some((context, clip, reader_context))
     })
     .await;
-    state.look_refresh.finish_capture(generation);
     let Some((mut context, clip, reader_context)) = (match captured {
         Ok(captured) => captured,
         Err(error) => {
