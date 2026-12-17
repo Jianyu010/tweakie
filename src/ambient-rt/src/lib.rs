@@ -27,6 +27,7 @@ mod replay;
 mod router;
 mod session;
 mod tails;
+mod text_ring;
 mod theme_router;
 mod tool_eval;
 mod wiring;

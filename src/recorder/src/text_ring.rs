@@ -11,8 +11,8 @@
 
 use std::collections::VecDeque;
 
-use common::tokens::take_prefix;
-use contracts::{TextBudget, TextSpan};
+use common::tokens::{take_prefix, take_suffix};
+use contracts::{BodyAnchor, TextBudget, TextSpan};
 
 /// A hard cap on the ring, so a page of churn cannot grow it without bound. The number of spans
 /// a consumer sends is a separate, smaller limit (`text-span-keep`, S5-2); this is the ring's own
@@ -46,9 +46,7 @@ impl TextRing {
         self.max_tokens = max_tokens;
         let max = self.max_tokens.tokens();
         for span in &mut self.spans {
-            span.text = take_prefix(&std::mem::take(&mut span.text), max)
-                .0
-                .to_owned();
+            span.text = capped(std::mem::take(&mut span.text), span.anchor, max);
         }
     }
 
@@ -58,9 +56,11 @@ impl TextRing {
     /// page the user came back to is the newest one, even though it was first seen earlier.
     /// Returns whether the ring now holds a new body.
     pub(crate) fn record(&mut self, mut span: TextSpan) -> bool {
-        span.text = take_prefix(&span.text, self.max_tokens.tokens())
-            .0
-            .to_owned();
+        span.text = capped(
+            std::mem::take(&mut span.text),
+            span.anchor,
+            self.max_tokens.tokens(),
+        );
         if let Some(index) = self
             .spans
             .iter()
@@ -93,6 +93,17 @@ impl TextRing {
     }
 }
 
+/// Re-cap one stored body in the anchor's direction: a tail-anchored body keeps its end (the
+/// newest text), everything else keeps its start, matching the reader's slice.
+fn capped(text: String, anchor: BodyAnchor, max_tokens: usize) -> String {
+    let (kept, _) = if matches!(anchor, BodyAnchor::Tail) {
+        take_suffix(&text, max_tokens)
+    } else {
+        take_prefix(&text, max_tokens)
+    };
+    kept.to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -110,6 +121,7 @@ mod tests {
             at: at(1),
             target: TargetKey {
                 app_id: Some("edge.exe".into()),
+                app_name: Some("Microsoft Edge".into()),
                 host: Some(target.into()),
                 document: None,
             },
@@ -188,6 +200,27 @@ mod tests {
             10,
             "the source length is not the slice length"
         );
+    }
+
+    #[test]
+    fn a_tail_body_is_capped_from_the_end() {
+        let mut ring = TextRing::new(TextBudget::from_tokens(1));
+        let mut tail = span("example.com", "abcdef", 1);
+        tail.anchor = BodyAnchor::Tail;
+        ring.record(tail);
+        assert_eq!(ring.spans()[0].text, "cdef", "the newest text is kept");
+    }
+
+    #[test]
+    fn shrinking_the_budget_caps_each_body_in_its_anchor_direction() {
+        let mut ring = TextRing::new(TextBudget::from_tokens(4));
+        ring.record(span("example.com", "abcdefgh", 1));
+        let mut tail = span("example.com", "abcdefgh", 2);
+        tail.anchor = BodyAnchor::Tail;
+        ring.record(tail);
+        ring.set_max_tokens(TextBudget::from_tokens(1));
+        let texts: Vec<_> = ring.spans().iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(texts, ["abcd", "efgh"]);
     }
 
     #[test]

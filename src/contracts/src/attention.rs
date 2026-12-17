@@ -183,6 +183,7 @@ mod tests {
                 at: SystemTime::now(),
                 target: TargetKey {
                     app_id: Some("com.apple.Safari".into()),
+                    app_name: Some("Safari".into()),
                     host: Some("example.com".into()),
                     document: None,
                 },

@@ -108,10 +108,16 @@ pub struct TextSpan {
 }
 
 /// What a text span is about: the app plus a web host or a document path. Both location fields
-/// are optional because a reader may know only one of them.
+/// are optional because a reader may know only one of them. `app_name` is the app's display
+/// name for a model-facing label; `app_id` stays the identity key (on Windows it is the
+/// executable path, which is not a useful label).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetKey {
     pub app_id: Option<String>,
+    /// The app's display name as the driver reported it, when known. Absent in older payloads
+    /// and when the platform gives no name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
     pub host: Option<String>,
     pub document: Option<String>,
 }
@@ -344,6 +350,7 @@ mod tests {
                     at: SystemTime::UNIX_EPOCH + Duration::from_secs(9),
                     target: TargetKey {
                         app_id: Some("msedge".into()),
+                        app_name: Some("Microsoft Edge".into()),
                         host: Some("example.com".into()),
                         document: None,
                     },
@@ -427,6 +434,16 @@ mod tests {
         assert_eq!(BodyAnchor::default(), BodyAnchor::Head);
         assert_eq!(Freshness::default(), Freshness::Unknown);
         assert_eq!(ImageConsent::default(), ImageConsent::Fallback);
+    }
+
+    #[test]
+    fn a_target_without_an_app_name_still_deserializes() {
+        let target: TargetKey =
+            serde_json::from_str(r#"{"app_id":"msedge","host":"example.com","document":null}"#)
+                .unwrap();
+        assert_eq!(target.app_id.as_deref(), Some("msedge"));
+        assert_eq!(target.app_name, None);
+        assert_eq!(target.host.as_deref(), Some("example.com"));
     }
 
     #[test]

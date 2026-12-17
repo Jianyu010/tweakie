@@ -374,6 +374,7 @@ mod tests {
                 at: at(8),
                 target: TargetKey {
                     app_id: Some("msedge".into()),
+                    app_name: Some("Microsoft Edge".into()),
                     host: Some("example.com".into()),
                     document: None,
                 },
@@ -452,6 +453,43 @@ mod tests {
         assert_eq!(part.total_chars, 25);
         assert!(!part.truncated);
         assert_eq!(part.anchor, BodyAnchor::Viewport { scroll_pct: 0.4 });
+    }
+
+    /// The structured report and the block parser must describe the same part: the text ring
+    /// reads `ReaderReport::part()` while the payload reads the rendered block back.
+    #[test]
+    fn the_structured_part_matches_the_parsed_block() {
+        let mut reports = vec![
+            ReaderReport::new(
+                ReaderKind::WebPage,
+                ReaderLocator::url("https://example.com/a"),
+            )
+            .position("viewport_scroll_pct", "0.4")
+            .attention("selection", "the fold")
+            .freshness(ProtocolFreshness::Stale)
+            .content_window("first second third fourth", 16 * 1024),
+            ReaderReport::new(ReaderKind::Document, ReaderLocator::file("C:/notes.md"))
+                .position("line", "2")
+                .content_window("line two ".repeat(400), 16 * 1024),
+            ReaderReport::new(ReaderKind::ScreenText, ReaderLocator::none())
+                .origin(protocols::api::ContentOrigin::AppLive)
+                .content_window("abcdef", 1_024)
+                .content_from_end(true),
+            ReaderReport::new(
+                ReaderKind::Pdf,
+                ReaderLocator::file("file:///tmp/paper.pdf"),
+            )
+            .content_window("page text", 4),
+        ];
+        for report in &mut reports {
+            let anchor = report.preferred_anchor();
+            report.slice_body(anchor, TextBudget::from_tokens(4));
+        }
+        for report in reports {
+            let expected = report.part();
+            let evidence = report.into_evidence(EvidenceHandle("reader-0".into()), Duration::ZERO);
+            assert_eq!(reader_part(&evidence), Some(expected));
+        }
     }
 
     #[test]
