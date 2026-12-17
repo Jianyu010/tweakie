@@ -61,13 +61,15 @@ impl TextRing {
             span.anchor,
             self.max_tokens.tokens(),
         );
-        if let Some(index) = self
-            .spans
-            .iter()
-            .position(|old| same_target(&old.target, &span.target) && old.hash == span.hash)
-        {
+        if let Some(index) = self.spans.iter().position(|old| {
+            // A re-cap keeps the entry's old hash over the longer body, so an equal body at the
+            // same anchor matches too and refreshes the hash to the sampler's current one.
+            same_target(&old.target, &span.target)
+                && (old.hash == span.hash || (old.anchor == span.anchor && old.text == span.text))
+        }) {
             let mut existing = self.spans.remove(index).expect("found by position");
             existing.at = span.at;
+            existing.hash = span.hash;
             // The body may have been re-read at a different budget or length since the entry was
             // stored; the fresh sample is the current one. A label that is known now replaces the
             // old one, and a sample without a name keeps it.
@@ -183,6 +185,25 @@ mod tests {
             ring.spans()[0].target.app_name.as_deref(),
             Some("Microsoft Edge"),
             "a sample without a name keeps the known label"
+        );
+    }
+
+    #[test]
+    fn a_re_capped_span_still_matches_the_same_page_at_the_new_budget() {
+        let mut ring = TextRing::new(TextBudget::from_tokens(4));
+        ring.record(span("example.com", "abcdefgh", 1));
+        ring.set_max_tokens(TextBudget::from_tokens(1));
+        assert_eq!(ring.spans()[0].text, "abcd");
+        // At the smaller budget the sampler hashes the shortened body (2, not 1).
+        assert!(
+            !ring.record(span("example.com", "abcd", 2)),
+            "the re-capped entry is the same page"
+        );
+        assert_eq!(ring.len(), 1);
+        assert_eq!(
+            ring.spans()[0].hash,
+            2,
+            "the refreshed entry carries the current hash"
         );
     }
 

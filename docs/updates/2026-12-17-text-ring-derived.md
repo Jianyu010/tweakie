@@ -16,9 +16,10 @@
 
   `TargetKey` gains `app_name` (the driver's app display name, `#[serde(default)]` so older
   payloads load) beside `app_id`, which stays the identity/dedupe key: `TextRing::record`
-  compares only `app_id`, `host` and `document` plus the hash, so a display name that appears or
-  changes between samples neither duplicates an entry nor is lost on refresh. The app name is not
-  shown in labels as an identity; `ambient_rt::text_ring::ring_items` derives model-facing
+  compares only `app_id`, `host` and `document` plus the hash (or an equal body at the same
+  anchor, so a re-capped entry matches the same page at the new budget and refreshes its hash),
+  so a display name that appears or changes between samples neither duplicates an entry nor is
+  lost on refresh. The app name is not shown in labels as an identity; `ambient_rt::text_ring::ring_items` derives model-facing
   `RingItem`s for spans in `(since, at]`, newest first, up to a count and token budget: a short
   source label (host, then document, then app display name; empty when none is known, never the
   raw app id), the anchor, an anchor-aware excerpt, and the source length only when the excerpt
@@ -31,7 +32,7 @@
   and does not inspect ring targets).
 
   The local gates pass: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets
-  --locked -- -D warnings`; `cargo test --workspace --locked` (2,688 passed, 19 ignored); and,
+  --locked -- -D warnings`; `cargo test --workspace --locked` (2,689 passed, 19 ignored); and,
   with `PYTHONUTF8=1 py -3.12`, `scripts/tests` (382 passed), `scripts/ci_layers.py` (19 crates)
   and `scripts/ci_usecases.py` (7 scenarios, 64 cases).
   - Closes [#599](https://github.com/Jianyu010/tweakie/issues/599).
