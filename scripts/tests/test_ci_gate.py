@@ -22,12 +22,11 @@ from scripts.ci_gate import (
     CALL_RETRIES,
     CHANGED,
     HOLD,
-    LABEL,
     NO_REVIEW,
-    OVERRIDE_SUCCESS,
     REVIEW_AUTHOR,
     REVIEW_CLEAN,
     REVIEW_HEADING,
+    REVIEW_LABEL,
     REVIEW_WORKFLOW,
     RETRY_BACKOFF_S,
     UNATTRIBUTED,
@@ -119,7 +118,6 @@ class FakeGitHub(GitHub):
         self.dispatched: list[tuple[int, str]] = []
         self.reran: list[str] = []
         self.roles: dict[str, str] = {"maintainer": "admin", "dev": "write"}
-        self.labeler = "maintainer"
         self.removed = 0
         self.comments: list[str] = []
         self.runs: list[dict[str, Any]] = list(GREEN)
@@ -171,12 +169,9 @@ class FakeGitHub(GitHub):
     def role(self, user: str) -> str:
         return self.roles.get(user, "read")
 
-    def labeled_by(self, number: int) -> str:
-        return self.labeler
-
     def remove_label(self, number: int) -> None:
         self.removed += 1
-        self.pr["labels"] = [x for x in self.pr["labels"] if x["name"] != LABEL]
+        self.pr["labels"] = [x for x in self.pr["labels"] if x["name"] != REVIEW_LABEL]
 
     def comment(self, number: int, text: str) -> None:
         self.comments.append(text)
@@ -843,18 +838,6 @@ def test_the_sweep_keeps_a_tier1_failure_no_required_check_shows() -> None:
     assert gh.posted[-1][1] == "success"
 
 
-def test_the_sweep_re_checks_a_ready_prs_tier1_failure() -> None:
-    """The maintainer route stuck on a tier-1 failure that a re-run cleared is re-judged too."""
-    gh = FakeGitHub({"labels": [{"name": LABEL}]})
-    gh.gates[SHA] = f"`{LABEL}`: `hygiene` concluded failure"
-    sweep(gh, REQUIRED, "run")
-    assert gh.posted[-1][1:] == ("success", OVERRIDE_SUCCESS)
-    gh = FakeGitHub({"labels": [{"name": LABEL}]})
-    gh.gates[SHA] = f"`{LABEL}`: only a maintainer may add it"  # its events re-judge the rest
-    sweep(gh, REQUIRED, "run")
-    assert gh.posted == []
-
-
 def test_the_sweep_leaves_an_uncomputed_mergeable_for_the_next_sweep() -> None:
     gh = FakeGitHub()
     gh.gates[SHA] = AUTO_SUCCESS
@@ -1127,7 +1110,7 @@ def test_a_draft_gets_no_review() -> None:
     assert gh.dispatched == []
 
 
-def test_an_outsiders_pr_gets_no_review_and_waits_for_a_maintainer() -> None:
+def test_an_outsiders_pr_gets_no_review_until_a_collaborator_adds_ai_review() -> None:
     gh = FakeGitHub({"author_association": "CONTRIBUTOR"})
     gh.review_list, gh.review_run_list = [], []
     assert _reason(gh) == f"{AUTO_PENDING}{UNTRUSTED}"
@@ -1275,12 +1258,34 @@ def test_other_docs_of_a_member_are_reviewed(path: str) -> None:
     assert gh.dispatched == [(7, SHA)]
 
 
-def test_an_outsiders_docs_only_pr_waits_for_a_maintainer() -> None:
+def test_an_outsiders_docs_only_pr_waits_for_ai_review() -> None:
     gh = FakeGitHub({"author_association": "CONTRIBUTOR"})
     gh.review_list, gh.review_run_list = [], []
     gh.paths = ["docs/updates/2026-10-22-x.md", "docs/status/2026-10-22-x.md"]
     assert _reason(gh) == f"{AUTO_PENDING}{UNTRUSTED}"
     assert gh.dispatched == []
+
+
+def test_an_outsider_with_ai_review_and_a_clean_review_passes() -> None:
+    gh = FakeGitHub({"author_association": "CONTRIBUTOR", "labels": [{"name": REVIEW_LABEL}]})
+    assert _state(gh) == "success"
+    assert gh.posted[0][2] == AUTO_SUCCESS
+    assert gh.dispatched == []
+
+
+def test_an_outsiders_pr_with_ai_review_dispatches_the_review() -> None:
+    gh = FakeGitHub({"author_association": "CONTRIBUTOR", "labels": [{"name": REVIEW_LABEL}]})
+    gh.review_list, gh.review_run_list = [], []
+    assert _reason(gh) == f"{AUTO_PENDING}{NO_REVIEW}; review requested"
+    assert gh.dispatched == [(7, SHA)]
+
+
+def test_an_outsiders_docs_only_pr_with_ai_review_is_reviewed() -> None:
+    gh = FakeGitHub({"author_association": "CONTRIBUTOR", "labels": [{"name": REVIEW_LABEL}]})
+    gh.review_list, gh.review_run_list = [], []
+    gh.paths = ["docs/updates/2026-10-22-x.md", "docs/status/2026-10-22-x.md"]
+    assert _reason(gh) == f"{AUTO_PENDING}{NO_REVIEW}; review requested"
+    assert gh.dispatched == [(7, SHA)]
 
 
 def test_open_findings_need_an_answer() -> None:
@@ -1339,67 +1344,76 @@ def test_a_model_written_concluded_is_not_a_tier1_failure() -> None:
     assert _state(gh) == "pending"  # posted, not left to revoke
 
 
-# --- the maintainer override `ready` ---------------------------------------------------------
+# --- the collaborator label `ai-review` ------------------------------------------------------
 
 
-def _ready_event(sender: str = "maintainer") -> dict[str, Any]:
-    event = _event("labeled", label=LABEL, labels=(LABEL,))
+def _ai_event(sender: str = "maintainer") -> dict[str, Any]:
+    event = _event("labeled", label=REVIEW_LABEL, labels=(REVIEW_LABEL,))
     event["sender"] = {"login": sender}
     return event
 
 
-def test_a_maintainers_ready_passes_without_the_review() -> None:
-    gh = FakeGitHub({"labels": [{"name": LABEL}]})
+@pytest.mark.parametrize("sender", ["dev", "maintainer"])
+def test_a_collaborators_ai_review_dispatches_the_review(sender: str) -> None:
+    gh = FakeGitHub({"author_association": "CONTRIBUTOR", "labels": [{"name": REVIEW_LABEL}]})
     gh.review_list, gh.review_run_list = [], []
-    assert guard(gh, _ready_event(), REQUIRED, "run") is False
-    assert gh.posted == [(SHA, "success", OVERRIDE_SUCCESS)]
+    assert guard(gh, _ai_event(sender), REQUIRED, "run") is False
     assert gh.removed == 0
+    assert gh.comments == []
+    assert gh.dispatched == [(7, SHA)]
+    assert gh.posted[-1][:2] == (SHA, "pending")
+
+
+def test_ai_review_from_a_non_collaborator_is_removed() -> None:
+    gh = FakeGitHub({"author_association": "CONTRIBUTOR", "labels": [{"name": REVIEW_LABEL}]})
+    gh.review_list, gh.review_run_list = [], []
+    assert guard(gh, _ai_event("outsider"), REQUIRED, "run") is False
+    assert gh.removed == 1
+    assert "only a collaborator" in gh.comments[0]
+    assert all(state != "success" for _, state, _ in gh.posted)
+    assert gh.dispatched == []  # an outsider's PR without the label stays pending
+
+
+def test_ai_review_does_not_skip_tier1() -> None:
+    gh = FakeGitHub({"labels": [{"name": REVIEW_LABEL}]})
+    gh.runs = [GREEN[0], {**GREEN[1], "conclusion": "failure"}]
+    assert guard(gh, _ai_event(), REQUIRED, "run") is False
+    assert gh.removed == 0
+    assert all(state != "success" for _, state, _ in gh.posted)
+
+
+def test_new_commits_and_edits_keep_ai_review() -> None:
+    gh = FakeGitHub()
+    assert guard(gh, _event("synchronize", labels=(REVIEW_LABEL,)), REQUIRED, "run") is False
+    assert gh.posted == [(SHA, "pending", WAITING)]
+    assert gh.removed == 0 and gh.comments == []
+    for changes in (None, {"base": {"ref": {"from": "main"}}}):
+        gh = FakeGitHub()
+        event = _event("edited", labels=(REVIEW_LABEL,), changes=changes)
+        assert guard(gh, event, REQUIRED, "run") is False
+        assert gh.removed == 0 and gh.comments == []
+        assert all(state != "success" for _, state, _ in gh.posted)
+
+
+def test_an_outsider_without_ai_review_stays_pending_with_a_clean_review() -> None:
+    gh = FakeGitHub({"author_association": "CONTRIBUTOR"})
+    assert _reason(gh) == f"{AUTO_PENDING}{UNTRUSTED}"
+
+
+def test_removing_ai_review_returns_an_outsiders_pr_to_untrusted_pending() -> None:
+    gh = FakeGitHub({"author_association": "CONTRIBUTOR"})
+    gh.gates[SHA] = f"{AUTO_PENDING}{NO_REVIEW}"  # it was pending on the review
+    assert _reason(gh) == f"{AUTO_PENDING}{UNTRUSTED}"
     assert gh.dispatched == []
 
 
-def test_ready_from_a_non_maintainer_is_removed() -> None:
-    gh = FakeGitHub({"labels": [{"name": LABEL}]})
-    gh.review_list, gh.review_run_list = [], []
-    assert guard(gh, _ready_event("dev"), REQUIRED, "run") is False
-    assert gh.removed == 1
-    assert "only a maintainer" in gh.comments[0]
-    assert all(state != "success" for _, state, _ in gh.posted)
-    assert gh.dispatched == [(7, SHA)]  # back on the automatic route
-
-
-def test_ready_does_not_skip_tier1() -> None:
-    gh = FakeGitHub({"labels": [{"name": LABEL}]})
-    gh.runs = [GREEN[0], {**GREEN[1], "conclusion": "failure"}]
-    assert guard(gh, _ready_event(), REQUIRED, "run") is False
-    assert gh.removed == 1
-    assert "`hygiene` concluded failure" in gh.comments[0]
-    assert all(state != "success" for _, state, _ in gh.posted)
-
-
-def test_new_commits_or_edits_remove_ready() -> None:
-    for action in ("synchronize", "edited"):
-        gh = FakeGitHub()
-        assert guard(gh, _event(action, labels=(LABEL,)), REQUIRED, "run") is False
-        assert gh.posted == [(SHA, "pending", WAITING)]
-        assert gh.removed == 1
-        assert "so the label was removed" in gh.comments[0]
-
-
-def test_auto_on_a_ready_pr_re_judges_the_override() -> None:
-    gh = FakeGitHub({"labels": [{"name": LABEL}]})
-    gh.review_list, gh.review_run_list = [], []
-    assert _state(gh) == "success"
-    assert gh.posted[0][2] == OVERRIDE_SUCCESS
-    assert _state(FakeGitHub({"labels": [{"name": LABEL}], "draft": True})) == "pending"
-
-
-def test_removing_ready_hands_back_to_auto(autos: list[int]) -> None:
-    assert guard(FakeGitHub(), _event("unlabeled", label=LABEL), REQUIRED, "run") is False
+def test_removing_ai_review_hands_back_to_auto(autos: list[int]) -> None:
+    assert guard(FakeGitHub(), _event("unlabeled", label=REVIEW_LABEL), REQUIRED, "run") is False
     assert autos == [7]
 
 
-def test_the_sweep_leaves_a_ready_pr_alone() -> None:
-    gh = FakeGitHub({"labels": [{"name": LABEL}]})
+def test_the_sweep_leaves_a_green_pr_alone() -> None:
+    gh = FakeGitHub({"labels": [{"name": REVIEW_LABEL}]})
     gh.gates[SHA] = AUTO_SUCCESS
     sweep(gh, REQUIRED, "run")
     assert gh.posted == []

@@ -81,19 +81,22 @@ No CI runner is macOS or Windows; platform evidence must be provided by the auth
 - **`protect-issues.yml`**: Automatically reopens protected issues that are closed accidentally.
 - **`gate.yml`**: Runs on `pull_request_target` via `scripts/ci_gate.py`. Sets the `merge-gate` commit
   status to pending on new PRs, new commits, or base changes. Re-evaluates readiness on draft
-  conversion or `pr/hold` changes. A maintainer `ready` label turns the gate green without AI review
-  once tier-1 checks pass (any subsequent push or edit clears `ready`).
-- **`opencode-review.yml`**: Dispatched by the gate once tier-1 checks pass on a member's PR (never on
-  drafts, failed PRs, or a member's PR that changes only record docs under `docs/updates/`,
-  `docs/status/`, `docs/lessons/` or `docs/research/`, ADR-0014). Posts a review with findings. An
-  outsider's PR is not reviewed automatically; a maintainer reviews it and adds `ready`.
+  conversion, `pr/hold` changes or an `ai-review` label change. There is no override label: the gate
+  turns green only through the automatic route (ADR-0015).
+- **`opencode-review.yml`**: Dispatched by the gate once tier-1 checks pass on a trusted author's PR
+  (`OWNER`, `MEMBER`, `COLLABORATOR`) (never on drafts, failed PRs, or a trusted author's PR that
+  changes only record docs under `docs/updates/`, `docs/status/`, `docs/lessons/` or
+  `docs/research/`, ADR-0014). Posts a review with findings. An outsider's PR is not reviewed
+  automatically; a collaborator (role `write`, `maintain` or `admin`) adds the `ai-review` label to
+  start its review, and the label persists across new commits (ADR-0015).
 - **`gate-queue.yml`**:
   - `revoke`: Fails `merge-gate` if any tier-1 check fails.
   - `auto`: Marks `merge-gate` successful once all tier-1 checks (`check`, `hygiene`) pass on the head,
-    the OpenCode review is clean and each finding is addressed (or the PR is a member's record-docs-only
-    change, ADR-0014), the PR is not draft, has no `pr/hold`, has no merge conflicts, and no other open
-    PR shares its head.
-  - `merge`: Merges eligible green PRs, oldest first, pinned to head (`scripts/ci_merge.py`).
+    the OpenCode review is clean and each finding is addressed (or the PR is a trusted author's
+    record-docs-only change, ADR-0014), an outsider's PR has `ai-review`, the PR is not draft, has no
+    `pr/hold`, has no merge conflicts, and no other open PR shares its head.
+  - `merge`: Merges eligible green PRs of trusted authors, oldest first, pinned to head
+    (`scripts/ci_merge.py`). An outsider's PR is never merged automatically: a person merges it.
 - **`gate-tick.yml`**: Dispatches the queue sweep every 15 minutes from the `tweakie-tick` runner to
   compensate for GitHub Actions cron scheduling jitter.
 
@@ -112,7 +115,7 @@ No CI runner is macOS or Windows; platform evidence must be provided by the auth
 | hygiene: protected issue | the title or body says `Closes`/`Fixes`/`Resolves` (any form) on a protected issue such as #81, or links only protected issues, or drops one from the list | write `Refs #81` instead, and add `Closes #n` for the PR's own issue; to drop one on purpose, write `Unprotect #n` in the body |
 | label lint | a required label axis is missing | add the label |
 | merge-gate pending | a required check has not passed, the PR is a draft, has `pr/hold`, conflicts, or shares its head | fix or wait; a `pr/hold` label stops the merger |
-| merge-gate pending: AI review | no review of the head yet, blocking findings, or unanswered findings | wait for the review; push a fix; answer each finding (`F2: <fix or reason>` or resolve its thread); a stuck reviewer → a maintainer adds `ready` |
+| merge-gate pending: AI review | no review of the head yet, blocking findings, unanswered findings, or an outsider's PR without `ai-review` | wait for the review; push a fix; answer each finding (`F2: <fix or reason>` or resolve its thread); an outsider's PR → a collaborator adds `ai-review`; a stuck reviewer → a collaborator removes and re-adds `ai-review` |
 | merge-gate failure | a tier-1 run on the head ended without success | push a fix, or fix the PR body for `hygiene`; the workflow's next run on the head replaces the failed one |
 | merger: 403, no `workflows` permission | the PR changes `.github/workflows/` and the merger's token (`TWEAKIE_MERGE_TOKEN` if set, else the workflow token) lacks the `workflows` permission | a person merges it while `merge-gate` is green, or set `TWEAKIE_MERGE_TOKEN` to a token with the `workflows` permission |
 
@@ -125,7 +128,8 @@ No CI runner is macOS or Windows; platform evidence must be provided by the auth
 - **Conventional Commits**: Format commit titles and PR titles as `type(scope): summary`. Allowed
   types: `feat`, `fix`, `docs`, `refactor`, `test`, `ci`, `chore`.
 - Open PRs as **draft** while work is in progress. Mark ready for review only when eligible for merge,
-  as the auto-merger will merge green PRs automatically. Apply `pr/hold` to block automatic merging.
+  as the auto-merger will merge a trusted author's green PR automatically. An outsider's PR is merged
+  by a person once `merge-gate` is green. Apply `pr/hold` to block automatic merging.
 
 ### Platform evidence before ready (ADR-0005)
 Because CI runners are headless Linux machines, authors must supply platform verification evidence
@@ -137,4 +141,4 @@ in the PR description before marking it ready:
 ### Labeling standard ([`LABELING.md`](../../LABELING.md))
 Every issue must have at least one `type/*`, at least one `source/*`, and exactly one `priority/*`.
 Agents claiming an issue must assign it to themselves and add `status/claimed`. Agents must never
-apply `ready`, `pr/hold`, `blocker`, `agent/ok`, or `agent/human-only` without explicit maintainer instruction.
+apply `ai-review`, `pr/hold`, `blocker`, `agent/ok`, or `agent/human-only` without explicit maintainer instruction.

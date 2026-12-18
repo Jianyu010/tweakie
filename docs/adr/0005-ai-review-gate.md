@@ -3,7 +3,10 @@
 - Status: Accepted; amended by ADR-0006 (the macOS evidence paths are now
   `crates/tweakie-driver-macos` and `crates/tweakie-app`); amended by
   [ADR-0014](0014-gate-docs-exemption-trust.md) (proposed: the docs-only exemption covers only
-  trusted authors and record docs)
+  trusted authors and record docs); amended by
+  [ADR-0015](0015-collaborator-ai-review-label.md) (proposed: `ready` is removed, a collaborator's
+  `ai-review` label starts the review of an outsider's PR, and the merger leaves outsider PRs to a
+  person)
 - Date: 2026-10-22
 - Amends: ADR-0002 ("A merge gate and an automatic merger"): its port left out PPMA's AI review
 
@@ -41,6 +44,9 @@ can only be built on a Mac (`make check-mac`), and Windows runtime behaviour onl
    gate dispatched starts no `workflow_run`, #94); the sweep is the fallback.
 3. **Only members' PRs are reviewed automatically.** A PR whose author is not `OWNER`, `MEMBER` or
    `COLLABORATOR` is not dispatched. It waits for a maintainer's review and `ready`.
+   *Amended by [ADR-0015](0015-collaborator-ai-review-label.md): an outsider's PR is dispatched
+   once a collaborator adds the `ai-review` label (persisting across commits) and is merged by a
+   person, never by the automatic merger.*
 4. **Docs-only PRs skip the review.** A PR that changes only files under `docs/` outside
    `docs/adr/` needs no review (`review_exempt`). An ADR is a decision, so it is reviewed.
    *Amended by [ADR-0014](0014-gate-docs-exemption-trust.md): only a trusted author's PR that
@@ -53,6 +59,8 @@ can only be built on a Mac (`make check-mac`), and Windows runtime behaviour onl
    new commit or title, body or base edit removes it again. Use it when the reviewer is down or
    starved, or for a PR the reviewer cannot judge (an outsider's PR, or one with no textual
    changes). `pr/hold` still stops the merger.
+   *Amended by [ADR-0015](0015-collaborator-ai-review-label.md): the `ready` override is removed;
+   no label turns the gate green without the review.*
 6. **Tweakie has its own reviewer slot pool on hp-laptop.** It gets a separate install
    (`~/opencode-review-tweakie`, as `novel_to_rpg` has) with 2 slots, and PPMA's pool shrinks so
    the total gateway use stays the same. Slots may later widen after 17:00, when the key allows
@@ -77,13 +85,18 @@ needs them.
 
 - A green `check,hygiene` alone no longer merges a PR; #63's path is closed.
 - Merges wait for the review. That is about two minutes at quiet times. When the gateway is busy,
-  a PR waits pending until a re-run gets a slot or a maintainer adds `ready`.
+  a PR waits pending until a re-run gets a slot or a maintainer adds `ready`. *Amended by
+  ADR-0015: `ready` is gone; the sweep re-runs a review run that ended with no review, and an
+  outsider's PR waits until a collaborator adds `ai-review`.*
 - The gate jobs that dispatch or re-run the review (`gate.yml`'s `guard`, `gate-queue.yml`'s
   `auto`) hold `actions: write`; they still run only main's code on the trusted `tweakie-merge`
   runners. `guard` also holds `issues: write` and `pull-requests: write`, to remove an
-  unaccepted `ready` and comment.
+  unaccepted `ai-review` and comment (ADR-0015).
 - The review needs a runner with label `opencode-review` registered for this repository. Without
-  one, dispatched reviews queue and every member PR stays pending until a maintainer adds `ready`.
-- The `ready` label must exist (`LABELING.md` manifest, `scripts/sync-labels.sh`).
+  one, dispatched reviews queue and every member PR stays pending. *Amended by ADR-0015: the
+  `ready` override that unblocked them is removed; a member can re-trigger the review with
+  `ai-review`.*
+- The `ai-review` label must exist (`LABELING.md` manifest, `scripts/sync-labels.sh`; ADR-0015
+  replaces `ready` with it).
 - Enforced in `scripts/ci_gate.py`, `.github/workflows/{opencode-review,gate,gate-queue}.yml` and
   their tests (`scripts/tests/test_ci_gate.py`, `scripts/tests/test_workflow_gate.py`).
