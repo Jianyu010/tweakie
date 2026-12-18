@@ -256,16 +256,11 @@ function freshnessLabel(value) {
 function updateOpening(/** @type {ContextSummary} */ c) {
   const detail = c.document || c.host || c.title;
   const place = c.app && detail ? `${c.app} — ${detail}` : c.app || detail || "";
-  const vision = state?.vision === true;
   let line;
   if (place) {
     line = c.app
       ? tf(t("panel.opening.in", "You're in {place}."), { place })
       : tf(t("panel.opening.looking-at", "You're looking at {place}."), { place });
-  } else if (c.screenshot && !vision) {
-    line = t("panel.opening.captured-text-only", "I captured your screen; this model reads text only.");
-  } else if (c.screenshot) {
-    line = t("panel.opening.can-see", "I can see your screen.");
   } else if ((c.issues ?? []).length) {
     line = t("panel.opening.cannot-see", "I can't see your screen.");
   } else {
@@ -274,8 +269,6 @@ function updateOpening(/** @type {ContextSummary} */ c) {
 
   let hint;
   if (c.selectedChars) hint = t("panel.hint.selection", "Ask about the selection.");
-  else if (c.screenshot && vision) hint = t("panel.hint.here", "Ask about what's here.");
-  else if (c.screenshot) hint = t("panel.hint.words", "Ask about it in words.");
   else if ((c.issues ?? []).length) hint = t("panel.hint.type", "You can still type a question.");
   else hint = t("panel.hint.anything", "Ask me anything.");
 
@@ -292,9 +285,8 @@ function compact(/** @type {number} */ n) {
 
 /**
  * The status capsule names only facts the capture actually has, grouped by where they came
- * from (spec §3.1): place, the reader's body, the recorder's events, and whether this turn has
- * an image. A missing screenshot is shown as an empty dot, not disguised as a count; details
- * carry the reasons and the three sources' own fields.
+ * from (spec §3.1): place, the reader's body, and the recorder's events. Details carry the
+ * reasons and the sources' own fields.
  */
 function updateStatus(/** @type {ContextSummary} */ c, /** @type {string[]} */ notes) {
   const issues = c.issues ?? [];
@@ -316,20 +308,10 @@ function updateStatus(/** @type {ContextSummary} */ c, /** @type {string[]} */ n
   const events = tf(t("panel.status.events", "Events {count}"), {
     count: Number(recorder.events ?? 0).toLocaleString(I18N_LOCALE),
   });
-  const image = c.screenshot && state?.vision === true
-    ? t("panel.status.image", "Image")
-    : t("panel.status.no-image", "No image");
-  let tone = "ok";
-  if (issues.length) tone = "warn";
-  else if (!c.screenshot) tone = "off";
+  const tone = issues.length ? "warn" : "ok";
   statusBtn.className = `status ${tone}`;
-  statusLabel.textContent = [place, body, events, image].filter(Boolean).join(" · ");
-  let visual = c.screenshot
-    ? state?.vision === true
-      ? t("panel.status.image-attached", "image attached")
-      : t("panel.status.image-captured", "image captured, not sent")
-    : t("panel.status.no-image-lower", "no image");
-  let full = [place, visual, body, events, ...issues].filter(Boolean).join(" · ");
+  statusLabel.textContent = [place, body, events].filter(Boolean).join(" · ");
+  let full = [place, body, events, ...issues].filter(Boolean).join(" · ");
   if (state?.usage?.inputTokens != null && state.usage.outputTokens != null) {
     full += ` · ${tf(t("panel.status.last-call", "last call {input} in / {output} out"), {
       input: state.usage.inputTokens.toLocaleString(I18N_LOCALE),
@@ -397,13 +379,6 @@ function buildDetails(c, notes) {
       ),
     );
   }
-  let screenshot = t("panel.details.not-available", "Not available");
-  if (c.screenshot) {
-    screenshot = state?.vision === true
-      ? t("panel.details.attached", "Attached")
-      : t("panel.details.captured-not-sent", "Captured (not sent to this model)");
-  }
-  add(t("panel.details.screenshot", "Screenshot"), screenshot);
   if (c.recentActivity) {
     add(t("panel.details.recent-activity", "Recent activity"), t("panel.details.attached", "Attached"));
   }
@@ -543,16 +518,8 @@ function renderSuggestions(/** @type {ContextSummary} */ c) {
   }
   if (c.document) candidates.push(t("panel.suggestion.file", "What's in this file?"));
   if (c.host) candidates.push(t("panel.suggestion.page", "What's on this page?"));
-  if (c.screenshot && state?.vision === true) {
-    candidates.push(t("panel.suggestion.describe", "Describe what you see"));
-  }
   if (candidates.length === 0) {
-    const canSee = c.screenshot && state?.vision === true;
-    candidates.push(
-      canSee
-        ? t("panel.suggestion.can-see", "What can you see?")
-        : t("panel.suggestion.can-help", "What can you help with?"),
-    );
+    candidates.push(t("panel.suggestion.can-help", "What can you help with?"));
   }
 
   const seen = new Set();
@@ -639,9 +606,7 @@ function updateComposer() {
     ? t("panel.composer.read-only", "Read-only conversation")
     : (state?.turns?.length ?? 0) > 0 || state?.pending != null
       ? t("panel.composer.follow-up", "Ask a follow-up…")
-      : state?.context?.screenshot === true && state?.vision === true
-        ? t("panel.composer.screen", "Ask about what's on your screen…")
-        : t("panel.composer.anything", "Ask me anything…");
+      : t("panel.composer.anything", "Ask me anything…");
   sendBtn.disabled = readOnly || (!busy && !text);
   sendBtn.classList.toggle("stop", busy);
   // `hidden` on SVGElement is not the HTMLElement IDL property; toggle the attribute instead.
