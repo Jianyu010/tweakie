@@ -1,6 +1,6 @@
 # Current status
 
-Updated 2026-12-17. This page is mutable current guidance, not a history log.
+Updated 2026-12-18. This page is mutable current guidance, not a history log.
 
 ## What is accepted and built on `main` today
 
@@ -108,6 +108,8 @@ Updated 2026-12-17. This page is mutable current guidance, not a history log.
 - **Automation and CI infrastructure**: self-hosted CI gate (`tweakie-gate`), AI review gate
   (`opencode-review`, [ADR-0005](adr/0005-ai-review-gate.md)), automatic merger (`tweakie-merge`,
   [ADR-0002](adr/0002-merge-gate-and-merger.md)), and 15-minute `gate-tick` sweep (`tweakie-tick`, #92).
+  There is no review-override label: a collaborator's `ai-review` label starts the AI review of an
+  outsider's PR, and the merger leaves outsider PRs to a person ([ADR-0015](adr/0015-collaborator-ai-review-label.md), #615).
 - **Owner-approved self-evolving documentation governance** (#211): concise static [AGENTS.md](../AGENTS.md)
   / `CLAUDE.md`, [docs/README.md](README.md), `docs/protocols/`, `docs/procedures/`, `docs/lessons/`,
   and unified history in [docs/UPDATES.md](UPDATES.md) + `docs/updates/`.

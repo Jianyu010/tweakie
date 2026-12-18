@@ -8,37 +8,39 @@ REST API with the workflow's ``GITHUB_TOKEN``.
 
 - **PR opened**: ``merge-gate`` goes pending on the head, so a green status the commit got in
   another PR does not carry over;
-- **new commits** (``synchronize``/``reopened``): ``merge-gate`` goes pending on the new head, and
-  a ``ready`` label is removed with a comment (the override must match the code it let through);
-- **title, body or base edited**: ``ready`` is removed the same way. Without ``ready``, only a base
-  change matters: the earlier evidence judged another diff (CI does not re-run on ``edited``), so
-  ``merge-gate`` goes pending on the head and a failed tier-1 check is put back on top;
+- **new commits** (``synchronize``/``reopened``): ``merge-gate`` goes pending on the new head. An
+  ``ai-review`` label stays: the review is bound to the head, so every new head is reviewed again
+  without a new request;
+- **title, body or base edited**: only a base change matters: the earlier evidence judged another
+  diff (CI does not re-run on ``edited``), so ``merge-gate`` goes pending on the head and a failed
+  tier-1 check is put back on top;
 - **draft conversion, ready for review, or a ``pr/hold`` change**: the PR is judged again
   (``auto``);
-- **``ready`` added** (the maintainer override, ADR-0005): accepted only when the person who added
-  it is a maintainer (repository role ``admin`` or ``maintain``), the PR is not a draft, merges
-  cleanly and every tier-1 check passed on the head. Accepted, ``merge-gate`` goes green without
-  the AI review; otherwise the label is removed and the reason commented. ``ready`` removed hands
-  the PR back to the automatic route.
+- **``ai-review`` added** (ADR-0015): a collaborator (repository role ``write``, ``maintain`` or
+  ``admin``) requests the AI review for a PR; the PR is judged (``auto``) and, once tier 1 passed,
+  its head is reviewed. Anyone else adding it has the label removed with the reason commented.
+  ``ai-review`` removed hands an outsider's PR back to pending.
 
 ``revoke`` (``workflow_run``: a tier-1 workflow run on a PR finished without success) sets
 ``merge-gate`` on that commit to failure, so a re-run after a green gate never leaves the merge
 open while it fails.
 
-``auto`` is the route to a green ``merge-gate`` with no label: it posts success when every
-required tier-1 check (``REQUIRED_CHECKS``) passed on the head, the OpenCode review of that head
-reports no blocking findings and every finding it left open was answered, the PR is not a draft,
-has no ``pr/hold`` label, does not conflict with its base, and no other open PR has the same head.
-Anything missing keeps the gate pending (fail closed). A member's PR that changes only record docs
+``auto`` is the route to a green ``merge-gate``: it posts success when every required tier-1 check
+(``REQUIRED_CHECKS``) passed on the head, the OpenCode review of that head reports no blocking
+findings and every finding it left open was answered, the PR is not a draft, has no ``pr/hold``
+label, does not conflict with its base, and no other open PR has the same head. Anything missing
+keeps the gate pending (fail closed). A trusted author's PR that changes only record docs
 (``docs/updates/``, ``docs/status/``, ``docs/lessons/``, ``docs/research/``) needs no review
-(``review_exempt``); an outsider's docs-only PR still waits for a maintainer's ``ready``.
+(``review_exempt``). An outsider's PR needs the ``ai-review`` label: without it ``merge-gate``
+stays pending and no review is dispatched; with it the review runs, but the record-docs exemption
+does not apply.
 
-The review is started by the gate, not by the PR (ADR-0005): once tier 1 passed on a head that
-has no review run yet, ``auto`` dispatches main's ``opencode-review.yml`` for it, so drafts and red
-PRs spend none of the gateway's shared slots. Only a member's PR is dispatched; anyone else's
-needs a maintainer's ``ready``. A review counts only when ``github-actions[bot]`` posted it with the
-head's marker while the successful ``review`` job of a dispatch of that workflow on ``main`` for
-that head was running.
+The review is started by the gate, not by the PR (ADR-0005): once tier 1 passed on a head that has
+no review run yet, ``auto`` dispatches main's ``opencode-review.yml`` for it, so drafts and red
+PRs spend none of the gateway's shared slots. A trusted author's PR is dispatched automatically;
+an outsider's only while ``ai-review`` is on it. A review counts only when
+``github-actions[bot]`` posted it with the head's marker while the successful ``review`` job of a
+dispatch of that workflow on ``main`` for that head was running.
 When that run ended with no review (the reviewer could not run), the sweep re-runs it, at most
 until its ``REVIEW_RERUNS``-th attempt.
 
@@ -73,8 +75,8 @@ import urllib.request
 import zlib
 from typing import Any, Callable
 
-LABEL = "ready"
-MAINTAINER_ROLES = frozenset({"admin", "maintain"})
+REVIEW_LABEL = "ai-review"
+COLLABORATOR_ROLES = frozenset({"write", "maintain", "admin"})
 HOLD = "pr/hold"
 # The pre-rename name still holds for a transition, so a PR held before the rename stays held.
 HOLD_NAMES = frozenset({HOLD, "hold"})
@@ -247,9 +249,18 @@ class GitHub:
         return items
 
     def role(self, user: str) -> str:
-        """The user's repository role name (``admin``, ``maintain``, ``write``, ...)."""
+        """The user's repository role name (``admin``, ``maintain``, ``write``, ...).
+
+        ``none`` when the user has no collaborator record: not a collaborator, or a bot account,
+        for which GitHub answers 404.
+        """
         quoted = urllib.parse.quote(user)
-        data = self.call("GET", f"/collaborators/{quoted}/permission")
+        try:
+            data = self.call("GET", f"/collaborators/{quoted}/permission")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return "none"
+            raise
         return str(data.get("role_name") or data.get("permission") or "none")
 
     def files(self, number: int) -> list[str]:
@@ -348,20 +359,10 @@ class GitHub:
         """Conversation comments since ``since``, for findings without inline threads."""
         return self.pages(f"/issues/{number}/comments?since={urllib.parse.quote(since, safe=':')}")
 
-    def labeled_by(self, number: int) -> str:
-        """Who added ``ready`` most recently ("" if nobody)."""
-        events = self.pages(f"/issues/{number}/events")
-        added = [
-            e
-            for e in events
-            if e.get("event") == "labeled" and (e.get("label") or {}).get("name") == LABEL
-        ]
-        return str((added[-1].get("actor") or {}).get("login") or "") if added else ""
-
     def remove_label(self, number: int) -> None:
-        """Remove ``ready`` from the PR (absent is fine)."""
+        """Remove ``ai-review`` from the PR (absent is fine)."""
         try:
-            self.call("DELETE", f"/issues/{number}/labels/{LABEL}")
+            self.call("DELETE", f"/issues/{number}/labels/{REVIEW_LABEL}")
         except urllib.error.HTTPError as exc:
             if exc.code != 404:
                 raise
@@ -460,28 +461,9 @@ def _started(run: dict[str, Any]) -> tuple[int, bool, str, int]:
     return int(run.get("workflow_run_id") or 0), not started, started, int(run.get("id") or 0)
 
 
-def ready_problems(
-    role: str, pull: dict[str, Any], runs: list[dict[str, Any]], required: list[str]
-) -> list[str]:
-    """Why the maintainer override ``ready`` may not stand (empty when it may).
-
-    It skips only the AI review: tier 1 must still have passed.
-    """
-    problems = []
-    if role not in MAINTAINER_ROLES:
-        problems.append(
-            f"only a maintainer (role admin or maintain) may add `{LABEL}`; this role is {role}"
-        )
-    if pull.get("draft"):
-        problems.append("the PR is a draft; mark it ready for review first")
-    if pull.get("mergeable") is False:
-        problems.append("the PR conflicts with its base; merge or rebase `main` first")
-    elif pull.get("mergeable") is None:
-        problems.append(
-            "GitHub has not finished checking whether the PR merges cleanly; add it again shortly"
-        )
-    problems += tier1_problems(runs, required)
-    return problems
+def review_requested(pull: dict[str, Any]) -> bool:
+    """Whether a collaborator has put the ``ai-review`` label on the PR."""
+    return REVIEW_LABEL in {label.get("name") for label in pull.get("labels", [])}
 
 
 NO_REVIEW = "no OpenCode review of this commit yet"
@@ -489,7 +471,7 @@ NO_REVIEW = "no OpenCode review of this commit yet"
 # before run-names named their PR head (#94), or a hand-posted one. It is reviewed again, forced.
 UNATTRIBUTED = "no review run of this commit vouches for its OpenCode review"
 UNTRUSTED = (
-    "the AI review runs only on members' PRs; a maintainer reviews it and adds `ready`"
+    f"no automatic AI review for this PR; a collaborator can add `{REVIEW_LABEL}` to start it"
 )
 # The sweep re-runs a review run that ended without a review (the reviewer could not run, e.g. the
 # gateway's parallel-request limit was used up), up to this attempt, and only once the run has
@@ -530,16 +512,19 @@ def request_review(
 ) -> str:
     """Start the head's review when nothing else stops the PR; a note for the status ("" if none).
 
-    The first time, the review is dispatched (a member's PR only). Afterwards only the sweep acts:
-    it re-runs the head's newest run when that run completed as success, failure or timed out
-    without a review, has had fewer than ``REVIEW_RERUNS`` attempts and ended
-    ``REVIEW_RERUN_AFTER_S`` ago. A run still going or cancelled (a newer head replaced it) is
-    left alone. ``force`` dispatches a review of a head the reviewer would skip as reviewed.
+    The first time, the review is dispatched (a trusted author's PR, or any PR with ``ai-review``).
+    Afterwards only the sweep acts: it re-runs the head's newest run when that run completed as
+    success, failure or timed out without a review, has had fewer than ``REVIEW_RERUNS`` attempts
+    and ended ``REVIEW_RERUN_AFTER_S`` ago. A run still going or cancelled (a newer head replaced
+    it) is left alone. ``force`` dispatches a review of a head the reviewer would skip as reviewed.
     """
     number, sha = int(pull["number"]), pull["head"]["sha"]
     runs = gh.review_runs(sha)
     if not runs:
-        if str(pull.get("author_association") or "") not in TRUSTED_AUTHORS:
+        if (
+            str(pull.get("author_association") or "") not in TRUSTED_AUTHORS
+            and not review_requested(pull)
+        ):
             return ""
         gh.dispatch_review(number, sha, force=force)
         forced = " (forced)" if force else ""
@@ -753,6 +738,8 @@ def auto_problems(gh: GitHub, pull: dict[str, Any], required: list[str]) -> list
     trusted = str(pull.get("author_association") or "") in TRUSTED_AUTHORS
     if trusted and review_exempt(gh.files(number)):
         return problems
+    if not trusted and not review_requested(pull):
+        return problems + [UNTRUSTED]
     reviews = gh.reviews(number)
     review_runs = gh.review_runs(sha) if _own_reviews(sha, reviews) else []
     review_issues = review_problems(sha, reviews, review_runs, gh.review_jobs, since)
@@ -762,7 +749,7 @@ def auto_problems(gh: GitHub, pull: dict[str, Any], required: list[str]) -> list
 
 
 def auto(gh: GitHub, number: int, required: list[str], run_url: str, wait: bool = True) -> None:
-    """Post ``merge-gate`` on the PR's head by the automatic route (no label).
+    """Post ``merge-gate`` on the PR's head by the automatic route.
 
     With ``wait`` off (the sweep), a PR whose ``mergeable`` GitHub has not computed yet does not
     wait up to 30 s for it: every other check still runs and any problem sets the gate pending
@@ -784,14 +771,14 @@ def auto(gh: GitHub, number: int, required: list[str], run_url: str, wait: bool 
 def _judge(gh: GitHub, number: int, required: list[str], run_url: str, wait: bool) -> bool:
     """One judgement of ``auto``; True when only GitHub recomputing ``mergeable`` stopped it."""
     pull = gh.pull(number, wait=wait)
-    if LABEL in {label["name"] for label in pull.get("labels", [])}:
-        override(gh, pull, required, run_url)  # the maintainer route posts the gate
-        return False
     unknown = not wait and pull.get("mergeable") is None and pull.get("state", "open") == "open"
     problems = auto_problems(gh, {**pull, "mergeable": True} if unknown else pull, required)
     if problems in ([NO_REVIEW], [UNATTRIBUTED]):
         # Nothing but the review stops the PR, so it is worth a gateway slot now.
-        if str(pull.get("author_association") or "") not in TRUSTED_AUTHORS:
+        if (
+            str(pull.get("author_association") or "") not in TRUSTED_AUTHORS
+            and not review_requested(pull)
+        ):
             problems = [UNTRUSTED]
         else:
             force = problems == [UNATTRIBUTED]
@@ -826,13 +813,17 @@ UNCHECKED = "the success could not be re-checked; the next event or sweep judges
 def _changed(now: dict[str, Any], judged: dict[str, Any]) -> bool:
     """Whether the PR moved from the snapshot ``auto`` judged in a way that blocks success."""
     labels = {label["name"] for label in now.get("labels", [])}
+    untrusted = str(judged.get("author_association") or "") not in TRUSTED_AUTHORS
     return bool(
         now["head"]["sha"] != judged["head"]["sha"]
         or now["base"].get("ref") != judged["base"].get("ref")
         or now.get("state", "open") != "open"
         or now.get("draft")
         or now.get("mergeable") is not True  # a conflict, or GitHub recomputing after a base move
-        or {LABEL, *HOLD_NAMES} & labels
+        or HOLD_NAMES & labels
+        # For an outsider's PR `ai-review` is part of eligibility: withdrawing it mid-judgement
+        # must not leave a green standing.
+        or (untrusted and review_requested(now) != review_requested(judged))
     )
 
 
@@ -881,11 +872,6 @@ def _post(
         return False
     if after["head"]["sha"] != sha:
         return False  # a new head has its own gate; this commit's status no longer matters
-    if LABEL in {label["name"] for label in after.get("labels", [])}:
-        # The maintainer route took over meanwhile. Its guard either runs after this write and
-        # posts over it, or already ran: reach the verdict it reaches.
-        override(gh, after, required, run_url)
-        return False
     if state == "success" and _changed(after, pull):
         gh.status(sha, "pending", f"{AUTO_PENDING}{CHANGED}", run_url)
         return _recomputing(after, pull)
@@ -897,8 +883,10 @@ REJUDGES = 2
 REJUDGE_DELAY_S = 30.0
 AUTO_SUCCESS = "tier 1 passed and the AI review is clean (automatic)"
 AUTO_PENDING = "automatic route: "
-OVERRIDE_SUCCESS = f"tier 1 passed; AI review overridden by a maintainer (`{LABEL}`)"
-OVERRIDE_PENDING = f"`{LABEL}`: "
+# Descriptions the removed `ready` override posted (ADR-0015). The sweep re-judges them once, and
+# the merger never counts the legacy success, so no review-bypassing green survives the change.
+LEGACY_OVERRIDE_SUCCESS = "tier 1 passed; AI review overridden by a maintainer (`ready`)"
+LEGACY_OVERRIDE_PENDING = "`ready`: "
 BASE_CHANGED = "the PR's base changed; push to run tier 1 again"
 # The sweep's job has 5 minutes and its script fetch may take 2: no PR is started after
 # SWEEP_BUDGET_S, and no API call is made after SWEEP_BUDGET_S + SWEEP_GRACE_S (150 s < 180 s).
@@ -909,7 +897,8 @@ SWEEP_SLOT_S = 900  # the schedule's interval; the starting PR moves on by one e
 
 
 def sweep(gh: GitHub, required: list[str], run_url: str, budget_s: float = SWEEP_BUDGET_S) -> None:
-    """Re-evaluate every open PR whose ``merge-gate`` the automatic route or a tier-1 failure set.
+    """Re-evaluate every open PR whose ``merge-gate`` the automatic route, a legacy ``ready``
+    override, or a tier-1 failure set.
 
     A PR comment or a thread change that runs no trusted main code still needs a fallback, so a
     scheduled sweep catches it. The sweep never waits for ``mergeable``, starts no PR after
@@ -930,21 +919,21 @@ def sweep(gh: GitHub, required: list[str], run_url: str, budget_s: float = SWEEP
                 print(f"auto: sweep budget spent; {len(pulls) - index} PR(s) left over")
                 return
             sha = pull["head"]["sha"]
-            ready = LABEL in {label["name"] for label in pull.get("labels", [])}
             description = gh.gate_description(sha)
-            # A tier-1 failure posted while the head's workflow runs could not be read may have
-            # been superseded since: it is re-judged once no tier-1 workflow's latest run failed
-            # (on either route; the maintainer route's other gates are left to its events).
-            failure = description.endswith(TIER1_FAILED) or (
-                ready
-                and description.startswith(OVERRIDE_PENDING)
-                and TIER1_CONCLUDED.match(description.removeprefix(OVERRIDE_PENDING))
+            legacy = description == LEGACY_OVERRIDE_SUCCESS or description.startswith(
+                LEGACY_OVERRIDE_PENDING
             )
-            if failure:
+            # A tier-1 failure posted while the head's workflow runs could not be read may have
+            # been superseded since: it is re-judged once no tier-1 workflow's latest run failed.
+            failure = description.endswith(TIER1_FAILED)
+            if failure and not legacy:
                 if tier1_workflow_failed(gh, sha):
                     continue
-            elif ready or not (
-                description == AUTO_SUCCESS or description.startswith(AUTO_PENDING)
+            elif not (
+                legacy
+                or failure
+                or description == AUTO_SUCCESS
+                or description.startswith(AUTO_PENDING)
             ):
                 continue
             auto(gh, int(pull["number"]), required, run_url, wait=False)
@@ -963,29 +952,6 @@ def auto_for_sha(gh: GitHub, sha: str, required: list[str], run_url: str) -> Non
     auto(gh, numbers[0], required, run_url)
 
 
-def override(
-    gh: GitHub, pull: dict[str, Any], required: list[str], run_url: str, sender: str = ""
-) -> list[str]:
-    """Post the maintainer route's gate for a PR that has ``ready``; the problems ([] if green).
-
-    The person who added the label is ``sender`` on the labeled event, else read from the PR's
-    events. Problems leave the gate pending; the caller decides whether the label goes.
-    """
-    number, sha = int(pull["number"]), pull["head"]["sha"]
-    who = sender or gh.labeled_by(number)
-    problems = ready_problems(gh.role(who) if who else "none", pull, gh.check_runs(sha), required)
-    others = [n for n in gh.open_pulls_with_head(sha) if n != number]
-    if others:
-        problems.append(f"head is also the head of open PR #{others[0]}")
-    if problems:
-        description = f"{OVERRIDE_PENDING}{problems[0]}"
-        if gh.gate_description(sha) != description[:140]:
-            gh.status(sha, "pending", description, run_url)
-    elif gh.gate_description(sha) != OVERRIDE_SUCCESS:
-        gh.status(sha, "success", OVERRIDE_SUCCESS, run_url)
-    return problems
-
-
 def _output(name: str, value: str) -> None:
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
@@ -1002,24 +968,8 @@ def guard(gh: GitHub, event: dict[str, Any], required: list[str], run_url: str) 
     action = event.get("action")
     pr = event["pull_request"]
     number, sha = int(pr["number"]), pr["head"]["sha"]
-    labels = {label["name"] for label in pr.get("labels", [])}
     if action == "opened":
         gh.status(sha, "pending", WAITING)
-        return False
-    if action in ("synchronize", "reopened", "edited") and LABEL in labels:
-        # The override vouched for one title, body, base and head; any change voids it.
-        gh.status(sha, "pending", WAITING)
-        gh.remove_label(number)
-        what = (
-            "The title, body or base changed"
-            if action == "edited"
-            else f"New commits (head `{sha[:7]}`)"
-        )
-        gh.comment(
-            number,
-            f"{what} since `{LABEL}`, so the label was removed. The automatic route judges the "
-            "new head once tier 1 and the AI review are done; a maintainer can add it again.",
-        )
         return False
     if action == "edited":
         # Only a base change makes the automatic route's evidence stale (CI and the review do not
@@ -1043,7 +993,7 @@ def guard(gh: GitHub, event: dict[str, Any], required: list[str], run_url: str) 
     if label in HOLD_NAMES and action in ("labeled", "unlabeled"):
         auto(gh, number, required, run_url)
         return False
-    if label != LABEL:
+    if label != REVIEW_LABEL:
         return False
     if action == "unlabeled":
         auto(gh, number, required, run_url)  # back to the automatic route
@@ -1051,17 +1001,16 @@ def guard(gh: GitHub, event: dict[str, Any], required: list[str], run_url: str) 
     if action != "labeled":
         return False
     sender = str((event.get("sender") or {}).get("login") or "")
-    problems = override(gh, gh.pull(number), required, run_url, sender=sender)
-    if problems:
+    role = gh.role(sender) if sender else "none"
+    if role not in COLLABORATOR_ROLES:
         gh.remove_label(number)
         gh.comment(
             number,
-            f"`{LABEL}` was removed (added by @{sender}):\n"
-            + "\n".join(f"- {p}" for p in problems)
-            + "\n\nFix that and add it again, or let the automatic route merge the PR once "
-            + f"tier 1 and the AI review pass. [Gate run]({run_url})",
+            f"`{REVIEW_LABEL}` was removed (added by @{sender}): only a collaborator "
+            f"(repository role write, maintain, or admin) can request the AI review. "
+            f"[Gate run]({run_url})",
         )
-        auto(gh, number, required, run_url)
+    auto(gh, number, required, run_url)
     return False
 
 

@@ -13,8 +13,9 @@ together do not) can break ``main``, which the next CI run on ``main`` reports.
 
 One run looks at every open PR into ``main``; the job's concurrency group keeps runs one at a time:
 
-- a PR is **eligible** when it is not a draft, has no ``pr/hold`` label and does not conflict with
-  its base; what it changes does not matter;
+- a PR is **eligible** when it is not a draft, has no ``pr/hold`` label, does not conflict with
+  its base and its author is trusted (``OWNER``, ``MEMBER`` or ``COLLABORATOR``); what it changes
+  does not matter. An outsider's PR is merged by a person, never by this queue;
 - **merge**: every eligible PR whose head has a green ``merge-gate`` is merged with a merge commit,
   oldest first, each pinned to its head (a push in between fails that merge). A green gate counts
   only while every tier-1 check (``REQUIRED_CHECKS``) still passes on the head: a tier-1 run that
@@ -44,7 +45,15 @@ import urllib.error
 import urllib.parse
 from dataclasses import dataclass
 
-from scripts.ci_gate import CONTEXT, HOLD, HOLD_NAMES, GitHub, tier1_problems
+from scripts.ci_gate import (
+    CONTEXT,
+    HOLD,
+    HOLD_NAMES,
+    LEGACY_OVERRIDE_SUCCESS,
+    TRUSTED_AUTHORS,
+    GitHub,
+    tier1_problems,
+)
 
 BASE = "main"
 CONFLICT_MARK = "<!-- ci-merge:conflict sha={sha} -->"
@@ -62,6 +71,8 @@ class Pull:
     gate: str
     """``merge-gate`` on the head: success, pending, failure, error, or missing."""
     conflicts: bool = False
+    trusted: bool = True
+    """An outsider's PR is merged by a person, never by this queue."""
 
     def blocked(self) -> str | None:
         """Why the merger leaves this PR alone, or ``None`` when it is eligible."""
@@ -71,6 +82,8 @@ class Pull:
             return f"`{HOLD}`"
         if self.conflicts:
             return "conflicts with main"
+        if not self.trusted:
+            return "external author: a person merges"
         return None
 
 
@@ -102,14 +115,18 @@ def gate_state(gh: GitHub, sha: str) -> str:
     """``merge-gate``'s newest state on ``sha`` (``missing`` when it has none).
 
     The combined status lists one status per context, but the newest is picked by time anyway, so
-    a stale ``success`` can never outrank a later ``pending`` or ``failure``.
+    a stale ``success`` can never outrank a later ``pending`` or ``failure``. A legacy success
+    the removed ``ready`` override posted reads as ``pending`` (ADR-0015).
     """
     data = gh.call("GET", f"/commits/{sha}/status?per_page=100") or {}
     found = [s for s in data.get("statuses") or [] if s.get("context") == CONTEXT]
     if not found:
         return "missing"
     newest = max(found, key=lambda s: str(s.get("updated_at") or s.get("created_at") or ""))
-    return str(newest.get("state") or "missing")
+    state = str(newest.get("state") or "missing")
+    if state == "success" and str(newest.get("description") or "") == LEGACY_OVERRIDE_SUCCESS:
+        return "pending"
+    return state
 
 
 def still_mergeable(
@@ -164,8 +181,11 @@ def facts(gh: GitHub, required: list[str], checks: GitHub | None = None) -> list
     for item in gh.pages(f"/pulls?state=open&base={BASE}"):
         number, sha = int(item["number"]), str(item["head"]["sha"])
         labels = frozenset(label["name"] for label in item.get("labels", []))
+        trusted = str(item.get("author_association") or "") in TRUSTED_AUTHORS
         if item.get("draft") or HOLD_NAMES & labels:
-            pulls.append(Pull(number, sha, labels, bool(item.get("draft")), "skipped"))
+            pulls.append(
+                Pull(number, sha, labels, bool(item.get("draft")), "skipped", trusted=trusted)
+            )
             continue
         gate = gate_state(checks, sha)
         if gate == "success" and tier1_problems(checks.check_runs(sha), required):
@@ -174,7 +194,9 @@ def facts(gh: GitHub, required: list[str], checks: GitHub | None = None) -> list
             # One read, no wait: a conflict stops tier 1 itself, so it is reported either way.
             detail = gh.call("GET", f"/pulls/{number}") or {}
             conflicts = detail.get("mergeable") is False
-            pulls.append(Pull(number, sha, labels, False, gate, conflicts=conflicts))
+            pulls.append(
+                Pull(number, sha, labels, False, gate, conflicts=conflicts, trusted=trusted)
+            )
             continue
         pull = gh.pull(number)
         pulls.append(
@@ -185,6 +207,7 @@ def facts(gh: GitHub, required: list[str], checks: GitHub | None = None) -> list
                 False,
                 gate,
                 conflicts=pull.get("mergeable") is False,
+                trusted=trusted,
             )
         )
     return pulls

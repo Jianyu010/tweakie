@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from scripts import ci_merge
-from scripts.ci_gate import HOLD, GitHub
+from scripts.ci_gate import HOLD, LEGACY_OVERRIDE_SUCCESS, GitHub
 from scripts.ci_merge import Pull, Step, apply, facts, plan
 
 REQUIRED = ["check", "hygiene"]
@@ -24,6 +24,7 @@ def _pull(
     labels: tuple[str, ...] = (),
     draft: bool = False,
     conflicts: bool = False,
+    trusted: bool = True,
 ) -> Pull:
     return Pull(
         number,
@@ -32,6 +33,7 @@ def _pull(
         draft,
         gate,
         conflicts=conflicts,
+        trusted=trusted,
     )
 
 
@@ -57,10 +59,31 @@ def test_every_green_pr_merges_oldest_first() -> None:
         _pull(5, gate="pending"),
         _pull(5, gate="failure"),
         _pull(5, gate="missing"),
+        _pull(5, trusted=False),
     ],
 )
 def test_nothing_happens_to_a_pr_that_may_not_merge(pull: Pull) -> None:
     assert plan([pull]) == []
+
+
+def test_an_external_pr_is_never_merged_by_the_queue() -> None:
+    gh = FakeGitHub([_api_pull(5, author_association="CONTRIBUTOR")])
+    (pull,) = facts(gh, REQUIRED)
+    assert not pull.trusted
+    assert pull.blocked() == "external author: a person merges"
+    assert plan([pull]) == []
+
+
+@pytest.mark.parametrize("association", ["OWNER", "MEMBER", "COLLABORATOR"])
+def test_a_trusted_authors_pr_is_merged(association: str) -> None:
+    gh = FakeGitHub([_api_pull(5, author_association=association)])
+    assert _actions(plan(facts(gh, REQUIRED))) == [("merge", 5)]
+
+
+@pytest.mark.parametrize("association", ["CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "NONE"])
+def test_an_outsiders_pr_is_still_reported_when_it_conflicts(association: str) -> None:
+    gh = FakeGitHub([_api_pull(5, author_association=association, conflicts=True)])
+    assert _actions(plan(facts(gh, REQUIRED))) == [("conflict", 5)]
 
 
 def test_a_conflicting_pr_is_reported_never_merged() -> None:
@@ -139,6 +162,7 @@ def _api_pull(number: int, **extra: Any) -> dict[str, Any]:
         "head": {"sha": f"{number:040x}"},
         "base": {"sha": "f" * 40},
         "gate": "success",
+        "author_association": "OWNER",
         **extra,
     }
 
@@ -283,6 +307,20 @@ def test_the_gate_status_is_read_with_the_checks_token() -> None:
 def test_a_pr_pushed_since_the_plan_is_not_merged() -> None:
     gh = FakeGitHub([_api_pull(5)])
     assert ci_merge.still_mergeable(gh, 5, "e" * 40) == "pushed since"
+
+
+def test_a_legacy_ready_override_success_does_not_merge() -> None:
+    statuses = [
+        {
+            "context": "merge-gate",
+            "state": "success",
+            "description": LEGACY_OVERRIDE_SUCCESS,
+            "updated_at": "2026-10-17T11:00:00Z",
+        }
+    ]
+    gh = FakeGitHub([_api_pull(5, statuses=statuses)])
+    assert ci_merge.gate_state(gh, _sha(5)) == "pending"
+    assert plan(facts(gh, REQUIRED)) == []
 
 
 def test_a_tier1_run_failing_since_the_plan_stops_the_merge() -> None:

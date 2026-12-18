@@ -105,7 +105,7 @@ jobs:
       actions: write # dispatch the AI review, re-run a review run that left no review
       contents: read
       checks: read
-      issues: read # the PR's base_ref_changed and `ready` events, answers to review findings
+      issues: read # the PR's base_ref_changed and `ai-review` events, answers to review findings
       pull-requests: read
       statuses: write
     steps:

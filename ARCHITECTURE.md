@@ -126,4 +126,6 @@ history.
 - The AI review is part of that gate (ADR-0005): once tier 1 passed, the gate dispatches
   `opencode-review.yml` on `main`, which runs PPMA's tool-less OpenCode reviewer on the PR's diff
   on hp-laptop's `opencode-review` runner. `merge-gate` goes green only on a clean review of the
-  head with every finding answered, or on a maintainer's `ready` override.
+  head with every finding answered (or, for a trusted author's record-docs-only PR, without one);
+  an outsider's PR starts its review when a collaborator adds `ai-review` and is merged by a
+  person (ADR-0015).

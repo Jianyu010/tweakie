@@ -9,9 +9,10 @@
 # gate-queue.yml, whose runs belong to main's commit and so stay off the PR.
 #
 # - guard: a new PR starts with `merge-gate` pending; new commits and base edits reset it; a draft
-#   conversion, a ready-for-review or a `pr/hold` change re-evaluates the automatic route, which may
-#   dispatch the AI review (opencode-review.yml); a maintainer's `ready` passes the gate without
-#   the review, and any later push or edit removes it (scripts/ci_gate.py, ADR-0005).
+#   conversion, a ready-for-review, a `pr/hold` change or an `ai-review` change re-evaluates the
+#   automatic route, which may dispatch the AI review (opencode-review.yml). A collaborator's
+#   `ai-review` label starts the review of an outsider's PR and stays across commits; a label
+#   added by anyone else is removed (scripts/ci_gate.py, ADR-0015).
 # When this run ends, gate-queue.yml's merger runs.
 name: Gate
 
@@ -32,10 +33,10 @@ jobs:
     runs-on: [self-hosted, tweakie-merge] # hp-laptop's trusted gate runners: they never run PR code
     timeout-minutes: 5
     permissions:
-      actions: write # dispatch main's review workflow when a ready or hold change leaves only it
+      actions: write # dispatch main's review workflow when an ai-review or hold change leaves only it
       contents: read
       checks: read
-      issues: write # remove an unaccepted `ready` and say why
+      issues: write # remove an unaccepted `ai-review` and say why
       pull-requests: write
       statuses: write
     steps:
