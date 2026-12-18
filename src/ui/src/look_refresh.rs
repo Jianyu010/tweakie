@@ -102,9 +102,20 @@ impl LookRefresh {
         })
     }
 
-    /// Takes whether a focus event was folded into the active wait.
-    fn take_coalesced(&self) -> bool {
-        std::mem::take(&mut lock(&self.state).coalesced)
+    /// Ends the wait for `wait`. Returns false while a focus event folded into the wait is still
+    /// pending: the token stays and the notice is cleared so the caller waits a fresh window for
+    /// it. Checking and releasing under one lock keeps a new event from falling between them.
+    fn settle_or_extend(&self, wait: u64) -> bool {
+        let mut state = lock(&self.state);
+        if state.settling != Some(wait) {
+            return true;
+        }
+        if state.coalesced {
+            state.coalesced = false;
+            return false;
+        }
+        state.settling = None;
+        true
     }
 
     /// Ends the settle wait for `wait` if it is still the active one.
@@ -112,6 +123,7 @@ impl LookRefresh {
         let mut state = lock(&self.state);
         if state.settling == Some(wait) {
             state.settling = None;
+            state.coalesced = false;
         }
     }
 
@@ -211,11 +223,10 @@ fn panel_focus_settled(app: &AppHandle, wait: u64) -> bool {
         }
         if Instant::now() >= deadline {
             // A focus event folded into this wait gets a full settle window of its own.
-            if state.look_refresh.take_coalesced() {
+            if !state.look_refresh.settle_or_extend(wait) {
                 deadline = Instant::now() + FOCUS_SETTLE;
                 continue;
             }
-            state.look_refresh.settled(wait);
             return app
                 .get_webview_window(PANEL)
                 .and_then(|panel| panel.is_focused().ok())
@@ -500,18 +511,22 @@ mod tests {
     }
 
     #[test]
-    fn a_focus_event_during_a_wait_is_remembered_for_the_wait() {
+    fn a_focus_event_during_a_wait_extends_it_once() {
         let refresh = LookRefresh::new();
         let wait = refresh.eligible(Duration::ZERO).expect("first wait");
         assert!(refresh.eligible(Duration::ZERO).is_none());
         assert!(
-            refresh.take_coalesced(),
-            "the wait learns a focus event arrived during it"
+            !refresh.settle_or_extend(wait.wait),
+            "the wait extends for the folded event"
         );
-        assert!(!refresh.take_coalesced(), "the notice is taken once");
-        refresh.settled(wait.wait);
+        assert!(
+            refresh.settle_or_extend(wait.wait),
+            "the next deadline ends the wait without a new event"
+        );
         let next = refresh.eligible(Duration::ZERO).expect("a fresh wait");
-        assert!(!refresh.take_coalesced(), "a new wait starts clean");
-        refresh.settled(next.wait);
+        assert!(
+            refresh.settle_or_extend(next.wait),
+            "a new wait starts without a stale notice"
+        );
     }
 }
