@@ -34,6 +34,8 @@ struct RefreshState {
     settling: Option<u64>,
     /// Next settle token; never reused so a stale release cannot clear a newer wait.
     next_wait: u64,
+    /// A focus event arrived while a wait was already settling; the wait extends for it.
+    coalesced: bool,
 }
 
 /// A focus event that may refresh: the look generation at event time and its settle token.
@@ -78,7 +80,11 @@ impl LookRefresh {
     /// the capture must still match so a look replaced during the settle wait is not refreshed.
     fn eligible(&self, interval: Duration) -> Option<Pending> {
         let mut state = lock(&self.state);
-        if state.capturing || state.settling.is_some() {
+        if state.capturing {
+            return None;
+        }
+        if state.settling.is_some() {
+            state.coalesced = true;
             return None;
         }
         if let Some(last) = state.last_capture
@@ -89,10 +95,16 @@ impl LookRefresh {
         let wait = state.next_wait;
         state.next_wait = state.next_wait.wrapping_add(1);
         state.settling = Some(wait);
+        state.coalesced = false;
         Some(Pending {
             generation: state.generation,
             wait,
         })
+    }
+
+    /// Takes whether a focus event was folded into the active wait.
+    fn take_coalesced(&self) -> bool {
+        std::mem::take(&mut lock(&self.state).coalesced)
     }
 
     /// Ends the settle wait for `wait` if it is still the active one.
@@ -181,7 +193,7 @@ const FOCUS_POLL: Duration = Duration::from_millis(15);
 /// false. The settle token is released before every return so an event that lands at the
 /// deadline starts its own wait instead of being dropped.
 fn panel_focus_settled(app: &AppHandle, wait: u64) -> bool {
-    let deadline = Instant::now() + FOCUS_SETTLE;
+    let mut deadline = Instant::now() + FOCUS_SETTLE;
     loop {
         let state = app.state::<App>();
         let open = lock(&state.companion).is_chatbox_open();
@@ -198,6 +210,11 @@ fn panel_focus_settled(app: &AppHandle, wait: u64) -> bool {
             return true;
         }
         if Instant::now() >= deadline {
+            // A focus event folded into this wait gets a full settle window of its own.
+            if state.look_refresh.take_coalesced() {
+                deadline = Instant::now() + FOCUS_SETTLE;
+                continue;
+            }
             state.look_refresh.settled(wait);
             return app
                 .get_webview_window(PANEL)
@@ -480,5 +497,21 @@ mod tests {
         );
         refresh.settled(second.wait);
         assert!(refresh.eligible(Duration::ZERO).is_some());
+    }
+
+    #[test]
+    fn a_focus_event_during_a_wait_is_remembered_for_the_wait() {
+        let refresh = LookRefresh::new();
+        let wait = refresh.eligible(Duration::ZERO).expect("first wait");
+        assert!(refresh.eligible(Duration::ZERO).is_none());
+        assert!(
+            refresh.take_coalesced(),
+            "the wait learns a focus event arrived during it"
+        );
+        assert!(!refresh.take_coalesced(), "the notice is taken once");
+        refresh.settled(wait.wait);
+        let next = refresh.eligible(Duration::ZERO).expect("a fresh wait");
+        assert!(!refresh.take_coalesced(), "a new wait starts clean");
+        refresh.settled(next.wait);
     }
 }
