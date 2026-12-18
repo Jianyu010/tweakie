@@ -119,6 +119,35 @@ fn idle_session(state: &App) -> bool {
     !session.is_busy() && !session.is_read_only()
 }
 
+/// How long the focus check waits for the panel's own activation state to settle.
+const FOCUS_SETTLE: Duration = Duration::from_millis(300);
+const FOCUS_POLL: Duration = Duration::from_millis(15);
+
+/// Whether the open panel is focused once its window has handled the activation. The foreground
+/// event reaches the hook thread before the panel's window does, so the first read can still be
+/// false.
+fn panel_focus_settled(app: &AppHandle) -> bool {
+    let deadline = Instant::now() + FOCUS_SETTLE;
+    loop {
+        let state = app.state::<App>();
+        let open = lock(&state.companion).is_chatbox_open();
+        if !open {
+            return false;
+        }
+        if app
+            .get_webview_window(PANEL)
+            .and_then(|panel| panel.is_focused().ok())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(FOCUS_POLL);
+    }
+}
+
 /// Focus moved to one of Tweakie's own windows. Refreshes the look when that window is the open
 /// panel, it is idle, and the setting's minimum interval has passed.
 pub fn focus_returned(app: &AppHandle) {
@@ -127,15 +156,26 @@ pub fn focus_returned(app: &AppHandle) {
     if interval.is_zero() {
         return;
     }
-    if !panel_open_and_focused(app, &state) || !idle_session(&state) {
+    if !idle_session(&state) {
         return;
     }
-    let Some(generation) = state.look_refresh.begin_capture(interval) else {
-        return;
-    };
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        run_refresh(handle, generation).await;
+        let probe = handle.clone();
+        let focused = tauri::async_runtime::spawn_blocking(move || panel_focus_settled(&probe))
+            .await
+            .unwrap_or(false);
+        if !focused {
+            return;
+        }
+        let state = handle.state::<App>();
+        if !idle_session(&state) {
+            return;
+        }
+        let Some(generation) = state.look_refresh.begin_capture(interval) else {
+            return;
+        };
+        run_refresh(handle.clone(), generation).await;
     });
 }
 
