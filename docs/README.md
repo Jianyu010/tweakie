@@ -7,6 +7,7 @@ Read [protocols](protocols/README.md) first. Select other areas below as needed.
 | Document / area | When to read |
 |---|---|
 | [Current status](current-status.md) | Every task: current scope, accepted decisions, what is built on `main` and active work streams. |
+| [Contributing](CONTRIBUTING.md) | How to take part: ways to contribute, one-platform scope, the issue-to-merge flow and review. |
 | [protocols](protocols/README.md) | Required baseline, core invariants, L0–L5 crate rules and architectural constraints. |
 | [procedures](procedures/README.md) | Development, verification (`make check`), CI/merge-gate, PR hygiene, labeling and documentation workflow. |
 | [lessons](lessons/README.md) | Empirical evidence, prior attempts, outcomes and pitfalls. |
