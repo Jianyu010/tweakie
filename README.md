@@ -142,8 +142,10 @@ API keys (or Anthropic's sanctioned auth); check Anthropic's terms first.
 
 ## Contributing
 
-See [AGENTS.md](AGENTS.md) for the repo's guide. Run `make check-mac` (on a Mac: the scripts tests,
-the layer check and the full Rust build) before opening a PR.
+See [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for how to take part: ways to contribute, the
+issue-to-merge flow and what to expect from review. Repo rules are in [AGENTS.md](AGENTS.md). Run
+`make check-mac` (on a Mac: the scripts tests, the layer check and the full Rust build) before
+opening a PR.
 
 ## License
 
