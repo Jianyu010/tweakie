@@ -30,6 +30,8 @@ struct RefreshState {
     last_capture: Option<Instant>,
     /// Whether a capture is running.
     capturing: bool,
+    /// A focus event is already waiting for the panel to settle focus.
+    settling: bool,
 }
 
 impl LookRefresh {
@@ -62,11 +64,12 @@ impl LookRefresh {
         state.capturing = false;
     }
 
-    /// Reserves a refresh capture when none is running and `interval` has passed since the last
-    /// one. Returns the generation the capture must still match to install.
-    pub fn begin_capture(&self, interval: Duration) -> Option<u64> {
+    /// Whether a focus event may start a refresh: none is running or already settling, and
+    /// `interval` has passed since the last capture. Returns the generation at event time, which
+    /// the capture must still match so a look replaced during the settle wait is not refreshed.
+    pub fn eligible(&self, interval: Duration) -> Option<u64> {
         let mut state = lock(&self.state);
-        if state.capturing {
+        if state.capturing || state.settling {
             return None;
         }
         if let Some(last) = state.last_capture
@@ -74,9 +77,30 @@ impl LookRefresh {
         {
             return None;
         }
+        state.settling = true;
+        Some(state.generation)
+    }
+
+    /// Ends a settle wait started by `eligible`.
+    pub fn settled(&self) {
+        lock(&self.state).settling = false;
+    }
+
+    /// Reserves a refresh capture for `generation` when none is running, the generation is still
+    /// current and `interval` has passed since the last capture.
+    pub fn begin_capture(&self, generation: u64, interval: Duration) -> bool {
+        let mut state = lock(&self.state);
+        if state.capturing || state.generation != generation {
+            return false;
+        }
+        if let Some(last) = state.last_capture
+            && last.elapsed() < interval
+        {
+            return false;
+        }
         state.capturing = true;
         state.last_capture = Some(Instant::now());
-        Some(state.generation)
+        true
     }
 
     pub fn finish_capture(&self, generation: u64) {
@@ -96,6 +120,15 @@ impl LookRefresh {
 struct CaptureGuard<'a> {
     refresh: &'a LookRefresh,
     generation: u64,
+}
+
+/// Ends the settle wait when the focus task ends, installs or abandons.
+struct SettleGuard<'a>(&'a LookRefresh);
+
+impl Drop for SettleGuard<'_> {
+    fn drop(&mut self) {
+        self.0.settled();
+    }
 }
 
 impl Drop for CaptureGuard<'_> {
@@ -156,11 +189,16 @@ pub fn focus_returned(app: &AppHandle) {
     if interval.is_zero() {
         return;
     }
-    if !idle_session(&state) {
+    if !lock(&state.companion).is_chatbox_open() || !idle_session(&state) {
         return;
     }
+    let Some(generation) = state.look_refresh.eligible(interval) else {
+        return;
+    };
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
+        let state = handle.state::<App>();
+        let _settling = SettleGuard(&state.look_refresh);
         let probe = handle.clone();
         let focused = tauri::async_runtime::spawn_blocking(move || panel_focus_settled(&probe))
             .await
@@ -169,12 +207,9 @@ pub fn focus_returned(app: &AppHandle) {
             return;
         }
         let state = handle.state::<App>();
-        if !idle_session(&state) {
+        if !idle_session(&state) || !state.look_refresh.begin_capture(generation, interval) {
             return;
         }
-        let Some(generation) = state.look_refresh.begin_capture(interval) else {
-            return;
-        };
         run_refresh(handle.clone(), generation).await;
     });
 }
@@ -296,20 +331,34 @@ async fn run_refresh(handle: AppHandle, generation: u64) {
 mod tests {
     use super::*;
 
+    /// The generation an idle refresh event sees now, with the settle wait already ended.
+    fn event_generation(refresh: &LookRefresh) -> u64 {
+        let generation = refresh.eligible(Duration::ZERO).expect("an event may wait");
+        refresh.settled();
+        generation
+    }
+
     #[test]
     fn the_interval_guard_refuses_captures_inside_the_gap() {
         let refresh = LookRefresh::new();
         let gap = Duration::from_secs(60);
-        let first = refresh
-            .begin_capture(gap)
-            .expect("the first capture starts");
+        let first = refresh.eligible(gap).expect("the first event may capture");
         assert!(
-            refresh.begin_capture(gap).is_none(),
+            refresh.eligible(gap).is_none(),
+            "an event while one is settling does not start another"
+        );
+        refresh.settled();
+        assert!(
+            refresh.begin_capture(first, gap),
+            "the first capture starts"
+        );
+        assert!(
+            !refresh.begin_capture(first, gap),
             "a capture already running refuses another"
         );
         refresh.finish_capture(first);
         assert!(
-            refresh.begin_capture(gap).is_none(),
+            refresh.eligible(gap).is_none(),
             "the gap counts from the capture's start"
         );
     }
@@ -317,48 +366,67 @@ mod tests {
     #[test]
     fn a_zero_interval_allows_a_capture_after_one_finishes() {
         let refresh = LookRefresh::new();
-        let first = refresh.begin_capture(Duration::ZERO).expect("first");
+        let first = event_generation(&refresh);
+        assert!(refresh.begin_capture(first, Duration::ZERO));
         refresh.finish_capture(first);
-        let second = refresh.begin_capture(Duration::ZERO).expect("second");
+        let second = event_generation(&refresh);
         assert_eq!(first, second);
+        assert!(refresh.begin_capture(second, Duration::ZERO));
     }
 
     #[test]
     fn opening_a_look_holds_the_gap_from_the_open() {
         let refresh = LookRefresh::new();
         refresh.new_look();
-        assert!(refresh.begin_capture(Duration::from_millis(500)).is_none());
+        assert!(refresh.eligible(Duration::from_millis(500)).is_none());
     }
 
     #[test]
     fn installing_the_look_restarts_the_gap() {
         let refresh = LookRefresh::new();
-        let generation = refresh
-            .begin_capture(Duration::from_millis(500))
-            .expect("an earlier capture can start");
+        let generation = event_generation(&refresh);
+        assert!(refresh.begin_capture(generation, Duration::from_millis(500)));
         refresh.finish_capture(generation);
         refresh.note_look_installed();
-        assert!(refresh.begin_capture(Duration::from_millis(500)).is_none());
+        assert!(refresh.eligible(Duration::from_millis(500)).is_none());
     }
 
     #[test]
     fn a_new_look_or_discard_invalidates_an_in_flight_capture() {
         let refresh = LookRefresh::new();
-        let stale = refresh.begin_capture(Duration::ZERO).unwrap();
+        let stale = event_generation(&refresh);
+        assert!(refresh.begin_capture(stale, Duration::ZERO));
         refresh.discard();
         assert!(!refresh.is_current(stale));
-        let fresh = refresh.begin_capture(Duration::ZERO).unwrap();
+        let fresh = event_generation(&refresh);
+        assert_ne!(stale, fresh);
+        assert!(refresh.begin_capture(fresh, Duration::ZERO));
         refresh.finish_capture(stale);
         assert!(
-            refresh.begin_capture(Duration::ZERO).is_none(),
+            refresh.eligible(Duration::ZERO).is_none(),
             "a stale finish does not release the fresh capture"
         );
         refresh.finish_capture(fresh);
-        let last = refresh.begin_capture(Duration::ZERO).unwrap();
+        let last = event_generation(&refresh);
+        assert!(refresh.begin_capture(last, Duration::ZERO));
         refresh.finish_capture(last);
 
-        let stale = refresh.begin_capture(Duration::ZERO).unwrap();
+        let stale = refresh.eligible(Duration::ZERO).unwrap();
         refresh.new_look();
+        refresh.settled();
         assert!(!refresh.is_current(stale));
+        assert!(
+            !refresh.begin_capture(stale, Duration::ZERO),
+            "a look installed during the wait is not refreshed by the old event"
+        );
+    }
+
+    #[test]
+    fn a_look_that_changes_during_the_settle_wait_refuses_the_event() {
+        let refresh = LookRefresh::new();
+        let event = refresh.eligible(Duration::ZERO).expect("the event waits");
+        refresh.discard();
+        refresh.settled();
+        assert!(!refresh.begin_capture(event, Duration::ZERO));
     }
 }
