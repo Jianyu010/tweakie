@@ -76,8 +76,8 @@ can only be built on a Mac (`make check-mac`), and Windows runtime behaviour onl
    - Any other PR (Rust outside the platform drivers, scripts, CI, docs) needs neither: the
      Linux CI and the review cover it.
    - A contributor without the platform marks the box "not run" and asks a maintainer, who runs it
-     or decides with `ready`. A Windows-only contributor is never blocked on a Mac, nor the
-     reverse.
+     or accepts the PR without the evidence. A Windows-only contributor is never blocked on a
+     Mac, nor the reverse. *Amended by ADR-0015: `ready` is removed; there is no override label.*
 
 PR relevance checks and Codex review conditions (PPMA's other gate inputs) stay out until Tweakie
 needs them.
