@@ -30,8 +30,9 @@ rulesets by design: writers merge PRs.
 3. **`ai-review` starts the review of an outsider's PR.** A PR whose author is not `OWNER`,
    `MEMBER` or `COLLABORATOR` is not reviewed until a collaborator (repository role `write`,
    `maintain`, or `admin`) adds the `ai-review` label. The gate then dispatches
-   `opencode-review.yml` for the head on the next evaluation, as it does for a trusted author's
-   PR. A label added by anyone else is removed with a comment saying why.
+   `opencode-review.yml` for a head that has no review run yet, as it does for a trusted author's
+   PR; a review run that ended with no review is re-run by the sweep (ADR-0005 decision 2). A
+   label added by anyone else is removed with a comment saying why.
    - The label persists across commits: each head is reviewed for itself (the review is bound to
      the head's marker and run-name), so a multi-round review needs no re-labelling. Removing the
      label returns the PR to its unreviewed pending state.
@@ -42,8 +43,8 @@ rulesets by design: writers merge PRs.
    outsider's PR leaves it for a collaborator to merge. Trusted authors' PRs keep the automatic
    route unchanged.
 5. **Trusted authors' PRs are unchanged.** A trusted author's PR is reviewed and merged
-   automatically as before; a collaborator can also add `ai-review` to a trusted author's PR to
-   re-trigger a review that did not run.
+   automatically as before; adding `ai-review` or any other event re-evaluates it through the same
+   automatic route.
 
 ## Consequences
 
@@ -52,6 +53,8 @@ rulesets by design: writers merge PRs.
 - A collaborator with `write` can move an outsider's PR; no admin-only label is needed.
 - No branch protection or ruleset is added: the merge step for outsiders is the merger's trust
   check, not a GitHub rule.
+- A green that the old `ready` override posted is not merged; the sweep re-judges it under the
+  new rule.
 - `scripts/ci_gate.py` (`REVIEW_LABEL`, `COLLABORATOR_ROLES`, `review_requested`, `UNTRUSTED`)
   and `scripts/ci_merge.py` (`Pull.trusted`) enforce the rule; `LABELING.md`,
   `.github/workflows/{gate,gate-queue}.yml`, `docs/procedures/verification.md` and the scripts

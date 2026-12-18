@@ -49,6 +49,7 @@ from scripts.ci_gate import (
     CONTEXT,
     HOLD,
     HOLD_NAMES,
+    LEGACY_OVERRIDE_SUCCESS,
     TRUSTED_AUTHORS,
     GitHub,
     tier1_problems,
@@ -114,14 +115,18 @@ def gate_state(gh: GitHub, sha: str) -> str:
     """``merge-gate``'s newest state on ``sha`` (``missing`` when it has none).
 
     The combined status lists one status per context, but the newest is picked by time anyway, so
-    a stale ``success`` can never outrank a later ``pending`` or ``failure``.
+    a stale ``success`` can never outrank a later ``pending`` or ``failure``. A legacy success
+    the removed ``ready`` override posted reads as ``pending`` (ADR-0015).
     """
     data = gh.call("GET", f"/commits/{sha}/status?per_page=100") or {}
     found = [s for s in data.get("statuses") or [] if s.get("context") == CONTEXT]
     if not found:
         return "missing"
     newest = max(found, key=lambda s: str(s.get("updated_at") or s.get("created_at") or ""))
-    return str(newest.get("state") or "missing")
+    state = str(newest.get("state") or "missing")
+    if state == "success" and str(newest.get("description") or "") == LEGACY_OVERRIDE_SUCCESS:
+        return "pending"
+    return state
 
 
 def still_mergeable(

@@ -22,6 +22,8 @@ from scripts.ci_gate import (
     CALL_RETRIES,
     CHANGED,
     HOLD,
+    LEGACY_OVERRIDE_PENDING,
+    LEGACY_OVERRIDE_SUCCESS,
     NO_REVIEW,
     REVIEW_AUTHOR,
     REVIEW_CLEAN,
@@ -634,6 +636,21 @@ def test_a_change_that_lands_after_the_success_write_is_repaired() -> None:
         auto(gh, 7, REQUIRED, "run")
         assert [state for _, state, _ in gh.posted] == ["success", "pending"], later
         assert CHANGED in gh.posted[-1][2]
+
+
+def test_removing_ai_review_while_a_judgement_runs_re_pends_an_outsider() -> None:
+    gh = FakeGitHub({"author_association": "CONTRIBUTOR", "labels": [{"name": REVIEW_LABEL}]})
+    gh.later, gh.later_from = {"labels": []}, 3
+    auto(gh, 7, REQUIRED, "run")
+    assert [state for _, state, _ in gh.posted] == ["success", "pending"]
+    assert CHANGED in gh.posted[-1][2]
+
+
+def test_removing_ai_review_from_a_trusted_pr_mid_judgement_keeps_the_success() -> None:
+    gh = FakeGitHub({"labels": [{"name": REVIEW_LABEL}]})
+    gh.later, gh.later_from = {"labels": []}, 3
+    auto(gh, 7, REQUIRED, "run")
+    assert [state for _, state, _ in gh.posted] == ["success"]
 
 
 def test_recomputed_mergeability_is_judged_again_instead_of_left_pending() -> None:
@@ -1374,6 +1391,32 @@ def test_ai_review_from_a_non_collaborator_is_removed() -> None:
     assert gh.dispatched == []  # an outsider's PR without the label stays pending
 
 
+def test_a_user_without_a_collaborator_record_has_no_role() -> None:
+    class Gh(GitHub):
+        def call(self, method: str, path: str, body: Any = None) -> Any:
+            raise urllib.error.HTTPError(path, 404, "Not Found", Message(), None)
+
+    assert Gh("o/r", "t").role("bot") == "none"
+
+
+def test_ai_review_added_by_an_account_without_a_collaborator_record_is_removed() -> None:
+    class Gh(FakeGitHub):
+        def role(self, user: str) -> str:
+            return GitHub.role(self, user)
+
+        def call(self, method: str, path: str, body: Any = None) -> Any:
+            if "/collaborators/" in path:
+                raise urllib.error.HTTPError(path, 404, "Not Found", Message(), None)
+            return super().call(method, path, body)
+
+    gh = Gh({"author_association": "CONTRIBUTOR", "labels": [{"name": REVIEW_LABEL}]})
+    gh.review_list, gh.review_run_list = [], []
+    assert guard(gh, _ai_event("bot"), REQUIRED, "run") is False
+    assert gh.removed == 1
+    assert "only a collaborator" in gh.comments[0]
+    assert gh.dispatched == []
+
+
 def test_ai_review_does_not_skip_tier1() -> None:
     gh = FakeGitHub({"labels": [{"name": REVIEW_LABEL}]})
     gh.runs = [GREEN[0], {**GREEN[1], "conclusion": "failure"}]
@@ -1410,6 +1453,23 @@ def test_removing_ai_review_returns_an_outsiders_pr_to_untrusted_pending() -> No
 def test_removing_ai_review_hands_back_to_auto(autos: list[int]) -> None:
     assert guard(FakeGitHub(), _event("unlabeled", label=REVIEW_LABEL), REQUIRED, "run") is False
     assert autos == [7]
+
+
+def test_the_sweep_re_judges_a_legacy_ready_override_gate() -> None:
+    gh = FakeGitHub()
+    gh.gates[SHA] = LEGACY_OVERRIDE_SUCCESS
+    sweep(gh, REQUIRED, "run")
+    assert gh.posted[-1][1:] == ("success", AUTO_SUCCESS)
+    gh = FakeGitHub({"author_association": "CONTRIBUTOR"})
+    gh.gates[SHA] = LEGACY_OVERRIDE_SUCCESS
+    sweep(gh, REQUIRED, "run")
+    assert gh.posted[-1][:2] == (SHA, "pending")
+    assert UNTRUSTED in gh.posted[-1][2]
+    gh = FakeGitHub()
+    gh.review_list, gh.review_run_list = [], []
+    gh.gates[SHA] = f"{LEGACY_OVERRIDE_PENDING}the PR is a draft; mark it ready for review first"
+    sweep(gh, REQUIRED, "run")
+    assert gh.dispatched == [(7, SHA)]
 
 
 def test_the_sweep_leaves_a_green_pr_alone() -> None:

@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from scripts import ci_merge
-from scripts.ci_gate import HOLD, GitHub
+from scripts.ci_gate import HOLD, LEGACY_OVERRIDE_SUCCESS, GitHub
 from scripts.ci_merge import Pull, Step, apply, facts, plan
 
 REQUIRED = ["check", "hygiene"]
@@ -307,6 +307,20 @@ def test_the_gate_status_is_read_with_the_checks_token() -> None:
 def test_a_pr_pushed_since_the_plan_is_not_merged() -> None:
     gh = FakeGitHub([_api_pull(5)])
     assert ci_merge.still_mergeable(gh, 5, "e" * 40) == "pushed since"
+
+
+def test_a_legacy_ready_override_success_does_not_merge() -> None:
+    statuses = [
+        {
+            "context": "merge-gate",
+            "state": "success",
+            "description": LEGACY_OVERRIDE_SUCCESS,
+            "updated_at": "2026-10-17T11:00:00Z",
+        }
+    ]
+    gh = FakeGitHub([_api_pull(5, statuses=statuses)])
+    assert ci_merge.gate_state(gh, _sha(5)) == "pending"
+    assert plan(facts(gh, REQUIRED)) == []
 
 
 def test_a_tier1_run_failing_since_the_plan_stops_the_merge() -> None:

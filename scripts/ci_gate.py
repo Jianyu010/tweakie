@@ -249,9 +249,18 @@ class GitHub:
         return items
 
     def role(self, user: str) -> str:
-        """The user's repository role name (``admin``, ``maintain``, ``write``, ...)."""
+        """The user's repository role name (``admin``, ``maintain``, ``write``, ...).
+
+        ``none`` when the user has no collaborator record: not a collaborator, or a bot account,
+        for which GitHub answers 404.
+        """
         quoted = urllib.parse.quote(user)
-        data = self.call("GET", f"/collaborators/{quoted}/permission")
+        try:
+            data = self.call("GET", f"/collaborators/{quoted}/permission")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return "none"
+            raise
         return str(data.get("role_name") or data.get("permission") or "none")
 
     def files(self, number: int) -> list[str]:
@@ -804,6 +813,7 @@ UNCHECKED = "the success could not be re-checked; the next event or sweep judges
 def _changed(now: dict[str, Any], judged: dict[str, Any]) -> bool:
     """Whether the PR moved from the snapshot ``auto`` judged in a way that blocks success."""
     labels = {label["name"] for label in now.get("labels", [])}
+    untrusted = str(judged.get("author_association") or "") not in TRUSTED_AUTHORS
     return bool(
         now["head"]["sha"] != judged["head"]["sha"]
         or now["base"].get("ref") != judged["base"].get("ref")
@@ -811,6 +821,9 @@ def _changed(now: dict[str, Any], judged: dict[str, Any]) -> bool:
         or now.get("draft")
         or now.get("mergeable") is not True  # a conflict, or GitHub recomputing after a base move
         or HOLD_NAMES & labels
+        # For an outsider's PR `ai-review` is part of eligibility: withdrawing it mid-judgement
+        # must not leave a green standing.
+        or (untrusted and review_requested(now) != review_requested(judged))
     )
 
 
@@ -870,6 +883,10 @@ REJUDGES = 2
 REJUDGE_DELAY_S = 30.0
 AUTO_SUCCESS = "tier 1 passed and the AI review is clean (automatic)"
 AUTO_PENDING = "automatic route: "
+# Descriptions the removed `ready` override posted (ADR-0015). The sweep re-judges them once, and
+# the merger never counts the legacy success, so no review-bypassing green survives the change.
+LEGACY_OVERRIDE_SUCCESS = "tier 1 passed; AI review overridden by a maintainer (`ready`)"
+LEGACY_OVERRIDE_PENDING = "`ready`: "
 BASE_CHANGED = "the PR's base changed; push to run tier 1 again"
 # The sweep's job has 5 minutes and its script fetch may take 2: no PR is started after
 # SWEEP_BUDGET_S, and no API call is made after SWEEP_BUDGET_S + SWEEP_GRACE_S (150 s < 180 s).
@@ -880,7 +897,8 @@ SWEEP_SLOT_S = 900  # the schedule's interval; the starting PR moves on by one e
 
 
 def sweep(gh: GitHub, required: list[str], run_url: str, budget_s: float = SWEEP_BUDGET_S) -> None:
-    """Re-evaluate every open PR whose ``merge-gate`` the automatic route or a tier-1 failure set.
+    """Re-evaluate every open PR whose ``merge-gate`` the automatic route, a legacy ``ready``
+    override, or a tier-1 failure set.
 
     A PR comment or a thread change that runs no trusted main code still needs a fallback, so a
     scheduled sweep catches it. The sweep never waits for ``mergeable``, starts no PR after
@@ -902,13 +920,21 @@ def sweep(gh: GitHub, required: list[str], run_url: str, budget_s: float = SWEEP
                 return
             sha = pull["head"]["sha"]
             description = gh.gate_description(sha)
+            legacy = description == LEGACY_OVERRIDE_SUCCESS or description.startswith(
+                LEGACY_OVERRIDE_PENDING
+            )
             # A tier-1 failure posted while the head's workflow runs could not be read may have
             # been superseded since: it is re-judged once no tier-1 workflow's latest run failed.
             failure = description.endswith(TIER1_FAILED)
-            if failure:
+            if failure and not legacy:
                 if tier1_workflow_failed(gh, sha):
                     continue
-            elif not (description == AUTO_SUCCESS or description.startswith(AUTO_PENDING)):
+            elif not (
+                legacy
+                or failure
+                or description == AUTO_SUCCESS
+                or description.startswith(AUTO_PENDING)
+            ):
                 continue
             auto(gh, int(pull["number"]), required, run_url, wait=False)
     except BudgetSpent as spent:
