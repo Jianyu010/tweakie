@@ -43,15 +43,16 @@ can only be built on a Mac (`make check-mac`), and Windows runtime behaviour onl
    When a review run ends, its `wake-gate` job dispatches `gate-queue.yml` for the PR (a run the
    gate dispatched starts no `workflow_run`, #94); the sweep is the fallback.
 3. **Only members' PRs are reviewed automatically.** A PR whose author is not `OWNER`, `MEMBER` or
-   `COLLABORATOR` is not dispatched. It waits for a maintainer's review and `ready`.
-   *Amended by [ADR-0015](0015-collaborator-ai-review-label.md): an outsider's PR is dispatched
-   once a collaborator adds the `ai-review` label (persisting across commits) and is merged by a
-   person, never by the automatic merger.*
+   `COLLABORATOR` is not dispatched until a collaborator adds the `ai-review` label; it is merged
+   by a person, never by the automatic merger.
+   *Amended by [ADR-0015](0015-collaborator-ai-review-label.md): this replaces waiting for a
+   maintainer's review and `ready`; the label persists across commits.*
 4. **Docs-only PRs skip the review.** A PR that changes only files under `docs/` outside
    `docs/adr/` needs no review (`review_exempt`). An ADR is a decision, so it is reviewed.
    *Amended by [ADR-0014](0014-gate-docs-exemption-trust.md): only a trusted author's PR that
    changes only record docs (`docs/updates/`, `docs/status/`, `docs/lessons/`,
-   `docs/research/`) is exempt; other docs and outsider PRs are reviewed or wait for `ready`.*
+   `docs/research/`) is exempt; other docs are reviewed, and outsider PRs need a collaborator's
+   `ai-review` label (ADR-0015).*
 5. **`ready` is the deliberate maintainer override, never the default.** A `ready` label added by
    a maintainer (repository role `admin` or `maintain`) turns `merge-gate` green without the
    review, only when the PR is not a draft, merges cleanly, its head is not shared with another
@@ -94,8 +95,8 @@ needs them.
   unaccepted `ai-review` and comment (ADR-0015).
 - The review needs a runner with label `opencode-review` registered for this repository. Without
   one, dispatched reviews queue and every member PR stays pending. *Amended by ADR-0015: the
-  `ready` override that unblocked them is removed; a member can re-trigger the review with
-  `ai-review`.*
+  `ready` override that unblocked them is removed; a review run that ended with no review is
+  re-run by the sweep (up to 3 attempts), and a new commit gets a fresh head.*
 - The `ai-review` label must exist (`LABELING.md` manifest, `scripts/sync-labels.sh`; ADR-0015
   replaces `ready` with it).
 - Enforced in `scripts/ci_gate.py`, `.github/workflows/{opencode-review,gate,gate-queue}.yml` and
