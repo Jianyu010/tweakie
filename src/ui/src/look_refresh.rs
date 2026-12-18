@@ -197,12 +197,15 @@ pub fn focus_returned(app: &AppHandle) {
     };
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        let state = handle.state::<App>();
-        let _settling = SettleGuard(&state.look_refresh);
-        let probe = handle.clone();
-        let focused = tauri::async_runtime::spawn_blocking(move || panel_focus_settled(&probe))
-            .await
-            .unwrap_or(false);
+        // The guard ends with the wait: a long capture must not hold new focus events off.
+        let focused = {
+            let state = handle.state::<App>();
+            let _settling = SettleGuard(&state.look_refresh);
+            let probe = handle.clone();
+            tauri::async_runtime::spawn_blocking(move || panel_focus_settled(&probe))
+                .await
+                .unwrap_or(false)
+        };
         if !focused {
             return;
         }
