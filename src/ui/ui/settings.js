@@ -1,7 +1,7 @@
 // @ts-check
 // "Connect your agent", model endpoint, permission checklist and shortcut. Port of SettingsView.swift.
-// The window has four pages (Model, Access, Activity, Shortcut) sharing one document: the rail only
-// toggles which page is shown, so every control keeps working while it is off screen.
+// The window has one page per rail item sharing one document: the rail only toggles which page is
+// shown, so every control keeps working while it is off screen.
 
 /** @type {any} */
 const TAURI = /** @type {any} */ (window).__TAURI__;

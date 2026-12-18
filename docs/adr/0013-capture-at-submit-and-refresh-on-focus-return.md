@@ -80,7 +80,7 @@ Alternatives considered:
   resume, a rules change that cancels readers, submit taking the reader job) discards any staged
   look and cancels its reader job. A stale staging generation is never installed.
 - **Timing guard only.** A minimum interval between look captures (`proactive.look-refresh-ms`,
-  default 500 ms, editable in Settings under the question-sends card) skips a refresh that comes
+  default 500 ms, editable in Settings on the Chat page) skips a refresh that comes
   too soon after the previous capture. There is no window-identity or content comparison and no
   "meaningful change" detection: rapid focus toggling is bounded by the interval, and a refresh
   that captures a nearly identical screen is harmless.

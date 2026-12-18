@@ -283,6 +283,11 @@
         <span class="nav-flag" data-flag="model" hidden aria-hidden="true"></span>
       </button>
 
+      <button class="nav-item" type="button" data-page="chat" aria-label="Chat" title="Chat" data-i18n-aria-label="settings.nav-chat.aria_label" data-i18n-title="settings.nav-chat.title">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.2 3.4h11.6v7.3H7.2l-3.3 2.4v-2.4H2.2Z"/></svg>
+        <span class="nav-label" data-i18n="settings.nav-chat.label">Chat</span>
+      </button>
+
       <button class="nav-item" type="button" data-page="access" aria-label="Access" title="Access" data-i18n-aria-label="settings.nav-access.aria_label" data-i18n-title="settings.nav-access.title">
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.9 3 3.6v4.1c0 3 2.1 5.3 5 6.4 2.9-1.1 5-3.4 5-6.4V3.6Z"/><path d="m6 7.8 1.5 1.5L10.4 6"/></svg>
         <span class="nav-label" data-i18n="settings.nav-access.label">Access</span>
@@ -386,21 +391,6 @@
           </div>
         </section>
 
-        <section class="card">
-          <div class="row">
-            <span class="row-text">
-              <span class="row-title" data-i18n="settings.model.default-mode.title">New conversation default</span>
-              <span class="row-desc" data-i18n="settings.model.default-mode.desc">Conversations you start from now on begin in this mode. Each chatbox conversation can switch for itself, and the mode never grants a tool permission.</span>
-            </span>
-            <select id="default-mode" aria-label="Default answer mode" data-i18n-aria-label="settings.model.default-mode.aria_label">
-              <option value="single-turn" data-i18n="settings.model.default-mode.direct">Answer directly</option>
-              <option value="agent-loop" data-i18n="settings.model.default-mode.steps">Work step by step</option>
-            </select>
-          </div>
-          <div id="default-mode-note" class="hint" hidden></div>
-          <div id="default-mode-status" class="status"></div>
-        </section>
-
         <!-- display: contents keeps these two cards out of the wrapper's box, so hiding `api` hides both. -->
         <div id="api" style="display: contents">
           <section class="card" id="model-endpoint-card" data-form="model">
@@ -451,6 +441,30 @@
             </div>
           </section>
         </div>
+      </section>
+
+      <section class="page" id="page-chat" hidden>
+        <header class="page-head">
+          <div>
+            <h1 tabindex="-1" data-i18n="settings.chat.h1.title">Chat</h1>
+            <p class="sub" data-i18n="settings.chat.p.subtitle">How a new conversation starts and what a question sends.</p>
+          </div>
+        </header>
+
+        <section class="card">
+          <div class="row">
+            <span class="row-text">
+              <span class="row-title" data-i18n="settings.model.default-mode.title">New conversation default</span>
+              <span class="row-desc" data-i18n="settings.model.default-mode.desc">Conversations you start from now on begin in this mode. Each chatbox conversation can switch for itself, and the mode never grants a tool permission.</span>
+            </span>
+            <select id="default-mode" aria-label="Default answer mode" data-i18n-aria-label="settings.model.default-mode.aria_label">
+              <option value="single-turn" data-i18n="settings.model.default-mode.direct">Answer directly</option>
+              <option value="agent-loop" data-i18n="settings.model.default-mode.steps">Work step by step</option>
+            </select>
+          </div>
+          <div id="default-mode-note" class="hint" hidden></div>
+          <div id="default-mode-status" class="status"></div>
+        </section>
 
         <section class="card" id="question-sends-card" data-form="question-sends">
           <div class="card-head"><h2 data-i18n="settings.model.question-sends.title">What a question sends</h2></div>
@@ -475,7 +489,7 @@
             <div class="field-note" data-i18n="settings.model.question-sends.floor-note">Only used with “When the text is thin”.</div>
           </div>
           <div class="field">
-            <label for="q-look-refresh" data-i18n="settings.model.question-sends.look-refresh">Refresh the look after switching back (ms)</label>
+            <label for="q-look-refresh" data-i18n="settings.model.question-sends.look-refresh">Shortest gap between look re-reads when you return to the panel (ms)</label>
             <div class="field-input"><input id="q-look-refresh" type="number" min="0" max="10000" step="100" data-default="500" data-field="lookRefreshMs" data-group="ask" data-rule-key="proactive.look-refresh-ms"></div>
             <div class="field-note" data-i18n="settings.model.question-sends.look-refresh-note">Shortest gap between look refreshes when you return to the open panel. 0 turns them off.</div>
           </div>
@@ -828,7 +842,7 @@
             <label for="p-history" data-i18n="settings.proactive.p-history.past-looks-kept-0-12">Past looks kept</label>
             <div class="field-input"><input id="p-history" type="number" min="0" max="12" data-default="6" data-field="historyLooks" data-group="payload" data-rule-key="proactive.history-looks"></div>
           </div>
-          <div class="card-note" data-i18n="settings.proactive.note.page-text-shared">Page text, the question body and the screenshot policy live on Activity and Model, where their effects are.</div>
+          <div class="card-note" data-i18n="settings.proactive.note.page-text-shared">Page text lives on Activity, and the question body and the screenshot policy live on Chat, where their effects are.</div>
 
           <h3 class="group-title" data-i18n="settings.proactive.h2.limits">Limits</h3>
           <div class="field">
