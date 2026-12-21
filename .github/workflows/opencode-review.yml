@@ -67,9 +67,10 @@ jobs:
           exec python3 -I "$OPENCODE_REVIEW_HOME/bin/review-pr"
 
   # A run the gate dispatched with the workflow token starts no `workflow_run` when it ends, so the
-  # gate would wait for the next sweep (#94). This job re-judges the PR at once by running the gate
-  # script directly on the trusted gate runners: a dispatched `gate-queue.yml` run can be left
-  # queued with no jobs (#622). It is the only job allowed to start workflows; the reviewer's never is.
+  # gate would wait for the next sweep (#94). This job dispatches `gate-queue.yml` for the PR at
+  # once; GitHub can leave a dispatched run queued with no jobs (#622), so it checks that the new
+  # run has jobs and dispatches again when it does not. It runs on the trusted gate runners and is
+  # the only job allowed to start workflows; the reviewer's never is.
   # It cannot fail the run: a lost wake leaves the PR to the next sweep, never the review uncounted
   # (the gate reads the `review` job, not the run).
   wake-gate:
@@ -79,32 +80,49 @@ jobs:
     timeout-minutes: 5
     continue-on-error: true
     permissions:
-      actions: write # the gate may dispatch the AI review or re-run a review run
-      contents: read
-      checks: read
-      issues: read # the PR's base_ref_changed and `ai-review` events, answers to review findings
-      pull-requests: read
-      statuses: write # post merge-gate
+      actions: write # dispatch gate-queue.yml and read its runs; the gate may start a review
     steps:
-      - name: Fetch main's gate scripts (contents API, not git)
-        timeout-minutes: 2
+      - name: Dispatch the gate for this PR
         env:
           GH_TOKEN: ${{ github.token }}
-          REF: ${{ github.sha }} # the base branch (main), never the PR
-        run: |
-          mkdir -p "$RUNNER_TEMP/gate/scripts"
-          for f in ci_gate.py; do
-            curl -fsSL --connect-timeout 10 --max-time 15 --retry 3 --retry-delay 2 --retry-max-time 55 --retry-all-errors \
-              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw" \
-              -o "$RUNNER_TEMP/gate/scripts/$f" \
-              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/scripts/$f?ref=$REF"
-          done
-
-      - name: Judge the PR now
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          REQUIRED_CHECKS: check,hygiene
           PR: ${{ inputs.pr }}
         run: |
           case "$PR" in ''|*[!0-9]*) echo "::error::pr input is not a PR number"; exit 1;; esac
-          PYTHONPATH="$RUNNER_TEMP/gate" python3 "$RUNNER_TEMP"/gate/scripts/ci_gate.py auto --pr "$PR"
+          python3 - <<'PY'
+          import json, os, time, urllib.request
+
+          api = os.environ["GITHUB_API_URL"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          pr = os.environ["PR"]
+          headers = {
+              "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+
+          def call(method, path, payload=None):
+              data = None if payload is None else json.dumps(payload).encode()
+              req = urllib.request.Request(f"{api}/repos/{repo}{path}", data=data, headers=headers, method=method)
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  body = resp.read()
+                  return json.loads(body) if body else None
+
+          def recent_runs():
+              runs = call("GET", "/actions/workflows/gate-queue.yml/runs?event=workflow_dispatch&per_page=20")
+              return {run["id"]: run for run in runs["workflow_runs"]}
+
+          def has_jobs(run_id):
+              return call("GET", f"/actions/runs/{run_id}/jobs?per_page=1")["total_count"] > 0
+
+          for attempt in range(1, 4):
+              seen = set(recent_runs())
+              # No retries on the POST: GitHub may have taken a dispatch whose reply timed out.
+              call("POST", "/actions/workflows/gate-queue.yml/dispatches", {"ref": "main", "inputs": {"pr": pr}})
+              print(f"wake-gate: dispatched the gate for PR #{pr} (attempt {attempt})", flush=True)
+              for _ in range(5):
+                  time.sleep(3)
+                  if any(has_jobs(run_id) for run_id in recent_runs() if run_id not in seen):
+                      raise SystemExit(0)
+              print("::warning::wake-gate: the dispatched gate-queue run has no jobs; dispatching again", flush=True)
+          print("wake-gate: no gate-queue run started; the next sweep judges the PR", flush=True)
+          PY

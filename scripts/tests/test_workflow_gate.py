@@ -90,18 +90,18 @@ def test_a_finished_review_wakes_the_gate_from_a_trusted_runner() -> None:
     assert "needs: review" in wake
     assert "if: always() && github.ref == 'refs/heads/main'" in wake
     assert "runs-on: [self-hosted, tweakie-merge]" in wake
-    # #622: a dispatched gate-queue run can be left queued with no jobs, so the wake runs the gate
-    # script itself instead of dispatching another workflow run.
-    assert "/actions/workflows/gate-queue.yml/dispatches" not in wake
-    assert "Fetch main's gate scripts (contents API, not git)" in wake
-    assert "REF: ${{ github.sha }}" in wake
-    assert "REQUIRED_CHECKS: check,hygiene" in wake
-    assert 'auto --pr "$PR"' in wake
-    for permission in ("actions: write", "checks: read", "contents: read", "issues: read",
-                       "pull-requests: read", "statuses: write"):
-        assert permission in wake
+    assert "actions: write" in wake
+    assert "/actions/workflows/gate-queue.yml/dispatches" in wake
     assert '*[!0-9]*' in wake  # the PR input is checked to be a number before it is sent
     assert "continue-on-error: true" in wake  # a lost wake never turns the review run red
+    # #622: GitHub can leave a dispatched gate-queue run queued with no jobs. The wake checks the
+    # new run's jobs and dispatches again, up to three times; the POST itself is never retried by
+    # curl, since GitHub may have taken a dispatch whose reply timed out.
+    assert "urllib.request" in wake and "--retry" not in wake
+    assert "for attempt in range(1, 4):" in wake
+    assert 'if run_id not in seen' in wake or "if run_id not in seen" in wake
+    assert "/actions/runs/{run_id}/jobs?per_page=1" in wake
+    assert "total_count" in wake
 
 
 def test_gate_jobs_fetch_main_scripts_without_git() -> None:

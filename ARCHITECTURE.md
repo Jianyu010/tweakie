@@ -131,5 +131,6 @@ history.
   on hp-laptop's `opencode-review` runner. `merge-gate` goes green only on a clean review of the
   head with every finding answered (or, for a trusted author's record-docs-only PR, without one);
   an outsider's PR starts its review when a collaborator adds `ai-review` and is merged by a
-  person (ADR-0015). When the review run ends, its `wake-gate` job runs the gate for that PR
-  directly on `tweakie-merge` (#94, #622).
+  person (ADR-0015). When the review run ends, its `wake-gate` job dispatches the gate queue for
+  that PR on `tweakie-merge` (#94), dispatching again if GitHub leaves the new run with no jobs
+  (#622).

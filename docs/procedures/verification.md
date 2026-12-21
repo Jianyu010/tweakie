@@ -91,7 +91,8 @@ No CI runner is macOS or Windows; platform evidence must be provided by the auth
   (`OWNER`, `MEMBER`, `COLLABORATOR`) (never on drafts, failed PRs, or a trusted author's PR that
   changes only record docs under `docs/updates/`, `docs/status/`, `docs/lessons/` or
   `docs/research/`, ADR-0014). Posts a review with findings. When the run ends, its `wake-gate` job
-  runs `ci_gate.py auto --pr` on `tweakie-merge` to re-judge the PR at once (#94, #622). An
+  dispatches `gate-queue.yml` for the PR on `tweakie-merge`; if GitHub leaves the dispatched run
+  with no jobs, it dispatches again (#94, #622). An
   outsider's PR is not reviewed
   automatically; a collaborator (role `write`, `maintain` or `admin`) adds the `ai-review` label to
   start its review, and the label persists across new commits (ADR-0015).
