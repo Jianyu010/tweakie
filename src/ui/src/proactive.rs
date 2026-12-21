@@ -15,7 +15,6 @@ use ambient_rt::api::{
     Route, SliceKind, WorkPacket, WorkspaceIdentity, reservation_for_limits, route, spoken_line,
     workspace_kind,
 };
-use common::tokens::window_around;
 use contracts::{
     AttentionEvent, AttentionEventKind, Budget, DocumentId, DraftPayload, Issue, OutputGrade,
     PrivacyPolicy, TargetAnchor, TargetHash, TargetVersion, TextBudget, UsageMode, Verdict,
@@ -26,8 +25,7 @@ use inference::api::{JudgeInput, StructuredAgent, judge as judge_call};
 use model_call::api::AgentProvider;
 use protocols::api::{
     LiveHandle, LiveTextBodyRead, LiveTextContentReader, ReaderApp, ReaderContext,
-    WORD_WORKSPACE_ID, WordContentRead, WordContentReader, WordContentSlice, WordTarget,
-    is_wps_writer,
+    WORD_WORKSPACE_ID, WordBody, WordBodyRead, WordContentReader, WordContentSlice, is_wps_writer,
 };
 use tauri::{AppHandle, Manager};
 
@@ -239,7 +237,7 @@ fn read_content(read: &PacketRead<'_>, deadline: Instant, cancel: &Cancel) -> Co
     read_live_text(read, deadline, cancel)
 }
 
-/// Reads the selection and the paragraph window through one Word/WPS COM reader. `None` when the
+/// Reads the selection and the body window through one Word/WPS COM reader. `None` when the
 /// front is not the app that channel serves; `Some` with an empty read when it is but nothing
 /// could be read.
 fn word_content(
@@ -248,61 +246,26 @@ fn word_content(
     deadline: Instant,
     cancel: &Cancel,
 ) -> Option<ContentRead> {
-    let context = read.context;
-    let selection_result = if read.include_selection {
-        Some(reader.read(
-            context,
-            Some(WordTarget::Selection),
-            None,
-            None,
-            Some(deadline),
-            cancel,
-        ))
-    } else {
-        None
-    };
-    // `NotWord` is answered before any live call, so a selection read that says so means the
-    // front is not this channel; without a selection read the window read is the one that does.
-    if matches!(selection_result, Some(Ok(WordContentRead::NotWord))) {
-        return None;
-    }
-    let window_result = reader.read(
-        context,
-        Some(WordTarget::ParagraphWindow),
-        None,
-        None,
+    match reader.read_body(
+        read.context,
+        read.body_tokens,
+        read.include_selection,
         Some(deadline),
         cancel,
-    );
-    if selection_result.is_none() && matches!(window_result, Ok(WordContentRead::NotWord)) {
-        return None;
+    ) {
+        Ok(WordBodyRead::NotWord) => None,
+        Ok(WordBodyRead::Read(body)) => Some(word_content_from_body(*body)),
+        Ok(WordBodyRead::Empty) | Err(_) => Some(ContentRead::default()),
     }
-    let selection = match selection_result {
-        Some(Ok(WordContentRead::Slice(slice))) if !slice.text.trim().is_empty() => Some(slice),
-        _ => None,
-    };
-    let window = match window_result {
-        Ok(WordContentRead::Slice(slice)) if !slice.text.trim().is_empty() => Some(slice),
-        _ => None,
-    };
-    Some(word_content_from_slices(
-        selection,
-        window,
-        read.body_tokens,
-    ))
 }
 
-fn word_content_from_slices(
-    selection: Option<WordContentSlice>,
-    window: Option<WordContentSlice>,
-    body_tokens: TextBudget,
-) -> ContentRead {
-    // Only a whole selection slice names one document range; a truncated slice's range covers
-    // just the prefix it shows, so it is never dropped as repeated.
-    let selection_range = selection
-        .as_ref()
-        .filter(|slice| slice.next.is_none())
-        .map(|slice| (slice.chunk_start, slice.chunk_end));
+fn word_content_from_body(body: WordBody) -> ContentRead {
+    let WordBody {
+        selection,
+        body,
+        selection_in_body,
+        ..
+    } = body;
     let selection = selection.map(|slice| {
         let version = version_of(&slice);
         let mut packet_slice =
@@ -311,29 +274,15 @@ fn word_content_from_slices(
         packet_slice.truncated = slice.next.is_some();
         (packet_slice, version)
     });
-    let mut selection_in_body = false;
-    let body = window.map(|slice| {
+    let body = body.map(|slice| {
         let version = version_of(&slice);
-        let chars: Vec<char> = slice.text.chars().collect();
-        // The reader reports the caret's character offset in the masked window; without it the
-        // window midpoint is the only estimate left.
-        let anchor = slice
-            .anchor
-            .map(|anchor| anchor as usize)
-            .unwrap_or(chars.len() / 2)
-            .min(chars.len());
-        let (start, end) = window_around(&chars, anchor, body_tokens.tokens());
-        if let Some((from, to)) = selection_range {
-            let covered_start = slice.chunk_start + utf16_units(&chars[..start]);
-            let covered_end = slice.chunk_start + utf16_units(&chars[..end]);
-            selection_in_body = from >= covered_start && to <= covered_end;
-        }
-        let text: String = chars[start..end].iter().collect();
-        let mut packet_slice = PacketSlice::new(SliceKind::Body, PacketSource::Com, text);
+        // The reader cut the window on raw document bounds; a window short of the target's
+        // bounds or a continuing slice says the cut happened.
+        let truncated =
+            slice.next.is_some() || slice.chunk_start > slice.start || slice.chunk_end < slice.end;
+        let mut packet_slice = PacketSlice::new(SliceKind::Body, PacketSource::Com, slice.text);
         packet_slice.hash = Some(slice.hash);
-        // The reader caps one slice and names the rest through `next`; a packet window cut by
-        // the body budget says so too instead of letting the cut pass as the whole body.
-        packet_slice.truncated = slice.next.is_some() || start > 0 || end < chars.len();
+        packet_slice.truncated = truncated;
         (packet_slice, version)
     });
     ContentRead {
@@ -341,14 +290,6 @@ fn word_content_from_slices(
         body,
         selection_in_body,
     }
-}
-
-/// The UTF-16 units `chars` occupy, matching Word's document coordinates.
-fn utf16_units(chars: &[char]) -> u32 {
-    chars
-        .iter()
-        .map(|ch| ch.len_utf16() as u32)
-        .fold(0, u32::saturating_add)
 }
 
 fn read_live_text(read: &PacketRead<'_>, deadline: Instant, cancel: &Cancel) -> ContentRead {
@@ -944,7 +885,7 @@ mod tests {
 
     use super::*;
     use inference::api::Inference;
-    use protocols::api::{LiveTextBodySlice, LiveTextChannel, LiveTextDocument};
+    use protocols::api::{LiveTextBodySlice, LiveTextChannel, LiveTextDocument, WordTarget};
 
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
@@ -1365,6 +1306,14 @@ mod tests {
         assert!(rendered.text.contains("body-ax"));
     }
 
+    fn word_document() -> protocols::api::WordDocument {
+        protocols::api::WordDocument {
+            id: "word:doc".into(),
+            display_name: Some("Report.docx".into()),
+            saved: Some(true),
+        }
+    }
+
     fn word_slice(
         target: WordTarget,
         text: &str,
@@ -1374,11 +1323,7 @@ mod tests {
         next: Option<u32>,
     ) -> WordContentSlice {
         WordContentSlice {
-            document: protocols::api::WordDocument {
-                id: "word:doc".into(),
-                display_name: Some("Report.docx".into()),
-                saved: Some(true),
-            },
+            document: word_document(),
             target,
             start: 100,
             end: 500,
@@ -1396,36 +1341,49 @@ mod tests {
     }
 
     #[test]
-    fn a_word_body_window_centres_on_the_reported_caret() {
-        let window = word_slice(
-            WordTarget::ParagraphWindow,
-            "0123456789",
-            100,
-            110,
-            Some(5),
-            None,
-        );
-        let content = word_content_from_slices(None, Some(window), TextBudget::from_tokens(2));
-        let (body, _) = content.body.expect("body");
-        assert_eq!(body.text, "12345678");
+    fn a_word_body_read_keeps_the_raw_bounds_and_truncation() {
+        let content = word_content_from_body(WordBody {
+            document: word_document(),
+            selection: None,
+            body: Some(word_slice(
+                WordTarget::ParagraphWindow,
+                "window",
+                200,
+                400,
+                None,
+                None,
+            )),
+            selection_in_body: false,
+        });
+        let (body, version) = content.body.expect("body");
+        assert_eq!(body.text, "window");
         assert!(body.truncated);
+        assert_eq!(version.target_anchor.0, "window:200");
         assert!(!content.selection_in_body);
     }
 
     #[test]
     fn a_word_selection_inside_the_body_window_travels_once() {
-        let selection = word_slice(WordTarget::Selection, "234", 102, 105, None, None);
-        let window = word_slice(
-            WordTarget::ParagraphWindow,
-            "0123456789",
-            100,
-            110,
-            Some(5),
-            None,
-        );
-        let content =
-            word_content_from_slices(Some(selection), Some(window), TextBudget::from_tokens(10));
-        assert!(content.selection_in_body);
+        let content = word_content_from_body(WordBody {
+            document: word_document(),
+            selection: Some(word_slice(
+                WordTarget::Selection,
+                "234",
+                102,
+                105,
+                None,
+                None,
+            )),
+            body: Some(word_slice(
+                WordTarget::ParagraphWindow,
+                "0123456789",
+                100,
+                110,
+                None,
+                None,
+            )),
+            selection_in_body: true,
+        });
         let input = PacketInput {
             epoch: 3,
             app: Some("WINWORD.EXE".into()),
@@ -1442,44 +1400,33 @@ mod tests {
 
     #[test]
     fn a_word_selection_outside_the_body_window_travels_beside_it() {
-        let selection = word_slice(WordTarget::Selection, "01", 100, 102, None, None);
-        let window = word_slice(
-            WordTarget::ParagraphWindow,
-            "0123456789",
-            100,
-            110,
-            Some(5),
-            None,
-        );
-        let content =
-            word_content_from_slices(Some(selection), Some(window), TextBudget::from_tokens(2));
-        assert!(!content.selection_in_body);
-        assert!(content.selection.is_some());
-    }
-
-    #[test]
-    fn a_truncated_word_selection_is_never_dropped_as_repeated() {
-        let selection = word_slice(WordTarget::Selection, "234", 102, 105, None, Some(105));
-        let window = word_slice(
-            WordTarget::ParagraphWindow,
-            "0123456789",
-            100,
-            110,
-            Some(5),
-            None,
-        );
-        let content =
-            word_content_from_slices(Some(selection), Some(window), TextBudget::from_tokens(10));
-        assert!(!content.selection_in_body);
-        let rendered_packet = assemble_packet(
-            &look(),
-            &PacketInput {
-                epoch: 3,
-                app: Some("WINWORD.EXE".into()),
-                title: None,
-            },
-            content,
-        );
-        assert!(rendered_packet.selection.is_some());
+        let content = word_content_from_body(WordBody {
+            document: word_document(),
+            selection: Some(word_slice(
+                WordTarget::Selection,
+                "01",
+                100,
+                102,
+                None,
+                None,
+            )),
+            body: Some(word_slice(
+                WordTarget::ParagraphWindow,
+                "0123456789",
+                100,
+                110,
+                None,
+                None,
+            )),
+            selection_in_body: false,
+        });
+        let input = PacketInput {
+            epoch: 3,
+            app: Some("WINWORD.EXE".into()),
+            title: None,
+        };
+        let packet = assemble_packet(&look(), &input, content);
+        assert!(packet.selection.is_some());
+        assert!(packet.body.is_some());
     }
 }

@@ -775,6 +775,33 @@ fn a_body_read_caps_one_slice_to_one_node_and_keeps_the_anchor() {
 }
 
 #[test]
+fn a_body_read_never_leaks_a_secret_split_at_the_window_edge() {
+    let document = format!(
+        "{} password=hunter2 {}ANCHOR{}",
+        "x".repeat(200),
+        "y".repeat(200),
+        "z".repeat(400)
+    );
+    let (reader, _) = reader(text(Some("ANCHOR"), &document));
+    let found = body_read(reader.read_body(
+        &chrome(),
+        TextBudget::from_tokens(106),
+        true,
+        None,
+        &Cancel::default(),
+    ));
+    let body = found.body.expect("body");
+    assert!(
+        body.chunk_start > 201 && body.chunk_start < 217,
+        "the window starts inside the assignment: {}",
+        body.chunk_start
+    );
+    assert!(body.redacted);
+    assert!(!body.text.contains("hunter2"));
+    assert!(body.text.contains("[redacted]"));
+}
+
+#[test]
 fn a_body_read_does_not_mark_a_truncated_selection_as_in_body() {
     let document = "x".repeat(2_000);
     let (reader, _) = reader(text(Some(&document), &document));

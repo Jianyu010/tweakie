@@ -9,6 +9,16 @@
 /// The rule name an evidence item reports when this module removed anything.
 pub const RULE: &str = "sensitive-pattern";
 
+/// The character offset in masked text of `at`, a character offset into `raw`: mask the raw
+/// prefix before `at` and count it, clamped to `masked_chars`. Masking changes length and a
+/// prefix cut inside a secret can mask differently, so this only locates a boundary in text
+/// that was already masked as a whole; it never leaves a raw secret in the result.
+pub fn masked_offset(raw: &str, masked_chars: usize, at: usize) -> usize {
+    let prefix: String = raw.chars().take(at).collect();
+    let (masked, _) = redact_secrets(&prefix);
+    masked.chars().count().min(masked_chars)
+}
+
 /// The text with recognized secrets masked, and whether anything was masked.
 pub fn redact_secrets(text: &str) -> (String, bool) {
     let mut applied = false;
@@ -397,5 +407,15 @@ mod tests {
     fn masking_keeps_every_other_byte() {
         let (text, _) = redact_secrets("中文 password=秘密秘密 secret=abcd1234");
         assert_eq!(text, "中文 password=[redacted] secret=[redacted]");
+    }
+
+    #[test]
+    fn a_masked_offset_counts_the_masked_prefix() {
+        let raw = "key sk-1234567890abcdef tail";
+        let (masked, _) = redact_secrets(raw);
+        let len = masked.chars().count();
+        assert_eq!(masked_offset(raw, len, 4), 4);
+        assert_eq!(masked_offset(raw, len, 24), 21);
+        assert_eq!(masked_offset(raw, len, 100), len);
     }
 }

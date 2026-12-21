@@ -16,7 +16,8 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use common::redact;
-use contracts::{Issue, IssueKind};
+use common::tokens::{window_around, window_forward};
+use contracts::{Issue, IssueKind, TextBudget};
 use sha1::{Digest, Sha1};
 
 use super::super::live::{document_identity, fresh_guards, run_bounded};
@@ -225,6 +226,26 @@ pub enum WordContentRead {
     /// The selection is empty; there is nothing to read.
     Empty,
     NoDocument,
+    NotWord,
+}
+
+/// One proactive body read: the selection and the body window, each carrying raw document
+/// bounds and text cut from the masked node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WordBody {
+    pub document: WordDocument,
+    pub selection: Option<WordContentSlice>,
+    pub body: Option<WordContentSlice>,
+    /// The body window's raw document range covers the whole selection's raw range.
+    pub selection_in_body: bool,
+}
+
+/// What one proactive body read found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WordBodyRead {
+    Read(Box<WordBody>),
+    /// No document or nothing readable.
+    Empty,
     NotWord,
 }
 
@@ -643,16 +664,7 @@ impl WordContentReader {
             from = Some(position);
         }
         let target = selected;
-        let backend = Arc::clone(&self.backend);
-        let snapshot = run_bounded(
-            Arc::clone(&self.busy),
-            self.channel.label(),
-            WORD_LIVE_TIMEOUT,
-            deadline,
-            cancel,
-            self.channel.worker(),
-            move |limit, worker_cancel| backend.read(target, from, limit, &worker_cancel),
-        )?;
+        let snapshot = self.fetch(target, from, deadline, cancel)?;
         let Some(snapshot) = snapshot else {
             return Ok(WordContentRead::NoDocument);
         };
@@ -701,57 +713,23 @@ impl WordContentReader {
                 ));
             }
         }
-        if target == WordTarget::Selection && snapshot.start >= snapshot.end {
+        let Some((snapshot, raw_slice)) = prepare_raw(snapshot, target, self.channel.label())?
+        else {
             return Ok(WordContentRead::Empty);
-        }
-        let fetched_units = snapshot.text.encode_utf16().count() as u32;
-        let has_more = snapshot.from.saturating_add(fetched_units) < snapshot.end;
-        let mut raw = snapshot.text;
-        // A fetch bound can split a surrogate pair; the replacement character is not document
-        // text, so drop it and resume at its position.
-        if has_more && raw.ends_with('\u{FFFD}') {
-            raw.pop();
-        }
-        if raw.chars().count() > MAX_CONTENT_NODE_CHARS {
-            raw = cut_at_node_bound(&raw);
-        }
-        // A target or node whose bounds end inside a private-key block cannot be masked, because
-        // masking needs both markers in one string, so the read refuses rather than returning the
-        // body in clear text. This holds whether or not the node was cut. A node that begins
-        // inside a block leaks the same way; the backend's lookback tells whether the block is
-        // still open at the slice start.
-        if ends_inside_private_key(&raw)
-            || begins_inside_private_key(&snapshot.before, &raw, snapshot.before_story_start)
-        {
-            return Err(Issue::new(
-                IssueKind::Failed,
-                "the node bound falls inside a private key or its header; read a target that \
-                 does not contain it",
-            ));
-        }
-        let retained_units = raw.encode_utf16().count() as u32;
-        // An empty fetch for a span that is not empty cannot advance a cursor; retrying it would
-        // loop forever, so the read reports that it made no progress instead.
-        if retained_units == 0 && snapshot.from < snapshot.end {
-            return Err(Issue::new(
-                IssueKind::Failed,
-                format!(
-                    "{} returned no text at the requested position; the read made no progress",
-                    self.channel.label()
-                ),
-            ));
-        }
-        let chunk_end = snapshot
-            .from
-            .saturating_add(retained_units)
-            .min(snapshot.end);
-        let next = (chunk_end > snapshot.from && chunk_end < snapshot.end).then_some(chunk_end);
+        };
+        let RawSlice {
+            raw,
+            chunk_end,
+            next,
+        } = raw_slice;
         let (text, redacted) = redact::redact_secrets(&raw);
         let anchor = snapshot
             .anchor
             .and_then(|anchor| anchor.checked_sub(snapshot.from))
             .and_then(|offset| char_offset_of_utf16(&raw, offset))
-            .map(|offset| masked_anchor_offset(&raw, &text, offset as usize));
+            .map(|offset| {
+                redact::masked_offset(&raw, text.chars().count(), offset as usize) as u32
+            });
         let hash =
             super::selection_hash(&document.id, &raw, snapshot.from, chunk_end, next.is_some());
         // WPS Writer is a read-only channel: its results never carry an edit capability.
@@ -806,6 +784,16 @@ impl WordContentReader {
         deadline: Option<Instant>,
         cancel: &common::Cancel,
     ) -> Result<Option<WordContentSnapshot>, Issue> {
+        self.fetch(target, from, deadline, cancel)
+    }
+
+    fn fetch(
+        &self,
+        target: WordTarget,
+        from: Option<u32>,
+        deadline: Option<Instant>,
+        cancel: &common::Cancel,
+    ) -> Result<Option<WordContentSnapshot>, Issue> {
         let backend = Arc::clone(&self.backend);
         run_bounded(
             Arc::clone(&self.busy),
@@ -816,6 +804,132 @@ impl WordContentReader {
             self.channel.worker(),
             move |limit, worker_cancel| backend.read(target, from, limit, &worker_cancel),
         )
+    }
+
+    /// Reads the selection and a body window for the proactive look. The body window is cut on
+    /// the raw document around the caret within `budget`, or from the document head when the
+    /// selection is withheld, and its text comes from the fully masked node so a secret split
+    /// at the window edge is never returned in clear. Raw document bounds travel with both
+    /// slices, so the caller compares ranges without mapping through masking.
+    pub fn read_body(
+        &self,
+        context: &ReaderContext,
+        body_tokens: TextBudget,
+        include_selection: bool,
+        deadline: Option<Instant>,
+        cancel: &common::Cancel,
+    ) -> Result<WordBodyRead, Issue> {
+        if !self.channel.matches(context) {
+            return Ok(WordBodyRead::NotWord);
+        }
+        let selection = if include_selection {
+            match self.read(
+                context,
+                Some(WordTarget::Selection),
+                None,
+                None,
+                deadline,
+                cancel,
+            ) {
+                Ok(WordContentRead::Slice(slice)) if !slice.text.trim().is_empty() => Some(slice),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let window_target = if include_selection {
+            WordTarget::ParagraphWindow
+        } else {
+            WordTarget::Body
+        };
+        let Some(snapshot) = self.fetch(window_target, None, deadline, cancel)? else {
+            return Ok(WordBodyRead::Empty);
+        };
+        let identity = document_identity(&snapshot.full_name, &snapshot.path_hint, &snapshot.name);
+        let document = WordDocument {
+            id: document_id_of(&snapshot.full_name, &snapshot.path_hint, &snapshot.name),
+            display_name: identity.display_name,
+            saved: snapshot.saved,
+        };
+        let Some((snapshot, raw_slice)) =
+            prepare_raw(snapshot, window_target, self.channel.label())?
+        else {
+            return Ok(WordBodyRead::Empty);
+        };
+        let RawSlice { raw, .. } = raw_slice;
+        let chars: Vec<char> = raw.chars().collect();
+        let anchor = if include_selection {
+            snapshot
+                .anchor
+                .and_then(|anchor| anchor.checked_sub(snapshot.from))
+                .and_then(|offset| char_offset_of_utf16(&raw, offset))
+                .map_or(0, |offset| offset as usize)
+                .min(chars.len())
+        } else {
+            0
+        };
+        let (start, end) = if include_selection {
+            window_around(&chars, anchor, body_tokens.tokens())
+        } else {
+            window_forward(&chars, 0, body_tokens.tokens())
+        };
+        let raw_window: String = chars[start..end].iter().collect();
+        let (masked_full, _) = redact::redact_secrets(&raw);
+        let masked_chars: Vec<char> = masked_full.chars().collect();
+        let masked_start = redact::masked_offset(&raw, masked_chars.len(), start);
+        let masked_end = redact::masked_offset(&raw, masked_chars.len(), end).max(masked_start);
+        let text: String = masked_chars[masked_start..masked_end].iter().collect();
+        let redacted = text != raw_window;
+        let truncated = start > 0 || end < chars.len();
+        let chunk_start = snapshot.from + utf16_units(&chars[..start]);
+        let chunk_end = snapshot.from + utf16_units(&chars[..end]);
+        let body_anchor = include_selection.then(|| {
+            let at = anchor.clamp(start, end) - start;
+            redact::masked_offset(&raw_window, text.chars().count(), at) as u32
+        });
+        let body = (!text.trim().is_empty()).then(|| {
+            let editable = self.channel == WordChannel::Word
+                && snapshot.story == edit::BODY_STORY
+                && !snapshot.protected
+                && !snapshot.read_only;
+            WordContentSlice {
+                document: document.clone(),
+                target: window_target,
+                start: snapshot.start,
+                end: snapshot.end,
+                chunk_start,
+                chunk_end,
+                text,
+                redacted,
+                hash: super::selection_hash(
+                    &document.id,
+                    &raw_window,
+                    chunk_start,
+                    chunk_end,
+                    truncated,
+                ),
+                editable,
+                protected: snapshot.protected,
+                read_only: snapshot.read_only,
+                next: None,
+                anchor: body_anchor,
+            }
+        });
+        let selection_in_body = match (&selection, &body) {
+            (Some(selection), Some(body)) if selection.next.is_none() => {
+                selection.chunk_start >= body.chunk_start && selection.chunk_end <= body.chunk_end
+            }
+            _ => false,
+        };
+        if selection.is_none() && body.is_none() {
+            return Ok(WordBodyRead::Empty);
+        }
+        Ok(WordBodyRead::Read(Box::new(WordBody {
+            document,
+            selection,
+            body,
+            selection_in_body,
+        })))
     }
 
     /// The raw slice text a read takes from `snapshot` at its own start, cut exactly like the
@@ -1355,13 +1469,80 @@ fn char_offset_of_utf16(text: &str, offset: u32) -> Option<u32> {
     }
 }
 
-/// The character offset of a raw caret offset in the masked slice text: mask the prefix before
-/// the caret and count it, clamped when the caret falls inside a masked token.
-fn masked_anchor_offset(raw: &str, text: &str, anchor: usize) -> u32 {
-    let prefix: String = raw.chars().take(anchor).collect();
-    let (masked, _) = redact::redact_secrets(&prefix);
-    let offset = masked.chars().count();
-    u32::try_from(offset.min(text.chars().count())).unwrap_or(u32::MAX)
+/// The raw slice cut from one fetched snapshot.
+struct RawSlice {
+    raw: String,
+    chunk_end: u32,
+    next: Option<u32>,
+}
+
+/// Applies the selection-empty check, node bound, surrogate cut and private-key guard to a
+/// fetched snapshot, returning it without its text and the raw slice metadata.
+fn prepare_raw(
+    mut snapshot: WordContentSnapshot,
+    target: WordTarget,
+    label: &str,
+) -> Result<Option<(WordContentSnapshot, RawSlice)>, Issue> {
+    if target == WordTarget::Selection && snapshot.start >= snapshot.end {
+        return Ok(None);
+    }
+    let fetched_units = snapshot.text.encode_utf16().count() as u32;
+    let has_more = snapshot.from.saturating_add(fetched_units) < snapshot.end;
+    let mut raw = std::mem::take(&mut snapshot.text);
+    // A fetch bound can split a surrogate pair; the replacement character is not document
+    // text, so drop it and resume at its position.
+    if has_more && raw.ends_with('\u{FFFD}') {
+        raw.pop();
+    }
+    if raw.chars().count() > MAX_CONTENT_NODE_CHARS {
+        raw = cut_at_node_bound(&raw);
+    }
+    // A target or node whose bounds end inside a private-key block cannot be masked, because
+    // masking needs both markers in one string, so the read refuses rather than returning the
+    // body in clear text. This holds whether or not the node was cut. A node that begins
+    // inside a block leaks the same way; the backend's lookback tells whether the block is
+    // still open at the slice start.
+    if ends_inside_private_key(&raw)
+        || begins_inside_private_key(&snapshot.before, &raw, snapshot.before_story_start)
+    {
+        return Err(Issue::new(
+            IssueKind::Failed,
+            "the node bound falls inside a private key or its header; read a target that \
+             does not contain it",
+        ));
+    }
+    let retained_units = raw.encode_utf16().count() as u32;
+    // An empty fetch for a span that is not empty cannot advance a cursor; retrying it would
+    // loop forever, so the read reports that it made no progress instead.
+    if retained_units == 0 && snapshot.from < snapshot.end {
+        return Err(Issue::new(
+            IssueKind::Failed,
+            format!(
+                "{label} returned no text at the requested position; the read made no progress"
+            ),
+        ));
+    }
+    let chunk_end = snapshot
+        .from
+        .saturating_add(retained_units)
+        .min(snapshot.end);
+    let next = (chunk_end > snapshot.from && chunk_end < snapshot.end).then_some(chunk_end);
+    Ok(Some((
+        snapshot,
+        RawSlice {
+            raw,
+            chunk_end,
+            next,
+        },
+    )))
+}
+
+/// The UTF-16 units `chars` occupy, matching Word's document coordinates.
+fn utf16_units(chars: &[char]) -> u32 {
+    chars
+        .iter()
+        .map(|ch| ch.len_utf16() as u32)
+        .fold(0, u32::saturating_add)
 }
 
 /// Whether the slice begins inside a private-key block: the lookback shows the block still open

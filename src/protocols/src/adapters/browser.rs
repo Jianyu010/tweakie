@@ -515,6 +515,11 @@ impl LiveTextContentReader {
         let Some(fetch) = self.fetch(context, deadline, cancel)? else {
             return Ok(None);
         };
+        // Mask the whole document first and cut the masked text: cutting raw text before
+        // masking can split a `name=value` or private-key pattern at the window edge and leave
+        // the rest of the secret in clear text.
+        let (masked_document, _) = common::redact::redact_secrets(&fetch.document);
+        let masked_chars: Vec<char> = masked_document.chars().collect();
         let selection = include_selection
             .then(|| selection_body_slice(&fetch))
             .flatten();
@@ -522,8 +527,8 @@ impl LiveTextContentReader {
             .then(|| unique_anchor(&fetch.document, &fetch.selection))
             .flatten();
         let chars: Vec<char> = fetch.document.chars().collect();
-        let body =
-            (!fetch.document.trim().is_empty()).then(|| body_slice(&fetch, &chars, anchor, budget));
+        let body = (!fetch.document.trim().is_empty())
+            .then(|| body_slice(&fetch, &chars, &masked_chars, anchor, budget));
         // Compare raw ranges, not masked text: two different secrets mask to the same token,
         // and an ambiguous selection has no one range to drop.
         let selection_in_body = match (anchor, selection.as_ref(), body.as_ref()) {
@@ -829,7 +834,11 @@ fn selection_body_slice(fetch: &LiveTextFetch) -> Option<LiveTextBodySlice> {
     let end = chars.len().min(MAX_LIVE_TEXT_NODE_CHARS);
     let raw: String = chars[..end].iter().collect();
     let truncated = end < chars.len() || fetch.selection_truncated;
-    let (text, redacted) = common::redact::redact_secrets(&raw);
+    let (masked_selection, _) = common::redact::redact_secrets(&fetch.selection);
+    let masked: Vec<char> = masked_selection.chars().collect();
+    let masked_end = common::redact::masked_offset(&fetch.selection, masked.len(), end);
+    let text: String = masked[..masked_end].iter().collect();
+    let redacted = text != raw;
     Some(LiveTextBodySlice {
         text,
         redacted,
@@ -850,6 +859,7 @@ fn selection_body_slice(fetch: &LiveTextFetch) -> Option<LiveTextBodySlice> {
 fn body_slice(
     fetch: &LiveTextFetch,
     chars: &[char],
+    masked_chars: &[char],
     anchor: Option<usize>,
     budget: TextBudget,
 ) -> LiveTextBodySlice {
@@ -865,7 +875,11 @@ fn body_slice(
     };
     let raw: String = chars[start..end].iter().collect();
     let truncated = start > 0 || end < chars.len() || fetch.document_truncated;
-    let (text, redacted) = common::redact::redact_secrets(&raw);
+    let masked_start = common::redact::masked_offset(&fetch.document, masked_chars.len(), start);
+    let masked_end =
+        common::redact::masked_offset(&fetch.document, masked_chars.len(), end).max(masked_start);
+    let text: String = masked_chars[masked_start..masked_end].iter().collect();
+    let redacted = text != raw;
     LiveTextBodySlice {
         text,
         redacted,

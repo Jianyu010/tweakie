@@ -372,12 +372,78 @@ fn a_utf16_offset_maps_inside_surrogates_to_none() {
 }
 
 #[test]
-fn a_masked_anchor_counts_the_masked_prefix() {
-    let raw = "key sk-1234567890abcdef tail";
-    let masked = "key [redacted token] tail";
-    assert_eq!(masked_anchor_offset(raw, masked, 4), 4);
-    assert_eq!(masked_anchor_offset(raw, masked, 24), 21);
-    assert_eq!(masked_anchor_offset(raw, masked, 100), 25);
+fn a_body_read_keeps_raw_range_dedup_when_masking_changes_length() {
+    let backend = FakeContentBackend::with("password=hunter2 SELECTED tail");
+    let reader = WordContentReader::with_backend(backend.clone());
+    *backend.selection_bounds.lock().unwrap() = Some((137, 145));
+    *backend.selection_text.lock().unwrap() = Some("SELECTED".into());
+    let read = reader
+        .read_body(
+            &word_context(),
+            TextBudget::from_tokens(100),
+            true,
+            None,
+            &common::Cancel::default(),
+        )
+        .unwrap();
+    let WordBodyRead::Read(body) = read else {
+        panic!("a body read")
+    };
+    let selection = body.selection.expect("selection");
+    assert_eq!(selection.chunk_start, 137);
+    assert_eq!(selection.chunk_end, 145);
+    let window = body.body.expect("body");
+    assert!(window.text.contains("[redacted]"));
+    assert!(!window.text.contains("hunter2"));
+    assert_eq!(window.chunk_start, 120);
+    assert!(body.selection_in_body);
+    assert_eq!(selection.chunk_start - window.chunk_start, 17);
+}
+
+#[test]
+fn a_withheld_selection_reads_word_from_the_document_head() {
+    let backend = FakeContentBackend::with("0123456789abcdefghij");
+    let reader = WordContentReader::with_backend(backend.clone());
+    *backend.selection_bounds.lock().unwrap() = Some((150, 160));
+    let read = reader
+        .read_body(
+            &word_context(),
+            TextBudget::from_tokens(2),
+            false,
+            None,
+            &common::Cancel::default(),
+        )
+        .unwrap();
+    let WordBodyRead::Read(body) = read else {
+        panic!("a body read")
+    };
+    assert!(body.selection.is_none());
+    let window = body.body.expect("body");
+    assert_eq!(window.target, WordTarget::Body);
+    assert_eq!(window.chunk_start, 120);
+    assert_eq!(window.chunk_end, 128);
+    assert_eq!(window.text, "01234567");
+    assert_eq!(
+        *backend.last.lock().unwrap(),
+        Some((WordTarget::Body, None))
+    );
+}
+
+#[test]
+fn a_body_read_refuses_a_non_word_front_before_any_live_call() {
+    let backend = FakeContentBackend::with("text");
+    let reader = WordContentReader::with_backend(backend.clone());
+    let read = reader
+        .read_body(
+            &ReaderContext::default(),
+            TextBudget::from_tokens(100),
+            true,
+            None,
+            &common::Cancel::default(),
+        )
+        .unwrap();
+    assert!(matches!(read, WordBodyRead::NotWord));
+    assert_eq!(*backend.last.lock().unwrap(), None);
 }
 
 #[test]
