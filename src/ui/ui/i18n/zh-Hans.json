@@ -606,6 +606,8 @@
   "advanced.applies.immediately": "立即生效",
   "settings.chat.panel-refresh.gap": "返回面板时重新查看的最短间隔（毫秒）",
   "settings.chat.panel-refresh.note": "焦点回到打开的面板时，至少间隔这么久才重新查看并刷新。设为 0 关闭刷新。",
+  "settings.chat.panel-refresh.save": "保存",
+  "settings.chat.panel-refresh.saved": "已保存。面板刷新将使用此值。",
   "settings.chat.panel-refresh.title": "面板刷新",
   "settings.proactive.limits.note": "设为 0 即关闭对应限制：每小时查看次数或每小时 token 上限为 0 时不查看，每天气泡数为 0 时不发气泡，话题静默分钟数为 0 时不做话题去重。",
   "settings.proactive.p-body-tokens.note": "每段正文最多 1500 字符，与 token 预算无关。",

@@ -76,6 +76,38 @@ fn strip_removed_json(value: &mut serde_json::Value) {
     root.remove("apps");
 }
 
+/// The old schema allowed a 60 s look interval; the schedule floor is now 600 s. A saved interval
+/// in `60..600` is raised to the floor on load instead of rejecting the whole file and resetting
+/// every other table. New saves are still rejected by [`RuleSet::violations`].
+const LEGACY_LOOK_EVERY_MIN_SECS: u64 = 60;
+const LOOK_EVERY_MIN_SECS: u64 = 600;
+
+fn raise_legacy_look_every(secs: u64) -> u64 {
+    if (LEGACY_LOOK_EVERY_MIN_SECS..LOOK_EVERY_MIN_SECS).contains(&secs) {
+        LOOK_EVERY_MIN_SECS
+    } else {
+        secs
+    }
+}
+
+fn migrate_legacy_look_every_toml(value: &mut toml::Value) {
+    if let Some(toml::Value::Table(proactive)) = value.get_mut("proactive")
+        && let Some(toml::Value::Integer(secs)) = proactive.get_mut("look-every-secs")
+        && let Ok(n) = u64::try_from(*secs)
+    {
+        *secs = raise_legacy_look_every(n) as i64;
+    }
+}
+
+fn migrate_legacy_look_every_json(value: &mut serde_json::Value) {
+    if let Some(serde_json::Value::Object(proactive)) = value.get_mut("proactive")
+        && let Some(serde_json::Value::Number(secs)) = proactive.get_mut("look-every-secs")
+        && let Some(n) = secs.as_u64()
+    {
+        *secs = raise_legacy_look_every(n).into();
+    }
+}
+
 /// The `privacy.denied-apps` list a file from before #417 carried, read before the loader strips
 /// it. The app turns those ids' allow switches off, because the deny list used to win over an
 /// allow switch and removing it must not make an app the user chose never to capture capturable.
@@ -101,10 +133,12 @@ pub fn legacy_denied_apps(text: &str) -> Vec<String> {
 impl RuleSet {
     /// Parse a TOML data file; unmentioned fields keep the defaults. Fails on unknown fields
     /// (a typo'd key is a bug, not a preference) and on any table failing [`RuleSet::validate`].
+    /// A legacy 60–599 `look-every-secs` is raised to 600 rather than failing the file.
     pub fn from_toml(text: &str) -> Result<Self, RuleError> {
         let mut value: toml::Value =
             toml::from_str(text).map_err(|e| RuleError::Parse(format!("toml: {e}")))?;
         strip_removed_tables(&mut value);
+        migrate_legacy_look_every_toml(&mut value);
         let set: Self = value
             .try_into()
             .map_err(|e| RuleError::Parse(format!("toml: {e}")))?;
@@ -116,6 +150,7 @@ impl RuleSet {
         let mut value: serde_json::Value =
             serde_json::from_str(text).map_err(|e| RuleError::Parse(format!("json: {e}")))?;
         strip_removed_json(&mut value);
+        migrate_legacy_look_every_json(&mut value);
         let set: Self =
             serde_json::from_value(value).map_err(|e| RuleError::Parse(format!("json: {e}")))?;
         set.checked()
@@ -248,7 +283,12 @@ const TEXT_LIMITS: &[(&str, usize, usize)] = &[
 /// The `[proactive]` ranges and both §4.2 products: the interval's own rate and the cap.
 fn validate_proactive(p: &ProactiveRules, v: &mut Violations) {
     for (name, value, min, max) in [
-        ("proactive.look-every-secs", p.look_every_secs, 600, 3600),
+        (
+            "proactive.look-every-secs",
+            p.look_every_secs,
+            LOOK_EVERY_MIN_SECS,
+            3600,
+        ),
         ("proactive.text-span-keep", p.text_span_keep as u64, 3, 12),
         ("proactive.text-span-send", p.text_span_send as u64, 0, 6),
         (
@@ -812,15 +852,44 @@ mod tests {
     }
 
     #[test]
-    fn a_look_interval_below_ten_minutes_is_rejected() {
-        for secs in ["60", "599"] {
-            let text = format!("[proactive]\nlook-every-secs = {secs}\n");
+    fn a_legacy_look_interval_is_raised_instead_of_resetting_the_file() {
+        for secs in ["60", "300", "599"] {
+            let text = format!(
+                "[proactive]\nlook-every-secs = {secs}\nbody-tokens = 600\n\
+                 [budgets]\nsession-token-budget = 12345\n"
+            );
+            let set = RuleSet::from_toml(&text).expect("a legacy pace must not reject the file");
+            assert_eq!(
+                set.proactive.look_every_secs, 600,
+                "{secs}s is raised to 600"
+            );
+            assert_eq!(
+                set.proactive.body_tokens.tokens(),
+                600,
+                "other values survive"
+            );
+            assert_eq!(set.budgets.session_token_budget, 12345);
+        }
+        let json = r#"{"proactive":{"look-every-secs":300,"body-tokens":600}}"#;
+        let set = RuleSet::from_json(json).unwrap();
+        assert_eq!(set.proactive.look_every_secs, 600);
+        assert_eq!(set.proactive.body_tokens.tokens(), 600);
+    }
+
+    #[test]
+    fn a_new_look_interval_below_ten_minutes_is_rejected() {
+        let mut set = RuleSet::default();
+        for secs in [59, 60, 599] {
+            set.proactive.look_every_secs = secs;
             assert!(
-                matches!(RuleSet::from_toml(&text), Err(RuleError::Invalid(_))),
-                "{secs}s should be rejected"
+                set.violations()
+                    .iter()
+                    .any(|v| v.key == "proactive.look-every-secs"),
+                "{secs}s must not be saved"
             );
         }
-        assert!(RuleSet::from_toml("[proactive]\nlook-every-secs = 600\n").is_ok());
+        set.proactive.look_every_secs = 600;
+        assert!(set.validate().is_empty());
     }
 
     #[test]
@@ -847,7 +916,7 @@ mod tests {
     #[test]
     fn proactive_ranges_are_enforced() {
         for (key, value) in [
-            ("look-every-secs", "599"),
+            ("look-every-secs", "59"),
             ("body-tokens", "199"),
             ("text-span-keep", "2"),
             ("text-span-send", "7"),

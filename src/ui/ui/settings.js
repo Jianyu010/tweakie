@@ -137,6 +137,8 @@ let pageTextForm = null;
 let recentActivityForm = null;
 /** @type {any} */
 let questionSendsForm = null;
+/** @type {any} */
+let panelRefreshForm = null;
 
 /* ---- Pages ---------------------------------------------------------------- */
 
@@ -389,6 +391,7 @@ async function refresh() {
   pageTextForm?.refresh(s.proactive);
   recentActivityForm?.refresh(s.proactive);
   questionSendsForm?.refresh(s.proactive);
+  panelRefreshForm?.refresh(s.proactive);
   renderActivityRetention(s);
   renderExportDir(s.exportDir);
   applyConsent(s.proactiveConsent);
@@ -1817,14 +1820,25 @@ apiForm = UI.form({
 
 questionSendsForm = UI.form({
   name: "question-sends",
-  root: $("page-chat"),
-  read: () => patchFromControls($("page-chat")),
+  root: $("question-sends-card"),
+  read: () => patchFromControls($("question-sends-card")),
   save: (patch) => invoke("save_proactive_patch", { patch }),
   apply: (/** @type {ProactiveState | ProactiveSettings} */ value) => {
-    fillFields($("page-chat"), "view" in value ? value.view : value);
+    fillFields($("question-sends-card"), "view" in value ? value.view : value);
   },
   saved: () =>
     t("settings.model.question-sends.saved", "Saved. New questions use these values."),
+});
+
+panelRefreshForm = UI.form({
+  name: "panel-refresh",
+  root: $("panel-refresh-card"),
+  read: () => patchFromControls($("panel-refresh-card")),
+  save: (patch) => invoke("save_proactive_patch", { patch }),
+  apply: (/** @type {ProactiveState | ProactiveSettings} */ value) => {
+    fillFields($("panel-refresh-card"), "view" in value ? value.view : value);
+  },
+  saved: () => t("settings.chat.panel-refresh.saved", "Saved. Panel refreshes use this value."),
 });
 
 proactiveForm = UI.form({

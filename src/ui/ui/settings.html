@@ -443,7 +443,7 @@
         </div>
       </section>
 
-      <section class="page" id="page-chat" data-form="question-sends" hidden>
+      <section class="page" id="page-chat" hidden>
         <header class="page-head">
           <div>
             <h1 tabindex="-1" data-i18n="settings.chat.h1.title">Chat</h1>
@@ -466,7 +466,7 @@
           <div id="default-mode-status" class="status"></div>
         </section>
 
-        <section class="card" id="question-sends-card">
+        <section class="card" id="question-sends-card" data-form="question-sends">
           <div class="card-head"><h2 data-i18n="settings.model.question-sends.title">What a question sends</h2></div>
           <div class="field">
             <label for="q-dialogue-body" data-i18n="settings.model.question-sends.body">Screen text per question (estimated tokens)</label>
@@ -496,12 +496,17 @@
           </div>
         </section>
 
-        <section class="card" id="panel-refresh-card">
+        <section class="card" id="panel-refresh-card" data-form="panel-refresh">
           <div class="card-head"><h2 data-i18n="settings.chat.panel-refresh.title">Panel refresh</h2></div>
           <div class="field">
             <label for="q-look-refresh" data-i18n="settings.chat.panel-refresh.gap">Shortest gap between look re-reads when you return to the panel (ms)</label>
             <div class="field-input"><input id="q-look-refresh" type="number" min="0" max="10000" step="100" data-default="500" data-field="lookRefreshMs" data-group="ask" data-rule-key="proactive.look-refresh-ms"></div>
             <div class="field-note" data-i18n="settings.chat.panel-refresh.note">When focus returns to the open panel, a look refreshes it no sooner than this. 0 turns refreshes off.</div>
+          </div>
+          <div class="save-bar">
+            <span id="panel-refresh-status" class="status" data-status></span>
+            <span class="form-state" data-form-state></span>
+            <button id="panel-refresh-save" class="btn" data-save data-i18n="settings.chat.panel-refresh.save">Save</button>
           </div>
         </section>
       </section>
