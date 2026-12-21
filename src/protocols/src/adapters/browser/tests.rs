@@ -683,8 +683,8 @@ fn a_body_read_centres_the_window_on_a_unique_selection_anchor() {
     ));
     let selection = found.selection.expect("selection");
     assert_eq!(selection.text, "anchor word");
-    assert_eq!(selection.chunk_start, 0);
-    assert_eq!(selection.chunk_end, 11);
+    assert_eq!(selection.chunk_start, 500);
+    assert_eq!(selection.chunk_end, 511);
     assert!(!selection.truncated);
     assert!(selection.hash.starts_with("sha1:"));
     let body = found.body.expect("body");
@@ -711,6 +711,7 @@ fn a_body_read_without_a_unique_selection_starts_at_the_head() {
     ));
     let selection = found.selection.expect("selection still travels");
     assert_eq!(selection.text, "repeated");
+    assert_eq!(selection.chunk_start, 0);
     let body = found.body.expect("body");
     assert_eq!(body.chunk_start, 0);
     assert_eq!(body.chunk_end, 40);

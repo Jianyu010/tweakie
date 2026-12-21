@@ -520,11 +520,11 @@ impl LiveTextContentReader {
         // the rest of the secret in clear text.
         let (masked_document, _) = common::redact::redact_secrets(&fetch.document);
         let masked_chars: Vec<char> = masked_document.chars().collect();
-        let selection = include_selection
-            .then(|| selection_body_slice(&fetch))
-            .flatten();
         let anchor = include_selection
             .then(|| unique_anchor(&fetch.document, &fetch.selection))
+            .flatten();
+        let selection = include_selection
+            .then(|| selection_body_slice(&fetch, anchor))
             .flatten();
         let chars: Vec<char> = fetch.document.chars().collect();
         let body = (!fetch.document.trim().is_empty())
@@ -826,7 +826,7 @@ fn url_origin(url: &str) -> Option<String> {
     ))
 }
 
-fn selection_body_slice(fetch: &LiveTextFetch) -> Option<LiveTextBodySlice> {
+fn selection_body_slice(fetch: &LiveTextFetch, anchor: Option<usize>) -> Option<LiveTextBodySlice> {
     if fetch.selection.trim().is_empty() {
         return None;
     }
@@ -834,6 +834,8 @@ fn selection_body_slice(fetch: &LiveTextFetch) -> Option<LiveTextBodySlice> {
     let end = chars.len().min(MAX_LIVE_TEXT_NODE_CHARS);
     let raw: String = chars[..end].iter().collect();
     let truncated = end < chars.len() || fetch.selection_truncated;
+    let chunk_start = anchor.unwrap_or(0) as u32;
+    let chunk_end = chunk_start + end as u32;
     let (masked_selection, _) = common::redact::redact_secrets(&fetch.selection);
     let masked: Vec<char> = masked_selection.chars().collect();
     let masked_end = common::redact::masked_offset(&fetch.selection, masked.len(), end);
@@ -845,14 +847,14 @@ fn selection_body_slice(fetch: &LiveTextFetch) -> Option<LiveTextBodySlice> {
         hash: slice_hash(
             &fetch.document_id,
             "selection",
-            0,
-            end as u32,
+            chunk_start,
+            chunk_end,
             &raw,
             truncated,
         ),
         truncated,
-        chunk_start: 0,
-        chunk_end: end as u32,
+        chunk_start,
+        chunk_end,
     })
 }
 

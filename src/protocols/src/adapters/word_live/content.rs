@@ -388,6 +388,14 @@ impl WordContentReader {
         Self::for_channel(WordChannel::WpsWriter)
     }
 
+    /// The workspace id the reader's versions carry: Word or WPS Writer.
+    pub fn workspace_id(&self) -> &'static str {
+        match self.channel {
+            WordChannel::Word => super::WORD_WORKSPACE_ID,
+            WordChannel::WpsWriter => super::WPS_WORKSPACE_ID,
+        }
+    }
+
     fn for_channel(channel: WordChannel) -> Self {
         Self {
             backend: Arc::new(ComBackend::new(channel)),

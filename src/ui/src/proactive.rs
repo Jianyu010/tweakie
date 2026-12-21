@@ -24,8 +24,8 @@ use driver::{OsDriver, Permission, PermissionState, PermissionStatus, Platform};
 use inference::api::{JudgeInput, StructuredAgent, judge as judge_call};
 use model_call::api::AgentProvider;
 use protocols::api::{
-    LiveHandle, LiveTextBodyRead, LiveTextContentReader, ReaderApp, ReaderContext,
-    WORD_WORKSPACE_ID, WordBody, WordBodyRead, WordContentReader, WordContentSlice, is_wps_writer,
+    LiveHandle, LiveTextBodyRead, LiveTextContentReader, ReaderApp, ReaderContext, WordBody,
+    WordBodyRead, WordContentReader, WordContentSlice, is_wps_writer,
 };
 use tauri::{AppHandle, Manager};
 
@@ -254,12 +254,12 @@ fn word_content(
         cancel,
     ) {
         Ok(WordBodyRead::NotWord) => None,
-        Ok(WordBodyRead::Read(body)) => Some(word_content_from_body(*body)),
+        Ok(WordBodyRead::Read(body)) => Some(word_content_from_body(*body, reader.workspace_id())),
         Ok(WordBodyRead::Empty) | Err(_) => Some(ContentRead::default()),
     }
 }
 
-fn word_content_from_body(body: WordBody) -> ContentRead {
+fn word_content_from_body(body: WordBody, workspace_id: &'static str) -> ContentRead {
     let WordBody {
         selection,
         body,
@@ -267,7 +267,7 @@ fn word_content_from_body(body: WordBody) -> ContentRead {
         ..
     } = body;
     let selection = selection.map(|slice| {
-        let version = version_of(&slice);
+        let version = version_of(&slice, workspace_id);
         let mut packet_slice =
             PacketSlice::new(SliceKind::Selection, PacketSource::Com, slice.text);
         packet_slice.hash = Some(slice.hash);
@@ -275,7 +275,7 @@ fn word_content_from_body(body: WordBody) -> ContentRead {
         (packet_slice, version)
     });
     let body = body.map(|slice| {
-        let version = version_of(&slice);
+        let version = version_of(&slice, workspace_id);
         // The reader cut the window on raw document bounds; a window short of the target's
         // bounds or a continuing slice says the cut happened.
         let truncated =
@@ -374,9 +374,9 @@ fn reader_context(front: Option<&driver::FocusedApp>, driver: &dyn OsDriver) -> 
     }
 }
 
-fn version_of(slice: &WordContentSlice) -> TargetVersion {
+fn version_of(slice: &WordContentSlice, workspace_id: &'static str) -> TargetVersion {
     TargetVersion {
-        workspace_id: WorkspaceId(WORD_WORKSPACE_ID.into()),
+        workspace_id: WorkspaceId(workspace_id.into()),
         document_id: DocumentId(slice.document.id.clone()),
         target_anchor: TargetAnchor(format!("{}:{}", slice.target.as_str(), slice.chunk_start)),
         target_hash: TargetHash(slice.hash.clone()),
@@ -885,7 +885,10 @@ mod tests {
 
     use super::*;
     use inference::api::Inference;
-    use protocols::api::{LiveTextBodySlice, LiveTextChannel, LiveTextDocument, WordTarget};
+    use protocols::api::{
+        LiveTextBodySlice, LiveTextChannel, LiveTextDocument, WORD_WORKSPACE_ID, WPS_WORKSPACE_ID,
+        WordTarget,
+    };
 
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
@@ -1342,48 +1345,55 @@ mod tests {
 
     #[test]
     fn a_word_body_read_keeps_the_raw_bounds_and_truncation() {
-        let content = word_content_from_body(WordBody {
-            document: word_document(),
-            selection: None,
-            body: Some(word_slice(
-                WordTarget::ParagraphWindow,
-                "window",
-                200,
-                400,
-                None,
-                None,
-            )),
-            selection_in_body: false,
-        });
+        let content = word_content_from_body(
+            WordBody {
+                document: word_document(),
+                selection: None,
+                body: Some(word_slice(
+                    WordTarget::ParagraphWindow,
+                    "window",
+                    200,
+                    400,
+                    None,
+                    None,
+                )),
+                selection_in_body: false,
+            },
+            WORD_WORKSPACE_ID,
+        );
         let (body, version) = content.body.expect("body");
         assert_eq!(body.text, "window");
         assert!(body.truncated);
         assert_eq!(version.target_anchor.0, "window:200");
+        assert_eq!(version.workspace_id.0, WORD_WORKSPACE_ID);
         assert!(!content.selection_in_body);
     }
 
     #[test]
     fn a_word_selection_inside_the_body_window_travels_once() {
-        let content = word_content_from_body(WordBody {
-            document: word_document(),
-            selection: Some(word_slice(
-                WordTarget::Selection,
-                "234",
-                102,
-                105,
-                None,
-                None,
-            )),
-            body: Some(word_slice(
-                WordTarget::ParagraphWindow,
-                "0123456789",
-                100,
-                110,
-                None,
-                None,
-            )),
-            selection_in_body: true,
-        });
+        let content = word_content_from_body(
+            WordBody {
+                document: word_document(),
+                selection: Some(word_slice(
+                    WordTarget::Selection,
+                    "234",
+                    102,
+                    105,
+                    None,
+                    None,
+                )),
+                body: Some(word_slice(
+                    WordTarget::ParagraphWindow,
+                    "0123456789",
+                    100,
+                    110,
+                    None,
+                    None,
+                )),
+                selection_in_body: true,
+            },
+            WORD_WORKSPACE_ID,
+        );
         let input = PacketInput {
             epoch: 3,
             app: Some("WINWORD.EXE".into()),
@@ -1400,26 +1410,29 @@ mod tests {
 
     #[test]
     fn a_word_selection_outside_the_body_window_travels_beside_it() {
-        let content = word_content_from_body(WordBody {
-            document: word_document(),
-            selection: Some(word_slice(
-                WordTarget::Selection,
-                "01",
-                100,
-                102,
-                None,
-                None,
-            )),
-            body: Some(word_slice(
-                WordTarget::ParagraphWindow,
-                "0123456789",
-                100,
-                110,
-                None,
-                None,
-            )),
-            selection_in_body: false,
-        });
+        let content = word_content_from_body(
+            WordBody {
+                document: word_document(),
+                selection: Some(word_slice(
+                    WordTarget::Selection,
+                    "01",
+                    100,
+                    102,
+                    None,
+                    None,
+                )),
+                body: Some(word_slice(
+                    WordTarget::ParagraphWindow,
+                    "0123456789",
+                    100,
+                    110,
+                    None,
+                    None,
+                )),
+                selection_in_body: false,
+            },
+            WPS_WORKSPACE_ID,
+        );
         let input = PacketInput {
             epoch: 3,
             app: Some("WINWORD.EXE".into()),
@@ -1428,5 +1441,9 @@ mod tests {
         let packet = assemble_packet(&look(), &input, content);
         assert!(packet.selection.is_some());
         assert!(packet.body.is_some());
+        assert_eq!(
+            packet.target_version.expect("version").workspace_id.0,
+            WPS_WORKSPACE_ID
+        );
     }
 }

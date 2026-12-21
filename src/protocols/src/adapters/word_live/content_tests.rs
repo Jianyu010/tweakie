@@ -492,6 +492,18 @@ fn a_withheld_selection_reads_word_from_the_document_head() {
 }
 
 #[test]
+fn each_channel_names_its_own_workspace() {
+    assert_eq!(
+        WordContentReader::new().workspace_id(),
+        super::super::WORD_WORKSPACE_ID
+    );
+    assert_eq!(
+        WordContentReader::wps_writer().workspace_id(),
+        super::super::WPS_WORKSPACE_ID
+    );
+}
+
+#[test]
 fn a_body_read_refuses_a_non_word_front_before_any_live_call() {
     let backend = FakeContentBackend::with("text");
     let reader = WordContentReader::with_backend(backend.clone());
