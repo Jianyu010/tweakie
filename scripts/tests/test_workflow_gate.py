@@ -94,9 +94,20 @@ def test_a_finished_review_wakes_the_gate_from_a_trusted_runner() -> None:
     assert "/actions/workflows/gate-queue.yml/dispatches" in wake
     assert '*[!0-9]*' in wake  # the PR input is checked to be a number before it is sent
     assert "continue-on-error: true" in wake  # a lost wake never turns the review run red
-    # a dispatch GitHub may have taken is never sent again
-    curl = re.findall(r"(?m)^\s*curl .*$", wake)
-    assert curl and all("--retry" not in line for line in curl)
+    # #622: GitHub can leave a dispatched gate-queue run queued with no jobs. The wake checks the
+    # new run's jobs and dispatches again, up to three times; the POST itself is never retried by
+    # curl, since GitHub may have taken a dispatch whose reply timed out.
+    assert "urllib.request" in wake and "--retry" not in wake
+    assert "for attempt in range(1, 4):" in wake
+    # new runs are told apart by run id, not by the runner's clock against GitHub's (#622 F7)
+    assert 'if int(run["id"]) <= before:' in wake
+    assert "created_at" not in wake
+    # the whole loop is bounded inside the job's timeout (#622 F8)
+    assert "deadline = time.monotonic() + 120" in wake
+    assert "timeout=15" in wake
+    assert "except Exception" in wake  # a transient API error does not end the retries
+    assert "/actions/runs/{run['id']}/jobs?per_page=1" in wake
+    assert "total_count" in wake
 
 
 def test_gate_jobs_fetch_main_scripts_without_git() -> None:
@@ -124,11 +135,14 @@ def test_no_gate_job_runs_pr_code_or_shares_the_pr_code_runner() -> None:
         source = (WORKFLOWS / name).read_text(encoding="utf-8")
         assert "actions/checkout" not in source
         assert "github.event.pull_request.head" not in source
-    # The gate jobs hold write tokens, so they run on the trusted `tweakie-merge` runners, never on
-    # `tweakie-gate`, which runs PR code (ci.yml, rust.yml, hygiene.yml).
+    # The queue jobs hold write tokens, so they run on the trusted `tweakie-merge` runners, never on
+    # `tweakie-gate`, which runs PR code (ci.yml, rust.yml, hygiene.yml). The guard job of gate.yml
+    # runs on GitHub-hosted ubuntu-24.04: in a public repository GitHub refuses
+    # `pull_request_target` workflows on self-hosted runners at startup (#622).
     gate = (WORKFLOWS / "gate.yml").read_text()
     queue = (WORKFLOWS / "gate-queue.yml").read_text()
-    assert gate.count("runs-on: [self-hosted, tweakie-merge]") == 1
+    assert gate.count("runs-on: ubuntu-24.04") == 1
+    assert "runs-on: [self-hosted" not in gate
     assert queue.count("runs-on: [self-hosted, tweakie-merge]") == 3
     assert "tweakie-gate]" not in gate + queue
     for name in ("ci.yml", "rust.yml", "hygiene.yml"):

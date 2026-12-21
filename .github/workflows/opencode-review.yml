@@ -67,18 +67,20 @@ jobs:
           exec python3 -I "$OPENCODE_REVIEW_HOME/bin/review-pr"
 
   # A run the gate dispatched with the workflow token starts no `workflow_run` when it ends, so the
-  # gate would wait for the next sweep (#94). This job re-judges the PR at once. It runs on the
-  # trusted gate runners and is the only job allowed to start workflows; the reviewer's never is.
+  # gate would wait for the next sweep (#94). This job dispatches `gate-queue.yml` for the PR at
+  # once; GitHub can leave a dispatched run queued with no jobs (#622), so it checks that the new
+  # run has jobs and dispatches again when it does not. It runs on the trusted gate runners and is
+  # the only job allowed to start workflows; the reviewer's never is.
   # It cannot fail the run: a lost wake leaves the PR to the next sweep, never the review uncounted
   # (the gate reads the `review` job, not the run).
   wake-gate:
     needs: review
     if: always() && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, tweakie-merge]
-    timeout-minutes: 3
+    timeout-minutes: 5
     continue-on-error: true
     permissions:
-      actions: write
+      actions: write # dispatch gate-queue.yml and read its runs; the gate may start a review
     steps:
       - name: Dispatch the gate for this PR
         env:
@@ -86,9 +88,78 @@ jobs:
           PR: ${{ inputs.pr }}
         run: |
           case "$PR" in ''|*[!0-9]*) echo "::error::pr input is not a PR number"; exit 1;; esac
-          # No retries: curl's --retry resends after a timeout or a 5xx, when GitHub may already
-          # have taken the dispatch. A lost wake is caught by the next sweep.
-          curl -fsS --connect-timeout 10 --max-time 20 \
-            -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-            -d "{\"ref\":\"main\",\"inputs\":{\"pr\":\"$PR\"}}" \
-            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/gate-queue.yml/dispatches"
+          python3 - <<'PY'
+          import json, os, time, urllib.request
+
+          api = os.environ["GITHUB_API_URL"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          pr = os.environ["PR"]
+          headers = {
+              "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+
+          def call(method, path, payload=None):
+              data = None if payload is None else json.dumps(payload).encode()
+              req = urllib.request.Request(f"{api}/repos/{repo}{path}", data=data, headers=headers, method=method)
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  body = resp.read()
+                  return json.loads(body) if body else None
+
+          def newest_run_id():
+              runs = call("GET", "/actions/workflows/gate-queue.yml/runs?event=workflow_dispatch&per_page=20")
+              return max((int(run["id"]) for run in runs["workflow_runs"]), default=0)
+
+          def accepted(before):
+              # Any gate-queue run newer than the pre-dispatch baseline counts: a sweep dispatched
+              # by gate-tick evaluates this PR too. Comparing run ids rather than timestamps keeps
+              # runner clock skew out of the check. A run from an earlier attempt that picks up
+              # jobs late is still accepted, so no attempt dispatches a needless duplicate.
+              runs = call("GET", "/actions/workflows/gate-queue.yml/runs?event=workflow_dispatch&per_page=20")
+              for run in runs["workflow_runs"]:
+                  if int(run["id"]) <= before:
+                      continue
+                  if call("GET", f"/actions/runs/{run['id']}/jobs?per_page=1")["total_count"] > 0:
+                      return run["id"]
+              return None
+
+          # Bound the whole wake so the job's timeout cannot cut an attempt short before its log line.
+          deadline = time.monotonic() + 120
+          left = lambda: deadline - time.monotonic()
+          try:
+              before = newest_run_id()
+          except Exception as error:
+              print(f"::warning::wake-gate: could not list gate-queue runs ({error}); dispatching once", flush=True)
+              try:
+                  call("POST", "/actions/workflows/gate-queue.yml/dispatches", {"ref": "main", "inputs": {"pr": pr}})
+                  print(f"wake-gate: dispatched the gate for PR #{pr}", flush=True)
+              except Exception as error:
+                  print(f"::warning::wake-gate: the dispatch call failed ({error})", flush=True)
+              raise SystemExit(0)
+          for attempt in range(1, 4):
+              if left() <= 0:
+                  break
+              try:
+                  # No retries on the POST: GitHub may have taken a dispatch whose reply timed out.
+                  call("POST", "/actions/workflows/gate-queue.yml/dispatches", {"ref": "main", "inputs": {"pr": pr}})
+                  print(f"wake-gate: dispatched the gate for PR #{pr} (attempt {attempt})", flush=True)
+              except Exception as error:
+                  print(f"::warning::wake-gate: the dispatch call failed ({error}); checking for its run", flush=True)
+              for _ in range(5):
+                  if left() <= 0:
+                      break
+                  time.sleep(min(3, left()))
+                  try:
+                      run_id = accepted(before)
+                  except Exception as error:
+                      print(f"::warning::wake-gate: could not check gate-queue runs ({error})", flush=True)
+                      continue
+                  if run_id is not None:
+                      print(f"wake-gate: gate-queue run {run_id} has jobs", flush=True)
+                      raise SystemExit(0)
+              if left() <= 0:
+                  break
+              print("::warning::wake-gate: the dispatched gate-queue run has no jobs; dispatching again", flush=True)
+          print("wake-gate: no gate-queue run started; the next sweep judges the PR", flush=True)
+          PY

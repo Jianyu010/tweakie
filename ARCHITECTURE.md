@@ -119,8 +119,11 @@ history.
   `make check-mac` on a Mac (`check` and `make rust`) is the full build (ADR-0001).
 - The merge gate is a second layer (ADR-0002): `scripts/ci_gate.py` posts the `merge-gate` commit
   status from `main` (`gate.yml`), and `scripts/ci_merge.py` merges every eligible green PR,
-  oldest first (`gate-queue.yml`). Both run on the trusted `tweakie-merge` runners (never on
-  `tweakie-gate`, which runs PR code) and fetch their scripts from `main`, so no PR code judges or merges a PR; a draft or a `pr/hold` PR never merges.
+  oldest first (`gate-queue.yml`). `gate.yml`'s guard runs on GitHub-hosted `ubuntu-24.04` (a
+  public repository refuses `pull_request_target` workflows on self-hosted runners, #622);
+  `gate-queue.yml` runs on the trusted `tweakie-merge` runners (never on `tweakie-gate`, which
+  runs PR code). All fetch their scripts from `main`, so no PR code judges or merges a PR; a draft
+  or a `pr/hold` PR never merges.
   `gate-tick.yml` dispatches the 15-minute sweep from its own `tweakie-tick` runner, because
   GitHub's schedule fires only every few hours (#92).
 - The AI review is part of that gate (ADR-0005): once tier 1 passed, the gate dispatches
@@ -128,4 +131,6 @@ history.
   on hp-laptop's `opencode-review` runner. `merge-gate` goes green only on a clean review of the
   head with every finding answered (or, for a trusted author's record-docs-only PR, without one);
   an outsider's PR starts its review when a collaborator adds `ai-review` and is merged by a
-  person (ADR-0015).
+  person (ADR-0015). When the review run ends, its `wake-gate` job dispatches the gate queue for
+  that PR on `tweakie-merge` (#94), dispatching again if GitHub leaves the new run with no jobs
+  (#622).
