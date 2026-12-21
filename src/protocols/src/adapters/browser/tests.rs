@@ -665,3 +665,233 @@ fn a_platform_that_cannot_read_is_reported_as_unsupported() {
         .unwrap_err();
     assert_eq!(issue.kind, IssueKind::Unsupported);
 }
+
+fn body_read(read: Result<Option<Box<LiveTextBodyRead>>, Issue>) -> LiveTextBodyRead {
+    *read.expect("the read succeeds").expect("a live read")
+}
+
+#[test]
+fn a_body_read_centres_the_window_on_a_unique_selection_anchor() {
+    let document = format!("{}anchor word{}", "a".repeat(500), "b".repeat(500));
+    let (reader, _) = reader(text(Some("anchor word"), &document));
+    let found = body_read(reader.read_body(
+        &chrome(),
+        TextBudget::from_tokens(50),
+        true,
+        None,
+        &Cancel::default(),
+    ));
+    let selection = found.selection.expect("selection");
+    assert_eq!(selection.text, "anchor word");
+    assert_eq!(selection.chunk_start, 500);
+    assert_eq!(selection.chunk_end, 511);
+    assert!(!selection.truncated);
+    assert!(selection.hash.starts_with("sha1:"));
+    let body = found.body.expect("body");
+    // 50 tokens is 200 ASCII characters: half before the anchor, the rest after it.
+    assert_eq!(body.chunk_start, 400);
+    assert_eq!(body.chunk_end, 600);
+    assert_eq!(body.text, document[400..600]);
+    assert!(body.text.contains("anchor word"));
+    assert!(body.truncated);
+    assert!(body.hash.starts_with("sha1:"));
+    assert!(found.selection_in_body);
+}
+
+#[test]
+fn a_body_read_without_a_unique_selection_starts_at_the_head() {
+    let document = "some repeated word here and repeated word again and more";
+    let (repeated_reader, _) = reader(text(Some("repeated"), document));
+    let found = body_read(repeated_reader.read_body(
+        &chrome(),
+        TextBudget::from_tokens(10),
+        true,
+        None,
+        &Cancel::default(),
+    ));
+    let selection = found.selection.expect("selection still travels");
+    assert_eq!(selection.text, "repeated");
+    assert_eq!(selection.chunk_start, 0);
+    let body = found.body.expect("body");
+    assert_eq!(body.chunk_start, 0);
+    assert_eq!(body.chunk_end, 40);
+    assert_eq!(body.text, &document[..40]);
+    assert!(body.truncated);
+    // The selection text occurs in the head, but the selection has no one range.
+    assert!(!found.selection_in_body);
+
+    let (empty_reader, _) = reader(text(None, document));
+    let found = body_read(empty_reader.read_body(
+        &chrome(),
+        TextBudget::from_tokens(10),
+        true,
+        None,
+        &Cancel::default(),
+    ));
+    assert!(found.selection.is_none());
+    let body = found.body.expect("body");
+    assert_eq!(body.chunk_start, 0);
+    assert_eq!(body.text, &document[..40]);
+    assert!(!found.selection_in_body);
+}
+
+#[test]
+fn a_body_read_without_selection_omits_it_and_reads_from_the_head() {
+    let document = format!("{}SELECTED", "a".repeat(200));
+    let (reader, _) = reader(text(Some("SELECTED"), &document));
+    let found = body_read(reader.read_body(
+        &chrome(),
+        TextBudget::from_tokens(10),
+        false,
+        None,
+        &Cancel::default(),
+    ));
+    assert!(found.selection.is_none());
+    let body = found.body.expect("body");
+    assert_eq!(body.chunk_start, 0);
+    assert_eq!(body.text, "a".repeat(40));
+    assert!(body.truncated);
+    assert!(!found.selection_in_body);
+}
+
+#[test]
+fn a_body_read_caps_one_slice_to_one_node_and_keeps_the_anchor() {
+    let document = format!("{}UNIQUE{}", "a".repeat(5_000), "b".repeat(5_000));
+    let (reader, _) = reader(text(Some("UNIQUE"), &document));
+    let found = body_read(reader.read_body(
+        &chrome(),
+        TextBudget::from_tokens(2_000),
+        true,
+        None,
+        &Cancel::default(),
+    ));
+    let body = found.body.expect("body");
+    assert_eq!(
+        body.chunk_end - body.chunk_start,
+        MAX_LIVE_TEXT_NODE_CHARS as u32
+    );
+    assert!(body.text.contains("UNIQUE"));
+    assert!(body.truncated);
+    assert!(found.selection_in_body);
+}
+
+#[test]
+fn a_body_read_never_leaks_a_secret_split_at_the_window_edge() {
+    let document = format!(
+        "{} password=hunter2 {}ANCHOR{}",
+        "x".repeat(200),
+        "y".repeat(200),
+        "z".repeat(400)
+    );
+    let (reader, _) = reader(text(Some("ANCHOR"), &document));
+    let found = body_read(reader.read_body(
+        &chrome(),
+        TextBudget::from_tokens(106),
+        true,
+        None,
+        &Cancel::default(),
+    ));
+    let body = found.body.expect("body");
+    assert!(
+        body.chunk_start > 201 && body.chunk_start < 217,
+        "the window starts inside the assignment: {}",
+        body.chunk_start
+    );
+    assert!(body.redacted);
+    assert!(!body.text.contains("hunter2"));
+    assert!(body.text.contains("[redacted]"));
+}
+
+#[test]
+fn a_body_read_does_not_mark_a_truncated_selection_as_in_body() {
+    let document = "x".repeat(2_000);
+    let (reader, _) = reader(text(Some(&document), &document));
+    let found = body_read(reader.read_body(
+        &chrome(),
+        TextBudget::from_tokens(2_000),
+        true,
+        None,
+        &Cancel::default(),
+    ));
+    assert!(found.selection.as_ref().expect("selection").truncated);
+    assert!(!found.selection_in_body);
+}
+
+#[test]
+fn a_body_read_masks_secrets_in_both_slices() {
+    let document = "before sk-1234567890abcdef after";
+    let (reader, _) = reader(text(Some("sk-1234567890abcdef"), document));
+    let found = body_read(reader.read_body(
+        &chrome(),
+        TextBudget::from_tokens(100),
+        true,
+        None,
+        &Cancel::default(),
+    ));
+    let selection = found.selection.expect("selection");
+    assert!(selection.redacted);
+    assert!(selection.text.contains("[redacted token]"));
+    let body = found.body.expect("body");
+    assert!(body.redacted);
+    assert!(!body.text.contains("sk-1234567890abcdef"));
+    assert_eq!(body.chunk_start, 0);
+    assert_eq!(body.chunk_end, document.chars().count() as u32);
+    assert!(!body.truncated);
+    assert!(found.selection_in_body);
+}
+
+#[test]
+fn a_body_read_does_not_mark_an_unrelated_masked_selection_as_in_body() {
+    let document = "other sk-9999999999999999 secret";
+    let (reader, _) = reader(text(Some("sk-1234567890abcdef"), document));
+    let found = body_read(reader.read_body(
+        &chrome(),
+        TextBudget::from_tokens(100),
+        true,
+        None,
+        &Cancel::default(),
+    ));
+    let selection = found.selection.expect("selection");
+    assert_eq!(selection.text, "[redacted token]");
+    let body = found.body.expect("body");
+    // The body carries another secret masked to the same token, not this selection.
+    assert!(body.text.contains("[redacted token]"));
+    assert!(!found.selection_in_body);
+}
+
+#[test]
+fn a_body_read_refuses_a_password_field() {
+    let mut password = text(None, "secret page");
+    password.mode = DocumentTextMode::Password;
+    let (reader, _) = reader(password);
+    let issue = reader
+        .read_body(
+            &chrome(),
+            TextBudget::from_tokens(100),
+            true,
+            None,
+            &Cancel::default(),
+        )
+        .unwrap_err();
+    assert_eq!(issue.kind, IssueKind::Unsupported);
+    assert!(issue.message.contains("password"));
+}
+
+#[test]
+fn a_body_read_without_a_live_handle_is_none() {
+    let (reader, _) = reader(text(Some("selected"), "document"));
+    let mut context = chrome();
+    context.live = None;
+    assert_eq!(
+        reader
+            .read_body(
+                &context,
+                TextBudget::from_tokens(100),
+                true,
+                None,
+                &Cancel::default(),
+            )
+            .unwrap(),
+        None
+    );
+}

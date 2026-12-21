@@ -15,7 +15,8 @@ use super::super::dispatch::{self, Object, Session};
 use super::super::wps::WpsApp;
 use super::com::WORD_CLSID;
 use super::content::{
-    CHUNK_UNITS, LOOKBACK_UNITS, WordChannel, WordContentBackend, WordContentSnapshot, WordTarget,
+    CHUNK_UNITS, LOOKBACK_UNITS, MAX_CONTENT_NODE_CHARS, WordChannel, WordContentBackend,
+    WordContentSnapshot, WordTarget,
 };
 
 pub(crate) struct ComBackend {
@@ -77,6 +78,8 @@ impl WordContentBackend for ComBackend {
         let window = document.object("ActiveWindow")?;
         let selection = window.object("Selection")?;
         let base = selection.object("Range")?;
+        let selection_start = u32::try_from(base.integer("Start")?).unwrap_or(0);
+        let anchor = (target == WordTarget::ParagraphWindow).then_some(selection_start);
         let range = match target {
             WordTarget::Selection => base,
             WordTarget::Paragraph => paragraph_range(&base)?,
@@ -115,6 +118,7 @@ impl WordContentBackend for ComBackend {
             story,
             protected,
             read_only,
+            anchor,
         }))
     }
 }
@@ -166,10 +170,12 @@ fn paragraph_range(range: &Object) -> Result<Object, Issue> {
     paragraph.object("Range")
 }
 
-/// The touched paragraph and its neighbours, as one detached range. `Range.Previous`/`Next` with
-/// `wdParagraph` (4) return the neighbouring paragraph, or a collapsed range at the story's edge,
-/// which extends nothing.
+/// The touched paragraph and its neighbours as one detached range, started at most half a node
+/// before the selection so the read keeps the caret inside its bounded slice. `Range.Previous`/
+/// `Next` with `wdParagraph` (4) return the neighbouring paragraph, or a collapsed range at the
+/// story's edge, which extends nothing.
 fn paragraph_window(_document: &Object, selection: &Object) -> Result<Object, Issue> {
+    let anchor = u32::try_from(selection.integer("Start")?).unwrap_or(0);
     let current = paragraph_range(selection)?;
     let start = current.integer("Start")?;
     let end = current.integer("End")?;
@@ -177,6 +183,8 @@ fn paragraph_window(_document: &Object, selection: &Object) -> Result<Object, Is
     let next = current.call2_object("Next", WDPARAGRAPH, 1)?;
     let lo = u32::try_from(previous.integer("Start")?.min(start)).unwrap_or(0);
     let hi = u32::try_from(next.integer("End")?.max(end)).unwrap_or(0);
+    let before = (MAX_CONTENT_NODE_CHARS / 2) as u32;
+    let lo = lo.max(anchor.saturating_sub(before));
     // Duplicate the touched paragraph so `SetRange` stays in the selection's story: offsets on
     // `Document.Range` are body-story positions, where a header or footnote selection would
     // select unrelated body text.

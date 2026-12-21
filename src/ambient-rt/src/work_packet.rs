@@ -1,8 +1,8 @@
 //! The proactive look's one bounded context packet (T3, issue #503).
 //!
 //! A look is stateless on the judge side, so every round carries the whole picture it may speak
-//! about: the workspace identity, the target slice's version, a bounded Word slice (selection and
-//! the paragraph around the caret), the interval summary and the lines already said. Nothing here
+//! about: the workspace identity, the target slice's version, bounded live slices (the selection
+//! and the body around its anchor), the interval summary and the lines already said. Nothing here
 //! reads the OS or a model: the caller supplies the slices and this module only fences, redacts,
 //! truncates and prices them.
 //!
@@ -49,11 +49,11 @@ pub const MAX_NODES: usize = 20;
 /// and count caps; this is the packet's own promise, kept even if the digest's change.
 pub const MAX_PACKET_SPANS: usize = 4;
 
-/// A single non-selection node's character cap (a paragraph or a page slice).
+/// A single non-selection node's character cap (a body or a page slice).
 pub const MAX_NODE_CHARS: usize = 1_500;
 
 /// A selection's character cap: the part the user picked is the point of the look, so it may be
-/// longer than a surrounding paragraph, but not unbounded.
+/// longer than a surrounding body, but not unbounded.
 pub const MAX_SELECTION_CHARS: usize = 4_000;
 
 /// Where a slice came from (T3.3's `source`).
@@ -82,7 +82,7 @@ impl PacketSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SliceKind {
     Selection,
-    Paragraph,
+    Body,
     Page,
 }
 
@@ -90,7 +90,7 @@ impl SliceKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Selection => "selection",
-            Self::Paragraph => "paragraph",
+            Self::Body => "body",
             Self::Page => "page",
         }
     }
@@ -99,7 +99,7 @@ impl SliceKind {
     pub const fn char_cap(self) -> usize {
         match self {
             Self::Selection => MAX_SELECTION_CHARS,
-            Self::Paragraph | Self::Page => MAX_NODE_CHARS,
+            Self::Body | Self::Page => MAX_NODE_CHARS,
         }
     }
 }
@@ -166,9 +166,9 @@ pub struct WorkPacket {
     /// The interval's rendered summary (already bounded by the digest).
     pub interval: String,
     pub selection: Option<PacketSlice>,
-    /// The paragraph around the caret. The reader exposes the paragraph the selection touches;
-    /// a caller that can read neighbours adds a second slice of this kind.
-    pub local_window: Option<PacketSlice>,
+    /// The live reader's body text around the selection anchor (or the caret); a caller that
+    /// can read neighbours adds a second slice of this kind.
+    pub body: Option<PacketSlice>,
     /// The last lines the judge said, oldest first.
     pub said_recently: Vec<String>,
 }
@@ -240,8 +240,8 @@ impl WorkPacket {
         remaining -= header_tokens;
         parts.push(header);
 
-        // Bodies in priority order: the selection, the surrounding paragraph, the interval, then
-        // the earlier remarks. Each takes what it needs; what does not fit is shortened with a
+        // Bodies in priority order: the selection, the body around it, the interval, then the
+        // earlier remarks. Each takes what it needs; what does not fit is shortened with a
         // marker or left out, never sent over the limit.
         if let Some(slice) = &self.selection {
             match render_slice(slice, remaining) {
@@ -255,7 +255,7 @@ impl WorkPacket {
                 None => omitted += 1,
             }
         }
-        if let Some(slice) = &self.local_window {
+        if let Some(slice) = &self.body {
             match render_slice(slice, remaining) {
                 Some((block, was_truncated)) => {
                     // Charge the join newline this block will carry too, and never underflow.
@@ -528,10 +528,10 @@ mod tests {
                 PacketSource::Com,
                 "The selected paragraph says hello.",
             )),
-            local_window: Some(PacketSlice::new(
-                SliceKind::Paragraph,
+            body: Some(PacketSlice::new(
+                SliceKind::Body,
                 PacketSource::Com,
-                "The paragraph around the caret.",
+                "The body around the caret.",
             )),
             said_recently: vec!["an earlier remark".into()],
         }
@@ -546,7 +546,7 @@ mod tests {
         assert!(rendered.text.contains("title: Report.docx - Word"));
         assert!(rendered.text.contains("target: word/selection:0"));
         assert!(rendered.text.contains("The selected paragraph says hello."));
-        assert!(rendered.text.contains("The paragraph around the caret."));
+        assert!(rendered.text.contains("The body around the caret."));
         assert!(
             !rendered.text.contains("recent-actions"),
             "action kinds are not sent: {}",
@@ -687,10 +687,10 @@ mod tests {
             PacketSource::Com,
             "long text ".repeat(2_000),
         ));
-        packet.local_window = Some(PacketSlice::new(
-            SliceKind::Paragraph,
+        packet.body = Some(PacketSlice::new(
+            SliceKind::Body,
             PacketSource::Com,
-            "paragraph ".repeat(2_000),
+            "body ".repeat(2_000),
         ));
 
         for limit in [50, 200, 1_500, 3_000, 99_999] {
@@ -718,10 +718,10 @@ mod tests {
 
     #[test]
     fn freshness_and_source_are_part_of_the_fence_name_only() {
-        let mut slice = PacketSlice::new(SliceKind::Paragraph, PacketSource::Ax, "text");
+        let mut slice = PacketSlice::new(SliceKind::Body, PacketSource::Ax, "text");
         slice.freshness = Duration::from_millis(1_200);
         let block = render_slice(&slice, 200).expect("a block");
-        assert!(block.0.contains("source=\"paragraph-ax\""));
+        assert!(block.0.contains("source=\"body-ax\""));
     }
 
     #[test]

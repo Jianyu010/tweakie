@@ -2,8 +2,9 @@
 
 pub use crate::adapters::browser::{
     BROWSER_WORKSPACE_ID, BrowserWorkspaceRead, BrowserWorkspaceReader, LIVE_WORKSPACE_ID,
-    LiveTextChannel, LiveTextContentReader, LiveTextDocument, LiveTextRead, LiveTextSlice,
-    LiveTextTarget, MAX_LIVE_TEXT_NODE_CHARS, browser_document_id, live_text_cursor, live_text_ref,
+    LiveTextBodyRead, LiveTextBodySlice, LiveTextChannel, LiveTextContentReader, LiveTextDocument,
+    LiveTextRead, LiveTextSlice, LiveTextTarget, MAX_LIVE_TEXT_NODE_CHARS, browser_document_id,
+    live_text_cursor, live_text_ref,
 };
 pub use crate::adapters::notepad::{
     NOTEPAD_LINE_TEXT_CHARS, NOTEPAD_TIMEOUT, NotepadPositionProvider,
@@ -19,8 +20,9 @@ pub use crate::adapters::office::{
     OfficePositionProvider, excel_cursor, excel_ref,
 };
 pub use crate::adapters::word_live::content::{
-    MAX_CONTENT_NODE_CHARS, WordContentApplied, WordContentApply, WordContentEdit, WordContentRead,
-    WordContentReader, WordContentSlice, WordTarget, word_cursor, word_ref, wps_ref,
+    MAX_CONTENT_NODE_CHARS, WordBody, WordBodyRead, WordContentApplied, WordContentApply,
+    WordContentEdit, WordContentRead, WordContentReader, WordContentSlice, WordTarget, word_cursor,
+    word_ref, wps_ref,
 };
 pub use crate::adapters::word_live::edit::{
     WORD_WRITE_TIMEOUT, WordEdit, WordEditEffects, WordEditOutcome, WordEditReason,

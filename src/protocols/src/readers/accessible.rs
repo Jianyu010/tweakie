@@ -976,6 +976,7 @@ mod tests {
             story: 1,
             protected: false,
             read_only: true,
+            anchor: None,
         }
     }
 
