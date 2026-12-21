@@ -644,6 +644,23 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_look_interval_keeps_the_other_rules() {
+        let dir = std::env::temp_dir().join(format!("tweakie-625-pace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("rules.toml"),
+            "[proactive]\nlook-every-secs = 300\nbody-tokens = 600\n",
+        )
+        .unwrap();
+        let (loaded, note) = load_rules(&dir);
+        assert_eq!(loaded.proactive.look_every_secs, 600);
+        assert_eq!(loaded.proactive.body_tokens.tokens(), 600);
+        assert!(note.is_none(), "a migrated file is usable, not broken");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_legacy_deny_list_turns_the_matching_allow_switches_off() {
         let dir = std::env::temp_dir().join(format!("tweakie-417-migrate-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

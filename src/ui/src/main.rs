@@ -3921,7 +3921,6 @@ fn main() {
             commands::save_usage_rules,
             commands::advanced_state,
             commands::save_advanced_patch,
-            commands::open_rules_file,
             commands::set_remember_text,
             commands::set_text_span_settle,
         ])
@@ -4041,7 +4040,8 @@ fn main() {
             // list is edited.
             let text_sampler = TextSampler::new(driver.clone(), readers.clone(), recorder.clone())
                 .spawn(Cancel::default());
-            let companion = CompanionCoordinator::new();
+            let mut companion = CompanionCoordinator::new();
+            companion.set_rules(&rules.debounce, &rules.persona);
             let displayed_avatar = companion.avatar_rect();
             app.manage(App {
                 driver,

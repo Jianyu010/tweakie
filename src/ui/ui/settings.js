@@ -38,8 +38,7 @@ const UI = SettingsUI;
  * @typedef {{ enabled: boolean, lookEverySecs: number, bodyTokens: number,
  *   dialogueBodyTokens: number, textSpanTokens: number, textSpanKeep: number,
  *   textSpanSend: number, textSpanSettleSecs: number, digestSpanTokens: number,
- *   digestSpansPerCall: number,
- *   historyLooks: number, maxCallsPerHour: number, maxBubblesPerDay: number,
+ *   digestSpansPerCall: number, maxCallsPerHour: number, maxBubblesPerDay: number,
  *   dedupTopicMins: number, maxTokensPerHour: number, textFloorTokens: number,
  *   imageConsent: string, lookRefreshMs: number, tokensPerCall: number, looksPerHour: number,
  *   estimatedTokensPerHour: number, cappedTokensPerHour: number }} ProactiveSettings
@@ -64,9 +63,7 @@ const UI = SettingsUI;
  * @typedef {{ clearedHours: number, clearedCalls: number, issues: string[] }} UsageClearView
  * @typedef {{ key: string, rulesKey: string, label: string, value: number, default: number,
  *   min: number, max: number, unit: string, applies: string }} AdvancedField
- * @typedef {{ id: string, when: string, response: string, enabled: boolean }} ActivationRow
  * @typedef {{ budgets: AdvancedField[], debounce: AdvancedField[], persona: AdvancedField[],
- *   activation: ActivationRow[], rulesPath: string,
  *   rulesChangedOnDisk: boolean }} AdvancedState
  */
 
@@ -140,6 +137,8 @@ let pageTextForm = null;
 let recentActivityForm = null;
 /** @type {any} */
 let questionSendsForm = null;
+/** @type {any} */
+let panelRefreshForm = null;
 
 /* ---- Pages ---------------------------------------------------------------- */
 
@@ -392,6 +391,7 @@ async function refresh() {
   pageTextForm?.refresh(s.proactive);
   recentActivityForm?.refresh(s.proactive);
   questionSendsForm?.refresh(s.proactive);
+  panelRefreshForm?.refresh(s.proactive);
   renderActivityRetention(s);
   renderExportDir(s.exportDir);
   applyConsent(s.proactiveConsent);
@@ -1169,7 +1169,7 @@ let lastCustomPace = null;
 function syncPace() {
   const lookEvery = /** @type {HTMLInputElement} */ ($("p-look-every"));
   const value = Number(lookEvery.value);
-  const valid = Number.isInteger(value) && value >= 60 && value <= 3600;
+  const valid = Number.isInteger(value) && value >= 600 && value <= 3600;
   const preset = valid && PACE_PRESETS.includes(String(value));
   // Only a usable interval is worth restoring. A cleared or out-of-range field must not become
   // the value Custom brings back, or Custom would restore a draft that cannot be saved.
@@ -1318,22 +1318,6 @@ const USAGE_OUTCOMES = {
   error: ["usage.outcome.error", "error"],
   "over-budget": ["usage.outcome.over-budget", "over budget"],
 };
-const ACTIVATION_TRIGGERS = {
-  "mouse-move": ["activation.when.mouse-move", "Mouse move"],
-  "window-move": ["activation.when.window-move", "Window move"],
-  "typing-start": ["activation.when.typing-start", "Typing start"],
-  "selection-stable": ["activation.when.selection-stable", "Selection stable"],
-  "video-pause-or-seek": ["activation.when.video-pause-or-seek", "Video pause or seek"],
-  "error-dialog": ["activation.when.error-dialog", "Error dialog"],
-  hotkey: ["activation.when.hotkey", "Hotkey"],
-  explicit: ["activation.when.explicit", "Explicit"],
-};
-const ACTIVATION_RESPONSES = {
-  "mechanical-only": ["activation.response.mechanical-only", "Mechanical only"],
-  "session-or-animation": ["activation.response.session-or-animation", "Session or animation"],
-  "strong-trigger": ["activation.response.strong-trigger", "Strong trigger"],
-};
-
 /** @param {Record<string, [string, string]>} map @param {string} value */
 function mappedLabel(map, value) {
   const pair = map[value];
@@ -1692,53 +1676,6 @@ function renderAdvancedFields(id, fields) {
 }
 
 /**
- * Triggers are data: the file decides which rows exist and what they respond with. Only the
- * enable switch is editable here, so an unknown mapping cannot be invented from the page.
- * @param {ActivationRow[]} rows
- */
-function renderActivation(rows) {
-  const list = $("adv-activation");
-  if (rows.length === 0) {
-    list.replaceChildren(Object.assign(document.createElement("div"), {
-      className: "row status",
-      textContent: t("settings.advanced.no-activation", "No activation rows in the file."),
-    }));
-    return;
-  }
-  list.replaceChildren(...rows.map((row) => {
-    const label = document.createElement("label");
-    label.className = "row";
-    const text = document.createElement("span");
-    text.className = "row-text";
-    text.append(
-      Object.assign(document.createElement("span"), {
-        className: "row-title",
-        textContent: mappedLabel(ACTIVATION_TRIGGERS, row.when),
-      }),
-      Object.assign(document.createElement("span"), {
-        className: "row-desc",
-        textContent: `${mappedLabel(ACTIVATION_RESPONSES, row.response)} · ${row.id}`,
-      }),
-    );
-    const toggle = document.createElement("input");
-    toggle.type = "checkbox";
-    toggle.className = "switch";
-    toggle.setAttribute("role", "switch");
-    toggle.setAttribute(
-      "aria-label",
-      tf(t("settings.advanced.enable", "Enable {when}"), {
-        when: mappedLabel(ACTIVATION_TRIGGERS, row.when),
-      }),
-    );
-    toggle.checked = row.enabled;
-    toggle.dataset.activationId = row.id;
-    toggle.dataset.field = `activation-${row.id}`;
-    label.append(text, toggle);
-    return label;
-  }));
-}
-
-/**
  * Reads the tables into the page. Unsaved edits win over a plain load (F3): a navigation to the
  * page, or a response that arrives after typing began, must not wipe the draft. A Reload passes
  * `force` because the command has just adopted the file, so every card must adopt it too (F1).
@@ -1750,9 +1687,6 @@ async function loadAdvanced(force = false) {
     /** @type {AdvancedState} */
     const state = await invoke("advanced_state");
     advancedView = state;
-    const path = $("adv-path");
-    path.textContent = state.rulesPath;
-    path.title = state.rulesPath;
     // Each card renders only its own group and skips its own draft, so a dirty card neither
     // blocks the others from refreshing nor loses the edits it has not saved yet.
     for (const form of advancedForms) form.refresh(state, force);
@@ -1820,19 +1754,6 @@ function advancedValues(fields) {
     out[field.key] = wholeNumber(/** @type {HTMLInputElement} */ (input).value);
   }
   return out;
-}
-
-/** The enabled trigger ids, or an empty draft when the card has no rows. */
-function activationDraft() {
-  const toggles = document.querySelectorAll("#adv-activation input[data-activation-id]");
-  if (toggles.length === 0) return {};
-  /** @type {string[]} */
-  const activation = [];
-  for (const toggle of toggles) {
-    const input = /** @type {HTMLInputElement} */ (toggle);
-    if (input.checked) activation.push(/** @type {string} */ (input.dataset.activationId));
-  }
-  return { activation };
 }
 
 /** @param {AdvancedField[]} fields */
@@ -1907,6 +1828,17 @@ questionSendsForm = UI.form({
   },
   saved: () =>
     t("settings.model.question-sends.saved", "Saved. New questions use these values."),
+});
+
+panelRefreshForm = UI.form({
+  name: "panel-refresh",
+  root: $("panel-refresh-card"),
+  read: () => patchFromControls($("panel-refresh-card")),
+  save: (patch) => invoke("save_proactive_patch", { patch }),
+  apply: (/** @type {ProactiveState | ProactiveSettings} */ value) => {
+    fillFields($("panel-refresh-card"), "view" in value ? value.view : value);
+  },
+  saved: () => t("settings.chat.panel-refresh.saved", "Saved. Panel refreshes use this value."),
 });
 
 proactiveForm = UI.form({
@@ -2024,13 +1956,7 @@ advancedCardForm({
   read: () => ({ debounce: advancedValues(advancedView?.debounce) }),
   apply: (state) => renderAdvancedFields("adv-debounce", state.debounce),
   beforeSave: () => advancedProblems(advancedView?.debounce),
-});
-
-advancedCardForm({
-  name: "adv-activation",
-  card: "adv-activation-card",
-  read: activationDraft,
-  apply: (state) => renderActivation(state.activation),
+  saved: () => t("settings.advanced.saved", "Advanced settings saved and in effect."),
 });
 
 advancedCardForm({
@@ -2046,6 +1972,7 @@ advancedCardForm({
   },
   apply: (state) => renderAdvancedFields("adv-persona", state.persona),
   beforeSave: () => advancedProblems(advancedView?.persona),
+  saved: () => t("settings.advanced.saved", "Advanced settings saved and in effect."),
 });
 
 languageControl = UI.instant({
@@ -2378,23 +2305,6 @@ async function reloadRules() {
 }
 
 $("rules-reload").onclick = () => reloadRules();
-
-$("adv-open").onclick = async () => {
-  try {
-    await invoke("open_rules_file");
-    showStatus(
-      "adv-rules-status",
-      t("settings.advanced.opened", "Opened rules.toml in the default editor."),
-      "muted",
-    );
-  } catch (e) {
-    showStatus(
-      "adv-rules-status",
-      tf(t("settings.advanced.open-failed", "Could not open rules.toml: {error}"), { error: String(e) }),
-      "error",
-    );
-  }
-};
 
 /** @param {string} id @param {() => void} run */
 function onGroupReset(id, run) {

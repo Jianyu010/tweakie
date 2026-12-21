@@ -412,7 +412,11 @@ impl LookHost {
                 Poll::NotDue
             }
             Ok(digest) => {
-                let interval = digest.digest(input.ring_since, input.spans);
+                let limits = crate::digest::DigestLimits {
+                    max_spans: input.rules.digest_spans_per_call,
+                    span_tokens: input.rules.digest_span_tokens,
+                };
+                let interval = digest.digest(input.ring_since, input.spans, limits);
                 self.diagnostics.record_poll(
                     input.now,
                     PollReason::Due,

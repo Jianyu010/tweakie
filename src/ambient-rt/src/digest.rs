@@ -32,6 +32,23 @@ pub const MAX_EPISODES: usize = 20;
 pub const MAX_SPANS: usize = 2;
 /// Each excerpt costs at most this many estimated tokens (§4.2 `digest-span-tokens`).
 pub const SPAN_TOKENS: TextBudget = TextBudget::from_tokens(250);
+
+/// Per-look digest budgets from the `[proactive]` rules: the most excerpts one look carries
+/// (`digest-spans-per-call`) and each excerpt's estimated-token budget (`digest-span-tokens`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DigestLimits {
+    pub max_spans: usize,
+    pub span_tokens: TextBudget,
+}
+
+impl Default for DigestLimits {
+    fn default() -> Self {
+        Self {
+            max_spans: MAX_SPANS,
+            span_tokens: SPAN_TOKENS,
+        }
+    }
+}
 /// Longest window name rendered from an untrusted source.
 const MAX_UNTRUSTED_CHARS: usize = 200;
 /// Scrolls this close together on one display are one line (spec §4.2, same as the ask timeline).
@@ -77,7 +94,7 @@ pub struct SpanExcerpt {
     pub text: String,
     /// Characters in the source document, so "there is more here" survives the cut.
     pub total_chars: usize,
-    /// Whether the excerpt was cut to [`SPAN_TOKENS`].
+    /// Whether the excerpt was cut to the digest's span budget.
     pub truncated: bool,
 }
 
@@ -115,6 +132,27 @@ pub fn digest(
     spans: &[TextSpan],
     body_hash: Option<u64>,
 ) -> IntervalDigest {
+    digest_with_limits(
+        since,
+        at,
+        events,
+        ring_since,
+        spans,
+        body_hash,
+        DigestLimits::default(),
+    )
+}
+
+/// [`digest`] with the look's own span limits from the `[proactive]` rules.
+pub fn digest_with_limits(
+    since: SystemTime,
+    at: SystemTime,
+    events: &[AttentionEvent],
+    ring_since: SystemTime,
+    spans: &[TextSpan],
+    body_hash: Option<u64>,
+    limits: DigestLimits,
+) -> IntervalDigest {
     // A ring that starts after `at` covers nothing: the whole interval is the gap.
     let covered_from = since.max(ring_since).min(at);
     let gap =
@@ -143,7 +181,7 @@ pub fn digest(
         } else {
             Vec::new()
         },
-        spans: excerpts(since, at, spans, body_hash),
+        spans: excerpts(since, at, spans, body_hash, limits),
         coverage: Coverage {
             since,
             from: covered_from,
@@ -154,15 +192,21 @@ pub fn digest(
 }
 
 impl Digest {
-    /// The schedule's interval as the judge call reads it (§4.2).
-    pub fn digest(&self, ring_since: SystemTime, spans: &[TextSpan]) -> IntervalDigest {
-        digest(
+    /// The schedule's interval as the judge call reads it (§4.2), with the rules' span limits.
+    pub fn digest(
+        &self,
+        ring_since: SystemTime,
+        spans: &[TextSpan],
+        limits: DigestLimits,
+    ) -> IntervalDigest {
+        digest_with_limits(
             self.since,
             self.at,
             &self.events,
             ring_since,
             spans,
             self.body_hash,
+            limits,
         )
     }
 }
@@ -364,12 +408,13 @@ fn cap(episodes: Vec<Episode>) -> Vec<Episode> {
 }
 
 /// The text ring's bodies that appeared in this interval and are not the current body, newest
-/// [`MAX_SPANS`], kept in chronological order.
+/// `limits.max_spans`, kept in chronological order.
 fn excerpts(
     since: SystemTime,
     at: SystemTime,
     spans: &[TextSpan],
     body_hash: Option<u64>,
+    limits: DigestLimits,
 ) -> Vec<SpanExcerpt> {
     let mut out: Vec<SpanExcerpt> = spans
         .iter()
@@ -377,7 +422,7 @@ fn excerpts(
         .filter(|span| body_hash != Some(span.hash))
         .map(|span| {
             let line = one_line(&span.text, usize::MAX);
-            let (text, truncated) = excerpt(&line, span.anchor, SPAN_TOKENS.tokens());
+            let (text, truncated) = excerpt(&line, span.anchor, limits.span_tokens.tokens());
             SpanExcerpt {
                 at: span.at,
                 anchor: span.anchor,
@@ -387,8 +432,8 @@ fn excerpts(
             }
         })
         .collect();
-    if out.len() > MAX_SPANS {
-        out.drain(..out.len() - MAX_SPANS);
+    if out.len() > limits.max_spans {
+        out.drain(..out.len() - limits.max_spans);
     }
     out
 }
@@ -696,6 +741,60 @@ mod tests {
             vec!["the page the user left"],
             "a body seen at `since` was delivered with the previous interval"
         );
+    }
+
+    #[test]
+    fn the_digest_limits_rule_how_many_spans_and_how_much_text_a_look_carries() {
+        let spans = [
+            span(100, "alpha", 1),
+            span(200, "beta", 2),
+            span(300, "gamma", 3),
+        ];
+        let none = digest_with_limits(
+            t(0),
+            t(900),
+            &[],
+            t(0),
+            &spans,
+            None,
+            DigestLimits {
+                max_spans: 0,
+                ..DigestLimits::default()
+            },
+        );
+        assert!(
+            none.spans.is_empty(),
+            "0 spans keeps the digest to episodes"
+        );
+        let one = digest_with_limits(
+            t(0),
+            t(900),
+            &[],
+            t(0),
+            &spans,
+            None,
+            DigestLimits {
+                max_spans: 1,
+                ..DigestLimits::default()
+            },
+        );
+        assert_eq!(one.spans.len(), 1);
+        assert_eq!(one.spans[0].text, "gamma", "the newest span is kept");
+        let small = TextBudget::from_tokens(100);
+        let narrow = digest_with_limits(
+            t(0),
+            t(900),
+            &[],
+            t(0),
+            &[span(100, &"x".repeat(1_000), 1)],
+            None,
+            DigestLimits {
+                max_spans: 2,
+                span_tokens: small,
+            },
+        );
+        assert!(narrow.spans[0].truncated);
+        assert!(narrow.spans[0].text.chars().count() <= small.read_chars() + 1);
     }
 
     #[test]
