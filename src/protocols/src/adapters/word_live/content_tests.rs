@@ -31,6 +31,8 @@ struct FakeContentBackend {
     saved: Option<bool>,
     /// Reads fail once set, as a busy Word makes the post-write re-read fail.
     unreadable: AtomicBool,
+    /// One target fails while the others still read, as a window read can fail after a selection.
+    fail_target: Mutex<Option<WordTarget>>,
     calls: AtomicUsize,
     last: Mutex<Option<(WordTarget, Option<u32>)>>,
 }
@@ -53,6 +55,7 @@ impl FakeContentBackend {
             read_only: false,
             saved: Some(true),
             unreadable: AtomicBool::new(false),
+            fail_target: Mutex::new(None),
             calls: AtomicUsize::new(0),
             last: Mutex::new(None),
         })
@@ -85,7 +88,9 @@ impl WordContentBackend for FakeContentBackend {
         _: &common::Cancel,
     ) -> Result<Option<WordContentSnapshot>, Issue> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
-        if self.unreadable.load(Ordering::SeqCst) {
+        if self.unreadable.load(Ordering::SeqCst)
+            || *self.fail_target.lock().unwrap() == Some(target)
+        {
             return Err(Issue::new(IssueKind::Failed, "Word is busy"));
         }
         if let Some((at, delta)) = *self.shift_at.lock().unwrap()
@@ -398,6 +403,63 @@ fn a_body_read_keeps_raw_range_dedup_when_masking_changes_length() {
     assert_eq!(window.chunk_start, 120);
     assert!(body.selection_in_body);
     assert_eq!(selection.chunk_start - window.chunk_start, 17);
+    assert_eq!(window.anchor, Some(20));
+}
+
+#[test]
+fn a_body_anchor_is_placed_on_the_masked_full_node() {
+    let raw = format!(
+        "{} password=hunter2 {}ANCHOR{}",
+        "a".repeat(100),
+        "b".repeat(20),
+        "c".repeat(50)
+    );
+    let backend = FakeContentBackend::with(&raw);
+    let reader = WordContentReader::with_backend(backend.clone());
+    *backend.selection_bounds.lock().unwrap() = Some((258, 258));
+    let read = reader
+        .read_body(
+            &word_context(),
+            TextBudget::from_tokens(14),
+            true,
+            None,
+            &common::Cancel::default(),
+        )
+        .unwrap();
+    let WordBodyRead::Read(body) = read else {
+        panic!("a body read")
+    };
+    let window = body.body.expect("body");
+    assert_eq!(window.chunk_start, 120 + 110);
+    assert!(window.text.starts_with("[redacted] "));
+    assert_eq!(window.anchor, Some(31));
+    assert!(!window.text.contains("hunter2"));
+}
+
+#[test]
+fn a_body_read_keeps_the_selection_when_the_window_fails() {
+    let backend = FakeContentBackend::with("password=hunter2 SELECTED tail");
+    let reader = WordContentReader::with_backend(backend.clone());
+    *backend.selection_bounds.lock().unwrap() = Some((137, 145));
+    *backend.selection_text.lock().unwrap() = Some("SELECTED".into());
+    *backend.fail_target.lock().unwrap() = Some(WordTarget::ParagraphWindow);
+    let read = reader
+        .read_body(
+            &word_context(),
+            TextBudget::from_tokens(100),
+            true,
+            None,
+            &common::Cancel::default(),
+        )
+        .unwrap();
+    let WordBodyRead::Read(body) = read else {
+        panic!("a body read")
+    };
+    assert!(body.body.is_none());
+    assert!(!body.selection_in_body);
+    let selection = body.selection.expect("selection");
+    assert_eq!(selection.text, "SELECTED");
+    assert_eq!(selection.chunk_start, 137);
 }
 
 #[test]

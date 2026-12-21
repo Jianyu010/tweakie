@@ -842,88 +842,99 @@ impl WordContentReader {
         } else {
             WordTarget::Body
         };
-        let Some(snapshot) = self.fetch(window_target, None, deadline, cancel)? else {
-            return Ok(WordBodyRead::Empty);
-        };
-        let identity = document_identity(&snapshot.full_name, &snapshot.path_hint, &snapshot.name);
-        let document = WordDocument {
-            id: document_id_of(&snapshot.full_name, &snapshot.path_hint, &snapshot.name),
-            display_name: identity.display_name,
-            saved: snapshot.saved,
-        };
-        let Some((snapshot, raw_slice)) =
-            prepare_raw(snapshot, window_target, self.channel.label())?
-        else {
-            return Ok(WordBodyRead::Empty);
-        };
-        let RawSlice { raw, .. } = raw_slice;
-        let chars: Vec<char> = raw.chars().collect();
-        let anchor = if include_selection {
-            snapshot
-                .anchor
-                .and_then(|anchor| anchor.checked_sub(snapshot.from))
-                .and_then(|offset| char_offset_of_utf16(&raw, offset))
-                .map_or(0, |offset| offset as usize)
-                .min(chars.len())
-        } else {
-            0
-        };
-        let (start, end) = if include_selection {
-            window_around(&chars, anchor, body_tokens.tokens())
-        } else {
-            window_forward(&chars, 0, body_tokens.tokens())
-        };
-        let raw_window: String = chars[start..end].iter().collect();
-        let (masked_full, _) = redact::redact_secrets(&raw);
-        let masked_chars: Vec<char> = masked_full.chars().collect();
-        let masked_start = redact::masked_offset(&raw, masked_chars.len(), start);
-        let masked_end = redact::masked_offset(&raw, masked_chars.len(), end).max(masked_start);
-        let text: String = masked_chars[masked_start..masked_end].iter().collect();
-        let redacted = text != raw_window;
-        let truncated = start > 0 || end < chars.len();
-        let chunk_start = snapshot.from + utf16_units(&chars[..start]);
-        let chunk_end = snapshot.from + utf16_units(&chars[..end]);
-        let body_anchor = include_selection.then(|| {
-            let at = anchor.clamp(start, end) - start;
-            redact::masked_offset(&raw_window, text.chars().count(), at) as u32
-        });
-        let body = (!text.trim().is_empty()).then(|| {
-            let editable = self.channel == WordChannel::Word
-                && snapshot.story == edit::BODY_STORY
-                && !snapshot.protected
-                && !snapshot.read_only;
-            WordContentSlice {
-                document: document.clone(),
-                target: window_target,
-                start: snapshot.start,
-                end: snapshot.end,
-                chunk_start,
-                chunk_end,
-                text,
-                redacted,
-                hash: super::selection_hash(
-                    &document.id,
-                    &raw_window,
-                    chunk_start,
-                    chunk_end,
-                    truncated,
-                ),
-                editable,
-                protected: snapshot.protected,
-                read_only: snapshot.read_only,
-                next: None,
-                anchor: body_anchor,
+        let window = match self.fetch(window_target, None, deadline, cancel) {
+            Ok(Some(snapshot)) => {
+                let identity =
+                    document_identity(&snapshot.full_name, &snapshot.path_hint, &snapshot.name);
+                let document = WordDocument {
+                    id: document_id_of(&snapshot.full_name, &snapshot.path_hint, &snapshot.name),
+                    display_name: identity.display_name,
+                    saved: snapshot.saved,
+                };
+                match prepare_raw(snapshot, window_target, self.channel.label()) {
+                    Ok(Some((snapshot, raw_slice))) => Some((document, snapshot, raw_slice)),
+                    _ => None,
+                }
             }
-        });
+            _ => None,
+        };
+        let (document, body) = match window {
+            Some((document, snapshot, raw_slice)) => {
+                let RawSlice { raw, .. } = raw_slice;
+                let chars: Vec<char> = raw.chars().collect();
+                let anchor = if include_selection {
+                    snapshot
+                        .anchor
+                        .and_then(|anchor| anchor.checked_sub(snapshot.from))
+                        .and_then(|offset| char_offset_of_utf16(&raw, offset))
+                        .map_or(0, |offset| offset as usize)
+                        .min(chars.len())
+                } else {
+                    0
+                };
+                let (start, end) = if include_selection {
+                    window_around(&chars, anchor, body_tokens.tokens())
+                } else {
+                    window_forward(&chars, 0, body_tokens.tokens())
+                };
+                let raw_window: String = chars[start..end].iter().collect();
+                let (masked_full, _) = redact::redact_secrets(&raw);
+                let masked_chars: Vec<char> = masked_full.chars().collect();
+                let masked_start = redact::masked_offset(&raw, masked_chars.len(), start);
+                let masked_end =
+                    redact::masked_offset(&raw, masked_chars.len(), end).max(masked_start);
+                let text: String = masked_chars[masked_start..masked_end].iter().collect();
+                let redacted = text != raw_window;
+                let truncated = start > 0 || end < chars.len();
+                let chunk_start = snapshot.from + utf16_units(&chars[..start]);
+                let chunk_end = snapshot.from + utf16_units(&chars[..end]);
+                let body_anchor = include_selection.then(|| {
+                    let at = redact::masked_offset(&raw, masked_chars.len(), anchor);
+                    at.saturating_sub(masked_start).min(text.chars().count()) as u32
+                });
+                let body = (!text.trim().is_empty()).then(|| {
+                    let editable = self.channel == WordChannel::Word
+                        && snapshot.story == edit::BODY_STORY
+                        && !snapshot.protected
+                        && !snapshot.read_only;
+                    WordContentSlice {
+                        document: document.clone(),
+                        target: window_target,
+                        start: snapshot.start,
+                        end: snapshot.end,
+                        chunk_start,
+                        chunk_end,
+                        text,
+                        redacted,
+                        hash: super::selection_hash(
+                            &document.id,
+                            &raw_window,
+                            chunk_start,
+                            chunk_end,
+                            truncated,
+                        ),
+                        editable,
+                        protected: snapshot.protected,
+                        read_only: snapshot.read_only,
+                        next: None,
+                        anchor: body_anchor,
+                    }
+                });
+                (document, body)
+            }
+            None => {
+                let Some(selection) = selection.as_ref() else {
+                    return Ok(WordBodyRead::Empty);
+                };
+                (selection.document.clone(), None)
+            }
+        };
         let selection_in_body = match (&selection, &body) {
             (Some(selection), Some(body)) if selection.next.is_none() => {
                 selection.chunk_start >= body.chunk_start && selection.chunk_end <= body.chunk_end
             }
             _ => false,
         };
-        if selection.is_none() && body.is_none() {
-            return Ok(WordBodyRead::Empty);
-        }
         Ok(WordBodyRead::Read(Box::new(WordBody {
             document,
             selection,
