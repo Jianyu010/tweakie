@@ -804,7 +804,7 @@ fn a_body_read_never_leaks_a_secret_split_at_the_window_edge() {
 
 #[test]
 fn a_body_read_does_not_mark_a_truncated_selection_as_in_body() {
-    let document = "x".repeat(2_000);
+    let document = "x".repeat(MAX_LIVE_TEXT_SELECTION_CHARS + 500);
     let (reader, _) = reader(text(Some(&document), &document));
     let found = body_read(reader.read_body(
         &chrome(),
@@ -815,6 +815,44 @@ fn a_body_read_does_not_mark_a_truncated_selection_as_in_body() {
     ));
     assert!(found.selection.as_ref().expect("selection").truncated);
     assert!(!found.selection_in_body);
+}
+
+#[test]
+fn a_body_read_keeps_a_selection_past_the_body_node_limit() {
+    let selection = "s".repeat(2_500);
+    let document = format!("{selection}TAIL");
+    let (reader, _) = reader(text(Some(&selection), &document));
+    let found = body_read(reader.read_body(
+        &chrome(),
+        TextBudget::from_tokens(100),
+        true,
+        None,
+        &Cancel::default(),
+    ));
+    let slice = found.selection.expect("selection");
+    assert_eq!(slice.text.chars().count(), selection.chars().count());
+    assert_eq!(slice.chunk_end - slice.chunk_start, 2_500);
+    assert!(!slice.truncated);
+}
+
+#[test]
+fn a_body_read_caps_a_selection_at_the_selection_limit() {
+    let selection = "s".repeat(MAX_LIVE_TEXT_SELECTION_CHARS + 10);
+    let (reader, _) = reader(text(Some(&selection), &selection));
+    let found = body_read(reader.read_body(
+        &chrome(),
+        TextBudget::from_tokens(100),
+        true,
+        None,
+        &Cancel::default(),
+    ));
+    let slice = found.selection.expect("selection");
+    assert_eq!(slice.text.chars().count(), MAX_LIVE_TEXT_SELECTION_CHARS);
+    assert_eq!(
+        slice.chunk_end - slice.chunk_start,
+        MAX_LIVE_TEXT_SELECTION_CHARS as u32
+    );
+    assert!(slice.truncated);
 }
 
 #[test]

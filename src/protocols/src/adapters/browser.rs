@@ -36,6 +36,10 @@ pub const LIVE_WORKSPACE_ID: &str = "live";
 /// The most characters one content node carries.
 pub const MAX_LIVE_TEXT_NODE_CHARS: usize = 1_500;
 
+/// The most characters a proactive selection slice carries: the look packet's selection cap
+/// (`MAX_SELECTION_CHARS` in ambient-rt's work_packet), longer than a surrounding body node.
+pub const MAX_LIVE_TEXT_SELECTION_CHARS: usize = 4_000;
+
 /// The most document characters one platform read fetches; pages page within it.
 const MAX_LIVE_TEXT_DOCUMENT_CHARS: u32 = 65_536;
 
@@ -831,7 +835,7 @@ fn selection_body_slice(fetch: &LiveTextFetch, anchor: Option<usize>) -> Option<
         return None;
     }
     let chars: Vec<char> = fetch.selection.chars().collect();
-    let end = chars.len().min(MAX_LIVE_TEXT_NODE_CHARS);
+    let end = chars.len().min(MAX_LIVE_TEXT_SELECTION_CHARS);
     let raw: String = chars[..end].iter().collect();
     let truncated = end < chars.len() || fetch.selection_truncated;
     let chunk_start = anchor.unwrap_or(0) as u32;
