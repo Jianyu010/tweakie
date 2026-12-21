@@ -3127,9 +3127,9 @@ fn start_companion_loop(app: AppHandle) {
                             )
                         };
                         if let Poll::Due(look) = polled {
-                            // The packet's identity and action kinds come from the ring the look
-                            // was scheduled from; the live slice is read by the worker after its
-                            // front re-check, not from this possibly stale copy.
+                            // The packet's identity comes from the ring the look was scheduled
+                            // from; the live slice is read by the worker after its front
+                            // re-check, not from this possibly stale copy.
                             let packet = proactive::PacketInput::from_ring(&ring.events, epoch);
                             look_generation = look_generation.wrapping_add(1).max(1);
                             look_running.store(look_generation, Ordering::Release);

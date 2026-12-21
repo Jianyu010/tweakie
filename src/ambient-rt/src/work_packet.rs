@@ -2,9 +2,9 @@
 //!
 //! A look is stateless on the judge side, so every round carries the whole picture it may speak
 //! about: the workspace identity, the target slice's version, a bounded Word slice (selection and
-//! the paragraph around the caret), the interval summary, the recent action kinds and the lines
-//! already said. Nothing here reads the OS or a model: the caller supplies the slices and this
-//! module only fences, redacts, truncates and prices them.
+//! the paragraph around the caret), the interval summary and the lines already said. Nothing here
+//! reads the OS or a model: the caller supplies the slices and this module only fences, redacts,
+//! truncates and prices them.
 //!
 //! The packet is a *rendered text* plus metadata. Every body that came from a document or the
 //! screen sits inside the same untrusted-data fence the context engine uses, so text that looks
@@ -18,9 +18,10 @@
 //! so an estimate that comes in short does not quietly widen what an hour may spend.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use common::redact::redact_secrets;
+use common::rfc3339_utc;
 use common::tokens::{char_quarters, text_tokens};
 use contracts::TargetVersion;
 
@@ -54,9 +55,6 @@ pub const MAX_NODE_CHARS: usize = 1_500;
 /// A selection's character cap: the part the user picked is the point of the look, so it may be
 /// longer than a surrounding paragraph, but not unbounded.
 pub const MAX_SELECTION_CHARS: usize = 4_000;
-
-/// How many recent action kinds the packet names.
-pub const MAX_RECENT_ACTIONS: usize = 8;
 
 /// Where a slice came from (T3.3's `source`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,9 +154,12 @@ pub fn workspace_kind(app: &str) -> Option<String> {
 /// Everything one look may carry. The said-recently lines travel in this packet and reach the
 /// judge through the rendered digest; the caller clears the separate prompt field so they are
 /// stated once.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkPacket {
     pub epoch: u64,
+    /// When the look was taken, printed as the header's `now` so the model can place the digest's
+    /// absolute times against the present.
+    pub now: SystemTime,
     pub workspace: WorkspaceIdentity,
     /// The selection's version when it was read; a later read that differs voids the answer.
     pub target_version: Option<TargetVersion>,
@@ -168,10 +169,23 @@ pub struct WorkPacket {
     /// The paragraph around the caret. The reader exposes the paragraph the selection touches;
     /// a caller that can read neighbours adds a second slice of this kind.
     pub local_window: Option<PacketSlice>,
-    /// Action kinds only (click, scroll, focus change), newest last. No element text.
-    pub recent_actions: Vec<String>,
     /// The last lines the judge said, oldest first.
     pub said_recently: Vec<String>,
+}
+
+impl Default for WorkPacket {
+    fn default() -> Self {
+        Self {
+            epoch: 0,
+            now: SystemTime::UNIX_EPOCH,
+            workspace: WorkspaceIdentity::default(),
+            target_version: None,
+            interval: String::new(),
+            selection: None,
+            local_window: None,
+            said_recently: Vec::new(),
+        }
+    }
 }
 
 /// What a render produced: the text to send and the only numbers diagnostics may keep.
@@ -241,9 +255,9 @@ impl WorkPacket {
         remaining -= header_tokens;
         parts.push(header);
 
-        // Bodies in priority order: the selection, the surrounding paragraph, the interval, the
-        // earlier remarks, then the action kinds. Each takes what it needs; what does not fit is
-        // shortened with a marker or left out, never sent over the limit.
+        // Bodies in priority order: the selection, the surrounding paragraph, the interval, then
+        // the earlier remarks. Each takes what it needs; what does not fit is shortened with a
+        // marker or left out, never sent over the limit.
         if let Some(slice) = &self.selection {
             match render_slice(slice, remaining) {
                 Some((block, was_truncated)) => {
@@ -294,25 +308,6 @@ impl WorkPacket {
                 .join("\n");
             match render_bounded("said-recently", &body, MAX_NODE_CHARS, remaining) {
                 Some((block, was_truncated)) => {
-                    // Charge the join newline this block will carry too, and never underflow.
-                    remaining = remaining.saturating_sub(text_tokens(&block) + 1);
-                    truncated |= was_truncated;
-                    nodes += 1;
-                    parts.push(block);
-                }
-                None => omitted += 1,
-            }
-        }
-        if !self.recent_actions.is_empty() {
-            let body = self
-                .recent_actions
-                .iter()
-                .take(MAX_RECENT_ACTIONS)
-                .map(|action| format!("- {action}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            match render_bounded("recent-actions", &body, MAX_NODE_CHARS, remaining) {
-                Some((block, was_truncated)) => {
                     truncated |= was_truncated;
                     nodes += 1;
                     parts.push(block);
@@ -341,7 +336,11 @@ impl WorkPacket {
     }
 
     fn header(&self) -> String {
-        let mut lines = vec![format!("[packet]\nepoch: {}", self.epoch)];
+        let mut lines = vec![format!(
+            "[packet]\nepoch: {}\nnow: {}",
+            self.epoch,
+            rfc3339_utc(self.now)
+        )];
         // The window/document title is attacker-controlled, so the identity block is fenced as
         // untrusted data like a body: instruction-like text there must not read as a prompt line.
         let mut identity = Vec::new();
@@ -531,6 +530,7 @@ mod tests {
     fn packet() -> WorkPacket {
         WorkPacket {
             epoch: 7,
+            now: SystemTime::UNIX_EPOCH + Duration::from_secs(951_782_400),
             workspace: WorkspaceIdentity {
                 app: Some("WINWORD.EXE".into()),
                 kind: Some("word".into()),
@@ -548,7 +548,6 @@ mod tests {
                 PacketSource::Com,
                 "The paragraph around the caret.",
             )),
-            recent_actions: vec!["click".into(), "scroll".into()],
             said_recently: vec!["an earlier remark".into()],
         }
     }
@@ -557,15 +556,21 @@ mod tests {
     fn a_packet_carries_identity_slices_and_fences_every_body() {
         let rendered = packet().render();
         assert!(rendered.text.contains("epoch: 7"));
+        assert!(rendered.text.contains("now: 2000-02-29T00:00:00Z"));
         assert!(rendered.text.contains("app: WINWORD.EXE"));
         assert!(rendered.text.contains("title: Report.docx - Word"));
         assert!(rendered.text.contains("target: word/selection:0"));
         assert!(rendered.text.contains("The selected paragraph says hello."));
         assert!(rendered.text.contains("The paragraph around the caret."));
+        assert!(
+            !rendered.text.contains("recent-actions"),
+            "action kinds are not sent: {}",
+            rendered.text
+        );
         // Each body sits inside its own untrusted-data fence; the document id (a path) does not
         // travel.
-        assert_eq!(rendered.text.matches(UNTRUSTED_OPEN).count(), 6);
-        assert_eq!(rendered.text.matches(UNTRUSTED_CLOSE).count(), 6);
+        assert_eq!(rendered.text.matches(UNTRUSTED_OPEN).count(), 5);
+        assert_eq!(rendered.text.matches(UNTRUSTED_CLOSE).count(), 5);
         let open = rendered
             .text
             .find(&format!("{UNTRUSTED_OPEN}identity\">"))
@@ -586,7 +591,7 @@ mod tests {
             rendered.reservation,
             DEFAULT_INPUT_TOKENS + SYSTEM_TOKENS + MAX_OUTPUT_TOKENS
         );
-        assert_eq!(rendered.nodes, 5);
+        assert_eq!(rendered.nodes, 4);
         assert!(rendered.chars > 0);
         assert_ne!(rendered.hash, 0);
     }
