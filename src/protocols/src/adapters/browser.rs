@@ -16,9 +16,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::Cancel;
+use common::tokens::{unique_anchor, window_around, window_forward};
 use contracts::{
-    ContentAction, ContentKind, ContentSource, DocumentId, Issue, IssueKind, WorkspaceId,
-    WorkspaceInfo,
+    ContentAction, ContentKind, ContentSource, DocumentId, Issue, IssueKind, TextBudget,
+    WorkspaceId, WorkspaceInfo,
 };
 use driver::{DocumentText, DocumentTextMode, DocumentTextRequest, OsDriver, Platform};
 use sha1::{Digest, Sha1};
@@ -168,6 +169,37 @@ pub enum LiveTextRead {
     NotLive,
 }
 
+/// The selection and body slices one proactive read returns; both are already masked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveTextBodyRead {
+    pub channel: LiveTextChannel,
+    pub document: LiveTextDocument,
+    pub selection: Option<LiveTextBodySlice>,
+    pub body: Option<LiveTextBodySlice>,
+}
+
+/// One bounded slice of the selection or the body window around it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveTextBodySlice {
+    pub text: String,
+    pub redacted: bool,
+    /// `sha1:` of the raw slice, bounds and truncation flag; never of the masked text.
+    pub hash: String,
+    pub truncated: bool,
+    pub chunk_start: u32,
+    pub chunk_end: u32,
+}
+
+/// The fetched platform text before slicing.
+struct LiveTextFetch {
+    channel: LiveTextChannel,
+    document_id: String,
+    document: String,
+    document_truncated: bool,
+    selection: String,
+    selection_truncated: bool,
+}
+
 /// The platform read behind [`LiveTextContentReader`]. Implemented over the OS driver.
 pub(crate) trait DocumentTextBackend: Send + Sync {
     fn read(&self, request: &DocumentTextRequest) -> Result<Option<DocumentText>, Issue>;
@@ -222,12 +254,9 @@ impl LiveTextContentReader {
         let Some(channel) = Self::channel(context) else {
             return Ok(LiveTextRead::NotLive);
         };
-        let Some(document_id) = live_text_document_id(context, channel) else {
+        if live_text_document_id(context, channel).is_none() || context.live.is_none() {
             return Ok(LiveTextRead::NotLive);
-        };
-        let Some(live) = context.live.as_ref() else {
-            return Ok(LiveTextRead::NotLive);
-        };
+        }
         let mut selected = target.unwrap_or(LiveTextTarget::Selection);
         let mut from = None;
         let mut reference_fingerprint = None;
@@ -284,6 +313,134 @@ impl LiveTextContentReader {
             selected = parsed;
             from = Some(position);
         }
+        let Some(fetch) = self.fetch(context, deadline, cancel)? else {
+            return Ok(LiveTextRead::NotLive);
+        };
+        // A selection ref must detect a changed selection on the same page, so the selection's
+        // own text is the fingerprint; a page ref uses the page's bounded text. Both cover the
+        // truncation flag, so extending a target past the driver bound still invalidates a ref.
+        let fingerprint = match selected {
+            LiveTextTarget::Selection => {
+                selection_fingerprint(&fetch.selection, fetch.selection_truncated)
+            }
+            LiveTextTarget::Page => page_fingerprint(&fetch.document, fetch.document_truncated),
+        };
+        if let Some(expected) = reference_fingerprint
+            && expected != fingerprint
+        {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                "the target changed since that ref was read; read again without a ref",
+            ));
+        }
+        if let Some(expected) = cursor_fingerprint
+            && expected != fingerprint
+        {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                "the cursor's target changed since that read; read again without it",
+            ));
+        }
+        if let Some(position) = cursor_position
+            && !self.was_issued(&fingerprint, selected, position)
+        {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                "the cursor's position was not one content.read returned; read again without it",
+            ));
+        }
+        if reference_start.is_some() && reference_start != Some(from.unwrap_or_default()) {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                "the ref and cursor name different positions; read again without them",
+            ));
+        }
+        let raw_target = match selected {
+            LiveTextTarget::Selection => fetch.selection.clone(),
+            LiveTextTarget::Page => fetch.document.clone(),
+        };
+        if raw_target.trim().is_empty() {
+            return if selected == LiveTextTarget::Selection {
+                Ok(LiveTextRead::Empty)
+            } else {
+                Err(unsupported(
+                    "the captured window exposed no readable text; nothing was read",
+                ))
+            };
+        }
+        let characters: Vec<char> = raw_target.chars().collect();
+        let total_chars = characters.len() as u32;
+        let start = from.unwrap_or_default();
+        if start > total_chars {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                "the position is past the end of the target; read again without a cursor",
+            ));
+        }
+        let end = (start as usize + MAX_LIVE_TEXT_NODE_CHARS).min(characters.len());
+        let mut raw: String = characters[start as usize..end].iter().collect();
+        let continues = end < characters.len();
+        let at_platform_bound = !continues
+            && match selected {
+                LiveTextTarget::Selection => fetch.selection_truncated,
+                LiveTextTarget::Page => fetch.document_truncated,
+            };
+        let truncated = at_platform_bound;
+        if truncated {
+            raw.push_str(&format!(
+                "\n[truncated at {MAX_LIVE_TEXT_DOCUMENT_CHARS} characters]"
+            ));
+        }
+        let next = continues.then_some(end as u32);
+        let (masked, redacted) = common::redact::redact_secrets(&raw);
+        let hash = slice_hash(
+            &fetch.document_id,
+            selected.as_str(),
+            start,
+            end as u32,
+            &raw,
+            truncated,
+        );
+        self.remember(&fingerprint, selected, start);
+        if let Some(next) = next {
+            self.remember(&fingerprint, selected, next);
+        }
+        let label = context_label(context);
+        Ok(LiveTextRead::Slice(Box::new(LiveTextSlice {
+            channel,
+            document: LiveTextDocument {
+                id: fetch.document_id,
+                label,
+            },
+            target: selected,
+            total_chars,
+            chunk_start: start,
+            chunk_end: end as u32,
+            text: masked,
+            redacted,
+            fingerprint: fingerprint.clone(),
+            hash,
+            truncated,
+            next,
+        })))
+    }
+
+    /// One platform document read: the captured window's text and selection, before any slicing.
+    fn fetch(
+        &self,
+        context: &ReaderContext,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<LiveTextFetch>, Issue> {
+        let Some(channel) = Self::channel(context) else {
+            return Ok(None);
+        };
+        let Some(document_id) = live_text_document_id(context, channel) else {
+            return Ok(None);
+        };
+        let Some(live) = context.live.as_ref() else {
+            return Ok(None);
+        };
         let request = DocumentTextRequest {
             expected_pid: live.pid,
             expected_window: live.window,
@@ -330,107 +487,48 @@ impl LiveTextContentReader {
                 ));
             }
         }
-        let document = text.document.unwrap_or_default();
-        let selection = text.selection.unwrap_or_default();
-        // A selection ref must detect a changed selection on the same page, so the selection's
-        // own text is the fingerprint; a page ref uses the page's bounded text. Both cover the
-        // truncation flag, so extending a target past the driver bound still invalidates a ref.
-        let fingerprint = match selected {
-            LiveTextTarget::Selection => {
-                selection_fingerprint(&selection, text.selection_truncated)
-            }
-            LiveTextTarget::Page => page_fingerprint(&document, text.document_truncated),
-        };
-        if let Some(expected) = reference_fingerprint
-            && expected != fingerprint
-        {
-            return Err(Issue::new(
-                IssueKind::Failed,
-                "the target changed since that ref was read; read again without a ref",
-            ));
-        }
-        if let Some(expected) = cursor_fingerprint
-            && expected != fingerprint
-        {
-            return Err(Issue::new(
-                IssueKind::Failed,
-                "the cursor's target changed since that read; read again without it",
-            ));
-        }
-        if let Some(position) = cursor_position
-            && !self.was_issued(&fingerprint, selected, position)
-        {
-            return Err(Issue::new(
-                IssueKind::Failed,
-                "the cursor's position was not one content.read returned; read again without it",
-            ));
-        }
-        if reference_start.is_some() && reference_start != Some(from.unwrap_or_default()) {
-            return Err(Issue::new(
-                IssueKind::Failed,
-                "the ref and cursor name different positions; read again without them",
-            ));
-        }
-        let raw_target = match selected {
-            LiveTextTarget::Selection => selection,
-            LiveTextTarget::Page => document.clone(),
-        };
-        if raw_target.trim().is_empty() {
-            return if selected == LiveTextTarget::Selection {
-                Ok(LiveTextRead::Empty)
-            } else {
-                Err(unsupported(
-                    "the captured window exposed no readable text; nothing was read",
-                ))
-            };
-        }
-        let characters: Vec<char> = raw_target.chars().collect();
-        let total_chars = characters.len() as u32;
-        let start = from.unwrap_or_default();
-        if start > total_chars {
-            return Err(Issue::new(
-                IssueKind::Failed,
-                "the position is past the end of the target; read again without a cursor",
-            ));
-        }
-        let end = (start as usize + MAX_LIVE_TEXT_NODE_CHARS).min(characters.len());
-        let mut raw: String = characters[start as usize..end].iter().collect();
-        let continues = end < characters.len();
-        let at_platform_bound = !continues
-            && match selected {
-                LiveTextTarget::Selection => text.selection_truncated,
-                LiveTextTarget::Page => text.document_truncated,
-            };
-        let truncated = at_platform_bound;
-        if truncated {
-            raw.push_str(&format!(
-                "\n[truncated at {MAX_LIVE_TEXT_DOCUMENT_CHARS} characters]"
-            ));
-        }
-        let next = continues.then_some(end as u32);
-        let (masked, redacted) = common::redact::redact_secrets(&raw);
-        let hash = slice_hash(&document_id, selected, start, end as u32, &raw, truncated);
-        self.remember(&fingerprint, selected, start);
-        if let Some(next) = next {
-            self.remember(&fingerprint, selected, next);
-        }
-        let label = context_label(context);
-        Ok(LiveTextRead::Slice(Box::new(LiveTextSlice {
+        Ok(Some(LiveTextFetch {
             channel,
+            document_id,
+            document: text.document.unwrap_or_default(),
+            document_truncated: text.document_truncated,
+            selection: text.selection.unwrap_or_default(),
+            selection_truncated: text.selection_truncated,
+        }))
+    }
+
+    /// Reads the selection and the body around it in one platform read for the proactive look.
+    /// Without `include_selection` the selected text is not read out and the body starts at the
+    /// document head. The body spends `budget` around a unique selection anchor (half before it,
+    /// the rest after it), capped to one node; text is masked like any read.
+    pub fn read_body(
+        &self,
+        context: &ReaderContext,
+        budget: TextBudget,
+        include_selection: bool,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<Box<LiveTextBodyRead>>, Issue> {
+        let Some(fetch) = self.fetch(context, deadline, cancel)? else {
+            return Ok(None);
+        };
+        let selection = include_selection
+            .then(|| selection_body_slice(&fetch))
+            .flatten();
+        let anchor = include_selection
+            .then(|| unique_anchor(&fetch.document, &fetch.selection))
+            .flatten();
+        let chars: Vec<char> = fetch.document.chars().collect();
+        let body =
+            (!fetch.document.trim().is_empty()).then(|| body_slice(&fetch, &chars, anchor, budget));
+        Ok(Some(Box::new(LiveTextBodyRead {
+            channel: fetch.channel,
             document: LiveTextDocument {
-                id: document_id,
-                label,
+                id: fetch.document_id,
+                label: context_label(context),
             },
-            target: selected,
-            total_chars,
-            chunk_start: start,
-            chunk_end: end as u32,
-            text: masked,
-            redacted,
-            fingerprint: fingerprint.clone(),
-            hash,
-            truncated,
-            next,
+            selection,
+            body,
         })))
     }
 
@@ -640,7 +738,7 @@ fn selection_fingerprint(selection: &str, truncated: bool) -> String {
 #[allow(clippy::too_many_arguments)]
 fn slice_hash(
     document_id: &str,
-    target: LiveTextTarget,
+    target: &str,
     chunk_start: u32,
     chunk_end: u32,
     raw: &str,
@@ -649,7 +747,7 @@ fn slice_hash(
     let mut hasher = Sha1::new();
     hasher.update(document_id.as_bytes());
     hasher.update([0]);
-    hasher.update(target.as_str().as_bytes());
+    hasher.update(target.as_bytes());
     hasher.update([0]);
     hasher.update(chunk_start.to_le_bytes());
     hasher.update(chunk_end.to_le_bytes());
@@ -708,6 +806,77 @@ fn url_origin(url: &str) -> Option<String> {
         scheme.to_ascii_lowercase(),
         host.to_ascii_lowercase()
     ))
+}
+
+fn selection_body_slice(fetch: &LiveTextFetch) -> Option<LiveTextBodySlice> {
+    if fetch.selection.trim().is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = fetch.selection.chars().collect();
+    let end = chars.len().min(MAX_LIVE_TEXT_NODE_CHARS);
+    let raw: String = chars[..end].iter().collect();
+    let truncated = end < chars.len() || fetch.selection_truncated;
+    let (text, redacted) = common::redact::redact_secrets(&raw);
+    Some(LiveTextBodySlice {
+        text,
+        redacted,
+        hash: slice_hash(
+            &fetch.document_id,
+            "selection",
+            0,
+            end as u32,
+            &raw,
+            truncated,
+        ),
+        truncated,
+        chunk_start: 0,
+        chunk_end: end as u32,
+    })
+}
+
+fn body_slice(
+    fetch: &LiveTextFetch,
+    chars: &[char],
+    anchor: Option<usize>,
+    budget: TextBudget,
+) -> LiveTextBodySlice {
+    let (start, end) = match anchor {
+        Some(at) => {
+            let (start, end) = window_around(chars, at, budget.tokens());
+            capped_around(start, end, at, MAX_LIVE_TEXT_NODE_CHARS)
+        }
+        None => {
+            let (start, end) = window_forward(chars, 0, budget.tokens());
+            (start, end.min(start + MAX_LIVE_TEXT_NODE_CHARS))
+        }
+    };
+    let raw: String = chars[start..end].iter().collect();
+    let truncated = start > 0 || end < chars.len() || fetch.document_truncated;
+    let (text, redacted) = common::redact::redact_secrets(&raw);
+    LiveTextBodySlice {
+        text,
+        redacted,
+        hash: slice_hash(
+            &fetch.document_id,
+            "body",
+            start as u32,
+            end as u32,
+            &raw,
+            truncated,
+        ),
+        truncated,
+        chunk_start: start as u32,
+        chunk_end: end as u32,
+    }
+}
+
+/// Caps a budgeted window to one node without dropping the anchor.
+fn capped_around(start: usize, end: usize, anchor: usize, max: usize) -> (usize, usize) {
+    if end - start <= max {
+        return (start, end);
+    }
+    let start = anchor.saturating_sub(max / 2).max(start).min(end - max);
+    (start, start + max)
 }
 
 fn unsupported(message: &'static str) -> Issue {

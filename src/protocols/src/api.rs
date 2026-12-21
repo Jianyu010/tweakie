@@ -2,8 +2,9 @@
 
 pub use crate::adapters::browser::{
     BROWSER_WORKSPACE_ID, BrowserWorkspaceRead, BrowserWorkspaceReader, LIVE_WORKSPACE_ID,
-    LiveTextChannel, LiveTextContentReader, LiveTextDocument, LiveTextRead, LiveTextSlice,
-    LiveTextTarget, MAX_LIVE_TEXT_NODE_CHARS, browser_document_id, live_text_cursor, live_text_ref,
+    LiveTextBodyRead, LiveTextBodySlice, LiveTextChannel, LiveTextContentReader, LiveTextDocument,
+    LiveTextRead, LiveTextSlice, LiveTextTarget, MAX_LIVE_TEXT_NODE_CHARS, browser_document_id,
+    live_text_cursor, live_text_ref,
 };
 pub use crate::adapters::notepad::{
     NOTEPAD_LINE_TEXT_CHARS, NOTEPAD_TIMEOUT, NotepadPositionProvider,

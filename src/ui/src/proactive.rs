@@ -15,15 +15,19 @@ use ambient_rt::api::{
     Route, SliceKind, WorkPacket, WorkspaceIdentity, reservation_for_limits, route, spoken_line,
     workspace_kind,
 };
+use common::tokens::{unique_anchor, window_around};
 use contracts::{
     AttentionEvent, AttentionEventKind, Budget, DocumentId, DraftPayload, Issue, OutputGrade,
-    TargetAnchor, TargetHash, TargetVersion, UsageMode, Verdict, WorkspaceId,
+    PrivacyPolicy, TargetAnchor, TargetHash, TargetVersion, TextBudget, UsageMode, Verdict,
+    WorkspaceId,
 };
+use driver::{OsDriver, Permission, PermissionState, PermissionStatus};
 use inference::api::{JudgeInput, StructuredAgent, judge as judge_call};
 use model_call::api::AgentProvider;
 use protocols::api::{
-    ReaderApp, ReaderContext, WORD_WORKSPACE_ID, WordContentRead, WordContentReader,
-    WordContentSlice, WordTarget,
+    LiveHandle, LiveTextBodyRead, LiveTextContentReader, ReaderApp, ReaderContext,
+    WORD_WORKSPACE_ID, WordContentRead, WordContentReader, WordContentSlice, WordTarget,
+    is_wps_writer,
 };
 use tauri::{AppHandle, Manager};
 
@@ -121,35 +125,50 @@ impl PacketInput {
     }
 }
 
-/// The packet for a due look: the interval summary, the identity and the live Word slice (the
-/// selection and the paragraph the caret touches), read now through the bounded reader. A
-/// non-Word front or a failed read contributes no slice: the packet says nothing it did not read.
-pub fn build_packet(look: &Look, input: &PacketInput) -> WorkPacket {
-    let reader = WordContentReader::new();
-    let context = reader_context(input);
+/// The live read behind one packet: the driver for the local live-text reader and the captured
+/// front as the readers see it. The caller has already checked the app allowlist, capture pause
+/// and policy revision, so a read here is only ever made for an allowed front.
+pub struct PacketRead<'a> {
+    pub driver: &'a Arc<dyn OsDriver>,
+    pub context: &'a ReaderContext,
+    pub body_tokens: TextBudget,
+    pub include_selection: bool,
+}
+
+/// What one live read found: the selection and the body around it, each with the version of the
+/// target it came from.
+#[derive(Clone, Default)]
+struct ContentRead {
+    selection: Option<(PacketSlice, TargetVersion)>,
+    body: Option<(PacketSlice, TargetVersion)>,
+}
+
+impl ContentRead {
+    fn is_empty(&self) -> bool {
+        self.selection.is_none() && self.body.is_none()
+    }
+}
+
+/// The packet for a due look: the interval summary, the identity and the live reader's selection
+/// and body around it, read now through the bounded local readers. A failed read or an app with
+/// no readable text contributes no slice: the packet says nothing it did not read.
+pub fn build_packet(look: &Look, input: &PacketInput, read: &PacketRead<'_>) -> WorkPacket {
     let cancel = Cancel::default();
     let deadline = Instant::now() + Duration::from_secs(2);
-    let selection = read_slice(
-        &reader,
-        &context,
-        WordTarget::Selection,
-        SliceKind::Selection,
-        deadline,
-        &cancel,
-    );
-    let local_window = read_slice(
-        &reader,
-        &context,
-        WordTarget::ParagraphWindow,
-        SliceKind::Paragraph,
-        deadline,
-        &cancel,
-    );
-    // The selection is what an edit would target, so its version is the packet's; the paragraph's
-    // stands in when the selection is empty.
-    let selection_version = selection.as_ref().map(|(_, version)| version.clone());
-    let window_version = local_window.as_ref().map(|(_, version)| version.clone());
-    let target_version = packet_target_version(&selection_version, &window_version);
+    let content = read_content(read, deadline, &cancel);
+    assemble_packet(look, input, content)
+}
+
+/// The packet from one already-read content pair: versions first (the selection's decides the
+/// target, the body's stands in for a bare caret), then a selection the body repeats is dropped.
+fn assemble_packet(look: &Look, input: &PacketInput, content: ContentRead) -> WorkPacket {
+    let selection_version = content
+        .selection
+        .as_ref()
+        .map(|(_, version)| version.clone());
+    let body_version = content.body.as_ref().map(|(_, version)| version.clone());
+    let target_version = packet_target_version(&selection_version, &body_version);
+    let content = without_repeated_selection(content);
     WorkPacket {
         epoch: input.epoch,
         now: Some(look.at),
@@ -160,48 +179,217 @@ pub fn build_packet(look: &Look, input: &PacketInput) -> WorkPacket {
         },
         target_version,
         interval: look.prompt.digest.clone(),
-        selection: selection.map(|(slice, _)| slice),
-        local_window: local_window.map(|(slice, _)| slice),
+        selection: content.selection.map(|(slice, _)| slice),
+        body: content.body.map(|(slice, _)| slice),
         said_recently: look.prompt.said_recently.clone(),
     }
 }
 
-fn reader_context(input: &PacketInput) -> ReaderContext {
-    ReaderContext {
-        app: input.app.as_ref().map(|id| ReaderApp {
-            id: Some(id.clone()),
-            name: None,
-            pid: None,
-            window_title: input.title.clone(),
-        }),
-        ..ReaderContext::default()
+/// The selection reads once when the body already carries it: the body is sliced around the
+/// selection anchor, so sending both would repeat the same text. The selection's version still
+/// decides the packet's target.
+fn without_repeated_selection(content: ContentRead) -> ContentRead {
+    let repeated = match (&content.selection, &content.body) {
+        (Some((selection, _)), Some((body, _))) => {
+            let needle = selection.text.trim();
+            !needle.is_empty() && body.text.contains(needle)
+        }
+        _ => false,
+    };
+    ContentRead {
+        selection: if repeated { None } else { content.selection },
+        body: content.body,
     }
 }
 
-fn read_slice(
+/// Reads the packet's content from local readers only: Word and WPS Writer over COM, else the
+/// live-text reader through UI Automation / Accessibility for any other allowed app. There is no
+/// fetch chain, web request or file read here. A password field focus, an Accessibility permission
+/// reported as denied, an empty selection or a failed read contributes nothing.
+fn read_content(read: &PacketRead<'_>, deadline: Instant, cancel: &Cancel) -> ContentRead {
+    let word = word_content(&WordContentReader::new(), read, deadline, cancel);
+    match word {
+        Some(content) if !content.is_empty() => return content,
+        // The front is a Word window served over COM: a Word dialog exposed as a text pattern is
+        // not the document the look was about, so it is not read through the live-text channel.
+        Some(_) => return ContentRead::default(),
+        None => {}
+    }
+    if is_wps_writer(read.context)
+        && let Some(content) =
+            word_content(&WordContentReader::wps_writer(), read, deadline, cancel)
+        && !content.is_empty()
+    {
+        return content;
+    }
+    if accessibility_denied(&**read.driver) {
+        return ContentRead::default();
+    }
+    read_live_text(read, deadline, cancel)
+}
+
+/// Reads the selection and the paragraph window through one Word/WPS COM reader. `None` when the
+/// front is not the app that channel serves; `Some` with an empty read when it is but nothing
+/// could be read.
+fn word_content(
     reader: &WordContentReader,
-    context: &ReaderContext,
-    target: WordTarget,
-    kind: SliceKind,
+    read: &PacketRead<'_>,
     deadline: Instant,
     cancel: &Cancel,
-) -> Option<(PacketSlice, TargetVersion)> {
-    match reader.read(context, Some(target), None, None, Some(deadline), cancel) {
-        Ok(WordContentRead::Slice(slice)) => {
-            if slice.text.trim().is_empty() {
-                return None;
-            }
-            let version = version_of(&slice);
-            let mut packet_slice = PacketSlice::new(kind, PacketSource::Com, slice.text);
-            packet_slice.hash = Some(slice.hash);
-            // The reader caps one slice and names the rest through `next`; the packet says so
-            // instead of letting the cut pass as the whole target.
-            packet_slice.truncated = slice.next.is_some();
-            Some((packet_slice, version))
-        }
-        // Empty, no document, not Word or a failed read: the packet carries no slice rather than
-        // inventing one.
+) -> Option<ContentRead> {
+    let context = read.context;
+    let selection_result = if read.include_selection {
+        Some(reader.read(
+            context,
+            Some(WordTarget::Selection),
+            None,
+            None,
+            Some(deadline),
+            cancel,
+        ))
+    } else {
+        None
+    };
+    // `NotWord` is answered before any live call, so a selection read that says so means the
+    // front is not this channel; without a selection read the window read is the one that does.
+    if matches!(selection_result, Some(Ok(WordContentRead::NotWord))) {
+        return None;
+    }
+    let window_result = reader.read(
+        context,
+        Some(WordTarget::ParagraphWindow),
+        None,
+        None,
+        Some(deadline),
+        cancel,
+    );
+    if selection_result.is_none() && matches!(window_result, Ok(WordContentRead::NotWord)) {
+        return None;
+    }
+    let selection = match selection_result {
+        Some(Ok(WordContentRead::Slice(slice))) if !slice.text.trim().is_empty() => Some(slice),
         _ => None,
+    };
+    let window = match window_result {
+        Ok(WordContentRead::Slice(slice)) if !slice.text.trim().is_empty() => Some(slice),
+        _ => None,
+    };
+    Some(word_content_from_slices(
+        selection,
+        window,
+        read.body_tokens,
+    ))
+}
+
+fn word_content_from_slices(
+    selection: Option<WordContentSlice>,
+    window: Option<WordContentSlice>,
+    body_tokens: TextBudget,
+) -> ContentRead {
+    let selection_text = selection.as_ref().map(|slice| slice.text.clone());
+    let selection = selection.map(|slice| {
+        let version = version_of(&slice);
+        let mut packet_slice =
+            PacketSlice::new(SliceKind::Selection, PacketSource::Com, slice.text);
+        packet_slice.hash = Some(slice.hash);
+        packet_slice.truncated = slice.next.is_some();
+        (packet_slice, version)
+    });
+    let body = window.map(|slice| {
+        let version = version_of(&slice);
+        let chars: Vec<char> = slice.text.chars().collect();
+        // The COM window is centred on the caret, so the middle of the window stands in for a
+        // bare caret; with a selection, its unique occurrence in the window is the anchor.
+        let anchor = selection_text
+            .as_deref()
+            .and_then(|text| unique_anchor(&slice.text, text))
+            .unwrap_or(chars.len() / 2);
+        let (start, end) = window_around(&chars, anchor, body_tokens.tokens());
+        let text: String = chars[start..end].iter().collect();
+        let mut packet_slice = PacketSlice::new(SliceKind::Body, PacketSource::Com, text);
+        packet_slice.hash = Some(slice.hash);
+        // The reader caps one slice and names the rest through `next`; a packet window cut by
+        // the body budget says so too instead of letting the cut pass as the whole body.
+        packet_slice.truncated = slice.next.is_some() || start > 0 || end < chars.len();
+        (packet_slice, version)
+    });
+    ContentRead { selection, body }
+}
+
+fn read_live_text(read: &PacketRead<'_>, deadline: Instant, cancel: &Cancel) -> ContentRead {
+    let reader = LiveTextContentReader::new(Arc::clone(read.driver));
+    match reader.read_body(
+        read.context,
+        read.body_tokens,
+        read.include_selection,
+        Some(deadline),
+        cancel,
+    ) {
+        Ok(Some(found)) => live_content(*found),
+        _ => ContentRead::default(),
+    }
+}
+
+fn live_content(found: LiveTextBodyRead) -> ContentRead {
+    let LiveTextBodyRead {
+        channel,
+        document,
+        selection,
+        body,
+    } = found;
+    let workspace_id = WorkspaceId(channel.workspace_id().into());
+    let document_id = DocumentId(document.id);
+    let version = |hash: &str, anchor: String| TargetVersion {
+        workspace_id: workspace_id.clone(),
+        document_id: document_id.clone(),
+        target_anchor: TargetAnchor(anchor),
+        target_hash: TargetHash(hash.to_owned()),
+    };
+    let selection = selection.map(|slice| {
+        let version = version(&slice.hash, format!("selection:{}", slice.chunk_start));
+        let mut packet_slice = PacketSlice::new(SliceKind::Selection, PacketSource::Ax, slice.text);
+        packet_slice.hash = Some(slice.hash);
+        packet_slice.truncated = slice.truncated;
+        (packet_slice, version)
+    });
+    let body = body.map(|slice| {
+        let version = version(&slice.hash, format!("body:{}", slice.chunk_start));
+        let mut packet_slice = PacketSlice::new(SliceKind::Body, PacketSource::Ax, slice.text);
+        packet_slice.hash = Some(slice.hash);
+        packet_slice.truncated = slice.truncated;
+        (packet_slice, version)
+    });
+    ContentRead { selection, body }
+}
+
+/// Whether the OS reports Accessibility denied: the live-text reader reads through the
+/// accessibility tree, so it is skipped then, matching the ask path's permission gate.
+fn accessibility_denied(driver: &dyn OsDriver) -> bool {
+    permission_is_denied(&driver.permissions(), Permission::Accessibility)
+}
+
+fn permission_is_denied(statuses: &[PermissionStatus], permission: Permission) -> bool {
+    statuses
+        .iter()
+        .any(|status| status.permission == permission && status.state == PermissionState::Denied)
+}
+
+/// The captured front as the readers see it: the identity the front re-check authorized, with a
+/// live handle bound to its process and window.
+fn reader_context(front: Option<&driver::FocusedApp>, driver: &dyn OsDriver) -> ReaderContext {
+    let Some(front) = front else {
+        return ReaderContext::default();
+    };
+    ReaderContext {
+        app: Some(ReaderApp {
+            id: front.id.clone(),
+            name: front.name.clone(),
+            pid: front.pid,
+            window_title: front.window_title.clone(),
+        }),
+        live: LiveHandle::capture(driver, front),
+        platform: driver.platform(),
+        ..ReaderContext::default()
     }
 }
 
@@ -214,40 +402,26 @@ fn version_of(slice: &WordContentSlice) -> TargetVersion {
     }
 }
 
-/// The version a packet names: the selection's, else the paragraph window's. Build and settle
-/// share this rule, so the settle-time re-read compares against the target the packet used.
+/// The version a packet names: the selection's, else the body's. Build and settle share this
+/// rule, so the settle-time re-read compares against the target the packet used.
 fn packet_target_version(
     selection: &Option<TargetVersion>,
-    window: &Option<TargetVersion>,
+    body: &Option<TargetVersion>,
 ) -> Option<TargetVersion> {
-    selection.clone().or_else(|| window.clone())
+    selection.clone().or_else(|| body.clone())
 }
 
 /// The version of the same target `build_packet` chose, for the settle-time check: the
-/// selection's, or the paragraph window's when there is no selection (a bare caret). `None` when
-/// neither can be read: a packet that named a version is then withheld as moved rather than
-/// shown against an unverified target.
-fn current_target_version(input: &PacketInput) -> Option<TargetVersion> {
-    let reader = WordContentReader::new();
-    let context = reader_context(input);
+/// selection's, or the body's when there is no selection (a bare caret). `None` when neither can
+/// be read: a packet that named a version is then withheld as moved rather than shown against an
+/// unverified target.
+fn current_target_version(read: &PacketRead<'_>) -> Option<TargetVersion> {
     let cancel = Cancel::default();
     let deadline = Instant::now() + Duration::from_secs(1);
-    let read = |target: WordTarget| match reader.read(
-        &context,
-        Some(target),
-        None,
-        None,
-        Some(deadline),
-        &cancel,
-    ) {
-        Ok(WordContentRead::Slice(slice)) if !slice.text.trim().is_empty() => {
-            Some(version_of(&slice))
-        }
-        _ => None,
-    };
-    let selection = read(WordTarget::Selection);
-    let window = read(WordTarget::ParagraphWindow);
-    packet_target_version(&selection, &window)
+    let content = read_content(read, deadline, &cancel);
+    let selection_version = content.selection.map(|(_, version)| version);
+    let body_version = content.body.map(|(_, version)| version);
+    packet_target_version(&selection_version, &body_version)
 }
 
 /// The judge call's time budget: the table's limit, but never past the packet's deadline. A look
@@ -431,11 +605,21 @@ pub fn spawn_look(
                 lock(&host).stop_look(look_at, LookStop::OverBudget);
                 return;
             };
-            // The packet is built here, after the front re-check, so the slice describes what is
-            // in front now rather than what the ring copied. It is fitted to the default input
-            // budget; a packet that cannot fit is not sent at all, and its reservation is
+            // The packet is built here, after the front re-check, so the slices describe what
+            // is in front now rather than what the ring copied. It is fitted to the default
+            // input budget; a packet that cannot fit is not sent at all, and its reservation is
             // released.
-            let built = build_packet(&look, &packet);
+            let context = reader_context(focused.as_ref(), &*state.driver);
+            // The ask path's privacy policy gates the selection: with `include_selection` off
+            // the selection is not read out and the body starts at the document head.
+            let include_selection = PrivacyPolicy::default().include_selection;
+            let read = PacketRead {
+                driver: &state.driver,
+                context: &context,
+                body_tokens: proactive_rules.body_tokens,
+                include_selection,
+            };
+            let built = build_packet(&look, &packet, &read);
             let rendered = built.render_for(output_limit);
             if rendered.over_budget {
                 eprintln!("tweakie: proactive look skipped: the packet did not fit its budget");
@@ -484,7 +668,7 @@ pub fn spawn_look(
             look.target_version = built.target_version.clone();
             look.reservation = Some(reservation);
             // The call's budget is clamped to the packet's remaining lifetime now, after the
-            // packet was built: building it is live Word work, and a budget computed before
+            // packet was built: building it is live read work, and a budget computed before
             // that could let the call outlive the data it reads.
             let remaining = look
                 .deadline
@@ -519,9 +703,9 @@ pub fn spawn_look(
             // settlement instant and epoch are taken: an answer about a selection the user has
             // since changed must not be shown at all, and a focus switch while the read ran is
             // caught by the epoch below rather than crossing the placement check with a stale
-            // one. The re-read is a live Word read, so it only runs for a verdict that will
-            // deliver text and only while the capture and the front still allow it: after a
-            // revocation, a lock or a switch away nothing may be read.
+            // one. The re-read is a live read through the same readers, so it only runs for a
+            // verdict that will deliver text and only while the capture and the front still
+            // allow it: after a revocation, a lock or a switch away nothing may be read.
             let channel = result.as_ref().ok().map_or(Route::Silent, route);
             let delivers = match channel {
                 Route::Silent => false,
@@ -537,7 +721,7 @@ pub fn spawn_look(
                         && capture_unchanged(&state, policy_revision)
                         && front_allowed(&state) =>
                 {
-                    current_target_version(&packet)
+                    current_target_version(&read)
                 }
                 _ => None,
             };
@@ -723,6 +907,7 @@ mod tests {
 
     use super::*;
     use inference::api::Inference;
+    use protocols::api::{LiveTextBodySlice, LiveTextChannel, LiveTextDocument};
 
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
@@ -840,7 +1025,7 @@ mod tests {
         assert_eq!(input.epoch, 3);
         assert_eq!(input.app.as_deref(), Some("notepad.exe"));
         assert_eq!(input.title.as_deref(), Some("Untitled - Notepad"));
-        let packet = build_packet(&look(), &input);
+        let packet = assemble_packet(&look(), &input, ContentRead::default());
         let rendered = packet.render();
         assert!(
             !rendered.text.contains("account"),
@@ -850,45 +1035,205 @@ mod tests {
     }
 
     #[test]
-    fn the_packet_version_prefers_the_selection_and_falls_back_to_the_window() {
+    fn the_packet_version_prefers_the_selection_and_falls_back_to_the_body() {
         let selection = TargetVersion {
             workspace_id: WorkspaceId("word".into()),
             document_id: DocumentId("doc".into()),
             target_anchor: TargetAnchor("selection:0".into()),
             target_hash: TargetHash("sha1:sel".into()),
         };
-        let window = TargetVersion {
-            target_anchor: TargetAnchor("paragraph:0".into()),
-            target_hash: TargetHash("sha1:win".into()),
+        let body = TargetVersion {
+            target_anchor: TargetAnchor("body:0".into()),
+            target_hash: TargetHash("sha1:body".into()),
             ..selection.clone()
         };
         assert_eq!(
-            packet_target_version(&Some(selection.clone()), &Some(window.clone())),
+            packet_target_version(&Some(selection.clone()), &Some(body.clone())),
             Some(selection.clone())
         );
         assert_eq!(
-            packet_target_version(&None, &Some(window.clone())),
-            Some(window),
-            "a bare caret is judged against the paragraph window"
+            packet_target_version(&None, &Some(body.clone())),
+            Some(body),
+            "a bare caret is judged against the body"
         );
         assert_eq!(packet_target_version(&None, &None), None);
     }
 
     #[test]
-    fn a_non_word_front_contributes_no_slice_and_no_version() {
+    fn an_empty_read_contributes_no_slice_and_no_version() {
         let input = PacketInput {
             epoch: 3,
             app: Some("notepad.exe".into()),
             title: Some("Untitled - Notepad".into()),
         };
-        let packet = build_packet(&look(), &input);
+        let packet = assemble_packet(&look(), &input, ContentRead::default());
         assert!(packet.selection.is_none());
-        assert!(packet.local_window.is_none());
+        assert!(packet.body.is_none());
         assert!(packet.target_version.is_none());
         assert_eq!(packet.workspace.kind, None);
         let rendered = packet.render();
         assert!(!rendered.over_budget);
         assert!(rendered.text.contains("the interval summary"));
+    }
+
+    fn version(anchor: &str, hash: &str) -> TargetVersion {
+        TargetVersion {
+            workspace_id: WorkspaceId("live".into()),
+            document_id: DocumentId("live:doc".into()),
+            target_anchor: TargetAnchor(anchor.into()),
+            target_hash: TargetHash(hash.into()),
+        }
+    }
+
+    fn slice(kind: SliceKind, source: PacketSource, text: &str) -> PacketSlice {
+        PacketSlice::new(kind, source, text)
+    }
+
+    #[test]
+    fn a_selection_the_body_already_carries_travels_once_and_still_sets_the_target() {
+        let selection = version("selection:0", "sha1:sel");
+        let body = version("body:0", "sha1:body");
+        let content = ContentRead {
+            selection: Some((
+                slice(SliceKind::Selection, PacketSource::Ax, "selected words"),
+                selection.clone(),
+            )),
+            body: Some((
+                slice(
+                    SliceKind::Body,
+                    PacketSource::Ax,
+                    "Before selected words after",
+                ),
+                body,
+            )),
+        };
+        let input = PacketInput {
+            epoch: 3,
+            app: Some("notepad.exe".into()),
+            title: Some("Notes - Notepad".into()),
+        };
+        let packet = assemble_packet(&look(), &input, content);
+        assert!(packet.selection.is_none());
+        assert!(packet.body.is_some());
+        assert_eq!(packet.target_version, Some(selection));
+        let rendered = packet.render();
+        assert_eq!(rendered.text.matches("selected words").count(), 1);
+        assert!(!rendered.text.contains("selection-ax"));
+        assert!(rendered.text.contains("body-ax"));
+    }
+
+    #[test]
+    fn a_selection_the_body_does_not_carry_travels_beside_it() {
+        let selection = version("selection:0", "sha1:sel");
+        let body = version("body:0", "sha1:body");
+        let content = ContentRead {
+            selection: Some((
+                slice(SliceKind::Selection, PacketSource::Com, "selected words"),
+                selection.clone(),
+            )),
+            body: Some((
+                slice(SliceKind::Body, PacketSource::Com, "other text"),
+                body,
+            )),
+        };
+        let input = PacketInput {
+            epoch: 3,
+            app: Some("WINWORD.EXE".into()),
+            title: Some("Report.docx - Word".into()),
+        };
+        let packet = assemble_packet(&look(), &input, content);
+        assert!(packet.selection.is_some());
+        assert!(packet.body.is_some());
+        assert_eq!(packet.target_version, Some(selection));
+        let rendered = packet.render();
+        assert!(rendered.text.contains("selection-com"));
+        assert!(rendered.text.contains("body-com"));
+    }
+
+    #[test]
+    fn a_live_read_versions_its_slices_under_the_channel_workspace() {
+        let body_slice = LiveTextBodySlice {
+            text: "the body window".into(),
+            redacted: false,
+            hash: "sha1:body".into(),
+            truncated: true,
+            chunk_start: 10,
+            chunk_end: 25,
+        };
+        let selection_slice = LiveTextBodySlice {
+            text: "selected".into(),
+            redacted: false,
+            hash: "sha1:sel".into(),
+            truncated: false,
+            chunk_start: 0,
+            chunk_end: 8,
+        };
+        let content = live_content(LiveTextBodyRead {
+            channel: LiveTextChannel::Generic,
+            document: LiveTextDocument {
+                id: "live:doc".into(),
+                label: Some("Notes - Notepad".into()),
+            },
+            selection: Some(selection_slice),
+            body: Some(body_slice),
+        });
+        let (selection_slice, selection_version) = content.selection.expect("selection");
+        assert_eq!(selection_slice.kind, SliceKind::Selection);
+        assert_eq!(selection_slice.source, PacketSource::Ax);
+        assert_eq!(selection_version.workspace_id.0, "live");
+        assert_eq!(selection_version.document_id.0, "live:doc");
+        assert_eq!(selection_version.target_anchor.0, "selection:0");
+        assert_eq!(selection_version.target_hash.0, "sha1:sel");
+        let (body_slice, body_version) = content.body.expect("body");
+        assert_eq!(body_slice.kind, SliceKind::Body);
+        assert_eq!(body_slice.source, PacketSource::Ax);
+        assert!(body_slice.truncated);
+        assert_eq!(body_slice.hash.as_deref(), Some("sha1:body"));
+        assert_eq!(body_version.target_anchor.0, "body:10");
+        assert_eq!(body_version.target_hash.0, "sha1:body");
+    }
+
+    #[test]
+    fn a_browser_live_read_keeps_the_web_workspace() {
+        let content = live_content(LiveTextBodyRead {
+            channel: LiveTextChannel::Web,
+            document: LiveTextDocument {
+                id: "web:doc".into(),
+                label: None,
+            },
+            selection: None,
+            body: Some(LiveTextBodySlice {
+                text: "page body".into(),
+                redacted: false,
+                hash: "sha1:body".into(),
+                truncated: false,
+                chunk_start: 0,
+                chunk_end: 9,
+            }),
+        });
+        let (_, body_version) = content.body.expect("body");
+        assert_eq!(body_version.workspace_id.0, "web");
+        assert_eq!(body_version.document_id.0, "web:doc");
+        assert_eq!(body_version.target_anchor.0, "body:0");
+        assert_eq!(body_version.target_hash.0, "sha1:body");
+    }
+
+    #[test]
+    fn a_denied_accessibility_permission_is_off() {
+        let status = |permission, state| driver::PermissionStatus { permission, state };
+        assert!(permission_is_denied(
+            &[status(Permission::Accessibility, PermissionState::Denied)],
+            Permission::Accessibility
+        ));
+        assert!(!permission_is_denied(
+            &[
+                status(Permission::Accessibility, PermissionState::Granted),
+                status(Permission::Accessibility, PermissionState::Unknown),
+                status(Permission::ScreenCapture, PermissionState::Denied),
+            ],
+            Permission::Accessibility
+        ));
+        assert!(!permission_is_denied(&[], Permission::Accessibility));
     }
 
     #[test]
