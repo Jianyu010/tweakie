@@ -289,6 +289,76 @@ fn wps_apps_are_recognized_by_executable_and_name() {
 }
 
 #[test]
+fn wps_office_12_module_is_taken_from_the_focused_document_name() {
+    let mut presentation = context(r"C:\Program Files\WPS Office\12\office6\wps.exe", None);
+    presentation.app.as_mut().unwrap().window_title = Some("deck.pptx - WPS Office".into());
+    assert_eq!(wps_app(&presentation), Some(WpsApp::Presentation));
+
+    let mut spreadsheet = context("wps.exe", None);
+    spreadsheet.app.as_mut().unwrap().window_title = Some("budget.xlsx - WPS Office".into());
+    assert_eq!(wps_app(&spreadsheet), Some(WpsApp::Spreadsheet));
+
+    let mut writer = context("wps.exe", None);
+    writer.app.as_mut().unwrap().window_title = Some("notes.docx - WPS Office".into());
+    assert_eq!(wps_app(&writer), Some(WpsApp::Writer));
+
+    let mut path_only = context("wps.exe", Some(r"C:\docs\slides.dps"));
+    path_only.app.as_mut().unwrap().window_title = None;
+    assert_eq!(wps_app(&path_only), Some(WpsApp::Presentation));
+}
+
+#[test]
+fn a_wps_writer_body_must_belong_to_the_focused_window_document() {
+    let mut writer = context("wps.exe", None);
+    writer.app.as_mut().unwrap().name = Some("WPS Office".into());
+    writer.app.as_mut().unwrap().window_title = Some("notes.docx - WPS Office".into());
+    assert!(wps_document_matches(
+        &writer,
+        r"C:\docs\notes.docx",
+        "notes.docx"
+    ));
+
+    let mut compat = writer.clone();
+    compat.app.as_mut().unwrap().window_title = Some("notes.docx [兼容模式] - WPS Office".into());
+    assert!(wps_document_matches(
+        &compat,
+        r"C:\docs\notes.docx",
+        "notes.docx"
+    ));
+
+    let mut unsaved = writer.clone();
+    unsaved.app.as_mut().unwrap().window_title = Some("文字文稿1 - WPS Office".into());
+    assert!(!wps_document_matches(
+        &unsaved,
+        r"C:\docs\notes.docx",
+        "notes.docx"
+    ));
+
+    let mut presentation = writer.clone();
+    presentation.app.as_mut().unwrap().window_title = Some("deck.pptx - WPS Office".into());
+    assert!(!wps_document_matches(
+        &presentation,
+        r"C:\docs\notes.docx",
+        "notes.docx"
+    ));
+
+    let mut titled = writer.clone();
+    titled.app.as_mut().unwrap().window_title = Some("report - final.docx - WPS Office".into());
+    assert!(!wps_document_matches(
+        &titled,
+        r"C:\docs\notes.docx",
+        "notes.docx"
+    ));
+
+    // A context that names no document cannot contradict the COM document.
+    assert!(wps_document_matches(
+        &context("wps.exe", None),
+        r"C:\docs\notes.docx",
+        "notes.docx"
+    ));
+}
+
+#[test]
 fn a_wps_app_on_another_platform_is_recognized_so_the_backend_can_report_unsupported() {
     let mut mac = context("wps.exe", None);
     mac.platform = Platform::MacOs;

@@ -22,7 +22,7 @@ use sha1::{Digest, Sha1};
 
 use super::super::live::{document_identity, fresh_guards, run_bounded};
 use super::super::office::{OfficeApp, office_app};
-use super::super::wps::{WpsApp, wps_app};
+use super::super::wps::{WpsApp, wps_app, wps_document_matches};
 use super::{WORD_LIVE_TIMEOUT, WordDocument, document_id_of, edit};
 use crate::readers::ReaderContext;
 
@@ -672,7 +672,7 @@ impl WordContentReader {
             from = Some(position);
         }
         let target = selected;
-        let snapshot = self.fetch(target, from, deadline, cancel)?;
+        let snapshot = self.fetch_checked(context, target, from, deadline, cancel)?;
         let Some(snapshot) = snapshot else {
             return Ok(WordContentRead::NoDocument);
         };
@@ -814,6 +814,31 @@ impl WordContentReader {
         )
     }
 
+    /// Refuses a WPS Writer snapshot that belongs to another document than the captured window
+    /// names: one `wps.exe` runs every module, so the Writer automation server can hold a
+    /// different document than the focused one.
+    fn fetch_checked(
+        &self,
+        context: &ReaderContext,
+        target: WordTarget,
+        from: Option<u32>,
+        deadline: Option<Instant>,
+        cancel: &common::Cancel,
+    ) -> Result<Option<WordContentSnapshot>, Issue> {
+        let snapshot = self.fetch(target, from, deadline, cancel)?;
+        if self.channel == WordChannel::WpsWriter
+            && let Some(snapshot) = &snapshot
+            && !wps_document_matches(context, &snapshot.full_name, &snapshot.name)
+        {
+            return Err(Issue::new(
+                IssueKind::Downgraded,
+                "the focused WPS window names a different document than the active WPS Writer \
+                 document; its text was not read",
+            ));
+        }
+        Ok(snapshot)
+    }
+
     /// Reads the selection and a body window for the proactive look. The body window is cut on
     /// the raw document around the caret within `budget`, or from the document head when the
     /// selection is withheld, and its text comes from the fully masked node so a secret split
@@ -850,7 +875,7 @@ impl WordContentReader {
         } else {
             WordTarget::Body
         };
-        let window = match self.fetch(window_target, None, deadline, cancel) {
+        let window = match self.fetch_checked(context, window_target, None, deadline, cancel) {
             Ok(Some(snapshot)) => {
                 let identity =
                     document_identity(&snapshot.full_name, &snapshot.path_hint, &snapshot.name);

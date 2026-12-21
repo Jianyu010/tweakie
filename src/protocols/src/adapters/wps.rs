@@ -460,7 +460,9 @@ pub(crate) fn wps_app(context: &ReaderContext) -> Option<WpsApp> {
     let id = context.app_id().unwrap_or_default().to_ascii_lowercase();
     let executable = id.rsplit(['\\', '/']).next().unwrap_or(&id);
     match executable {
-        "wps.exe" => return Some(WpsApp::Writer),
+        // WPS Office 12 runs Writer, Spreadsheet and Presentation through one `wps.exe` (the
+        // `/wps`, `/et` and `/wpp` switches), so the focused window's document names the module.
+        "wps.exe" => return Some(focused_document_module(context).unwrap_or(WpsApp::Writer)),
         "et.exe" => return Some(WpsApp::Spreadsheet),
         "wpp.exe" => return Some(WpsApp::Presentation),
         _ => {}
@@ -476,6 +478,157 @@ pub(crate) fn wps_app(context: &ReaderContext) -> Option<WpsApp> {
         "wps presentation" | "wps 演示" | "wps演示" => Some(WpsApp::Presentation),
         _ => None,
     }
+}
+
+/// The WPS module that owns the document named by the focused context: its document path, URL
+/// or window title. `None` when none of them names a supported WPS document.
+fn focused_document_module(context: &ReaderContext) -> Option<WpsApp> {
+    [
+        context.document_path.as_deref(),
+        context.url.as_deref(),
+        context
+            .app
+            .as_ref()
+            .and_then(|app| app.window_title.as_deref()),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(module_in_value)
+}
+
+/// The module of a document name, path or title. A title ends with ` - <app>` and a file name
+/// may itself contain ` - `, so the longest prefix before a separator is tried first.
+fn module_in_value(value: &str) -> Option<WpsApp> {
+    let value = value.trim().trim_matches('"');
+    if let Some(app) = module_of_file_name(value) {
+        return Some(app);
+    }
+    let mut end = value.len();
+    while let Some(index) = value[..end].rfind(" - ") {
+        if let Some(app) = module_of_file_name(value[..index].trim()) {
+            return Some(app);
+        }
+        end = index;
+    }
+    value.split_whitespace().find_map(|token| {
+        module_of_file_name(token.trim_matches(|character: char| {
+            matches!(
+                character,
+                '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | ':'
+            )
+        }))
+    })
+}
+
+fn module_of_file_name(name: &str) -> Option<WpsApp> {
+    let name = name.trim().trim_matches('"');
+    let path = name.split(['?', '#']).next().unwrap_or(name);
+    let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    let (_, extension) = file.rsplit_once('.')?;
+    match extension.to_ascii_lowercase().as_str() {
+        "doc" | "docx" | "docm" | "dot" | "dotx" | "dotm" | "wps" | "wpt" | "rtf" | "txt" => {
+            Some(WpsApp::Writer)
+        }
+        "xls" | "xlsx" | "xlsm" | "xlsb" | "xlt" | "xltx" | "xltm" | "et" | "ett" | "csv" => {
+            Some(WpsApp::Spreadsheet)
+        }
+        "ppt" | "pptx" | "pptm" | "pps" | "ppsx" | "ppsm" | "pot" | "potx" | "potm" | "dps"
+        | "dpt" => Some(WpsApp::Presentation),
+        _ => None,
+    }
+}
+
+/// The document name the focused window shows, from its document path or window title. A title
+/// is `<document> - <app>`; `None` when the context names no document (no path, and a title
+/// without the app suffix or a recognized document extension).
+pub(crate) fn focused_document_name(context: &ReaderContext) -> Option<String> {
+    if let Some(path) = context
+        .document_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    {
+        let name = path
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(path)
+            .trim_matches('"');
+        if !name.is_empty() {
+            return Some(name.to_owned());
+        }
+    }
+    let app = context.app.as_ref()?;
+    let title = app
+        .window_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())?
+        .trim_matches('"');
+    let app_name = app
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    if let Some(head) = app_name.and_then(|name| {
+        title
+            .strip_suffix(name)
+            .and_then(|head| head.strip_suffix(" - ").or_else(|| head.strip_suffix(" -")))
+    }) {
+        let name = head.trim();
+        if !name.is_empty() {
+            return Some(name.to_owned());
+        }
+    }
+    let mut end = title.len();
+    while let Some(index) = title[..end].rfind(" - ") {
+        let head = title[..index].trim();
+        if module_of_file_name(head).is_some() {
+            return Some(head.to_owned());
+        }
+        end = index;
+    }
+    None
+}
+
+/// Whether the active WPS Writer document is the one the focused window shows. A context that
+/// names no document cannot contradict the document and passes.
+pub(crate) fn wps_document_matches(context: &ReaderContext, full_name: &str, name: &str) -> bool {
+    let Some(focused) = focused_document_name(context) else {
+        return true;
+    };
+    let focused = normalize_document_name(&focused);
+    if focused.is_empty() {
+        return true;
+    }
+    let file_name = full_name
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(full_name)
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(full_name);
+    [name, file_name]
+        .into_iter()
+        .map(normalize_document_name)
+        .filter(|candidate| !candidate.is_empty())
+        .any(|candidate| same_document_name(&focused, &candidate))
+}
+
+fn normalize_document_name(name: &str) -> String {
+    name.trim()
+        .trim_matches('"')
+        .trim_matches('*')
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// A title may add a marker after the name (`[兼容模式]`, `*`); only a boundary character lets
+/// the tail be ignored, so `a.docx` never matches `a.docx.pptx`.
+fn same_document_name(focused: &str, document: &str) -> bool {
+    focused == document
+        || focused.strip_prefix(document).is_some_and(|rest| {
+            rest.starts_with(' ') || rest.starts_with('[') || rest.starts_with('(')
+        })
 }
 
 /// The process behind a focused WPS PDF view, when the context names one. The command line
