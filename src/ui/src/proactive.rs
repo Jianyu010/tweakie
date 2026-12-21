@@ -152,7 +152,7 @@ pub fn build_packet(look: &Look, input: &PacketInput) -> WorkPacket {
     let target_version = packet_target_version(&selection_version, &window_version);
     WorkPacket {
         epoch: input.epoch,
-        now: look.at,
+        now: Some(look.at),
         workspace: WorkspaceIdentity {
             app: input.app.clone(),
             kind: input.app.as_deref().and_then(workspace_kind),
@@ -818,8 +818,8 @@ mod tests {
                 kind: AttentionEventKind::FocusChanged {
                     display: Some(1),
                     display_since: None,
-                    app: Some("WINWORD.EXE".into()),
-                    window_title: Some("Report.docx - Word".into()),
+                    app: Some("notepad.exe".into()),
+                    window_title: Some("Untitled - Notepad".into()),
                 },
             },
             AttentionEvent {
@@ -838,8 +838,8 @@ mod tests {
         ];
         let input = PacketInput::from_ring(&events, 3);
         assert_eq!(input.epoch, 3);
-        assert_eq!(input.app.as_deref(), Some("WINWORD.EXE"));
-        assert_eq!(input.title.as_deref(), Some("Report.docx - Word"));
+        assert_eq!(input.app.as_deref(), Some("notepad.exe"));
+        assert_eq!(input.title.as_deref(), Some("Untitled - Notepad"));
         let packet = build_packet(&look(), &input);
         let rendered = packet.render();
         assert!(

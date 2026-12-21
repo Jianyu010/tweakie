@@ -154,12 +154,12 @@ pub fn workspace_kind(app: &str) -> Option<String> {
 /// Everything one look may carry. The said-recently lines travel in this packet and reach the
 /// judge through the rendered digest; the caller clears the separate prompt field so they are
 /// stated once.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkPacket {
     pub epoch: u64,
-    /// When the look was taken, printed as the header's `now` so the model can place the digest's
-    /// absolute times against the present.
-    pub now: SystemTime,
+    /// When the look was taken, printed as the header's `now` when present so the model can place
+    /// the digest's absolute times against the present.
+    pub now: Option<SystemTime>,
     pub workspace: WorkspaceIdentity,
     /// The selection's version when it was read; a later read that differs voids the answer.
     pub target_version: Option<TargetVersion>,
@@ -171,21 +171,6 @@ pub struct WorkPacket {
     pub local_window: Option<PacketSlice>,
     /// The last lines the judge said, oldest first.
     pub said_recently: Vec<String>,
-}
-
-impl Default for WorkPacket {
-    fn default() -> Self {
-        Self {
-            epoch: 0,
-            now: SystemTime::UNIX_EPOCH,
-            workspace: WorkspaceIdentity::default(),
-            target_version: None,
-            interval: String::new(),
-            selection: None,
-            local_window: None,
-            said_recently: Vec::new(),
-        }
-    }
 }
 
 /// What a render produced: the text to send and the only numbers diagnostics may keep.
@@ -336,11 +321,11 @@ impl WorkPacket {
     }
 
     fn header(&self) -> String {
-        let mut lines = vec![format!(
-            "[packet]\nepoch: {}\nnow: {}",
-            self.epoch,
-            rfc3339_utc(self.now)
-        )];
+        let mut head = format!("[packet]\nepoch: {}", self.epoch);
+        if let Some(now) = self.now {
+            head.push_str(&format!("\nnow: {}", rfc3339_utc(now)));
+        }
+        let mut lines = vec![head];
         // The window/document title is attacker-controlled, so the identity block is fenced as
         // untrusted data like a body: instruction-like text there must not read as a prompt line.
         let mut identity = Vec::new();
@@ -530,7 +515,7 @@ mod tests {
     fn packet() -> WorkPacket {
         WorkPacket {
             epoch: 7,
-            now: SystemTime::UNIX_EPOCH + Duration::from_secs(951_782_400),
+            now: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(951_782_400)),
             workspace: WorkspaceIdentity {
                 app: Some("WINWORD.EXE".into()),
                 kind: Some("word".into()),
@@ -594,6 +579,17 @@ mod tests {
         assert_eq!(rendered.nodes, 4);
         assert!(rendered.chars > 0);
         assert_ne!(rendered.hash, 0);
+    }
+
+    #[test]
+    fn a_packet_without_a_time_omits_the_now_line() {
+        let rendered = WorkPacket::default().render();
+        assert!(rendered.text.contains("epoch: 0"));
+        assert!(
+            !rendered.text.contains("now:"),
+            "no clock is claimed without a look time: {}",
+            rendered.text
+        );
     }
 
     #[test]
