@@ -21,7 +21,7 @@ use contracts::{
     PrivacyPolicy, TargetAnchor, TargetHash, TargetVersion, TextBudget, UsageMode, Verdict,
     WorkspaceId,
 };
-use driver::{OsDriver, Permission, PermissionState, PermissionStatus};
+use driver::{OsDriver, Permission, PermissionState, PermissionStatus, Platform};
 use inference::api::{JudgeInput, StructuredAgent, judge as judge_call};
 use model_call::api::AgentProvider;
 use protocols::api::{
@@ -207,20 +207,25 @@ fn without_repeated_selection(content: ContentRead) -> ContentRead {
 /// fetch chain, web request or file read here. A password field focus, an Accessibility permission
 /// reported as denied, an empty selection or a failed read contributes nothing.
 fn read_content(read: &PacketRead<'_>, deadline: Instant, cancel: &Cancel) -> ContentRead {
-    let word = word_content(&WordContentReader::new(), read, deadline, cancel);
-    match word {
-        Some(content) if !content.is_empty() => return content,
-        // The front is a Word window served over COM: a Word dialog exposed as a text pattern is
-        // not the document the look was about, so it is not read through the live-text channel.
-        Some(_) => return ContentRead::default(),
-        None => {}
-    }
-    if is_wps_writer(read.context)
-        && let Some(content) =
-            word_content(&WordContentReader::wps_writer(), read, deadline, cancel)
-        && !content.is_empty()
-    {
-        return content;
+    // The COM readers are Windows-only; on another platform the front is read through the
+    // live-text reader below.
+    if read.context.platform == Platform::Windows {
+        let word = word_content(&WordContentReader::new(), read, deadline, cancel);
+        match word {
+            Some(content) if !content.is_empty() => return content,
+            // The front is a Word window served over COM: a Word dialog exposed as a text
+            // pattern is not the document the look was about, so it is not read through the
+            // live-text channel.
+            Some(_) => return ContentRead::default(),
+            None => {}
+        }
+        if is_wps_writer(read.context)
+            && let Some(content) =
+                word_content(&WordContentReader::wps_writer(), read, deadline, cancel)
+            && !content.is_empty()
+        {
+            return content;
+        }
     }
     if accessibility_denied(&**read.driver) {
         return ContentRead::default();

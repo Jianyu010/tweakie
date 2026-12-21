@@ -6,8 +6,9 @@
 
   `ui::proactive` builds a packet from a `PacketRead` (the driver, the captured front's
   `ReaderContext`, the `proactive.body-tokens` budget and the privacy policy's `include_selection`).
-  Word stays on its COM reader; WPS Writer tries its COM reader and falls back to the live-text
-  reader; any other allowed app reads through `LiveTextContentReader::read_body`, which returns
+  On Windows, Word stays on its COM reader; WPS Writer tries its COM reader and falls back to
+  the live-text reader; any other allowed app (and any app on another platform) reads through
+  `LiveTextContentReader::read_body`, which returns
   the selection and a body window around a unique selection anchor (half the budget before it, the
   rest after it, capped to one node; the document head without a unique anchor or with the
   selection withheld). Word's COM paragraph window now starts at most half a node before the
