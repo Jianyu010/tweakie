@@ -148,19 +148,26 @@ pub fn window_around(chars: &[char], at: usize, tokens: usize) -> (usize, usize)
 }
 
 /// The character offset of `needle` in `text` when the trimmed needle occurs exactly once.
-/// `None` for an empty needle or when it occurs zero or several times: a repeated match does
-/// not name one anchor.
+/// `None` for an empty needle or when it occurs zero or several times, overlapping repeats
+/// included: a repeated match does not name one anchor.
 pub fn unique_anchor(text: &str, needle: &str) -> Option<usize> {
     let needle = needle.trim();
     if needle.is_empty() {
         return None;
     }
-    let mut matches = text.match_indices(needle);
-    let (at, _) = matches.next()?;
-    if matches.next().is_some() {
-        return None;
+    let mut found = None;
+    let mut search_from = 0;
+    while let Some(offset) = text[search_from..].find(needle) {
+        let at = search_from + offset;
+        if found.is_some() {
+            return None;
+        }
+        found = Some(at);
+        // Advance one character past this match's start so an overlapping repeat is counted.
+        let step = text[at..].chars().next().map_or(1, char::len_utf8);
+        search_from = at + step;
     }
-    Some(text[..at].chars().count())
+    found.map(|at| text[..at].chars().count())
 }
 
 #[cfg(test)]
@@ -259,5 +266,8 @@ mod tests {
         assert_eq!(unique_anchor("中 before middle", "middle"), Some(9));
         assert_eq!(unique_anchor("before middle", "absent"), None);
         assert_eq!(unique_anchor("before middle", "   "), None);
+        // Overlapping repeats are more than one occurrence.
+        assert_eq!(unique_anchor("ababab", "abab"), None);
+        assert_eq!(unique_anchor("aaa", "aa"), None);
     }
 }

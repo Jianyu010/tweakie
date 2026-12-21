@@ -5289,6 +5289,7 @@ mod tests {
             protected: false,
             read_only: true,
             next: Some(9),
+            anchor: None,
         };
         let node = wps_content_node(slice);
         assert_eq!(node.actions, vec![ContentAction::Read]);

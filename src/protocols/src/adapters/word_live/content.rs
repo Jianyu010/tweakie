@@ -183,6 +183,9 @@ pub struct WordContentSnapshot {
     pub story: i32,
     pub protected: bool,
     pub read_only: bool,
+    /// The selection or caret start in document units for a window target, where the caller can
+    /// centre a narrower body window on it instead of guessing the slice midpoint.
+    pub anchor: Option<u32>,
 }
 
 /// One bounded slice of a target, ready to become a content node.
@@ -210,6 +213,9 @@ pub struct WordContentSlice {
     pub read_only: bool,
     /// Where the next slice starts, when the target continues.
     pub next: Option<u32>,
+    /// The selection or caret start as a character offset into `text`, when the backend reports
+    /// it inside this slice.
+    pub anchor: Option<u32>,
 }
 
 /// What one read found.
@@ -741,6 +747,11 @@ impl WordContentReader {
             .min(snapshot.end);
         let next = (chunk_end > snapshot.from && chunk_end < snapshot.end).then_some(chunk_end);
         let (text, redacted) = redact::redact_secrets(&raw);
+        let anchor = snapshot
+            .anchor
+            .and_then(|anchor| anchor.checked_sub(snapshot.from))
+            .and_then(|offset| char_offset_of_utf16(&raw, offset))
+            .map(|offset| masked_anchor_offset(&raw, &text, offset as usize));
         let hash =
             super::selection_hash(&document.id, &raw, snapshot.from, chunk_end, next.is_some());
         // WPS Writer is a read-only channel: its results never carry an edit capability.
@@ -783,6 +794,7 @@ impl WordContentReader {
             protected,
             read_only,
             next,
+            anchor,
         }))
     }
 
@@ -1321,6 +1333,35 @@ fn cut_at_node_bound(text: &str) -> String {
         head.truncate(begin);
     }
     head
+}
+
+/// The character offset in `text` for a UTF-16 `offset`; `None` past the end or inside a
+/// surrogate pair.
+fn char_offset_of_utf16(text: &str, offset: u32) -> Option<u32> {
+    let mut units = 0u32;
+    for (index, ch) in text.chars().enumerate() {
+        if units == offset {
+            return u32::try_from(index).ok();
+        }
+        if units > offset {
+            return None;
+        }
+        units += ch.len_utf16() as u32;
+    }
+    if units == offset {
+        u32::try_from(text.chars().count()).ok()
+    } else {
+        None
+    }
+}
+
+/// The character offset of a raw caret offset in the masked slice text: mask the prefix before
+/// the caret and count it, clamped when the caret falls inside a masked token.
+fn masked_anchor_offset(raw: &str, text: &str, anchor: usize) -> u32 {
+    let prefix: String = raw.chars().take(anchor).collect();
+    let (masked, _) = redact::redact_secrets(&prefix);
+    let offset = masked.chars().count();
+    u32::try_from(offset.min(text.chars().count())).unwrap_or(u32::MAX)
 }
 
 /// Whether the slice begins inside a private-key block: the lookback shows the block still open

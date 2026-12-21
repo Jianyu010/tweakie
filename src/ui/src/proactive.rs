@@ -15,7 +15,7 @@ use ambient_rt::api::{
     Route, SliceKind, WorkPacket, WorkspaceIdentity, reservation_for_limits, route, spoken_line,
     workspace_kind,
 };
-use common::tokens::{unique_anchor, window_around};
+use common::tokens::window_around;
 use contracts::{
     AttentionEvent, AttentionEventKind, Budget, DocumentId, DraftPayload, Issue, OutputGrade,
     PrivacyPolicy, TargetAnchor, TargetHash, TargetVersion, TextBudget, UsageMode, Verdict,
@@ -135,12 +135,22 @@ pub struct PacketRead<'a> {
     pub include_selection: bool,
 }
 
+/// Whether the selection may be read: the ask path's privacy policy gates it. No configurable
+/// `PrivacyPolicy` exists yet; the probe and ask readers use the default, so the look follows
+/// the same policy here and the choice has one place to change.
+fn include_selection() -> bool {
+    PrivacyPolicy::default().include_selection
+}
+
 /// What one live read found: the selection and the body around it, each with the version of the
 /// target it came from.
 #[derive(Clone, Default)]
 struct ContentRead {
     selection: Option<(PacketSlice, TargetVersion)>,
     body: Option<(PacketSlice, TargetVersion)>,
+    /// The reader proved the body window covers the selection's raw range, so the selection
+    /// would repeat text the body already carries.
+    selection_in_body: bool,
 }
 
 impl ContentRead {
@@ -185,20 +195,16 @@ fn assemble_packet(look: &Look, input: &PacketInput, content: ContentRead) -> Wo
     }
 }
 
-/// The selection reads once when the body already carries it: the body is sliced around the
-/// selection anchor, so sending both would repeat the same text. The selection's version still
-/// decides the packet's target.
+/// The selection reads once when the reader proved the body window covers its raw range: the
+/// body is sliced around the selection anchor, so sending both would repeat the same text. The
+/// check runs on raw ranges rather than masked text, because distinct secrets mask to the same
+/// token. The selection's version still decides the packet's target.
 fn without_repeated_selection(content: ContentRead) -> ContentRead {
-    let repeated = match (&content.selection, &content.body) {
-        (Some((selection, _)), Some((body, _))) => {
-            let needle = selection.text.trim();
-            !needle.is_empty() && body.text.contains(needle)
-        }
-        _ => false,
-    };
+    let repeated = content.selection.is_some() && content.selection_in_body;
     ContentRead {
         selection: if repeated { None } else { content.selection },
         body: content.body,
+        selection_in_body: false,
     }
 }
 
@@ -291,7 +297,12 @@ fn word_content_from_slices(
     window: Option<WordContentSlice>,
     body_tokens: TextBudget,
 ) -> ContentRead {
-    let selection_text = selection.as_ref().map(|slice| slice.text.clone());
+    // Only a whole selection slice names one document range; a truncated slice's range covers
+    // just the prefix it shows, so it is never dropped as repeated.
+    let selection_range = selection
+        .as_ref()
+        .filter(|slice| slice.next.is_none())
+        .map(|slice| (slice.chunk_start, slice.chunk_end));
     let selection = selection.map(|slice| {
         let version = version_of(&slice);
         let mut packet_slice =
@@ -300,16 +311,23 @@ fn word_content_from_slices(
         packet_slice.truncated = slice.next.is_some();
         (packet_slice, version)
     });
+    let mut selection_in_body = false;
     let body = window.map(|slice| {
         let version = version_of(&slice);
         let chars: Vec<char> = slice.text.chars().collect();
-        // The COM window is centred on the caret, so the middle of the window stands in for a
-        // bare caret; with a selection, its unique occurrence in the window is the anchor.
-        let anchor = selection_text
-            .as_deref()
-            .and_then(|text| unique_anchor(&slice.text, text))
-            .unwrap_or(chars.len() / 2);
+        // The reader reports the caret's character offset in the masked window; without it the
+        // window midpoint is the only estimate left.
+        let anchor = slice
+            .anchor
+            .map(|anchor| anchor as usize)
+            .unwrap_or(chars.len() / 2)
+            .min(chars.len());
         let (start, end) = window_around(&chars, anchor, body_tokens.tokens());
+        if let Some((from, to)) = selection_range {
+            let covered_start = slice.chunk_start + utf16_units(&chars[..start]);
+            let covered_end = slice.chunk_start + utf16_units(&chars[..end]);
+            selection_in_body = from >= covered_start && to <= covered_end;
+        }
         let text: String = chars[start..end].iter().collect();
         let mut packet_slice = PacketSlice::new(SliceKind::Body, PacketSource::Com, text);
         packet_slice.hash = Some(slice.hash);
@@ -318,7 +336,19 @@ fn word_content_from_slices(
         packet_slice.truncated = slice.next.is_some() || start > 0 || end < chars.len();
         (packet_slice, version)
     });
-    ContentRead { selection, body }
+    ContentRead {
+        selection,
+        body,
+        selection_in_body,
+    }
+}
+
+/// The UTF-16 units `chars` occupy, matching Word's document coordinates.
+fn utf16_units(chars: &[char]) -> u32 {
+    chars
+        .iter()
+        .map(|ch| ch.len_utf16() as u32)
+        .fold(0, u32::saturating_add)
 }
 
 fn read_live_text(read: &PacketRead<'_>, deadline: Instant, cancel: &Cancel) -> ContentRead {
@@ -341,6 +371,7 @@ fn live_content(found: LiveTextBodyRead) -> ContentRead {
         document,
         selection,
         body,
+        selection_in_body,
     } = found;
     let workspace_id = WorkspaceId(channel.workspace_id().into());
     let document_id = DocumentId(document.id);
@@ -364,7 +395,11 @@ fn live_content(found: LiveTextBodyRead) -> ContentRead {
         packet_slice.truncated = slice.truncated;
         (packet_slice, version)
     });
-    ContentRead { selection, body }
+    ContentRead {
+        selection,
+        body,
+        selection_in_body,
+    }
 }
 
 /// Whether the OS reports Accessibility denied: the live-text reader reads through the
@@ -615,14 +650,11 @@ pub fn spawn_look(
             // input budget; a packet that cannot fit is not sent at all, and its reservation is
             // released.
             let context = reader_context(focused.as_ref(), &*state.driver);
-            // The ask path's privacy policy gates the selection: with `include_selection` off
-            // the selection is not read out and the body starts at the document head.
-            let include_selection = PrivacyPolicy::default().include_selection;
             let read = PacketRead {
                 driver: &state.driver,
                 context: &context,
                 body_tokens: proactive_rules.body_tokens,
-                include_selection,
+                include_selection: include_selection(),
             };
             let built = build_packet(&look, &packet, &read);
             let rendered = built.render_for(output_limit);
@@ -1111,6 +1143,7 @@ mod tests {
                 ),
                 body,
             )),
+            selection_in_body: true,
         };
         let input = PacketInput {
             epoch: 3,
@@ -1140,6 +1173,7 @@ mod tests {
                 slice(SliceKind::Body, PacketSource::Com, "other text"),
                 body,
             )),
+            selection_in_body: false,
         };
         let input = PacketInput {
             epoch: 3,
@@ -1181,6 +1215,7 @@ mod tests {
             },
             selection: Some(selection_slice),
             body: Some(body_slice),
+            selection_in_body: false,
         });
         let (selection_slice, selection_version) = content.selection.expect("selection");
         assert_eq!(selection_slice.kind, SliceKind::Selection);
@@ -1215,6 +1250,7 @@ mod tests {
                 chunk_start: 0,
                 chunk_end: 9,
             }),
+            selection_in_body: false,
         });
         let (_, body_version) = content.body.expect("body");
         assert_eq!(body_version.workspace_id.0, "web");
@@ -1295,5 +1331,155 @@ mod tests {
             generation: 2,
         });
         assert_eq!(running.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_redacted_selection_the_body_does_not_cover_travels_beside_it() {
+        let content = ContentRead {
+            selection: Some((
+                slice(SliceKind::Selection, PacketSource::Ax, "[redacted token]"),
+                version("selection:0", "sha1:sel"),
+            )),
+            body: Some((
+                slice(
+                    SliceKind::Body,
+                    PacketSource::Ax,
+                    "other [redacted token] text",
+                ),
+                version("body:0", "sha1:body"),
+            )),
+            selection_in_body: false,
+        };
+        let input = PacketInput {
+            epoch: 3,
+            app: Some("notepad.exe".into()),
+            title: None,
+        };
+        let packet = assemble_packet(&look(), &input, content);
+        assert!(
+            packet.selection.is_some(),
+            "the body carries another secret"
+        );
+        let rendered = packet.render();
+        assert!(rendered.text.contains("selection-ax"));
+        assert!(rendered.text.contains("body-ax"));
+    }
+
+    fn word_slice(
+        target: WordTarget,
+        text: &str,
+        chunk_start: u32,
+        chunk_end: u32,
+        anchor: Option<u32>,
+        next: Option<u32>,
+    ) -> WordContentSlice {
+        WordContentSlice {
+            document: protocols::api::WordDocument {
+                id: "word:doc".into(),
+                display_name: Some("Report.docx".into()),
+                saved: Some(true),
+            },
+            target,
+            start: 100,
+            end: 500,
+            chunk_start,
+            chunk_end,
+            text: text.into(),
+            redacted: false,
+            hash: "sha1:word".into(),
+            editable: true,
+            protected: false,
+            read_only: false,
+            next,
+            anchor,
+        }
+    }
+
+    #[test]
+    fn a_word_body_window_centres_on_the_reported_caret() {
+        let window = word_slice(
+            WordTarget::ParagraphWindow,
+            "0123456789",
+            100,
+            110,
+            Some(5),
+            None,
+        );
+        let content = word_content_from_slices(None, Some(window), TextBudget::from_tokens(2));
+        let (body, _) = content.body.expect("body");
+        assert_eq!(body.text, "12345678");
+        assert!(body.truncated);
+        assert!(!content.selection_in_body);
+    }
+
+    #[test]
+    fn a_word_selection_inside_the_body_window_travels_once() {
+        let selection = word_slice(WordTarget::Selection, "234", 102, 105, None, None);
+        let window = word_slice(
+            WordTarget::ParagraphWindow,
+            "0123456789",
+            100,
+            110,
+            Some(5),
+            None,
+        );
+        let content =
+            word_content_from_slices(Some(selection), Some(window), TextBudget::from_tokens(10));
+        assert!(content.selection_in_body);
+        let input = PacketInput {
+            epoch: 3,
+            app: Some("WINWORD.EXE".into()),
+            title: None,
+        };
+        let packet = assemble_packet(&look(), &input, content);
+        assert!(packet.selection.is_none());
+        assert!(packet.body.is_some());
+        assert_eq!(
+            packet.target_version.expect("version").target_anchor.0,
+            "selection:102"
+        );
+    }
+
+    #[test]
+    fn a_word_selection_outside_the_body_window_travels_beside_it() {
+        let selection = word_slice(WordTarget::Selection, "01", 100, 102, None, None);
+        let window = word_slice(
+            WordTarget::ParagraphWindow,
+            "0123456789",
+            100,
+            110,
+            Some(5),
+            None,
+        );
+        let content =
+            word_content_from_slices(Some(selection), Some(window), TextBudget::from_tokens(2));
+        assert!(!content.selection_in_body);
+        assert!(content.selection.is_some());
+    }
+
+    #[test]
+    fn a_truncated_word_selection_is_never_dropped_as_repeated() {
+        let selection = word_slice(WordTarget::Selection, "234", 102, 105, None, Some(105));
+        let window = word_slice(
+            WordTarget::ParagraphWindow,
+            "0123456789",
+            100,
+            110,
+            Some(5),
+            None,
+        );
+        let content =
+            word_content_from_slices(Some(selection), Some(window), TextBudget::from_tokens(10));
+        assert!(!content.selection_in_body);
+        let rendered_packet = assemble_packet(
+            &look(),
+            &PacketInput {
+                epoch: 3,
+                app: Some("WINWORD.EXE".into()),
+                title: None,
+            },
+            content,
+        );
+        assert!(rendered_packet.selection.is_some());
     }
 }

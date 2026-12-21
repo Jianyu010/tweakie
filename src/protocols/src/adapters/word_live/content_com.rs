@@ -78,6 +78,8 @@ impl WordContentBackend for ComBackend {
         let window = document.object("ActiveWindow")?;
         let selection = window.object("Selection")?;
         let base = selection.object("Range")?;
+        let selection_start = u32::try_from(base.integer("Start")?).unwrap_or(0);
+        let anchor = (target == WordTarget::ParagraphWindow).then_some(selection_start);
         let range = match target {
             WordTarget::Selection => base,
             WordTarget::Paragraph => paragraph_range(&base)?,
@@ -116,6 +118,7 @@ impl WordContentBackend for ComBackend {
             story,
             protected,
             read_only,
+            anchor,
         }))
     }
 }

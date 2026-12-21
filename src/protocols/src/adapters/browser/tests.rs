@@ -695,6 +695,7 @@ fn a_body_read_centres_the_window_on_a_unique_selection_anchor() {
     assert!(body.text.contains("anchor word"));
     assert!(body.truncated);
     assert!(body.hash.starts_with("sha1:"));
+    assert!(found.selection_in_body);
 }
 
 #[test]
@@ -715,6 +716,8 @@ fn a_body_read_without_a_unique_selection_starts_at_the_head() {
     assert_eq!(body.chunk_end, 40);
     assert_eq!(body.text, &document[..40]);
     assert!(body.truncated);
+    // The selection text occurs in the head, but the selection has no one range.
+    assert!(!found.selection_in_body);
 
     let (empty_reader, _) = reader(text(None, document));
     let found = body_read(empty_reader.read_body(
@@ -728,6 +731,7 @@ fn a_body_read_without_a_unique_selection_starts_at_the_head() {
     let body = found.body.expect("body");
     assert_eq!(body.chunk_start, 0);
     assert_eq!(body.text, &document[..40]);
+    assert!(!found.selection_in_body);
 }
 
 #[test]
@@ -746,6 +750,7 @@ fn a_body_read_without_selection_omits_it_and_reads_from_the_head() {
     assert_eq!(body.chunk_start, 0);
     assert_eq!(body.text, "a".repeat(40));
     assert!(body.truncated);
+    assert!(!found.selection_in_body);
 }
 
 #[test]
@@ -766,6 +771,22 @@ fn a_body_read_caps_one_slice_to_one_node_and_keeps_the_anchor() {
     );
     assert!(body.text.contains("UNIQUE"));
     assert!(body.truncated);
+    assert!(found.selection_in_body);
+}
+
+#[test]
+fn a_body_read_does_not_mark_a_truncated_selection_as_in_body() {
+    let document = "x".repeat(2_000);
+    let (reader, _) = reader(text(Some(&document), &document));
+    let found = body_read(reader.read_body(
+        &chrome(),
+        TextBudget::from_tokens(2_000),
+        true,
+        None,
+        &Cancel::default(),
+    ));
+    assert!(found.selection.as_ref().expect("selection").truncated);
+    assert!(!found.selection_in_body);
 }
 
 #[test]
@@ -788,6 +809,26 @@ fn a_body_read_masks_secrets_in_both_slices() {
     assert_eq!(body.chunk_start, 0);
     assert_eq!(body.chunk_end, document.chars().count() as u32);
     assert!(!body.truncated);
+    assert!(found.selection_in_body);
+}
+
+#[test]
+fn a_body_read_does_not_mark_an_unrelated_masked_selection_as_in_body() {
+    let document = "other sk-9999999999999999 secret";
+    let (reader, _) = reader(text(Some("sk-1234567890abcdef"), document));
+    let found = body_read(reader.read_body(
+        &chrome(),
+        TextBudget::from_tokens(100),
+        true,
+        None,
+        &Cancel::default(),
+    ));
+    let selection = found.selection.expect("selection");
+    assert_eq!(selection.text, "[redacted token]");
+    let body = found.body.expect("body");
+    // The body carries another secret masked to the same token, not this selection.
+    assert!(body.text.contains("[redacted token]"));
+    assert!(!found.selection_in_body);
 }
 
 #[test]

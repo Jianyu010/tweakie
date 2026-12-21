@@ -176,6 +176,9 @@ pub struct LiveTextBodyRead {
     pub document: LiveTextDocument,
     pub selection: Option<LiveTextBodySlice>,
     pub body: Option<LiveTextBodySlice>,
+    /// The body window covers the selection's unique raw range, so a caller can omit the
+    /// selection slice instead of sending the same text twice.
+    pub selection_in_body: bool,
 }
 
 /// One bounded slice of the selection or the body window around it.
@@ -521,6 +524,15 @@ impl LiveTextContentReader {
         let chars: Vec<char> = fetch.document.chars().collect();
         let body =
             (!fetch.document.trim().is_empty()).then(|| body_slice(&fetch, &chars, anchor, budget));
+        // Compare raw ranges, not masked text: two different secrets mask to the same token,
+        // and an ambiguous selection has no one range to drop.
+        let selection_in_body = match (anchor, selection.as_ref(), body.as_ref()) {
+            (Some(at), Some(selection), Some(body)) if !selection.truncated => {
+                let needle_chars = fetch.selection.trim().chars().count();
+                at >= body.chunk_start as usize && at + needle_chars <= body.chunk_end as usize
+            }
+            _ => false,
+        };
         Ok(Some(Box::new(LiveTextBodyRead {
             channel: fetch.channel,
             document: LiveTextDocument {
@@ -529,6 +541,7 @@ impl LiveTextContentReader {
             },
             selection,
             body,
+            selection_in_body,
         })))
     }
 

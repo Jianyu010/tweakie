@@ -148,6 +148,12 @@ impl WordContentBackend for FakeContentBackend {
                 .skip(count - LOOKBACK_UNITS as usize)
                 .collect();
         }
+        let anchor = (target == WordTarget::ParagraphWindow).then(|| {
+            self.selection_bounds
+                .lock()
+                .unwrap()
+                .map_or(self.start(), |(start, _)| start)
+        });
         Ok(Some(WordContentSnapshot {
             full_name: self.document.lock().unwrap().clone(),
             path_hint: r"C:\docs".into(),
@@ -162,6 +168,7 @@ impl WordContentBackend for FakeContentBackend {
             story: self.story.load(Ordering::SeqCst),
             protected: self.protected,
             read_only: self.read_only,
+            anchor,
         }))
     }
 }
@@ -340,6 +347,37 @@ fn the_window_target_is_direct_only_and_reads_as_a_paragraph() {
         WordTarget::ParagraphWindow.as_str(),
         WordTarget::Paragraph.as_str()
     );
+}
+
+#[test]
+fn a_window_slice_reports_the_caret_as_a_character_offset() {
+    let backend = FakeContentBackend::with("a😀bc def");
+    let reader = WordContentReader::with_backend(backend.clone());
+    *backend.selection_bounds.lock().unwrap() = Some((123, 123));
+    let slice = slice_of(&reader, Some(WordTarget::ParagraphWindow), None, None);
+    assert_eq!(slice.anchor, Some(2));
+    *backend.selection_bounds.lock().unwrap() = None;
+    let selection = slice_of(&reader, Some(WordTarget::Selection), None, None);
+    assert_eq!(selection.anchor, None);
+}
+
+#[test]
+fn a_utf16_offset_maps_inside_surrogates_to_none() {
+    assert_eq!(char_offset_of_utf16("a😀b", 0), Some(0));
+    assert_eq!(char_offset_of_utf16("a😀b", 1), Some(1));
+    assert_eq!(char_offset_of_utf16("a😀b", 2), None);
+    assert_eq!(char_offset_of_utf16("a😀b", 3), Some(2));
+    assert_eq!(char_offset_of_utf16("a😀b", 4), Some(3));
+    assert_eq!(char_offset_of_utf16("a😀b", 5), None);
+}
+
+#[test]
+fn a_masked_anchor_counts_the_masked_prefix() {
+    let raw = "key sk-1234567890abcdef tail";
+    let masked = "key [redacted token] tail";
+    assert_eq!(masked_anchor_offset(raw, masked, 4), 4);
+    assert_eq!(masked_anchor_offset(raw, masked, 24), 21);
+    assert_eq!(masked_anchor_offset(raw, masked, 100), 25);
 }
 
 #[test]

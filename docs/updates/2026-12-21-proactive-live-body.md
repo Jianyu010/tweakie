@@ -18,18 +18,23 @@
   password fields are refused by the reader, text is masked, and the reader's deadline and cancel
   travel through.
 
-  When the body already carries the selection text, the selection slice is omitted so the text
-  appears once; its version still decides the packet's target, and the body's version stands in
-  for a bare caret. Versions and the settle-time re-read cover non-Word sources too: the live-text
-  channel's workspace id (`web` or `live`), document id, `selection:<chunk>` / `body:<chunk>`
-  anchor and slice hash, read through the same context and live handle as the packet.
+  When the body already carries the selection, the selection slice is omitted so the text
+  appears once; the readers decide that on the raw range, not the masked text, so distinct
+  secrets that mask to the same token or an ambiguous selection are never dropped by mistake.
+  Word's COM window read reports the caret's character offset in the slice, so a bare-caret
+  body window centres on the caret rather than the slice midpoint; the selection's version still
+  decides the packet's target, and the body's version stands in for a bare caret. Versions and
+  the settle-time re-read cover non-Word sources too: the live-text channel's workspace id
+  (`web` or `live`), document id, `selection:<chunk>` / `body:<chunk>` anchor and slice hash,
+  read through the same context and live handle as the packet.
 
   Unit tests cover the body read's unique and ambiguous anchors, withheld selection, password
-  refusal, node cap, masking and missing handle; the selection/body dedup, fence names, live
-  workspace versions and Accessibility permission gate. The local gates pass: `cargo fmt --all
-  --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings`; `cargo test
-  --workspace --locked` (2,757 passed, 19 ignored); and, with `PYTHONUTF8=1 py -3.12`,
-  `scripts/tests` (407 passed), `scripts/ci_layers.py` (19 crates), `scripts/ci_usecases.py`
-  (7 scenarios, 64 cases) and `scripts/ci_i18n.py` (636 keys). The live macOS path and a live
-  non-Word desktop recording were not run on this Windows machine.
+  refusal, node cap, masking, raw-range dedup and missing handle; the selection/body dedup,
+  fence names, live workspace versions, Word caret anchor and Accessibility permission gate.
+  The local gates pass: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets
+  --locked -- -D warnings`; `cargo test --workspace --locked` (2,767 passed, 17 ignored); and,
+  with `PYTHONUTF8=1 py -3.12`, `scripts/tests` (407 passed), `scripts/ci_layers.py` (19
+  crates), `scripts/ci_usecases.py` (7 scenarios, 64 cases) and `scripts/ci_i18n.py` (636 keys).
+  The live macOS path and a live non-Word desktop recording were not run on this Windows
+  machine.
   - Closes [#621](https://github.com/Jianyu010/tweakie/issues/621).
