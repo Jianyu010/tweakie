@@ -99,8 +99,9 @@ def test_a_finished_review_wakes_the_gate_from_a_trusted_runner() -> None:
     # curl, since GitHub may have taken a dispatch whose reply timed out.
     assert "urllib.request" in wake and "--retry" not in wake
     assert "for attempt in range(1, 4):" in wake
-    assert 'if run_id not in seen' in wake or "if run_id not in seen" in wake
-    assert "/actions/runs/{run_id}/jobs?per_page=1" in wake
+    assert 'if run["created_at"] < since:' in wake
+    assert "except Exception" in wake  # a transient API error does not end the retries
+    assert "/actions/runs/{run['id']}/jobs?per_page=1" in wake
     assert "total_count" in wake
 
 

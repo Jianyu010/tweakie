@@ -107,21 +107,36 @@ jobs:
                   body = resp.read()
                   return json.loads(body) if body else None
 
-          def recent_runs():
+          def accepted():
+              # Any gate-queue run created since the first dispatch counts: a sweep dispatched by
+              # gate-tick evaluates this PR too. A run from an earlier attempt that picks up jobs
+              # late is still accepted, so no attempt dispatches a needless duplicate.
               runs = call("GET", "/actions/workflows/gate-queue.yml/runs?event=workflow_dispatch&per_page=20")
-              return {run["id"]: run for run in runs["workflow_runs"]}
+              for run in runs["workflow_runs"]:
+                  if run["created_at"] < since:
+                      continue
+                  if call("GET", f"/actions/runs/{run['id']}/jobs?per_page=1")["total_count"] > 0:
+                      return run["id"]
+              return None
 
-          def has_jobs(run_id):
-              return call("GET", f"/actions/runs/{run_id}/jobs?per_page=1")["total_count"] > 0
-
+          # Ten seconds of slack for clock skew between this runner and GitHub.
+          since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 10))
           for attempt in range(1, 4):
-              seen = set(recent_runs())
-              # No retries on the POST: GitHub may have taken a dispatch whose reply timed out.
-              call("POST", "/actions/workflows/gate-queue.yml/dispatches", {"ref": "main", "inputs": {"pr": pr}})
-              print(f"wake-gate: dispatched the gate for PR #{pr} (attempt {attempt})", flush=True)
+              try:
+                  # No retries on the POST: GitHub may have taken a dispatch whose reply timed out.
+                  call("POST", "/actions/workflows/gate-queue.yml/dispatches", {"ref": "main", "inputs": {"pr": pr}})
+                  print(f"wake-gate: dispatched the gate for PR #{pr} (attempt {attempt})", flush=True)
+              except Exception as error:
+                  print(f"::warning::wake-gate: the dispatch call failed ({error}); checking for its run", flush=True)
               for _ in range(5):
                   time.sleep(3)
-                  if any(has_jobs(run_id) for run_id in recent_runs() if run_id not in seen):
+                  try:
+                      run_id = accepted()
+                  except Exception as error:
+                      print(f"::warning::wake-gate: could not check gate-queue runs ({error})", flush=True)
+                      continue
+                  if run_id is not None:
+                      print(f"wake-gate: gate-queue run {run_id} has jobs", flush=True)
                       raise SystemExit(0)
               print("::warning::wake-gate: the dispatched gate-queue run has no jobs; dispatching again", flush=True)
           print("wake-gate: no gate-queue run started; the next sweep judges the PR", flush=True)
