@@ -46,6 +46,9 @@ const REMOVED_KEYS: &[(&str, &str)] = &[
     ("proactive", "text-span-chars"),
     ("proactive", "digest-span-chars"),
     ("proactive", "text-floor"),
+    // #625: no look ever carried past looks; the digest is the interval behind each look. A file
+    // that still has the key keeps loading, and the value is dropped like the other removed keys.
+    ("proactive", "history-looks"),
 ];
 
 fn strip_removed_tables(value: &mut toml::Value) {
@@ -245,7 +248,7 @@ const TEXT_LIMITS: &[(&str, usize, usize)] = &[
 /// The `[proactive]` ranges and both §4.2 products: the interval's own rate and the cap.
 fn validate_proactive(p: &ProactiveRules, v: &mut Violations) {
     for (name, value, min, max) in [
-        ("proactive.look-every-secs", p.look_every_secs, 60, 3600),
+        ("proactive.look-every-secs", p.look_every_secs, 600, 3600),
         ("proactive.text-span-keep", p.text_span_keep as u64, 3, 12),
         ("proactive.text-span-send", p.text_span_send as u64, 0, 6),
         (
@@ -260,7 +263,6 @@ fn validate_proactive(p: &ProactiveRules, v: &mut Violations) {
             0,
             4,
         ),
-        ("proactive.history-looks", p.history_looks as u64, 0, 12),
         (
             "proactive.max-calls-per-hour",
             p.max_calls_per_hour as u64,
@@ -305,38 +307,33 @@ fn validate_proactive(p: &ProactiveRules, v: &mut Violations) {
     }
 
     let per_call = p.estimated_tokens_per_call();
-    if per_call == 0 {
+    // A zero hourly ceiling turns looks off, like zero calls per hour; there is no budget to
+    // exceed then.
+    if per_call == 0 || p.max_tokens_per_hour == 0 {
         return;
     }
     // The settings view estimates from the interval (`looks_per_hour`); the cap is a second,
     // independent product. Either one can exceed the budget, so both are checked.
     if p.estimated_tokens_per_hour() > p.max_tokens_per_hour {
-        if p.max_tokens_per_hour == 0 {
-            v.push(
-                "proactive.max-tokens-per-hour",
-                "looks exceed max-tokens-per-hour 0; set a budget above 0",
-            );
+        let fits = p.max_tokens_per_hour / per_call;
+        let hint = if fits == 0 {
+            "lower body-tokens or raise max-tokens-per-hour".to_string()
         } else {
-            let fits = p.max_tokens_per_hour / per_call;
-            let hint = if fits == 0 {
-                "lower body-tokens or raise max-tokens-per-hour".to_string()
-            } else {
-                format!(
-                    "raise look-every-secs to ≥{}",
-                    3600u64.div_ceil(fits as u64)
-                )
-            };
-            v.push(
-                "proactive.max-tokens-per-hour",
-                format!(
-                    "{} looks/h × ≈{per_call} tokens = ≈{}/h exceeds max-tokens-per-hour \
-                     {}; {hint}",
-                    p.looks_per_hour(),
-                    p.estimated_tokens_per_hour(),
-                    p.max_tokens_per_hour
-                ),
-            );
-        }
+            format!(
+                "raise look-every-secs to ≥{}",
+                3600u64.div_ceil(fits as u64)
+            )
+        };
+        v.push(
+            "proactive.max-tokens-per-hour",
+            format!(
+                "{} looks/h × ≈{per_call} tokens = ≈{}/h exceeds max-tokens-per-hour \
+                 {}; {hint}",
+                p.looks_per_hour(),
+                p.estimated_tokens_per_hour(),
+                p.max_tokens_per_hour
+            ),
+        );
     }
     if p.capped_tokens_per_hour() > p.max_tokens_per_hour {
         let fit = p.max_tokens_per_hour / per_call;
@@ -538,7 +535,8 @@ impl Default for BudgetRules {
 pub struct ProactiveRules {
     /// Whether the judge may look and send body text to the cloud. Default false.
     pub enabled: bool,
-    /// Seconds between routine looks. Default 900 (range 60–3600).
+    /// Seconds between routine looks. Default 900 (range 600–3600: the schedule never looks more
+    /// often than every 10 minutes).
     pub look_every_secs: u64,
     /// Estimated tokens one look's body may cost. Default 400 (range 200–2000).
     pub body_tokens: TextBudget,
@@ -556,8 +554,6 @@ pub struct ProactiveRules {
     pub digest_span_tokens: TextBudget,
     /// Digest spans sent per look. Default 2 (range 0–4).
     pub digest_spans_per_call: usize,
-    /// Past looks kept for "what have I been up to". Default 6 (range 0–12).
-    pub history_looks: usize,
     /// Look calls allowed per rolling hour, including early triggers. Default 6 (range 0–10).
     pub max_calls_per_hour: usize,
     /// Bubbles allowed per day. Default 5 (range 0–20).
@@ -592,7 +588,6 @@ impl Default for ProactiveRules {
             text_span_settle_secs: 5,
             digest_span_tokens: TextBudget::from_tokens(250),
             digest_spans_per_call: 2,
-            history_looks: 6,
             max_calls_per_hour: 6,
             max_bubbles_per_day: 5,
             dedup_topic_mins: 10,
@@ -617,7 +612,6 @@ impl ProactiveRules {
                     .saturating_mul(self.digest_span_tokens.tokens()),
             )
             .saturating_add(60)
-            .saturating_add(33usize.saturating_mul(self.history_looks))
             .saturating_add(60)
     }
 
@@ -774,7 +768,6 @@ mod tests {
         assert_eq!(p.text_span_settle_secs, 5);
         assert_eq!(p.digest_span_tokens.tokens(), 250);
         assert_eq!(p.digest_spans_per_call, 2);
-        assert_eq!(p.history_looks, 6);
         assert_eq!(p.max_calls_per_hour, 6);
         assert_eq!(p.max_bubbles_per_day, 5);
         assert_eq!(p.dedup_topic_mins, 10);
@@ -789,11 +782,11 @@ mod tests {
             ..ProactiveRules::default()
         };
         assert_eq!(long.event_window_secs(), 5_400, "1.5 × the interval");
-        // §4.2: fixed 150+40+250+60+60 + body 400 + spans 500 + history 198.
-        assert_eq!(p.estimated_tokens_per_call(), 1_658);
+        // §4.2: fixed 150+40+250+60+60 + body 400 + spans 500.
+        assert_eq!(p.estimated_tokens_per_call(), 1_460);
         assert_eq!(p.looks_per_hour(), 4);
-        assert_eq!(p.estimated_tokens_per_hour(), 6_632);
-        assert_eq!(p.capped_tokens_per_hour(), 9_948);
+        assert_eq!(p.estimated_tokens_per_hour(), 5_840);
+        assert_eq!(p.capped_tokens_per_hour(), 8_760);
     }
 
     #[test]
@@ -808,12 +801,39 @@ mod tests {
     }
 
     #[test]
-    fn a_sixty_second_look_with_a_large_body_is_rejected_with_a_pairing_hint() {
-        let err = RuleSet::from_toml("[proactive]\nlook-every-secs = 60\nbody-tokens = 2000\n")
-            .unwrap_err();
+    fn a_fast_look_with_a_large_body_is_rejected_with_a_pairing_hint() {
+        let err = RuleSet::from_toml(
+            "[proactive]\nlook-every-secs = 600\nbody-tokens = 2000\ndigest-spans-per-call = 4\n",
+        )
+        .unwrap_err();
         let text = err.to_string();
-        assert!(text.contains("≈195480/h"), "{text}");
-        assert!(text.contains("look-every-secs to ≥600"), "{text}");
+        assert!(text.contains("≈21360/h"), "{text}");
+        assert!(text.contains("look-every-secs to ≥720"), "{text}");
+    }
+
+    #[test]
+    fn a_look_interval_below_ten_minutes_is_rejected() {
+        for secs in ["60", "599"] {
+            let text = format!("[proactive]\nlook-every-secs = {secs}\n");
+            assert!(
+                matches!(RuleSet::from_toml(&text), Err(RuleError::Invalid(_))),
+                "{secs}s should be rejected"
+            );
+        }
+        assert!(RuleSet::from_toml("[proactive]\nlook-every-secs = 600\n").is_ok());
+    }
+
+    #[test]
+    fn a_removed_history_looks_key_is_ignored() {
+        let set = RuleSet::from_toml("[proactive]\nhistory-looks = 3\n").unwrap();
+        assert!(set.validate().is_empty());
+    }
+
+    #[test]
+    fn a_zero_hourly_ceiling_turns_looks_off() {
+        let set = RuleSet::from_toml("[proactive]\nmax-tokens-per-hour = 0\n").unwrap();
+        assert_eq!(set.proactive.max_tokens_per_hour, 0);
+        assert!(set.validate().is_empty());
     }
 
     #[test]
@@ -827,7 +847,7 @@ mod tests {
     #[test]
     fn proactive_ranges_are_enforced() {
         for (key, value) in [
-            ("look-every-secs", "59"),
+            ("look-every-secs", "599"),
             ("body-tokens", "199"),
             ("text-span-keep", "2"),
             ("text-span-send", "7"),

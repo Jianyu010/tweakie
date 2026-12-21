@@ -3537,7 +3537,6 @@ pub struct ProactiveView {
     text_span_settle_secs: u64,
     digest_span_tokens: usize,
     digest_spans_per_call: usize,
-    history_looks: usize,
     max_calls_per_hour: usize,
     max_bubbles_per_day: usize,
     dedup_topic_mins: u64,
@@ -3565,7 +3564,6 @@ impl ProactiveView {
             text_span_settle_secs: rules.text_span_settle_secs,
             digest_span_tokens: rules.digest_span_tokens.tokens(),
             digest_spans_per_call: rules.digest_spans_per_call,
-            history_looks: rules.history_looks,
             max_calls_per_hour: rules.max_calls_per_hour,
             max_bubbles_per_day: rules.max_bubbles_per_day,
             dedup_topic_mins: rules.dedup_topic_mins,
@@ -3617,7 +3615,6 @@ pub struct PayloadInput {
     body_tokens: Option<usize>,
     digest_span_tokens: Option<usize>,
     digest_spans_per_call: Option<usize>,
-    history_looks: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -3688,9 +3685,6 @@ impl ProactivePatch {
             }
             if let Some(value) = payload.digest_spans_per_call {
                 proactive.digest_spans_per_call = value;
-            }
-            if let Some(value) = payload.history_looks {
-                proactive.history_looks = value;
             }
         }
         if let Some(limits) = self.limits {
@@ -3892,6 +3886,7 @@ fn checked_rules(
     clear_proactive_auto_off(state);
     lock(&state.gate).set_rules(set.proactive.clone());
     apply_recorder_rules(state, &set.proactive);
+    lock(&state.companion).set_rules(&set.debounce, &set.persona);
     // The "never captured" list lives in this file too: an edit that changes it must reach the
     // driver and Recorder at once, like the allowlist's own save does.
     state.apply_allowed_apps();
@@ -4228,6 +4223,7 @@ pub fn reload_rules(app: AppHandle, state: State<'_, App>) -> SettingsState {
         }
     }
     apply_recorder_rules(&state, &loaded.proactive);
+    lock(&state.companion).set_rules(&loaded.debounce, &loaded.persona);
     // The reloaded "never captured" list applies at once, like a save from Advanced does.
     state.apply_allowed_apps();
     // A reloaded retention/detail window applies to the running ledger too, like a save does;
@@ -4298,7 +4294,7 @@ struct FieldSpec {
     applies: &'static str,
 }
 
-const BUDGET_SPECS: [FieldSpec; 5] = [
+const BUDGET_SPECS: [FieldSpec; 4] = [
     FieldSpec {
         key: "oneshotModelMaxTokens",
         rules_key: "budgets.oneshot-model-max-tokens",
@@ -4336,71 +4332,16 @@ const BUDGET_SPECS: [FieldSpec; 5] = [
         key: "sessionTokenBudget",
         rules_key: "budgets.session-token-budget",
         label_key: "advanced.session-token-budget.label",
-        label: "Tokens per theme session",
+        label: "Tokens per session",
         default: 100_000,
         min: 1_000,
         max: 1_000_000,
         unit: "tokens",
         applies: "the next session",
     },
-    FieldSpec {
-        key: "sessionQuietAfterSecs",
-        rules_key: "budgets.session-quiet-after-secs",
-        label_key: "advanced.session-quiet.label",
-        label: "Quiet before a session ends",
-        default: 1_800,
-        min: 60,
-        max: 7_200,
-        unit: "s",
-        applies: "the next session",
-    },
 ];
 
-const DEBOUNCE_SPECS: [FieldSpec; 7] = [
-    FieldSpec {
-        key: "selectionStableMs",
-        rules_key: "debounce.selection-stable-ms",
-        label_key: "advanced.selection-stable.label",
-        label: "Selection stays still",
-        default: 1_500,
-        min: 100,
-        max: 10_000,
-        unit: "ms",
-        applies: "the next look",
-    },
-    FieldSpec {
-        key: "typingStartQuietMs",
-        rules_key: "debounce.typing-start-quiet-ms",
-        label_key: "advanced.typing-start-quiet.label",
-        label: "Quiet after typing starts",
-        default: 2_000,
-        min: 100,
-        max: 10_000,
-        unit: "ms",
-        applies: "the next look",
-    },
-    FieldSpec {
-        key: "videoEventQuietMs",
-        rules_key: "debounce.video-event-quiet-ms",
-        label_key: "advanced.video-quiet.label",
-        label: "Between video pause/seek",
-        default: 500,
-        min: 100,
-        max: 5_000,
-        unit: "ms",
-        applies: "the next look",
-    },
-    FieldSpec {
-        key: "errorDialogQuietMs",
-        rules_key: "debounce.error-dialog-quiet-ms",
-        label_key: "advanced.error-dialog-quiet.label",
-        label: "Between error dialogs",
-        default: 3_000,
-        min: 500,
-        max: 30_000,
-        unit: "ms",
-        applies: "the next look",
-    },
+const DEBOUNCE_SPECS: [FieldSpec; 2] = [
     FieldSpec {
         key: "mouseMoveQuietMs",
         rules_key: "debounce.mouse-move-quiet-ms",
@@ -4410,7 +4351,7 @@ const DEBOUNCE_SPECS: [FieldSpec; 7] = [
         min: 50,
         max: 2_000,
         unit: "ms",
-        applies: "the next look",
+        applies: "immediately",
     },
     FieldSpec {
         key: "windowMoveQuietMs",
@@ -4421,18 +4362,7 @@ const DEBOUNCE_SPECS: [FieldSpec; 7] = [
         min: 50,
         max: 2_000,
         unit: "ms",
-        applies: "the next look",
-    },
-    FieldSpec {
-        key: "strongTriggerCooldownMs",
-        rules_key: "debounce.strong-trigger-cooldown-ms",
-        label_key: "advanced.strong-trigger-cooldown.label",
-        label: "Same strong trigger again after",
-        default: 30_000,
-        min: 1_000,
-        max: 600_000,
-        unit: "ms",
-        applies: "the next look",
+        applies: "immediately",
     },
 ];
 
@@ -4445,7 +4375,7 @@ const PERSONA_SPECS: [FieldSpec; 1] = [FieldSpec {
     min: 0,
     max: 10,
     unit: "comments",
-    applies: "the next session",
+    applies: "immediately",
 }];
 
 /// The unit and timing notes repeat across rows; one catalog entry serves every row that uses
@@ -4464,6 +4394,7 @@ fn applies_key(applies: &str) -> &'static str {
     match applies {
         "the next look" => "advanced.applies.next-look",
         "the next session" => "advanced.applies.next-session",
+        "immediately" => "advanced.applies.immediately",
         _ => "",
     }
 }
@@ -4482,26 +4413,17 @@ fn advanced_field(spec: &FieldSpec, value: u64) -> AdvancedField {
     }
 }
 
-fn budget_values(b: &rules::BudgetRules) -> [u64; 5] {
+fn budget_values(b: &rules::BudgetRules) -> [u64; 4] {
     [
         b.oneshot_model_max_tokens,
         b.oneshot_model_time_secs,
         b.agent_session_time_secs,
         b.session_token_budget,
-        b.session_quiet_after_secs,
     ]
 }
 
-fn debounce_values(d: &rules::DebounceRules) -> [u64; 7] {
-    [
-        d.selection_stable_ms,
-        d.typing_start_quiet_ms,
-        d.video_event_quiet_ms,
-        d.error_dialog_quiet_ms,
-        d.mouse_move_quiet_ms,
-        d.window_move_quiet_ms,
-        d.strong_trigger_cooldown_ms,
-    ]
+fn debounce_values(d: &rules::DebounceRules) -> [u64; 2] {
+    [d.mouse_move_quiet_ms, d.window_move_quiet_ms]
 }
 
 /// The page's ranges, applied on save. A hand edit the file loads with is left as written; this
@@ -4537,17 +4459,15 @@ pub struct BudgetInput {
     oneshot_model_time_secs: Option<u64>,
     agent_session_time_secs: Option<u64>,
     session_token_budget: Option<u64>,
-    session_quiet_after_secs: Option<u64>,
 }
 
 impl BudgetInput {
-    fn values(&self) -> [Option<u64>; 5] {
+    fn values(&self) -> [Option<u64>; 4] {
         [
             self.oneshot_model_max_tokens,
             self.oneshot_model_time_secs,
             self.agent_session_time_secs,
             self.session_token_budget,
-            self.session_quiet_after_secs,
         ]
     }
 
@@ -4564,71 +4484,29 @@ impl BudgetInput {
         if let Some(value) = self.session_token_budget {
             rules.session_token_budget = value;
         }
-        if let Some(value) = self.session_quiet_after_secs {
-            rules.session_quiet_after_secs = value;
-        }
     }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DebounceInput {
-    selection_stable_ms: Option<u64>,
-    typing_start_quiet_ms: Option<u64>,
-    video_event_quiet_ms: Option<u64>,
-    error_dialog_quiet_ms: Option<u64>,
     mouse_move_quiet_ms: Option<u64>,
     window_move_quiet_ms: Option<u64>,
-    strong_trigger_cooldown_ms: Option<u64>,
 }
 
 impl DebounceInput {
-    fn values(&self) -> [Option<u64>; 7] {
-        [
-            self.selection_stable_ms,
-            self.typing_start_quiet_ms,
-            self.video_event_quiet_ms,
-            self.error_dialog_quiet_ms,
-            self.mouse_move_quiet_ms,
-            self.window_move_quiet_ms,
-            self.strong_trigger_cooldown_ms,
-        ]
+    fn values(&self) -> [Option<u64>; 2] {
+        [self.mouse_move_quiet_ms, self.window_move_quiet_ms]
     }
 
     fn apply(self, rules: &mut rules::DebounceRules) {
-        if let Some(value) = self.selection_stable_ms {
-            rules.selection_stable_ms = value;
-        }
-        if let Some(value) = self.typing_start_quiet_ms {
-            rules.typing_start_quiet_ms = value;
-        }
-        if let Some(value) = self.video_event_quiet_ms {
-            rules.video_event_quiet_ms = value;
-        }
-        if let Some(value) = self.error_dialog_quiet_ms {
-            rules.error_dialog_quiet_ms = value;
-        }
         if let Some(value) = self.mouse_move_quiet_ms {
             rules.mouse_move_quiet_ms = value;
         }
         if let Some(value) = self.window_move_quiet_ms {
             rules.window_move_quiet_ms = value;
         }
-        if let Some(value) = self.strong_trigger_cooldown_ms {
-            rules.strong_trigger_cooldown_ms = value;
-        }
     }
-}
-
-/// One activation row: the trigger and its response are read-only here; only the enable switch
-/// is editable, so the page cannot invent a mapping the ambient path does not know.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ActivationRow {
-    id: String,
-    when: contracts::ProbeTrigger,
-    response: rules::ActivationResponse,
-    enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -4637,16 +4515,10 @@ pub struct AdvancedState {
     budgets: Vec<AdvancedField>,
     debounce: Vec<AdvancedField>,
     persona: Vec<AdvancedField>,
-    activation: Vec<ActivationRow>,
-    rules_path: String,
     rules_changed_on_disk: bool,
 }
 
-fn advanced_state_of(
-    rule_set: &rules::RuleSet,
-    rules_path: &std::path::Path,
-    changed: bool,
-) -> AdvancedState {
+fn advanced_state_of(rule_set: &rules::RuleSet, changed: bool) -> AdvancedState {
     AdvancedState {
         budgets: BUDGET_SPECS
             .iter()
@@ -4662,25 +4534,13 @@ fn advanced_state_of(
             .iter()
             .map(|spec| advanced_field(spec, rule_set.persona.bubble_comments_per_session as u64))
             .collect(),
-        activation: rule_set
-            .activation
-            .rules
-            .iter()
-            .map(|rule| ActivationRow {
-                id: rule.id.clone(),
-                when: rule.when,
-                response: rule.response,
-                enabled: rule.enabled,
-            })
-            .collect(),
-        rules_path: rules_path.display().to_string(),
         rules_changed_on_disk: changed,
     }
 }
 
 fn advanced_state_now(state: &App) -> AdvancedState {
     let rule_set = lock(&state.rules).clone();
-    advanced_state_of(&rule_set, &state.rules_path, rules_changed_on_disk(state))
+    advanced_state_of(&rule_set, rules_changed_on_disk(state))
 }
 
 #[tauri::command]
@@ -4695,8 +4555,6 @@ pub struct AdvancedPatch {
     budgets: Option<BudgetInput>,
     debounce: Option<DebounceInput>,
     persona_comments: Option<u32>,
-    /// The ids whose enable switch is on; every other row is off.
-    activation: Option<Vec<String>>,
 }
 
 impl AdvancedPatch {
@@ -4709,11 +4567,6 @@ impl AdvancedPatch {
         }
         if let Some(persona_comments) = self.persona_comments {
             set.persona.bubble_comments_per_session = persona_comments;
-        }
-        if let Some(enabled) = self.activation {
-            for rule in &mut set.activation.rules {
-                rule.enabled = enabled.contains(&rule.id);
-            }
         }
     }
 
@@ -4750,75 +4603,6 @@ pub fn save_advanced_patch(
     }
     checked_rules(&app, &state, |set| patch.apply(set))?;
     Ok(advanced_state_now(&state))
-}
-
-/// Opens `rules.toml` in the OS's default editor. A missing file is written from the current
-/// table first, so "Open file" always opens something.
-#[tauri::command]
-pub fn open_rules_file(state: State<'_, App>) -> Result<(), String> {
-    if !state.rules_path.exists() {
-        // Same lock as every other writer: the save writes one shared temp path and renames it,
-        // so overlapping writes could install a mixed file (F5 on `rules_save`).
-        let _save = lock(&state.rules_save);
-        // Re-check under the lock: another writer may have created the file in the meantime.
-        if !state.rules_path.exists() {
-            let rule_set = lock(&state.rules).clone();
-            crate::settings::save_rules(&state.rules_path, &rule_set)?;
-            mark_rules_mtime(&state);
-        }
-    }
-    open_path(&state.rules_path)
-}
-
-#[cfg(target_os = "windows")]
-fn open_path(path: &std::path::Path) -> Result<(), String> {
-    // `status` reaps the short-lived launcher instead of dropping it as a zombie (F9), and the
-    // exit code is checked: a `start` that could not open the file must not report success (F10).
-    let status = std::process::Command::new("cmd")
-        .args(["/C", "start", ""])
-        .arg(path)
-        .status()
-        .map_err(|error| error.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(fill(
-            &tr(
-                "error.open-rules",
-                "The system could not open the rule file ({status}).",
-            ),
-            &[("status", &status.to_string())],
-        ))
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn open_path(path: &std::path::Path) -> Result<(), String> {
-    // `status` reaps the short-lived launcher instead of leaving a zombie (F9), and its exit
-    // code is the only signal that `open` could not hand the file to an editor (F10).
-    let status = std::process::Command::new("open")
-        .arg(path)
-        .status()
-        .map_err(|error| error.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(fill(
-            &tr(
-                "error.open-rules",
-                "The system could not open the rule file ({status}).",
-            ),
-            &[("status", &status.to_string())],
-        ))
-    }
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn open_path(_path: &std::path::Path) -> Result<(), String> {
-    Err(tr(
-        "error.open-rules-unsupported",
-        "Opening the rules file is not supported on this platform.",
-    ))
 }
 
 #[tauri::command]
@@ -5910,24 +5694,37 @@ mod tests {
     fn an_advanced_group_save_preserves_the_other_groups() {
         let mut set = rules::RuleSet::default();
         set.budgets.session_token_budget = 12_345;
-        let activation = set
-            .activation
-            .rules
-            .iter()
-            .map(|rule| (rule.id.clone(), rule.enabled))
-            .collect::<Vec<_>>();
+        let activation = set.activation.clone();
         serde_json::from_str::<AdvancedPatch>(r#"{"personaComments":3}"#)
             .unwrap()
             .apply(&mut set);
         assert_eq!(set.persona.bubble_comments_per_session, 3);
         assert_eq!(set.budgets.session_token_budget, 12_345);
-        assert_eq!(
-            set.activation
-                .rules
+        assert_eq!(set.activation, activation);
+    }
+
+    #[test]
+    fn a_debounce_patch_applies_only_the_two_live_rows() {
+        let mut set = rules::RuleSet::default();
+        let saved = set.debounce.clone();
+        serde_json::from_str::<AdvancedPatch>(
+            r#"{"debounce":{"mouseMoveQuietMs":400,"windowMoveQuietMs":500},"personaComments":2}"#,
+        )
+        .unwrap()
+        .apply(&mut set);
+        assert_eq!(set.debounce.mouse_move_quiet_ms, 400);
+        assert_eq!(set.debounce.window_move_quiet_ms, 500);
+        assert_eq!(set.debounce.selection_stable_ms, saved.selection_stable_ms);
+        assert_eq!(set.persona.bubble_comments_per_session, 2);
+        assert_eq!(DEBOUNCE_SPECS.len(), 2);
+        assert_eq!(DEBOUNCE_SPECS[0].key, "mouseMoveQuietMs");
+        assert_eq!(DEBOUNCE_SPECS[0].applies, "immediately");
+        assert_eq!(PERSONA_SPECS[0].applies, "immediately");
+        assert!(
+            BUDGET_SPECS
                 .iter()
-                .map(|rule| (rule.id.clone(), rule.enabled))
-                .collect::<Vec<_>>(),
-            activation
+                .all(|spec| spec.key != "sessionQuietAfterSecs"),
+            "the unwired session quiet row leaves the page"
         );
     }
 
@@ -6050,7 +5847,7 @@ mod tests {
         let mut violations = Vec::new();
         range_violations(
             &BUDGET_SPECS,
-            &[Some(10), Some(20), Some(300), Some(100_000), Some(1_800)],
+            &[Some(10), Some(20), Some(300), Some(100_000)],
             &mut violations,
         );
         assert_eq!(violations.len(), 1);
@@ -6069,15 +5866,13 @@ mod tests {
     #[test]
     fn advanced_state_copies_the_tables_and_the_mtime_flag() {
         let set = rules::RuleSet::default();
-        let state = advanced_state_of(&set, std::path::Path::new("rules.toml"), true);
+        let state = advanced_state_of(&set, true);
         assert_eq!(state.budgets.len(), BUDGET_SPECS.len());
         assert_eq!(state.debounce.len(), DEBOUNCE_SPECS.len());
         assert_eq!(state.budgets[0].value, 2048);
         assert_eq!(state.budgets[0].default, 2048);
         assert_eq!(state.persona[0].value, 1);
-        assert_eq!(state.activation.len(), set.activation.rules.len());
-        assert!(state.activation.iter().all(|row| row.enabled));
-        assert_eq!(state.rules_path, "rules.toml");
+        assert_eq!(state.debounce[0].value, set.debounce.mouse_move_quiet_ms);
         assert!(state.rules_changed_on_disk);
     }
 

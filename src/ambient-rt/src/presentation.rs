@@ -99,6 +99,11 @@ impl PresentationArbiter {
         }
     }
 
+    /// Replaces the persona rules, so a settings save applies without a restart.
+    pub fn set_persona_rules(&mut self, persona_rules: PersonaRules) {
+        self.persona_rules = persona_rules;
+    }
+
     /// Updates the set of co-present scenes/windows in the active `AttentionWorkingSet`.
     /// When focus switches between two scenes that both belong to `working_set_scenes`, an
     /// active highlight on the reference window is retained instead of cleared.
@@ -428,6 +433,23 @@ mod tests {
             None,
         );
         assert!(has_bubble(&third));
+    }
+
+    #[test]
+    fn set_persona_rules_applies_a_new_bubble_quota() {
+        let mut arbiter = PresentationArbiter::new(PersonaRules {
+            bubble_comments_per_session: 0,
+            ..PersonaRules::default()
+        });
+        arbiter.scene_changed("scene-a");
+        let blocked = arbiter.submit(0, bubble("scene-a", Some("muse"), "hello"), None);
+        assert!(!has_bubble(&blocked));
+        arbiter.set_persona_rules(PersonaRules {
+            bubble_comments_per_session: 2,
+            ..PersonaRules::default()
+        });
+        let allowed = arbiter.submit(1_000, bubble("scene-a", Some("muse"), "hello"), None);
+        assert!(has_bubble(&allowed));
     }
 
     #[test]

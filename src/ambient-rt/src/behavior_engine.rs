@@ -114,6 +114,11 @@ impl BehaviorEngine {
         }
     }
 
+    /// Replaces the debounce windows, so a settings save applies without a restart.
+    pub fn set_debounce(&mut self, debounce: DebounceRules) {
+        self.debounce = debounce;
+    }
+
     /// The avatar's current rect, including any avoidance nudge from the last cycle.
     pub fn avatar(&self) -> ScreenRect {
         self.avatar
@@ -730,6 +735,26 @@ mod tests {
         assert!(engine.tick(1_100, &geo(160.0)).is_empty());
         // Past the window-move quiet window: follows.
         assert_eq!(engine.tick(1_300, &geo(160.0)).len(), 1);
+    }
+
+    #[test]
+    fn set_debounce_applies_a_new_window_without_a_new_engine() {
+        let mut engine = engine_at(480.0, 250.0);
+        let geo = |x: f64| GeometrySnapshot {
+            focused_window: Some(WindowFrame {
+                rect: rect(x, 100.0, 400.0, 300.0),
+                app: "Editor".into(),
+            }),
+            ..GeometrySnapshot::default()
+        };
+        assert_eq!(engine.tick(1_000, &geo(100.0)).len(), 1);
+        engine.set_debounce(DebounceRules {
+            window_move_quiet_ms: 5_000,
+            ..DebounceRules::default()
+        });
+        // Past the old 250 ms window, inside the new 5 s one: suppressed.
+        assert!(engine.tick(1_300, &geo(160.0)).is_empty());
+        assert_eq!(engine.tick(6_000, &geo(160.0)).len(), 1);
     }
 
     #[test]

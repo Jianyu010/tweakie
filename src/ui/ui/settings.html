@@ -443,7 +443,7 @@
         </div>
       </section>
 
-      <section class="page" id="page-chat" hidden>
+      <section class="page" id="page-chat" data-form="question-sends" hidden>
         <header class="page-head">
           <div>
             <h1 tabindex="-1" data-i18n="settings.chat.h1.title">Chat</h1>
@@ -466,7 +466,7 @@
           <div id="default-mode-status" class="status"></div>
         </section>
 
-        <section class="card" id="question-sends-card" data-form="question-sends">
+        <section class="card" id="question-sends-card">
           <div class="card-head"><h2 data-i18n="settings.model.question-sends.title">What a question sends</h2></div>
           <div class="field">
             <label for="q-dialogue-body" data-i18n="settings.model.question-sends.body">Screen text per question (estimated tokens)</label>
@@ -488,16 +488,20 @@
             <div class="field-input"><input id="q-text-floor" type="number" min="0" max="600" step="50" data-default="200" data-field="textFloorTokens" data-group="ask" data-rule-key="proactive.text-floor-tokens"></div>
             <div class="field-note" data-i18n="settings.model.question-sends.floor-note">Only used with “When the text is thin”.</div>
           </div>
-          <div class="field">
-            <label for="q-look-refresh" data-i18n="settings.model.question-sends.look-refresh">Shortest gap between look re-reads when you return to the panel (ms)</label>
-            <div class="field-input"><input id="q-look-refresh" type="number" min="0" max="10000" step="100" data-default="500" data-field="lookRefreshMs" data-group="ask" data-rule-key="proactive.look-refresh-ms"></div>
-            <div class="field-note" data-i18n="settings.model.question-sends.look-refresh-note">Shortest gap between look refreshes when you return to the open panel. 0 turns them off.</div>
-          </div>
           <div class="card-note" data-i18n="settings.model.question-sends.note">A question carries at most one screenshot: the current screen, taken when you press Send with Tweakie’s own windows left out. Earlier screens travel as text. “Never send” means no screenshot is taken at all.</div>
           <div class="save-bar">
             <span id="question-sends-status" class="status" data-status></span>
             <span class="form-state" data-form-state></span>
             <button id="question-sends-save" class="btn primary" data-save data-i18n="settings.model.question-sends.save">Save</button>
+          </div>
+        </section>
+
+        <section class="card" id="panel-refresh-card">
+          <div class="card-head"><h2 data-i18n="settings.chat.panel-refresh.title">Panel refresh</h2></div>
+          <div class="field">
+            <label for="q-look-refresh" data-i18n="settings.chat.panel-refresh.gap">Shortest gap between look re-reads when you return to the panel (ms)</label>
+            <div class="field-input"><input id="q-look-refresh" type="number" min="0" max="10000" step="100" data-default="500" data-field="lookRefreshMs" data-group="ask" data-rule-key="proactive.look-refresh-ms"></div>
+            <div class="field-note" data-i18n="settings.chat.panel-refresh.note">When focus returns to the open panel, a look refreshes it no sooner than this. 0 turns refreshes off.</div>
           </div>
         </section>
       </section>
@@ -579,12 +583,7 @@
             <label for="a-activity-tokens" data-i18n="settings.activity.recent-activity.tokens">Recent activity timeline (estimated tokens)</label>
             <div class="field-input"><input id="a-activity-tokens" type="number" min="100" max="2000" step="50" data-default="300" data-field="recentActivityTokens" data-group="memory" data-rule-key="proactive.recent-activity-tokens"></div>
           </div>
-          <div class="card-note" data-i18n="settings.activity.recent-activity.timeline-note">The timeline groups clicks under the window that was in front. Older activity beyond this limit folds into one summary line.</div>
-          <div class="save-bar">
-            <span id="recent-activity-status" class="status" data-status></span>
-            <span class="form-state" data-form-state></span>
-            <button id="recent-activity-save" class="btn" data-save data-i18n="settings.activity.page-text.save">Save</button>
-          </div>
+          <div class="card-note" data-i18n="settings.activity.recent-activity.timeline-note">Question timelines group clicks under the window that was in front; older activity beyond this limit folds into one summary line. Proactive looks read their own interval digest instead.</div>
           <div class="card-note">
             <span data-i18n="settings.activity.recent-activity.nothing-saved">Nothing is saved to disk or history. The tray shows ● while it records.</span><span id="record-mac" data-i18n="settings.activity.record-mac.macos-also-asks-whether-tweakie"> macOS also asks whether Tweakie may access your screen directly: click “Allow”, and again whenever it asks.</span>
           </div>
@@ -599,6 +598,11 @@
             <summary data-i18n="settings.activity.recent-activity.what-it-needs">What it needs</summary>
             <p data-i18n="settings.activity.recent-activity.screen-recording-is-needed-for">Screen Recording is needed for the screens and Accessibility for clicks and window switches. Recording pauses while the screen is locked and, on macOS, while a password field is active. Activity stays on this computer and is never part of the settings file.</p>
           </details>
+          <div class="save-bar">
+            <span id="recent-activity-status" class="status" data-status></span>
+            <span class="form-state" data-form-state></span>
+            <button id="recent-activity-save" class="btn" data-save data-i18n="settings.activity.page-text.save">Save</button>
+          </div>
         </section>
 
         <section class="card" id="remember-text-card" data-form="page-text">
@@ -626,7 +630,7 @@
             <label for="a-span-send" data-i18n="settings.activity.page-text.send">Page spans sent</label>
             <div class="field-input"><input id="a-span-send" type="number" min="0" max="6" data-default="2" data-field="textSpanSend" data-group="memory" data-rule-key="proactive.text-span-send"></div>
           </div>
-          <div class="card-note" data-i18n="settings.activity.page-text.note">New pages are read only after they have stayed still this long, then kept up to the span limit. Each question sends the newest kept spans.</div>
+          <div class="card-note" data-i18n="settings.activity.page-text.note">New pages are read only after they have stayed still this long, then kept up to the span limit. Each question sends the newest kept spans; proactive looks use the digest spans on the Proactive page.</div>
           <div id="remember-status" class="status" role="status"></div>
           <div class="save-bar">
             <span id="page-text-status" class="status" data-status></span>
@@ -706,14 +710,14 @@
             <input id="u-show-cost" class="switch" type="checkbox" data-field="showCost" data-rule-key="usage.show-cost">
           </label>
           <div class="field">
-            <label for="u-price-in" data-i18n="settings.usage.u-price-in.price-per-million-input-tokens">Price per million input tokens (USD)</label>
+            <label for="u-price-in" data-i18n="settings.usage.u-price-in.price-per-million-input-tokens">Price per million input tokens</label>
             <div class="field-input"><input id="u-price-in" type="number" min="0" step="0.01" placeholder="e.g. 3" data-field="pricePerMInput" data-rule-key="usage.price-per-m-input" data-i18n-placeholder="settings.usage.u-price-in.placeholder"></div>
-            <div class="field-meta" data-i18n="settings.usage.price-meta">Optional. Used only for the cost estimate.</div>
+            <div class="field-meta" data-i18n="settings.usage.price-meta">Optional. Used only for the cost estimate; totals are shown with a $ sign.</div>
           </div>
           <div class="field">
-            <label for="u-price-out" data-i18n="settings.usage.u-price-out.price-per-million-output-tokens">Price per million output tokens (USD)</label>
+            <label for="u-price-out" data-i18n="settings.usage.u-price-out.price-per-million-output-tokens">Price per million output tokens</label>
             <div class="field-input"><input id="u-price-out" type="number" min="0" step="0.01" placeholder="e.g. 15" data-field="pricePerMOutput" data-rule-key="usage.price-per-m-output" data-i18n-placeholder="settings.usage.u-price-out.placeholder"></div>
-            <div class="field-meta" data-i18n="settings.usage.price-meta">Optional. Used only for the cost estimate.</div>
+            <div class="field-meta" data-i18n="settings.usage.price-meta">Optional. Used only for the cost estimate; totals are shown with a $ sign.</div>
           </div>
           <div class="field">
             <label for="u-retain" data-i18n="settings.usage.u-retain.keep-hourly-totals-for-days">Keep hourly totals for (days; 0 = today only)</label>
@@ -821,12 +825,13 @@
             </select>
           </div>
           <div class="field">
-            <label for="p-look-every" data-i18n="settings.proactive.p-look-every.look-every-seconds-60-3600">Look every (seconds)</label>
-            <div class="field-input"><input id="p-look-every" type="number" min="60" max="3600" step="60" data-default="900" data-field="lookEverySecs" data-group="rhythm" data-rule-key="proactive.look-every-secs"></div>
+            <label for="p-look-every" data-i18n="settings.proactive.p-look-every.look-every-seconds">Look every (seconds)</label>
+            <div class="field-input"><input id="p-look-every" type="number" min="600" max="3600" step="60" data-default="900" data-field="lookEverySecs" data-group="rhythm" data-rule-key="proactive.look-every-secs"></div>
           </div>
           <div class="field">
             <label for="p-body-tokens" data-i18n="settings.proactive.p-body-tokens.screen-text-per-look-200">Screen text per look (estimated tokens)</label>
             <div class="field-input"><input id="p-body-tokens" type="number" min="200" max="2000" step="50" data-default="400" data-field="bodyTokens" data-group="payload" data-rule-key="proactive.body-tokens"></div>
+            <div class="field-note" data-i18n="settings.proactive.p-body-tokens.note">One body slice is at most 1500 characters, whatever its token budget.</div>
           </div>
 
           <h3 class="group-title" data-i18n="settings.proactive.h2.what-it-sends">What it sends</h3>
@@ -838,10 +843,7 @@
             <label for="p-digest-spans" data-i18n="settings.proactive.p-digest-spans.digest-spans-per-look-0">Digest spans per look</label>
             <div class="field-input"><input id="p-digest-spans" type="number" min="0" max="4" data-default="2" data-field="digestSpansPerCall" data-group="payload" data-rule-key="proactive.digest-spans-per-call"></div>
           </div>
-          <div class="field">
-            <label for="p-history" data-i18n="settings.proactive.p-history.past-looks-kept-0-12">Past looks kept</label>
-            <div class="field-input"><input id="p-history" type="number" min="0" max="12" data-default="6" data-field="historyLooks" data-group="payload" data-rule-key="proactive.history-looks"></div>
-          </div>
+          <div class="card-note" data-i18n="settings.proactive.payload.note">0 digest spans sends only the event timeline and the current page; each span is capped at its token budget.</div>
           <div class="card-note" data-i18n="settings.proactive.note.page-text-shared">Page text lives on Activity, and the question body and the screenshot policy live on Chat, where their effects are.</div>
 
           <h3 class="group-title" data-i18n="settings.proactive.h2.limits">Limits</h3>
@@ -861,6 +863,7 @@
             <label for="p-max-tokens" data-i18n="settings.proactive.p-max-tokens.hourly-token-ceiling">Hourly token ceiling</label>
             <div class="field-input"><input id="p-max-tokens" type="number" min="0" step="1000" data-default="20000" data-field="maxTokensPerHour" data-group="limits" data-rule-key="proactive.max-tokens-per-hour"></div>
           </div>
+          <div class="card-note" data-i18n="settings.proactive.limits.note">0 switches a limit off: looks per hour or hourly tokens at 0 means no looks, bubbles at 0 means no bubbles, and 0 topic minutes turns topic quieting off.</div>
           <div class="save-bar">
             <span id="proactive-status" class="status" aria-live="polite" data-status></span>
             <span class="form-state" data-form-state></span>
@@ -942,24 +945,11 @@
         <header class="page-head">
           <div>
             <h1 tabindex="-1" data-i18n="settings.advanced.h1.title">Advanced</h1>
-            <p class="sub" data-i18n="settings.advanced.p.subtitle">The numbers behind the other pages, and the full rule file.</p>
+            <p class="sub" data-i18n="settings.advanced.p.subtitle">The numbers behind the other pages.</p>
           </div>
         </header>
 
-        <section class="card" id="adv-rule-file-card">
-          <div class="card-head">
-            <h2 data-i18n="settings.advanced.h2.rule-file">Rule file</h2>
-            <span class="spacer"></span>
-            <button id="adv-open" class="btn ghost" type="button" data-i18n="settings.advanced.adv-open.open-file">Open file</button>
-          </div>
-          <div class="card-note" data-i18n="settings.advanced.div.every-value-on-these-pages">
-            Every value on these pages lives in this file. A hand edit applies after the Reload
-            in the banner above; while the file is newer than the loaded copy, saves are refused
-            instead of overwriting the edit and its comments.
-          </div>
-          <div id="adv-path" class="status"></div>
-          <div id="adv-rules-status" class="status" aria-live="polite"></div>
-        </section>
+        <div id="adv-rules-status" class="status" aria-live="polite"></div>
 
         <section class="card" id="adv-budgets-card">
           <details class="disclosure adv-group" open>
@@ -989,22 +979,6 @@
               <span id="adv-debounce-status" class="status" aria-live="polite" data-status></span>
               <span class="form-state" data-form-state></span>
               <button id="adv-debounce-save" class="btn" data-save data-i18n="settings.advanced.advanced-save.save">Save</button>
-            </div>
-          </details>
-        </section>
-
-        <section class="card" id="adv-activation-card">
-          <details class="disclosure adv-group" open>
-            <summary class="card-head"><h2 data-i18n="settings.advanced.h2.triggers">Triggers</h2></summary>
-            <div class="card-note" data-i18n="settings.advanced.div.which-events-earn-a-look">
-              Which events earn a look. The trigger and its response are fixed; a hand edit can add
-              rows, which then appear here for switching.
-            </div>
-            <div id="adv-activation"></div>
-            <div class="save-bar">
-              <span id="adv-activation-status" class="status" aria-live="polite" data-status></span>
-              <span class="form-state" data-form-state></span>
-              <button id="adv-activation-save" class="btn" data-save data-i18n="settings.advanced.advanced-save.save">Save</button>
             </div>
           </details>
         </section>

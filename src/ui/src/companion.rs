@@ -583,6 +583,13 @@ impl CompanionCoordinator {
         }
     }
 
+    /// Applies the `[debounce]` and `[persona]` rules from Settings, at startup and on every
+    /// save or reload, so the coordinator never runs on a stale copy.
+    pub fn set_rules(&mut self, debounce: &DebounceRules, persona: &PersonaRules) {
+        self.engine.set_debounce(debounce.clone());
+        self.arbiter.set_persona_rules(persona.clone());
+    }
+
     pub fn is_chatbox_open(&self) -> bool {
         self.chatbox_open
     }
@@ -1821,6 +1828,37 @@ mod tests {
         );
         assert!(!rects_intersect(placed_avoiding, avatar_right));
         assert!(!rects_intersect(placed_avoiding, left_obstacle));
+    }
+
+    #[test]
+    fn set_rules_updates_the_persona_bubble_quota() {
+        let mut coord = CompanionCoordinator::new();
+        coord.set_rules(
+            &DebounceRules::default(),
+            &PersonaRules {
+                bubble_comments_per_session: 2,
+                ..PersonaRules::default()
+            },
+        );
+        let display = rect(0.0, 0.0, 1920.0, 1080.0);
+        let windows = vec![WindowFrame {
+            rect: rect(100.0, 100.0, 800.0, 600.0),
+            app: "IDE".into(),
+        }];
+        coord.tick(1_000, display, (200.0, 200.0), &windows, Some("IDE"), None);
+        let bubble = |text: &str| {
+            let mut result = AnalysisResult::of("IDE", OutputGrade::Bubble);
+            result.text = Some(text.into());
+            result.persona = Some("muse".into());
+            result
+        };
+        coord.submit_analysis(1_000, bubble("first"), None);
+        let step = coord.submit_analysis(2_000, bubble("second"), None);
+        assert!(step.bubble_view.visible);
+        assert_eq!(
+            step.bubble_view.text, "second",
+            "a raised quota lets a second persona bubble through"
+        );
     }
 
     #[test]
