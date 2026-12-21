@@ -50,14 +50,17 @@ make hygiene      # Verify PR rules for the current branch's PR against GitHub
 
 ## 3. CI architecture and runner separation
 
-Tweakie runs CI workflows on dedicated self-hosted runners hosted on `hp-laptop` (GitHub-hosted
-runners are billing-blocked). Untrusted PR code and trusted write operations are strictly partitioned:
+Tweakie runs CI workflows on dedicated self-hosted runners hosted on `hp-laptop`, except the
+`gate.yml` guard job on GitHub-hosted `ubuntu-24.04`: since the repository is public, GitHub
+refuses `pull_request_target` workflows on self-hosted runners there and fails the run at startup
+(#622). Untrusted PR code and trusted write operations are strictly partitioned:
 
 - **`tweakie-gate` (`hp-laptop-tweakie-gate-1`..`-4`)**: Untrusted execution pool. Runs PR code in
   `ci.yml`, `rust.yml`, and `hygiene.yml`. Holds no privileged secrets or write tokens.
 - **`tweakie-merge`**: Trusted runner pool with write tokens. Never executes untrusted PR code.
-  Runs the gate judge and auto-merger (`gate.yml`, `gate-queue.yml`), label automation
-  (`auto-label.yml`, `label-lint.yml`), and issue protection (`protect-issues.yml`).
+  Runs the gate queue and auto-merger (`gate-queue.yml`), the review's `wake-gate` job
+  (`opencode-review.yml`), label automation (`auto-label.yml`, `label-lint.yml`), and issue
+  protection (`protect-issues.yml`).
 - **`tweakie-tick`**: Trusted runner pool dedicated exclusively to `gate-tick.yml`, executing the
   15-minute queue sweep chain.
 - **`opencode-review`**: Runs PPMA's tool-less OpenCode reviewer on PR diffs (`opencode-review.yml`,
@@ -79,14 +82,17 @@ No CI runner is macOS or Windows; platform evidence must be provided by the auth
 - **`auto-label.yml`**: Automatically classifies new issues using the model gateway (disabled if
   `AUTOLABEL_MODE=off`).
 - **`protect-issues.yml`**: Automatically reopens protected issues that are closed accidentally.
-- **`gate.yml`**: Runs on `pull_request_target` via `scripts/ci_gate.py`. Sets the `merge-gate` commit
+- **`gate.yml`**: Runs on `pull_request_target` via `scripts/ci_gate.py`; its single guard job runs
+  on GitHub-hosted `ubuntu-24.04` (#622). Sets the `merge-gate` commit
   status to pending on new PRs, new commits, or base changes. Re-evaluates readiness on draft
   conversion, `pr/hold` changes or an `ai-review` label change. There is no override label: the gate
   turns green only through the automatic route (ADR-0015).
 - **`opencode-review.yml`**: Dispatched by the gate once tier-1 checks pass on a trusted author's PR
   (`OWNER`, `MEMBER`, `COLLABORATOR`) (never on drafts, failed PRs, or a trusted author's PR that
   changes only record docs under `docs/updates/`, `docs/status/`, `docs/lessons/` or
-  `docs/research/`, ADR-0014). Posts a review with findings. An outsider's PR is not reviewed
+  `docs/research/`, ADR-0014). Posts a review with findings. When the run ends, its `wake-gate` job
+  runs `ci_gate.py auto --pr` on `tweakie-merge` to re-judge the PR at once (#94, #622). An
+  outsider's PR is not reviewed
   automatically; a collaborator (role `write`, `maintain` or `admin`) adds the `ai-review` label to
   start its review, and the label persists across new commits (ADR-0015).
 - **`gate-queue.yml`**:

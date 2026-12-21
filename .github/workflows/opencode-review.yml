@@ -67,28 +67,44 @@ jobs:
           exec python3 -I "$OPENCODE_REVIEW_HOME/bin/review-pr"
 
   # A run the gate dispatched with the workflow token starts no `workflow_run` when it ends, so the
-  # gate would wait for the next sweep (#94). This job re-judges the PR at once. It runs on the
-  # trusted gate runners and is the only job allowed to start workflows; the reviewer's never is.
+  # gate would wait for the next sweep (#94). This job re-judges the PR at once by running the gate
+  # script directly on the trusted gate runners: a dispatched `gate-queue.yml` run can be left
+  # queued with no jobs (#622). It is the only job allowed to start workflows; the reviewer's never is.
   # It cannot fail the run: a lost wake leaves the PR to the next sweep, never the review uncounted
   # (the gate reads the `review` job, not the run).
   wake-gate:
     needs: review
     if: always() && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, tweakie-merge]
-    timeout-minutes: 3
+    timeout-minutes: 5
     continue-on-error: true
     permissions:
-      actions: write
+      actions: write # the gate may dispatch the AI review or re-run a review run
+      contents: read
+      checks: read
+      issues: read # the PR's base_ref_changed and `ai-review` events, answers to review findings
+      pull-requests: read
+      statuses: write # post merge-gate
     steps:
-      - name: Dispatch the gate for this PR
+      - name: Fetch main's gate scripts (contents API, not git)
+        timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.sha }} # the base branch (main), never the PR
+        run: |
+          mkdir -p "$RUNNER_TEMP/gate/scripts"
+          for f in ci_gate.py; do
+            curl -fsSL --connect-timeout 10 --max-time 15 --retry 3 --retry-delay 2 --retry-max-time 55 --retry-all-errors \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw" \
+              -o "$RUNNER_TEMP/gate/scripts/$f" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/scripts/$f?ref=$REF"
+          done
+
+      - name: Judge the PR now
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REQUIRED_CHECKS: check,hygiene
           PR: ${{ inputs.pr }}
         run: |
           case "$PR" in ''|*[!0-9]*) echo "::error::pr input is not a PR number"; exit 1;; esac
-          # No retries: curl's --retry resends after a timeout or a 5xx, when GitHub may already
-          # have taken the dispatch. A lost wake is caught by the next sweep.
-          curl -fsS --connect-timeout 10 --max-time 20 \
-            -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-            -d "{\"ref\":\"main\",\"inputs\":{\"pr\":\"$PR\"}}" \
-            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/gate-queue.yml/dispatches"
+          PYTHONPATH="$RUNNER_TEMP/gate" python3 "$RUNNER_TEMP"/gate/scripts/ci_gate.py auto --pr "$PR"

@@ -90,13 +90,18 @@ def test_a_finished_review_wakes_the_gate_from_a_trusted_runner() -> None:
     assert "needs: review" in wake
     assert "if: always() && github.ref == 'refs/heads/main'" in wake
     assert "runs-on: [self-hosted, tweakie-merge]" in wake
-    assert "actions: write" in wake
-    assert "/actions/workflows/gate-queue.yml/dispatches" in wake
+    # #622: a dispatched gate-queue run can be left queued with no jobs, so the wake runs the gate
+    # script itself instead of dispatching another workflow run.
+    assert "/actions/workflows/gate-queue.yml/dispatches" not in wake
+    assert "Fetch main's gate scripts (contents API, not git)" in wake
+    assert "REF: ${{ github.sha }}" in wake
+    assert "REQUIRED_CHECKS: check,hygiene" in wake
+    assert 'auto --pr "$PR"' in wake
+    for permission in ("actions: write", "checks: read", "contents: read", "issues: read",
+                       "pull-requests: read", "statuses: write"):
+        assert permission in wake
     assert '*[!0-9]*' in wake  # the PR input is checked to be a number before it is sent
     assert "continue-on-error: true" in wake  # a lost wake never turns the review run red
-    # a dispatch GitHub may have taken is never sent again
-    curl = re.findall(r"(?m)^\s*curl .*$", wake)
-    assert curl and all("--retry" not in line for line in curl)
 
 
 def test_gate_jobs_fetch_main_scripts_without_git() -> None:
@@ -124,11 +129,14 @@ def test_no_gate_job_runs_pr_code_or_shares_the_pr_code_runner() -> None:
         source = (WORKFLOWS / name).read_text(encoding="utf-8")
         assert "actions/checkout" not in source
         assert "github.event.pull_request.head" not in source
-    # The gate jobs hold write tokens, so they run on the trusted `tweakie-merge` runners, never on
-    # `tweakie-gate`, which runs PR code (ci.yml, rust.yml, hygiene.yml).
+    # The queue jobs hold write tokens, so they run on the trusted `tweakie-merge` runners, never on
+    # `tweakie-gate`, which runs PR code (ci.yml, rust.yml, hygiene.yml). The guard job of gate.yml
+    # runs on GitHub-hosted ubuntu-24.04: in a public repository GitHub refuses
+    # `pull_request_target` workflows on self-hosted runners at startup (#622).
     gate = (WORKFLOWS / "gate.yml").read_text()
     queue = (WORKFLOWS / "gate-queue.yml").read_text()
-    assert gate.count("runs-on: [self-hosted, tweakie-merge]") == 1
+    assert gate.count("runs-on: ubuntu-24.04") == 1
+    assert "runs-on: [self-hosted" not in gate
     assert queue.count("runs-on: [self-hosted, tweakie-merge]") == 3
     assert "tweakie-gate]" not in gate + queue
     for name in ("ci.yml", "rust.yml", "hygiene.yml"):

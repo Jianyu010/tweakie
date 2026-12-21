@@ -60,6 +60,10 @@ release pieces. An accepted, non-draft PR merges itself once its tier-1 checks p
   (Amended 2026-10-23, #89: the label bots, `auto-label.yml` and `label-lint.yml`, also hold a
   write token, so they run on `tweakie-merge` too. A `tweakie-gate` runner keeps its home between
   jobs, so a PR job could leave files behind for a later job on the same runner.)
+  (Amended 2026-12-21, #622: the repository is public, and GitHub refuses `pull_request_target`
+  workflows on self-hosted runners there, failing the run at startup. `gate.yml`'s single guard
+  job — no PR code, main's script fetched through the contents API — runs on GitHub-hosted
+  `ubuntu-24.04`; the queue jobs stay on `tweakie-merge`.)
 - `make check` stays CI's one job (ADR-0001); the gate and merger are a second layer on top.
 - A semantic conflict (each PR passes alone, the two together break `main`) is caught by the next
   CI run on `main`, not before the merge.

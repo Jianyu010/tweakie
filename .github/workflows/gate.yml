@@ -30,7 +30,9 @@ jobs:
     if: >-
       ${{ !github.event.pull_request.draft
       || !contains(fromJSON('["opened","reopened","synchronize","edited"]'), github.event.action) }}
-    runs-on: [self-hosted, tweakie-merge] # hp-laptop's trusted gate runners: they never run PR code
+    # GitHub-hosted: on a public repository GitHub refuses `pull_request_target` workflows on
+    # self-hosted runners at startup (no job is created) (#622). No PR code runs here.
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       actions: write # dispatch main's review workflow when an ai-review or hold change leaves only it
