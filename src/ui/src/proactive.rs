@@ -11,9 +11,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use ambient_rt::api::{
     AnalysisResult, Cancel, DEFAULT_INPUT_TOKENS, Delivered, DraftSource, GateDecision, Judge,
-    JudgePrompt, Look, LookHost, LookStop, MAX_RECENT_ACTIONS, MIN_IDLE, PacketObservation,
-    PacketSlice, PacketSource, Route, SliceKind, WorkPacket, WorkspaceIdentity,
-    reservation_for_limits, route, spoken_line, workspace_kind,
+    JudgePrompt, Look, LookHost, LookStop, MIN_IDLE, PacketObservation, PacketSlice, PacketSource,
+    Route, SliceKind, WorkPacket, WorkspaceIdentity, reservation_for_limits, route, spoken_line,
+    workspace_kind,
 };
 use contracts::{
     AttentionEvent, AttentionEventKind, Budget, DocumentId, DraftPayload, Issue, OutputGrade,
@@ -98,15 +98,14 @@ struct RunningFlag {
     generation: u64,
 }
 
-/// What the loop observed when the look became due, for the one bounded packet. Identity and
-/// action kinds only: no element text, URL or selection (the live slice supplies content).
+/// What the loop observed when the look became due, for the one bounded packet. Identity only:
+/// no action kinds, element text, URL or selection (the interval summary carries what happened;
+/// the live slice supplies content).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PacketInput {
     pub epoch: u64,
     pub app: Option<String>,
     pub title: Option<String>,
-    /// Newest last, at most [`MAX_RECENT_ACTIONS`].
-    pub recent_actions: Vec<String>,
 }
 
 impl PacketInput {
@@ -118,31 +117,7 @@ impl PacketInput {
             _ => None,
         });
         let (app, title) = focus.unwrap_or_default();
-        let mut recent: Vec<String> = events
-            .iter()
-            .rev()
-            .filter_map(|event| action_label(&event.kind).map(str::to_owned))
-            .take(MAX_RECENT_ACTIONS)
-            .collect();
-        recent.reverse();
-        Self {
-            epoch,
-            app,
-            title,
-            recent_actions: recent,
-        }
-    }
-}
-
-/// The action kind an event contributes to the packet, in a fixed vocabulary. A click contributes
-/// no element text, a URL change no URL: only the kind travels.
-fn action_label(kind: &AttentionEventKind) -> Option<&'static str> {
-    match kind {
-        AttentionEventKind::FocusChanged { .. } => Some("focus changed"),
-        AttentionEventKind::Click { .. } => Some("click"),
-        AttentionEventKind::Scroll { .. } => Some("scroll"),
-        AttentionEventKind::SelectionChanged => Some("selection changed"),
-        AttentionEventKind::UrlChanged { .. } => Some("url changed"),
+        Self { epoch, app, title }
     }
 }
 
@@ -177,6 +152,7 @@ pub fn build_packet(look: &Look, input: &PacketInput) -> WorkPacket {
     let target_version = packet_target_version(&selection_version, &window_version);
     WorkPacket {
         epoch: input.epoch,
+        now: Some(look.at),
         workspace: WorkspaceIdentity {
             app: input.app.clone(),
             kind: input.app.as_deref().and_then(workspace_kind),
@@ -186,7 +162,6 @@ pub fn build_packet(look: &Look, input: &PacketInput) -> WorkPacket {
         interval: look.prompt.digest.clone(),
         selection: selection.map(|(slice, _)| slice),
         local_window: local_window.map(|(slice, _)| slice),
-        recent_actions: input.recent_actions.clone(),
         said_recently: look.prompt.said_recently.clone(),
     }
 }
@@ -836,15 +811,15 @@ mod tests {
     }
 
     #[test]
-    fn a_packet_input_names_identity_and_action_kinds_but_no_element_text() {
+    fn a_packet_input_names_only_the_identity_from_the_ring() {
         let events = vec![
             AttentionEvent {
                 at: at(0),
                 kind: AttentionEventKind::FocusChanged {
                     display: Some(1),
                     display_since: None,
-                    app: Some("WINWORD.EXE".into()),
-                    window_title: Some("Report.docx - Word".into()),
+                    app: Some("notepad.exe".into()),
+                    window_title: Some("Untitled - Notepad".into()),
                 },
             },
             AttentionEvent {
@@ -863,19 +838,15 @@ mod tests {
         ];
         let input = PacketInput::from_ring(&events, 3);
         assert_eq!(input.epoch, 3);
-        assert_eq!(input.app.as_deref(), Some("WINWORD.EXE"));
-        assert_eq!(input.title.as_deref(), Some("Report.docx - Word"));
-        assert_eq!(
-            input.recent_actions,
-            vec!["focus changed", "click", "scroll"]
-        );
+        assert_eq!(input.app.as_deref(), Some("notepad.exe"));
+        assert_eq!(input.title.as_deref(), Some("Untitled - Notepad"));
+        let packet = build_packet(&look(), &input);
+        let rendered = packet.render();
         assert!(
-            !input
-                .recent_actions
-                .iter()
-                .any(|action| action.contains("account")),
-            "the clicked element's text never enters the packet"
+            !rendered.text.contains("account"),
+            "no element text travels"
         );
+        assert!(!rendered.text.contains("click"), "no action kinds travel");
     }
 
     #[test]
@@ -909,7 +880,6 @@ mod tests {
             epoch: 3,
             app: Some("notepad.exe".into()),
             title: Some("Untitled - Notepad".into()),
-            recent_actions: vec!["click".into()],
         };
         let packet = build_packet(&look(), &input);
         assert!(packet.selection.is_none());
