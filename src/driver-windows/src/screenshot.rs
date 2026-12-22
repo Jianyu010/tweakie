@@ -199,34 +199,47 @@ fn exclude_own_windows() -> Result<()> {
     Ok(())
 }
 
-/// Whether a window can put pixels into a capture: it must be visible and have a non-empty
-/// rectangle. Windows rejects the affinity for some visible helper windows with no area — the
-/// console host's `PseudoConsoleWindow` is `WS_VISIBLE` at 0×0 — and such a window draws
-/// nothing, so it must not fail the exclusion of Tweakie's real windows (#633).
-fn draws_in_capture(visible: bool, rect: &RECT) -> bool {
-    visible && rect.right > rect.left && rect.bottom > rect.top
+/// Whether a visible own window has pixels to exclude: a non-empty rectangle. A visible helper
+/// window with no area draws nothing — the console host's `PseudoConsoleWindow` is `WS_VISIBLE`
+/// at 0×0 and rejects the display affinity — so its failure must not fail the exclusion of
+/// Tweakie's real windows (#633).
+fn has_capture_area(rect: &RECT) -> bool {
+    rect.right > rect.left && rect.bottom > rect.top
+}
+
+/// Whether a live own window has capture area. A rectangle that cannot be read counts as
+/// drawing, so a live window is never let through fail-open (#633).
+unsafe fn has_pixels_now(window: HWND) -> bool {
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is a valid out-pointer.
+    match unsafe { GetWindowRect(window, &mut rect) } {
+        Ok(()) => has_capture_area(&rect),
+        Err(_) => true,
+    }
 }
 
 unsafe extern "system" fn exclude_window(window: HWND, excluded: LPARAM) -> BOOL {
     let mut pid = 0u32;
     // SAFETY: `pid` is a valid out-pointer.
     unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
-    if pid != std::process::id() {
+    // SAFETY: plain state queries on a handle from EnumWindows. A destroyed handle draws
+    // nothing and takes no affinity.
+    if pid != std::process::id()
+        || !unsafe { IsWindow(Some(window)) }.as_bool()
+        || !unsafe { IsWindowVisible(window) }.as_bool()
+    {
         return TRUE;
     }
-    // SAFETY: plain state queries on a handle from EnumWindows. A rectangle that cannot be read
-    // does not describe a window that can draw.
-    let visible = unsafe { IsWindowVisible(window) }.as_bool();
-    let mut rect = RECT::default();
-    let readable = unsafe { GetWindowRect(window, &mut rect) }.is_ok();
-    if readable && draws_in_capture(visible, &rect) {
-        // SAFETY: `excluded` points to the caller's live bool; older Windows builds do not
-        // support this affinity.
-        if unsafe { SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE) }.is_err() {
-            // SAFETY: the pointer is the caller's `excluded` bool, live for the enumeration.
-            if let Some(excluded) = unsafe { (excluded.0 as *mut bool).as_mut() } {
-                *excluded = false;
-            }
+    // Attempt the affinity for every visible own window, with or without area, so one that
+    // gains area before the frame is captured is still excluded.
+    // SAFETY: `excluded` points to the caller's live bool; older Windows builds do not
+    // support this affinity.
+    if unsafe { SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE) }.is_err()
+        && unsafe { has_pixels_now(window) }
+    {
+        // SAFETY: the pointer is the caller's `excluded` bool, live for the enumeration.
+        if let Some(excluded) = unsafe { (excluded.0 as *mut bool).as_mut() } {
+            *excluded = false;
         }
     }
     TRUE
@@ -1265,52 +1278,31 @@ mod tests {
         assert!(optional_crop(&image, None).is_none());
     }
 
-    #[test]
-    fn a_visible_window_without_area_needs_no_exclusion() {
-        assert!(!draws_in_capture(
-            true,
-            &RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            }
-        ));
-        assert!(!draws_in_capture(
-            true,
-            &RECT {
-                left: 10,
-                top: 10,
-                right: 10,
-                bottom: 40,
-            }
-        ));
-        assert!(!draws_in_capture(
-            false,
-            &RECT {
-                left: 0,
-                top: 0,
-                right: 100,
-                bottom: 50,
-            }
-        ));
-        assert!(draws_in_capture(
-            true,
-            &RECT {
-                left: -20,
-                top: 0,
-                right: 100,
-                bottom: 50,
-            }
-        ));
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
     }
 
     #[test]
-    fn a_visible_zero_area_own_window_is_skipped_by_the_exclusion() {
+    fn a_window_without_area_needs_no_exclusion() {
+        assert!(!has_capture_area(&rect(0, 0, 0, 0)));
+        assert!(!has_capture_area(&rect(10, 10, 10, 40)));
+        assert!(!has_capture_area(&rect(10, 10, 40, 10)));
+        assert!(has_capture_area(&rect(-20, 0, 100, 50)));
+    }
+
+    #[test]
+    fn the_exclusion_callback_skips_a_zero_area_or_destroyed_own_window() {
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP, WS_VISIBLE,
         };
         use windows::core::w;
+        let mut excluded = true;
+        let param = LPARAM(&mut excluded as *mut bool as isize);
         // SAFETY: a 0×0 popup of the system `STATIC` class, destroyed before the test returns.
         unsafe {
             let window = CreateWindowExW(
@@ -1328,13 +1320,12 @@ mod tests {
                 None,
             )
             .expect("own helper window");
-            let visible = IsWindowVisible(window).as_bool();
-            let mut rect = RECT::default();
-            let readable = GetWindowRect(window, &mut rect).is_ok();
+            assert!(exclude_window(window, param).as_bool());
+            assert!(IsWindowVisible(window).as_bool());
             let _ = DestroyWindow(window);
-            assert!(visible && readable);
-            assert!(!draws_in_capture(visible, &rect));
+            assert!(exclude_window(window, param).as_bool());
         }
+        assert!(excluded);
     }
 
     #[test]
