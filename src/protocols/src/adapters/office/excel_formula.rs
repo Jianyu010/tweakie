@@ -92,6 +92,32 @@ pub(super) fn formula_references(value: &str) -> Option<Vec<RefRange>> {
     Some(parser.references)
 }
 
+/// The rectangles a safe formula refers to after Ctrl+Enter shifts its relative parts for a
+/// cell at the given offset from the formula's top-left cell.
+pub(super) fn shifted_references(
+    value: &str,
+    row_shift: i64,
+    col_shift: i64,
+) -> Vec<(u32, u32, u32, u32)> {
+    formula_references(value)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|reference| reference.shifted(row_shift, col_shift))
+        .collect()
+}
+
+/// Whether any rectangle in `references` overlaps any rectangle in `others`.
+pub(super) fn rectangles_intersect(
+    references: &[(u32, u32, u32, u32)],
+    others: &[(u32, u32, u32, u32)],
+) -> bool {
+    references.iter().any(|&(r1, c1, r2, c2)| {
+        others
+            .iter()
+            .any(|&(o1, k1, o2, k2)| r1 <= o2 && r2 >= o1 && c1 <= k2 && c2 >= k1)
+    })
+}
+
 /// Uppercase and drop whitespace so a read-back formula and the proposed one compare equal.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn normalize_formula(value: &str) -> String {
@@ -536,6 +562,19 @@ mod tests {
     #[test]
     fn a_read_back_formula_compares_without_case_or_spacing() {
         assert_eq!(normalize_formula("= sum( a1 : b2 ) + 1"), "=SUM(A1:B2)+1");
+    }
+
+    #[test]
+    fn shifted_references_and_intersection_drive_the_dependent_check() {
+        assert_eq!(shifted_references("=B1", 0, 0), vec![(1, 2, 1, 2)]);
+        assert_eq!(shifted_references("=B1", 2, 0), vec![(3, 2, 3, 2)]);
+        assert_eq!(shifted_references("=$B$1", 2, 3), vec![(1, 2, 1, 2)]);
+        assert!(shifted_references("=TODAY()", 0, 0).is_empty());
+        let references = shifted_references("=SUM($A1:B$2)", 1, 1);
+        assert!(rectangles_intersect(&references, &[(2, 1, 2, 2)]));
+        assert!(rectangles_intersect(&[(2, 1, 2, 2)], &references));
+        assert!(!rectangles_intersect(&references, &[(2, 4, 2, 4)]));
+        assert!(!rectangles_intersect(&references, &[]));
     }
 
     #[test]

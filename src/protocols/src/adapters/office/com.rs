@@ -46,7 +46,9 @@ mod binding {
         ExcelRangeFill, ExcelRangeFillOutcome, ExcelRangeFillReceipt, ExcelRegionFill,
         ExcelRoundTrip, ExcelUndo, ExcelUndoOutcome, ExcelUndoReceipt, entry_text, literal_prefix,
     };
-    use super::super::excel_formula::{enters_as_formula, normalize_formula};
+    use super::super::excel_formula::{
+        enters_as_formula, normalize_formula, rectangles_intersect, shifted_references,
+    };
     use super::super::{
         OfficeApp, OfficeBackend, OfficeSnapshot, bounded_count, counted, same_path,
         select_document, workbook_identity,
@@ -946,6 +948,16 @@ mod binding {
                 return Ok(refused(ExcelEditReason::GridNotFocused));
             }
         }
+        // A formula may point at an existing cell that already depends on this one, which
+        // Excel rejects with a circular-reference modal.
+        if dependents_circular(
+            &state.sheet_object,
+            (edit.row, edit.col, edit.row, edit.col),
+            &edit.replacement,
+        ) {
+            restore_selection(previous.as_ref());
+            return Ok(refused(ExcelEditReason::CircularReference));
+        }
         // The one side-effecting step: a native entry of the value, committed as a single Excel
         // edit so one Ctrl+Z takes it back.
         if !enter_value(&edit.replacement) {
@@ -1354,6 +1366,74 @@ mod binding {
         ExcelRangeFillOutcome::Refused(ExcelEditRefusal::new(reason))
     }
 
+    /// The cells that depend, directly or indirectly, on `bounds` on the active sheet. An
+    /// unavailable or unreadable dependency property returns `None` so a formula edit is not
+    /// blocked where Excel offers no dependency data; an empty list means no dependents.
+    fn sheet_dependents(
+        sheet: &Object,
+        bounds: (u32, u32, u32, u32),
+    ) -> Option<Vec<(u32, u32, u32, u32)>> {
+        let target = sheet
+            .call_text_object("Range", &range_address(bounds))
+            .ok()?;
+        let dependents = target.object("Dependents").ok()?;
+        let areas = dependents.object("Areas").ok()?;
+        let count = areas.integer("Count").ok()?;
+        if count <= 0 {
+            return Some(Vec::new());
+        }
+        let mut rectangles = Vec::with_capacity(count as usize);
+        for index in 1..=count {
+            let area = areas.call_object("Item", index).ok()?;
+            rectangles.push(excel_bounds(&area).ok()?);
+        }
+        Some(rectangles)
+    }
+
+    /// Whether a formula edit would form a circular reference through a formula already on the
+    /// sheet: a cell that depends on one of the target cells must not be referenced by the
+    /// formula entered into that cell. Cycles inside the filled rectangle are refused earlier.
+    fn dependents_circular(sheet: &Object, bounds: (u32, u32, u32, u32), value: &str) -> bool {
+        if !enters_as_formula(value) {
+            return false;
+        }
+        let (top, left, bottom, right) = bounds;
+        let references_for = |row: u32, col: u32| {
+            shifted_references(value, i64::from(row - top), i64::from(col - left))
+        };
+        let Some(dependents) = sheet_dependents(sheet, bounds) else {
+            return false;
+        };
+        let mut touches = false;
+        'outer: for row in top..=bottom {
+            for col in left..=right {
+                if rectangles_intersect(&references_for(row, col), &dependents) {
+                    touches = true;
+                    break 'outer;
+                }
+            }
+        }
+        if !touches {
+            return false;
+        }
+        if top == bottom && left == right {
+            return true;
+        }
+        // A dependent of the rectangle may depend on a different filled cell; confirm at least
+        // one filled cell references a dependent of that same cell.
+        for row in top..=bottom {
+            for col in left..=right {
+                let Some(cell_dependents) = sheet_dependents(sheet, (row, col, row, col)) else {
+                    continue;
+                };
+                if rectangles_intersect(&references_for(row, col), &cell_dependents) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// The tool-facing range fill. Every cell must still be empty and the rectangle must still
     /// hash to the read's hash; one typed commit enters the value into the selected rectangle as
     /// one native edit, and the read-back names the rectangle's new hash. The undo is left to
@@ -1453,6 +1533,12 @@ mod binding {
                 restore_selection(previous.as_ref());
                 return Ok(range_refused(ExcelEditReason::GridNotFocused));
             }
+        }
+        // A formula may point at an existing cell that already depends on a filled cell, which
+        // Excel rejects with a circular-reference modal.
+        if dependents_circular(&state.sheet_object, fill.bounds, &fill.replacement) {
+            restore_selection(previous.as_ref());
+            return Ok(range_refused(ExcelEditReason::CircularReference));
         }
         // One typed entry committed into the selected rectangle: one Excel edit, one undo step.
         if !enter_value(&fill.replacement) {

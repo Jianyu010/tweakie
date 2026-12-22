@@ -643,7 +643,7 @@ fn check_literal(value: &str) -> Result<Option<ExcelEditRefusal>, Issue> {
 /// Refuse a value longer than the read cap or one a typed entry cannot carry. A value starting
 /// with `=` must stay inside the arithmetic formula grammar; every other formula-like value is
 /// not refused: [`literal_prefix`] makes the entry text, so Excel stores it as proposed.
-fn check_value(value: &str) -> Result<Option<ExcelEditRefusal>, Issue> {
+pub(super) fn check_value(value: &str) -> Result<Option<ExcelEditRefusal>, Issue> {
     // A typed entry cannot carry a line break or tab into one cell: those keys commit or move
     // the selection instead of adding text, so the value would land differently than proposed.
     if value.contains(['\r', '\n', '\t']) {
@@ -669,9 +669,10 @@ fn check_value(value: &str) -> Result<Option<ExcelEditRefusal>, Issue> {
 
 /// Whether entering `value` into every cell of `bounds` as Ctrl+Enter would make a filled cell
 /// depend on itself, directly or through another filled cell. Relative references shift per
-/// cell the way Excel adjusts them; anything outside the rectangle cannot form a cycle here.
+/// cell the way Excel adjusts them; a cycle through an existing formula outside the rectangle
+/// is checked separately against Excel's dependency information because this function is pure.
 /// Excel answers such a commit with a circular-reference modal.
-fn formula_circular(value: &str, bounds: (u32, u32, u32, u32)) -> bool {
+pub(super) fn formula_circular(value: &str, bounds: (u32, u32, u32, u32)) -> bool {
     if !enters_as_formula(value) {
         return false;
     }

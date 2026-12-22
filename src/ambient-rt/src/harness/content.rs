@@ -938,13 +938,17 @@ impl ContentTools {
             ContentRead::Failed(issue) => return ToolResult::failed(call.id.clone(), issue),
         };
         // A range read returns its cells before its descriptor, so pick the node the request
-        // named rather than the first one; a single-node read may still resolve the ref to a
-        // canonical node. More than one node without the requested ref cannot be bound safely.
+        // named rather than the first one. Only a non-Excel ref may resolve to a canonical node
+        // in a single-node read; an Excel ref already names its cell exactly, so another node
+        // there is an unrelated cell left after the referenced one became empty.
         let node = result
             .nodes
             .iter()
             .find(|node| node.reference.0 == request.reference.0)
-            .or_else(|| (result.nodes.len() == 1).then(|| &result.nodes[0]));
+            .or_else(|| {
+                (result.nodes.len() == 1 && !request.reference.0.starts_with("excel:"))
+                    .then(|| &result.nodes[0])
+            });
         let Some(node) = node else {
             return ToolResult::failed(
                 call.id.clone(),
@@ -961,13 +965,15 @@ impl ContentTools {
         };
         if !node.declares(request.op.action()) {
             if node.kind == ContentKind::Range && request.op == EditOp::Replace {
+                let message = if node.text.is_some() {
+                    "the range holds non-empty cells; edit a cell by its own ref or read an \
+                     empty range"
+                } else {
+                    "the workbook is read-only or protected, so the range cannot be written"
+                };
                 return ToolResult::failed(
                     call.id.clone(),
-                    Issue::new(
-                        IssueKind::Unsupported,
-                        "the range holds non-empty cells; edit a cell by its own ref or read an \
-                         empty range",
-                    ),
+                    Issue::new(IssueKind::Unsupported, message),
                 );
             }
             let actions = node
@@ -2537,6 +2543,56 @@ mod tests {
         request.reference = ContentRef("excel:book:range:range:Data:9:9:9:9:9:9".into());
         let result = tools.call(&edit(request), &Cancel::default());
         assert_eq!(result.issues[0].kind, IssueKind::Unsupported);
+        assert!(result.bundle.evidence.is_empty());
+        assert!(tools.proposals.lock().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn an_excel_ref_does_not_fall_back_to_an_unrelated_single_node() {
+        let later = range_like_node(
+            "excel:book:range:range:Data:1:1:2:2:1:2",
+            ContentKind::Cell,
+            Some("b"),
+            vec![ContentAction::Read, ContentAction::Replace],
+        );
+        let tools = content_tools(ContentRead::Nodes(ContentReadResult {
+            nodes: vec![later],
+            cursor: None,
+            redacted: false,
+            dirty: None,
+        }));
+        let mut request = propose_request("x");
+        request.reference = ContentRef("excel:book:range:range:Data:1:1:2:2:1:1".into());
+        let result = tools.call(&edit(request), &Cancel::default());
+        assert_eq!(result.issues[0].kind, IssueKind::Unsupported);
+        assert!(result.bundle.evidence.is_empty());
+        assert!(tools.proposals.lock().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn an_empty_read_only_range_descriptor_reports_read_only_not_content() {
+        let descriptor = range_like_node(
+            "excel:book:range:range:Data:1:1:2:2",
+            ContentKind::Range,
+            None,
+            vec![ContentAction::Read],
+        );
+        let tools = content_tools(ContentRead::Nodes(ContentReadResult {
+            nodes: vec![descriptor.clone()],
+            cursor: None,
+            redacted: false,
+            dirty: None,
+        }));
+        let mut request = propose_request("hello");
+        request.reference = descriptor.reference.clone();
+        let result = tools.call(&edit(request), &Cancel::default());
+        assert_eq!(result.issues[0].kind, IssueKind::Unsupported);
+        assert!(
+            result.issues[0].message.contains("read-only")
+                && !result.issues[0].message.contains("non-empty"),
+            "{:?}",
+            result.issues
+        );
         assert!(result.bundle.evidence.is_empty());
         assert!(tools.proposals.lock().unwrap().entries.is_empty());
     }

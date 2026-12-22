@@ -19,7 +19,9 @@
   carry refs ending in `:{row}:{col}`, the range cursor as `excel:range:{target}:…` pages the
   rectangle without resending earlier cells, and ref/cursor parsing rejects a plain cell form
   naming target `range`, a non-40-hex digest, an empty sheet, out-of-sheet bounds, bounds over
-  the 100-cell cap and a cell outside the range's bounds. A range descriptor edit after the
+  the 100-cell cap and a cell outside the range's bounds. A cell or range-cell ref re-read
+  returns only the one cell it names and reads as empty when that cell has been cleared, rather
+  than returning the next occupied cell the scan reaches. A range descriptor edit after the
   active sheet changed is refused as a moved target, not a stale ref. Word and the generic
   live-text channel refuse the range target with their own reason.
 
@@ -42,7 +44,14 @@
   outside the cell or rectangle being written. A formula that refers to the cell being written,
   or that forms a dependency cycle among the cells of a filled rectangle after Ctrl+Enter's
   relative adjustment, is refused as `CircularReference` before typing because Excel would show
-  its circular-reference modal. A formula entry is read back through `HasFormula` and `Formula`:
+  its circular-reference modal. The reader's pre-flight check runs the value shape check and that
+  rectangle cycle check before returning a ready edit, so the live gate never offers a card for
+  a formula that apply would refuse. Before typing, the COM edit also asks Excel for the target's
+  dependent ranges and refuses as `CircularReference` when a formula reference (after Ctrl+Enter's
+  shift, confirmed per cell for a rectangle) touches a cell that already depends on the target,
+  closing a cycle through an existing formula outside the edited cells; where Excel exposes no
+  dependency data that extra check is skipped and the rectangle check still applies. A formula
+  entry is read back through `HasFormula` and `Formula`:
   a single cell or the top-left cell of a range must match the entered source without case or
   spacing, and every other filled cell must hold a formula, since Ctrl+Enter adjusts relative
   references per cell. A formula read is retried only while the property read fails, not for a
@@ -60,19 +69,26 @@
   target to Excel and passes the range string, the UI command passes it through, and `probe-cli`
   counts only cell nodes against the cell cap so the descriptor does not displace a cell. Unit
   tests cover A1 parsing, the bounded range read and its descriptor, range cursor paging and
-  range-cell ref re-read, refusal of bad and oversized ranges and oversized ref/cursor bounds, no
-  descriptor on a continuation or an oversized target, the empty descriptor, a formula-blank
-  cell counting as content, the range fill mapping and receipt, refusal of a non-empty, stale,
-  moved (including a changed active sheet) or read-only range, refusal of range round-trip undo,
-  the range target wiring, the formula grammar's accepted and refused values including the
-  arity bounds and the array rule for range references, circular-reference refusal for a cell
-  edit and a range fill, the formula read-back comparison, proposal binding to a range cell or
-  an empty range descriptor inside a multi-node range read, and the tool-side range validation.
+  range-cell ref re-read, a cell or range-cell ref read returning only its cell and empty once
+  cleared, refusal of bad and oversized ranges and oversized ref/cursor bounds, no descriptor on
+  a continuation or an oversized target, the empty descriptor, a formula-blank cell counting as
+  content, the range fill mapping and receipt, refusal of a non-empty, stale, moved (including a
+  changed active sheet) or read-only range, refusal of range round-trip undo, the range target
+  wiring, the formula grammar's accepted and refused values including the arity bounds and the
+  array rule for range references, reference shifting and rectangle intersection for dependency
+  checks, circular-reference refusal for a cell edit and a range fill (including pre-flight
+  before any validation read), the formula read-back comparison, proposal binding to a range cell
+  or an empty range descriptor inside a multi-node range read, no fallback of an Excel ref to an
+  unrelated single node, the read-only empty range message, and the tool-side range validation.
+  The shared tool schema and model-side validation also bind a proposal to the exact node the
+  request named: an Excel ref never resolves to a different single node left in the read, and an
+  empty read-only range descriptor reports that the workbook is read-only or protected rather
+  than claiming the range holds content.
   No live workbook was driven in this change; the typed path uses the same native input and
   read-back the #554 gate already proved.
 
   The local gates pass: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets
-  --locked -- -D warnings`; `cargo test --workspace --locked` (2,815 passed, 19 ignored); and, with
+  --locked -- -D warnings`; `cargo test --workspace --locked` (2,822 passed, 19 ignored); and, with
   `PYTHONUTF8=1 py -3.12`, `scripts/tests` (407 passed), `scripts/ci_layers.py` (19 crates),
   `scripts/ci_i18n.py` (614 keys) and `scripts/ci_usecases.py` (7 scenarios, 65 cases).
   - Closes [#631](https://github.com/Jianyu010/tweakie/issues/631).

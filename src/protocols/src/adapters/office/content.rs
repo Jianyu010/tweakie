@@ -44,7 +44,7 @@ use super::super::live::{fresh_guards, run_bounded};
 use super::com::ComBackend;
 use super::excel_edit::{
     ExcelEdit, ExcelEditEffects, ExcelEditOutcome, ExcelEditReason, ExcelEditor, ExcelRangeFill,
-    ExcelRangeFillOutcome, ExcelUndoOutcome,
+    ExcelRangeFillOutcome, ExcelUndoOutcome, check_value, formula_circular,
 };
 use super::{EXCEL_WORKSPACE_ID, OFFICE_COM_TIMEOUT, OfficeApp, office_app, workbook_identity};
 use crate::readers::ReaderContext;
@@ -861,7 +861,7 @@ impl ExcelContentReader {
                 backend.read(target, requested_range, from, limit, &worker_cancel)
             },
         )?;
-        let Some(snapshot) = snapshot else {
+        let Some(mut snapshot) = snapshot else {
             return Ok(ExcelContentRead::NoDocument);
         };
         let (document_id, _) = workbook_identity(&snapshot.full_name, &snapshot.name);
@@ -1012,6 +1012,16 @@ impl ExcelContentReader {
                     }
                 }
             }
+        }
+        // A cell or range-cell ref names exactly one cell: return only that cell, or Empty when
+        // it is no longer occupied, rather than the next occupied cells the scan reaches.
+        if let Some(RefPosition::Cell { row, col, .. } | RefPosition::RangeCell { row, col, .. }) =
+            &reference_position
+        {
+            snapshot
+                .cells
+                .retain(|cell| cell.row == *row && cell.col == *col);
+            snapshot.next = None;
         }
         let mut nodes = Vec::with_capacity(snapshot.cells.len() + 1);
         let mut hashes = Vec::with_capacity(snapshot.cells.len());
@@ -1349,6 +1359,9 @@ impl ExcelContentReader {
                 "the ref was not one content.read returned; read again without a ref",
             ));
         };
+        if let Some(reason) = preflight_value(&edit.value, (ref_row, ref_col, ref_row, ref_col))? {
+            return Ok(PreparedExcel::Refused(ExcelContentApply::NotDone(reason)));
+        }
         // A target whose bounds moved is a refusal, not a read failure: the apply's contract is
         // one `NotDone` channel for every kind of move. The validation read does not refresh the
         // issued hashes of cells the model did not see.
@@ -1451,6 +1464,9 @@ impl ExcelContentReader {
                 "the ref was not one content.read returned; read again without a ref",
             ));
         };
+        if let Some(reason) = preflight_value(&edit.value, bounds)? {
+            return Ok(PreparedExcel::Refused(ExcelContentApply::NotDone(reason)));
+        }
         let read = match self.read_inner(
             context,
             None,
@@ -1530,6 +1546,22 @@ impl ExcelContentReader {
             target: ref_target,
         })
     }
+}
+
+/// Refuse a value the adapter already knows cannot land before Guard offers a card: a line
+/// break or tab, an `=` formula outside the grammar, an over-length value, or a formula that
+/// cycles within the target cells.
+fn preflight_value(
+    value: &str,
+    bounds: (u32, u32, u32, u32),
+) -> Result<Option<ExcelEditReason>, Issue> {
+    if let Some(refusal) = check_value(value)? {
+        return Ok(Some(refusal.reason));
+    }
+    if formula_circular(value, bounds) {
+        return Ok(Some(ExcelEditReason::CircularReference));
+    }
+    Ok(None)
 }
 
 /// The apply's outcome before the write, or the action the worker will re-check.
@@ -2474,6 +2506,65 @@ mod tests {
     }
 
     #[test]
+    fn a_cell_ref_reread_returns_only_its_cell_and_empty_once_cleared() {
+        let bounds = (1, 1, 2, 1);
+        let backend = FakeExcel::new(vec![
+            Some(snapshot(&[(1, 1, "a"), (2, 1, "b")], None, bounds)),
+            Some(snapshot(&[(1, 1, "a"), (2, 1, "b")], None, bounds)),
+            Some(snapshot(&[(2, 1, "b")], None, bounds)),
+        ]);
+        let reader = ExcelContentReader::with_backend(backend);
+        let first = cells(read(&reader, None, None, None).unwrap());
+        let a1 = first
+            .nodes
+            .iter()
+            .find(|node| node.version.target_anchor.0 == "Data!A1")
+            .expect("A1 node");
+        let reread = cells(read(&reader, None, Some(&a1.reference.0), None).unwrap());
+        assert_eq!(reread.nodes.len(), 1);
+        assert_eq!(reread.nodes[0].reference.0, a1.reference.0);
+        let cleared = read(&reader, None, Some(&a1.reference.0), None).unwrap();
+        assert!(
+            matches!(cleared, ExcelContentRead::Empty),
+            "a cleared cell ref reads Empty, not the next occupied cell: {cleared:?}"
+        );
+    }
+
+    #[test]
+    fn a_range_cell_ref_reread_returns_empty_once_its_cell_is_cleared() {
+        let bounds = (1, 1, 1, 3);
+        let backend = FakeExcel::new(vec![
+            Some(range_snapshot(
+                &[(1, 1, "a"), (1, 2, "b")],
+                None,
+                bounds,
+                true,
+            )),
+            Some(range_snapshot(&[(1, 2, "b")], None, bounds, true)),
+        ]);
+        let reader = ExcelContentReader::with_backend(backend);
+        let first = cells(read_range(&reader, "A1:C1", None, None).unwrap());
+        let reference = excel_range_cell_ref(
+            r"C:\docs\book.xlsx",
+            ExcelTarget::Range,
+            "Data",
+            bounds,
+            1,
+            1,
+        );
+        let a1 = first
+            .nodes
+            .iter()
+            .find(|node| node.reference.0 == reference)
+            .expect("A1 node");
+        let cleared = read_range(&reader, "A1:C1", Some(&a1.reference.0), None).unwrap();
+        assert!(
+            matches!(cleared, ExcelContentRead::Empty),
+            "a cleared range cell ref reads Empty, not the next occupied cell: {cleared:?}"
+        );
+    }
+
+    #[test]
     fn an_unissued_cursor_or_ref_never_reads() {
         let backend = FakeExcel::new(Vec::new());
         let reader = ExcelContentReader::with_backend(backend.clone());
@@ -3149,7 +3240,11 @@ mod tests {
                 &Cancel::default(),
             )
             .unwrap();
-        assert_eq!(cells(validation).nodes.len(), 2);
+        assert_eq!(
+            cells(validation).nodes.len(),
+            1,
+            "the referenced cell is the only node a ref read returns"
+        );
         let edit_backend = FakeEdit::new(ExcelEditOutcome::Applied(edit_receipt(Some(
             "sha1:written",
         ))));
@@ -3251,6 +3346,47 @@ mod tests {
             ExcelContentApply::NotDone(ExcelEditReason::CircularReference)
         );
         assert!(edit_backend.edits().is_empty());
+    }
+
+    #[test]
+    fn check_refuses_a_doomed_cell_value_before_any_read() {
+        let snap = snapshot(&[(1, 1, "alpha")], None, (1, 1, 1, 1));
+        let backend = FakeExcel::new(vec![Some(snap)]);
+        let reader = ExcelContentReader::with_backend(backend.clone());
+        let page = cells(read(&reader, None, None, None).unwrap());
+        let node = page.nodes[0].clone();
+        let reads = backend.reads().len();
+        assert_eq!(
+            reader
+                .check(
+                    &context(),
+                    &edit_for(&node, "=TODAY()"),
+                    None,
+                    &Cancel::default()
+                )
+                .unwrap(),
+            Some(ExcelContentApply::NotDone(
+                ExcelEditReason::UnsupportedFormula
+            ))
+        );
+        assert_eq!(
+            reader
+                .check(
+                    &context(),
+                    &edit_for(&node, "=SUM(A1:A2)"),
+                    None,
+                    &Cancel::default()
+                )
+                .unwrap(),
+            Some(ExcelContentApply::NotDone(
+                ExcelEditReason::CircularReference
+            ))
+        );
+        assert_eq!(
+            backend.reads().len(),
+            reads,
+            "pre-flight refuses before the validation read"
+        );
     }
 
     #[test]
@@ -3560,6 +3696,48 @@ mod tests {
             ExcelContentApply::NotDone(ExcelEditReason::CircularReference)
         );
         assert!(edit_backend.edits().is_empty());
+    }
+
+    #[test]
+    fn check_refuses_a_doomed_range_fill_before_any_read() {
+        let bounds = (1, 1, 2, 2);
+        let snap = range_snapshot(&[], None, bounds, true);
+        let backend = FakeExcel::new(vec![Some(snap)]);
+        let reader = ExcelContentReader::with_backend(backend.clone());
+        let read = cells(read_range(&reader, "A1:B2", None, None).unwrap());
+        let descriptor = read.nodes[0].clone();
+        let reads = backend.reads().len();
+        assert_eq!(
+            reader
+                .check(
+                    &context(),
+                    &edit_for(&descriptor, "=SUM(A1:A2)"),
+                    None,
+                    &Cancel::default()
+                )
+                .unwrap(),
+            Some(ExcelContentApply::NotDone(
+                ExcelEditReason::CircularReference
+            ))
+        );
+        assert_eq!(
+            reader
+                .check(
+                    &context(),
+                    &edit_for(&descriptor, "=TODAY()"),
+                    None,
+                    &Cancel::default()
+                )
+                .unwrap(),
+            Some(ExcelContentApply::NotDone(
+                ExcelEditReason::UnsupportedFormula
+            ))
+        );
+        assert_eq!(
+            backend.reads().len(),
+            reads,
+            "pre-flight refuses before the validation read"
+        );
     }
 
     #[test]
