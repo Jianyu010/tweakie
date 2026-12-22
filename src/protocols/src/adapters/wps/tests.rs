@@ -359,6 +359,156 @@ fn a_wps_writer_body_must_belong_to_the_focused_window_document() {
 }
 
 #[test]
+fn a_path_shaped_or_bare_wps_title_still_matches_the_focused_document() {
+    let mut writer = context("wps.exe", None);
+    writer.app.as_mut().unwrap().name = Some("WPS Office".into());
+    let mut titled = writer.clone();
+    titled.app.as_mut().unwrap().window_title = Some(r"C:\docs\notes.docx - WPS Office".into());
+    assert_eq!(wps_app(&titled), Some(WpsApp::Writer));
+    assert!(wps_document_matches(
+        &titled,
+        r"C:\docs\notes.docx",
+        "notes.docx"
+    ));
+
+    let mut bare = writer.clone();
+    bare.app.as_mut().unwrap().window_title = Some(r"C:\docs\notes.docx".into());
+    assert!(wps_document_matches(
+        &bare,
+        r"C:\docs\notes.docx",
+        "notes.docx"
+    ));
+
+    let mut bare_name = writer.clone();
+    bare_name.app.as_mut().unwrap().window_title = Some("notes.docx".into());
+    assert!(wps_document_matches(
+        &bare_name,
+        r"C:\docs\notes.docx",
+        "notes.docx"
+    ));
+
+    // A URL title keeps its query and fragment out of the comparison.
+    let mut url = writer.clone();
+    url.app.as_mut().unwrap().window_title =
+        Some("https://example.sharepoint.com/sites/team/notes.docx?download=1 - WPS Office".into());
+    assert!(wps_document_matches(
+        &url,
+        "https://example.sharepoint.com/sites/team/notes.docx",
+        "notes.docx"
+    ));
+}
+
+#[test]
+fn unsaved_wps_windows_name_their_module() {
+    for (title, app) in [
+        ("Book1 - WPS Office", WpsApp::Spreadsheet),
+        ("工作簿1 - WPS Office", WpsApp::Spreadsheet),
+        ("演示文稿1 - WPS Office", WpsApp::Presentation),
+        ("Presentation1", WpsApp::Presentation),
+        ("文字文稿1 - WPS Office", WpsApp::Writer),
+    ] {
+        let mut unsaved = context("wps.exe", None);
+        unsaved.app.as_mut().unwrap().window_title = Some(title.into());
+        assert_eq!(wps_app(&unsaved), Some(app), "{title}");
+    }
+    // A module-specific app name decides an untitled `wps.exe` window.
+    let mut named = context("wps.exe", None);
+    named.app.as_mut().unwrap().name = Some("WPS 演示".into());
+    named.app.as_mut().unwrap().window_title = Some("无标题".into());
+    assert_eq!(wps_app(&named), Some(WpsApp::Presentation));
+}
+
+#[test]
+fn an_unsaved_title_with_another_app_name_is_checked_against_the_com_document() {
+    let mut writer = context("wps.exe", None);
+    writer.app.as_mut().unwrap().name = Some("WPS Writer".into());
+    writer.app.as_mut().unwrap().window_title = Some("演示文稿1 - WPS Office".into());
+    assert_eq!(wps_app(&writer), Some(WpsApp::Presentation));
+    assert!(!wps_document_matches(
+        &writer,
+        r"C:\docs\notes.docx",
+        "notes.docx"
+    ));
+}
+
+#[test]
+fn a_wps_filename_containing_a_hash_keeps_its_module() {
+    assert_eq!(
+        wps_app(&context("wps.exe", Some(r"C:\docs\Invoice #123.xlsx"))),
+        Some(WpsApp::Spreadsheet)
+    );
+    let mut deck = context("wps.exe", None);
+    deck.app.as_mut().unwrap().name = Some("WPS Office".into());
+    deck.app.as_mut().unwrap().window_title = Some("deck #2.pptx - WPS Office".into());
+    assert_eq!(wps_app(&deck), Some(WpsApp::Presentation));
+    assert!(wps_document_matches(
+        &deck,
+        r"C:\docs\deck #2.pptx",
+        "deck #2.pptx"
+    ));
+    // A URL's fragment still ends the URL path, not the file name.
+    let mut url = context("wps.exe", None);
+    url.url = Some("https://example.sharepoint.com/sites/team/deck.pptx#page=2".into());
+    url.app.as_mut().unwrap().window_title = None;
+    assert_eq!(wps_app(&url), Some(WpsApp::Presentation));
+}
+
+#[test]
+fn a_longer_file_name_does_not_match_the_com_document() {
+    let mut writer = context("wps.exe", None);
+    writer.app.as_mut().unwrap().name = Some("WPS Office".into());
+    for title in [
+        "notes.docx backup.docx - WPS Office",
+        "notes.docx (2).docx - WPS Office",
+        "notes.docx.pptx - WPS Office",
+    ] {
+        writer.app.as_mut().unwrap().window_title = Some(title.into());
+        assert!(
+            !wps_document_matches(&writer, r"C:\docs\notes.docx", "notes.docx"),
+            "{title}"
+        );
+    }
+    for title in [
+        "notes.docx [只读] - WPS Office",
+        "notes.docx (只读) - WPS Office",
+        "notes.docx* - WPS Office",
+    ] {
+        writer.app.as_mut().unwrap().window_title = Some(title.into());
+        assert!(
+            wps_document_matches(&writer, r"C:\docs\notes.docx", "notes.docx"),
+            "{title}"
+        );
+    }
+}
+
+#[test]
+fn a_position_read_refuses_another_wps_document() {
+    let backend = FakeBackend::with(writer_snapshot());
+    let provider = WpsPositionProvider::with_backends(backend, Arc::new(FakePdf::default()));
+    let mut focused = context("wps.exe", None);
+    focused.app.as_mut().unwrap().name = Some("WPS Office".into());
+    focused.app.as_mut().unwrap().window_title = Some("notes.docx - WPS Office".into());
+    let issue = provider
+        .live_state(&focused, DocumentFormat::Docx, None, &Cancel::default())
+        .expect_err("the active WPS document is not the focused window's");
+    assert_eq!(issue.kind, IssueKind::Downgraded);
+    assert!(issue.message.contains("different document"), "{issue:?}");
+
+    let backend = FakeBackend::with(WpsSnapshot {
+        full_name: r"C:\docs\notes.docx".into(),
+        name: "notes.docx".into(),
+        saved: Some(true),
+        ..WpsSnapshot::default()
+    });
+    let provider = WpsPositionProvider::with_backends(backend, Arc::new(FakePdf::default()));
+    let state = provider
+        .live_state(&focused, DocumentFormat::Docx, None, &Cancel::default())
+        .expect("the focused document reads")
+        .expect("a live document");
+    assert_eq!(state.display_name.as_deref(), Some("notes.docx"));
+}
+
+#[test]
 fn a_wps_app_on_another_platform_is_recognized_so_the_backend_can_report_unsupported() {
     let mut mac = context("wps.exe", None);
     mac.platform = Platform::MacOs;

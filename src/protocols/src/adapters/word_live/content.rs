@@ -889,6 +889,8 @@ impl WordContentReader {
                     _ => None,
                 }
             }
+            // An error before any usable selection is reported, not flattened into an empty body.
+            Err(issue) if selection.is_none() => return Err(issue),
             _ => None,
         };
         let (document, body) = match window {

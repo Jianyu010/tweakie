@@ -1200,6 +1200,36 @@ fn a_wps_channel_reads_the_page_read_only() {
     assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
 }
 
+#[test]
+fn a_wps_body_read_reports_a_refused_foreign_document() {
+    let mismatch = ReaderContext {
+        app: Some(ReaderApp {
+            id: Some("wps.exe".into()),
+            name: Some("WPS Office".into()),
+            window_title: Some("notes.docx - WPS Office".into()),
+            ..ReaderApp::default()
+        }),
+        ..ReaderContext::default()
+    };
+    let reader = WordContentReader::with_channel(
+        WordChannel::WpsWriter,
+        FakeContentBackend::with("foreign body"),
+    );
+    for include_selection in [true, false] {
+        let issue = reader
+            .read_body(
+                &mismatch,
+                TextBudget::from_tokens(50),
+                include_selection,
+                None,
+                &common::Cancel::default(),
+            )
+            .expect_err("another document's body is refused, not reported empty");
+        assert_eq!(issue.kind, IssueKind::Downgraded);
+        assert!(issue.message.contains("different document"), "{issue:?}");
+    }
+}
+
 #[cfg(not(windows))]
 #[test]
 fn a_recognized_word_app_reports_the_content_channel_unsupported() {
