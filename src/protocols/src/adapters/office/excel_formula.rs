@@ -164,6 +164,43 @@ pub(super) fn subtract_rectangle(
     parts
 }
 
+/// Split a rectangle into non-overlapping rectangles of at most `max_cells` cells each.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn tile_rectangle(
+    area: (u32, u32, u32, u32),
+    max_cells: u64,
+) -> Vec<(u32, u32, u32, u32)> {
+    let (top, left, bottom, right) = area;
+    let width = u64::from(right - left + 1);
+    let (column_step, row_step) = if width > max_cells {
+        (max_cells as u32, 1u32)
+    } else {
+        (
+            width as u32,
+            u32::try_from((max_cells / width).max(1)).unwrap_or(u32::MAX),
+        )
+    };
+    let mut tiles = Vec::new();
+    let mut row = top;
+    while row <= bottom {
+        let row_end = bottom.min(row.saturating_add(row_step - 1));
+        let mut col = left;
+        while col <= right {
+            let col_end = right.min(col.saturating_add(column_step - 1));
+            tiles.push((row, col, row_end, col_end));
+            if col_end == right {
+                break;
+            }
+            col = col_end + 1;
+        }
+        if row_end == bottom {
+            break;
+        }
+        row = row_end + 1;
+    }
+    tiles
+}
+
 /// Whether a directed graph has a cycle. `edges[from]` lists the nodes it points to.
 pub(super) fn has_cycle(edges: &[Vec<usize>]) -> bool {
     let mut indegree = vec![0usize; edges.len()];
@@ -675,6 +712,26 @@ mod tests {
         assert_eq!(
             subtract_rectangle((2, 2, 5, 5), (3, 4, 4, 4)),
             vec![(2, 2, 2, 5), (5, 2, 5, 5), (3, 2, 4, 3), (3, 5, 4, 5),]
+        );
+    }
+
+    #[test]
+    fn tiling_splits_a_rectangle_into_bounded_probes() {
+        assert_eq!(tile_rectangle((1, 1, 2, 2), 4), vec![(1, 1, 2, 2)]);
+        assert_eq!(
+            tile_rectangle((1, 1, 5, 1), 2),
+            vec![(1, 1, 2, 1), (3, 1, 4, 1), (5, 1, 5, 1)]
+        );
+        assert_eq!(
+            tile_rectangle((1, 1, 2, 5), 2),
+            vec![
+                (1, 1, 1, 2),
+                (1, 3, 1, 4),
+                (1, 5, 1, 5),
+                (2, 1, 2, 2),
+                (2, 3, 2, 4),
+                (2, 5, 2, 5),
+            ]
         );
     }
 

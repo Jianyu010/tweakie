@@ -48,7 +48,7 @@ mod binding {
     };
     use super::super::excel_formula::{
         enters_as_formula, has_cycle, normalize_formula, rectangles_intersect, shifted_references,
-        subtract_rectangle,
+        subtract_rectangle, tile_rectangle,
     };
     use super::super::{
         OfficeApp, OfficeBackend, OfficeSnapshot, bounded_count, counted, same_path,
@@ -400,6 +400,8 @@ mod binding {
     /// The workbook state a write re-checks, read from the active workbook in one pass.
     struct ExcelWriteState {
         document_id: String,
+        workbook_full_name: String,
+        workbook_name: String,
         sheet: String,
         sheet_object: Object,
         writable: bool,
@@ -491,6 +493,8 @@ mod binding {
         let bounds = excel_bounds(&range)?;
         Ok(ExcelWriteState {
             document_id,
+            workbook_full_name: full_name,
+            workbook_name: name,
             sheet,
             sheet_object,
             writable,
@@ -579,7 +583,7 @@ mod binding {
         !text.is_empty()
             || match cell.text_or_empty("Formula") {
                 Ok(formula) => !formula.is_empty(),
-                Err(_) => cell.value_is_blank("Value2").ok() == Some(false),
+                Err(_) => cell.value_is_blank("Value2").map_or(true, |blank| !blank),
             }
     }
 
@@ -917,6 +921,8 @@ mod binding {
         match dependents_circular(
             &state.sheet_object,
             &state.document_id,
+            &state.workbook_full_name,
+            &state.workbook_name,
             &state.sheet,
             (edit.row, edit.col, edit.row, edit.col),
             &edit.replacement,
@@ -1382,6 +1388,8 @@ mod binding {
     struct DependencyArea {
         worksheet: Object,
         document_id: String,
+        workbook_full_name: String,
+        workbook_name: String,
         sheet_name: String,
         bounds: ExcelRect,
     }
@@ -1478,6 +1486,8 @@ mod binding {
             rectangles.push(DependencyArea {
                 worksheet: area_worksheet,
                 document_id: area_document_id,
+                workbook_full_name: full_name,
+                workbook_name: name,
                 sheet_name: area_sheet,
                 bounds: area_bounds,
             });
@@ -1493,12 +1503,15 @@ mod binding {
     /// chain leaves the active sheet. Every reached active-sheet cell is compared with every new
     /// formula reference, and a hit adds an edge from that cell to the filled cell whose
     /// dependents reached it; a cycle in that graph over the filled cells is the circular
-    /// reference Excel would reject. `Ok(None)` means a dependency answer overflowed, was partly
-    /// unreadable or the walk exceeded its budget, so the caller refuses without claiming a
-    /// circular reference; a genuinely unavailable dependency property skips the extra check.
+    /// reference Excel would reject. Large dependent areas are tiled into bounded probes. `Ok(None)`
+    /// means a dependency answer was unreadable or overflowed or the walk exceeded its budget,
+    /// so the caller refuses without claiming a circular reference.
+    #[allow(clippy::too_many_arguments)]
     fn dependents_circular(
         sheet: &Object,
         document_id: &str,
+        workbook_full_name: &str,
+        workbook_name: &str,
         sheet_name: &str,
         bounds: ExcelRect,
         value: &str,
@@ -1547,23 +1560,33 @@ mod binding {
         }
         let initial =
             match worksheet_dependency_areas(sheet, bounds, "Dependents", deadline, cancel)? {
-                DependencyAreas::Unavailable => return Ok(Some(false)),
-                DependencyAreas::Incomplete | DependencyAreas::Overflow => return Ok(None),
+                DependencyAreas::Unavailable
+                | DependencyAreas::Incomplete
+                | DependencyAreas::Overflow => return Ok(None),
                 DependencyAreas::Areas(areas) if areas.is_empty() => return Ok(Some(false)),
                 DependencyAreas::Areas(areas) => areas,
             };
         let mut queries = 1usize;
         // The same queried rectangle on the same sheet yields the same dependents, so it is
         // asked only once.
-        let mut cache: Vec<(String, String, ExcelRect, Vec<DependencyArea>)> = if cells.len() == 1 {
-            vec![(
-                document_id.to_owned(),
-                sheet_name.to_owned(),
-                bounds,
-                initial,
-            )]
-        } else {
-            Vec::new()
+        let mut cache: Vec<(String, String, String, ExcelRect, Vec<DependencyArea>)> =
+            if cells.len() == 1 {
+                vec![(
+                    document_id.to_owned(),
+                    workbook_full_name.to_owned(),
+                    sheet_name.to_owned(),
+                    bounds,
+                    initial,
+                )]
+            } else {
+                Vec::new()
+            };
+        let on_active_sheet = |area: &DependencyArea| -> bool {
+            let same_workbook = area.document_id == document_id
+                || (area.workbook_name == workbook_name
+                    && (area.workbook_full_name.trim().is_empty()
+                        || workbook_full_name.trim().is_empty()));
+            same_workbook && area.sheet_name == sheet_name
         };
         for (origin_index, &(origin_row, origin_col)) in cells.iter().enumerate() {
             if references[origin_index].is_empty() {
@@ -1572,18 +1595,24 @@ mod binding {
             let origin = DependencyArea {
                 worksheet: sheet.clone(),
                 document_id: document_id.to_owned(),
+                workbook_full_name: workbook_full_name.to_owned(),
+                workbook_name: workbook_name.to_owned(),
                 sheet_name: sheet_name.to_owned(),
                 bounds: (origin_row, origin_col, origin_row, origin_col),
             };
             let origin_bounds = origin.bounds;
             let mut frontier = vec![origin];
-            let mut seen = vec![(document_id.to_owned(), sheet_name.to_owned(), origin_bounds)];
+            let mut seen = vec![(
+                document_id.to_owned(),
+                workbook_full_name.to_owned(),
+                sheet_name.to_owned(),
+                origin_bounds,
+            )];
             while !frontier.is_empty() {
                 check(deadline, cancel)?;
                 let mut next = Vec::new();
                 for area in frontier {
-                    let active = area.document_id == document_id && area.sheet_name == sheet_name;
-                    if active {
+                    if on_active_sheet(&area) {
                         for (from, references) in references.iter().enumerate() {
                             if references.is_empty() {
                                 continue;
@@ -1598,76 +1627,103 @@ mod binding {
                             return Ok(Some(true));
                         }
                     }
-                    if range_cells(area.bounds) > MAX_PRECEDENT_CELLS {
-                        return Ok(None);
-                    }
-                    let dependents = if let Some((_, _, _, cached)) =
-                        cache
-                            .iter()
-                            .find(|(document_id, sheet_name, rectangle, _)| {
-                                *document_id == area.document_id
-                                    && *sheet_name == area.sheet_name
-                                    && *rectangle == area.bounds
-                            }) {
-                        cached.clone()
+                    let tiles = if range_cells(area.bounds) <= MAX_PRECEDENT_CELLS {
+                        1u64
                     } else {
-                        if queries >= MAX_DEPENDENCY_QUERIES {
-                            return Ok(None);
-                        }
-                        queries += 1;
-                        match worksheet_dependency_areas(
-                            &area.worksheet,
-                            area.bounds,
-                            "Dependents",
-                            deadline,
-                            cancel,
-                        )? {
-                            DependencyAreas::Areas(areas) => {
-                                cache.push((
-                                    area.document_id.clone(),
-                                    area.sheet_name.clone(),
-                                    area.bounds,
-                                    areas.clone(),
-                                ));
-                                areas
-                            }
-                            DependencyAreas::Overflow
-                            | DependencyAreas::Incomplete
-                            | DependencyAreas::Unavailable => return Ok(None),
+                        let width = u64::from(area.bounds.3 - area.bounds.1 + 1);
+                        let height = u64::from(area.bounds.2 - area.bounds.0 + 1);
+                        if width > MAX_PRECEDENT_CELLS {
+                            width.div_ceil(MAX_PRECEDENT_CELLS).saturating_mul(height)
+                        } else {
+                            let rows = (MAX_PRECEDENT_CELLS / width).max(1);
+                            height.div_ceil(rows)
                         }
                     };
-                    for dependent in dependents {
-                        let on_active = dependent.document_id == document_id
-                            && dependent.sheet_name == sheet_name;
-                        let pieces = if on_active {
-                            subtract_rectangle(dependent.bounds, bounds)
+                    if tiles > (MAX_DEPENDENCY_QUERIES - queries).max(1) as u64 {
+                        return Ok(None);
+                    }
+                    let probes = if tiles == 1 {
+                        vec![area.bounds]
+                    } else {
+                        tile_rectangle(area.bounds, MAX_PRECEDENT_CELLS)
+                    };
+                    for probe in probes {
+                        check(deadline, cancel)?;
+                        let dependents = if let Some((_, _, _, _, cached)) = cache.iter().find(
+                            |(document_id, workbook_full_name, sheet_name, rectangle, _)| {
+                                *document_id == area.document_id
+                                    && *workbook_full_name == area.workbook_full_name
+                                    && *sheet_name == area.sheet_name
+                                    && *rectangle == probe
+                            },
+                        ) {
+                            cached.clone()
                         } else {
-                            vec![dependent.bounds]
-                        };
-                        for piece in pieces {
-                            if seen.iter().any(|(seen_document, seen_sheet, outer)| {
-                                *seen_document == dependent.document_id
-                                    && *seen_sheet == dependent.sheet_name
-                                    && rectangle_contains(*outer, piece)
-                            }) {
-                                continue;
+                            if queries >= MAX_DEPENDENCY_QUERIES {
+                                return Ok(None);
                             }
-                            seen.push((
-                                dependent.document_id.clone(),
-                                dependent.sheet_name.clone(),
-                                piece,
-                            ));
-                            if !next.iter().any(|existing: &DependencyArea| {
-                                existing.document_id == dependent.document_id
-                                    && existing.sheet_name == dependent.sheet_name
-                                    && existing.bounds == piece
-                            }) {
-                                next.push(DependencyArea {
-                                    worksheet: dependent.worksheet.clone(),
-                                    document_id: dependent.document_id.clone(),
-                                    sheet_name: dependent.sheet_name.clone(),
-                                    bounds: piece,
-                                });
+                            queries += 1;
+                            match worksheet_dependency_areas(
+                                &area.worksheet,
+                                probe,
+                                "Dependents",
+                                deadline,
+                                cancel,
+                            )? {
+                                DependencyAreas::Areas(areas) => {
+                                    cache.push((
+                                        area.document_id.clone(),
+                                        area.workbook_full_name.clone(),
+                                        area.sheet_name.clone(),
+                                        probe,
+                                        areas.clone(),
+                                    ));
+                                    areas
+                                }
+                                DependencyAreas::Overflow
+                                | DependencyAreas::Incomplete
+                                | DependencyAreas::Unavailable => return Ok(None),
+                            }
+                        };
+                        for dependent in dependents {
+                            let pieces = if on_active_sheet(&dependent) {
+                                subtract_rectangle(dependent.bounds, bounds)
+                            } else {
+                                vec![dependent.bounds]
+                            };
+                            for piece in pieces {
+                                if seen.iter().any(
+                                    |(seen_document, seen_full, seen_sheet, outer)| {
+                                        *seen_document == dependent.document_id
+                                            && *seen_full == dependent.workbook_full_name
+                                            && *seen_sheet == dependent.sheet_name
+                                            && rectangle_contains(*outer, piece)
+                                    },
+                                ) {
+                                    continue;
+                                }
+                                seen.push((
+                                    dependent.document_id.clone(),
+                                    dependent.workbook_full_name.clone(),
+                                    dependent.sheet_name.clone(),
+                                    piece,
+                                ));
+                                if !next.iter().any(|existing: &DependencyArea| {
+                                    existing.document_id == dependent.document_id
+                                        && existing.workbook_full_name
+                                            == dependent.workbook_full_name
+                                        && existing.sheet_name == dependent.sheet_name
+                                        && existing.bounds == piece
+                                }) {
+                                    next.push(DependencyArea {
+                                        worksheet: dependent.worksheet.clone(),
+                                        document_id: dependent.document_id.clone(),
+                                        workbook_full_name: dependent.workbook_full_name.clone(),
+                                        workbook_name: dependent.workbook_name.clone(),
+                                        sheet_name: dependent.sheet_name.clone(),
+                                        bounds: piece,
+                                    });
+                                }
                             }
                         }
                     }
@@ -1747,6 +1803,8 @@ mod binding {
         match dependents_circular(
             &state.sheet_object,
             &state.document_id,
+            &state.workbook_full_name,
+            &state.workbook_name,
             &state.sheet,
             fill.bounds,
             &fill.replacement,

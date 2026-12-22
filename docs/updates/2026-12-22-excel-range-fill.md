@@ -13,7 +13,8 @@
   cell is empty. A cell whose displayed text is empty but that holds a formula or a stored value
   still counts as non-empty and keeps `replace` off, so the display never hides content from the
   fill check; that hidden-content check runs only on targets within the 100-cell cap, so a
-  large sparse read keeps its bounded scan. The descriptor is emitted only when the read starts
+  large sparse read keeps its bounded scan, and a cell whose formula and stored-value reads both
+  fail counts as occupied rather than empty. The descriptor is emitted only when the read starts
   at the target's beginning
   (no `from` and no cursor or ref); a continuation read pages on without repeating it. Range cells
   carry refs ending in `:{row}:{col}`, the range cursor as `excel:range:{target}:…` pages the
@@ -55,15 +56,17 @@
   dependency property (`Nothing`) is a leaf with no dependents, not a failed read. Cross-sheet
   dependency areas keep their owning worksheet and are traversed on that sheet, while only
   active-sheet areas are compared with the new references, so a chain can leave the active
-  sheet and still be followed back to it. The graph over the filled cells (references inside the
-  rectangle plus these transitive hits) refuses as `CircularReference` when it has a cycle.
-  Dependency probes are capped per answer, per probed rectangle and per check, cache a repeated
-  query, honor the deadline and cancellation, and run before the selection work and the final
-  foreground, grid-focus and IME checks so those checks stay immediately before the keys;
-  genuinely unavailable dependency data with no dependents skips the extra check, while an
-  oversized answer, unreadable area metadata or identity, an exhausted budget or a dependency
-  answer that fails during the walk is refused as `DependencyCheckIncomplete` rather than
-  claimed circular. A formula
+  sheet and still be followed back to it; an area whose workbook path was unreadable falls back
+  to matching the active workbook by name when that name is present. Large dependent areas are
+  tiled into bounded probes instead of refused by size. The graph over the filled cells
+  (references inside the rectangle plus these transitive hits) refuses as `CircularReference`
+  when it has a cycle. Dependency probes are capped per answer, per probed rectangle and per
+  check, cache a repeated query, honor the deadline and cancellation, and run before the
+  selection work and the final foreground, grid-focus and IME checks so those checks stay
+  immediately before the keys; only an answer positively confirmed empty skips the extra check,
+  while an oversized answer, an unreadable probe, metadata or identity, an exhausted budget or a
+  dependency answer that fails during the walk is refused as `DependencyCheckIncomplete` rather
+  than claimed circular. A formula
   entry is read back through `HasFormula` and `Formula`:
   a single cell or the top-left cell of a range must match the entered source without case or
   spacing, and every other filled cell must hold a formula, since Ctrl+Enter adjusts relative
@@ -88,9 +91,9 @@
   content, the range fill mapping and receipt, refusal of a non-empty, stale, moved (including a
   changed active sheet) or read-only range, refusal of range round-trip undo, the range target
   wiring, the formula grammar's accepted and refused values including the arity bounds and the
-  array rule for range references, reference shifting, rectangle intersection, clipping and
-  subtraction and dependency graph cycle detection, circular-reference refusal for a cell edit
-  and a range fill
+  array rule for range references, reference shifting, rectangle intersection, clipping,
+  subtraction and tiling and dependency graph cycle detection, circular-reference refusal for a
+  cell edit and a range fill
   (including pre-flight
   before any validation read), the formula read-back comparison, proposal binding to a range cell
   or an empty range descriptor inside a multi-node range read, no fallback of an Excel ref to an
@@ -103,7 +106,7 @@
   read-back the #554 gate already proved.
 
   The local gates pass: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets
-  --locked -- -D warnings`; `cargo test --workspace --locked` (2,824 passed, 19 ignored); and, with
+  --locked -- -D warnings`; `cargo test --workspace --locked` (2,825 passed, 19 ignored); and, with
   `PYTHONUTF8=1 py -3.12`, `scripts/tests` (407 passed), `scripts/ci_layers.py` (19 crates),
   `scripts/ci_i18n.py` (614 keys) and `scripts/ci_usecases.py` (7 scenarios, 65 cases).
   - Closes [#631](https://github.com/Jianyu010/tweakie/issues/631).
