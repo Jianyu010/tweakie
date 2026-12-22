@@ -46,18 +46,21 @@
   relative adjustment, is refused as `CircularReference` before typing because Excel would show
   its circular-reference modal. The reader's pre-flight check runs the value shape check and that
   rectangle cycle check before returning a ready edit, so the live gate never offers a card for
-  a formula that apply would refuse. Before typing, the COM edit also asks Excel for the target's
-  dependent ranges; only when a shifted formula reference overlaps a dependent area does it
-  query the overlap's precedents (never the full formula reference, and for a single-cell target
-  any overlap is immediately circular) to resolve the filled cells it depends on, reusing an
-  overlap already resolved, building a graph over the filled cells together with references
-  inside the rectangle and refusing as `CircularReference` when that graph has a cycle through
-  existing formulas outside the edited cells. The dependency probes are capped per answer, per
-  overlap size and per check, honor the deadline and cancellation, and run before the selection
-  work and the final foreground, grid-focus and IME checks so those checks stay immediately
-  before the keys; where Excel exposes no dependency data and no reference touches a dependent
-  that extra check is skipped, while a touch whose dependency answer cannot be verified within
-  those bounds is refused as `DependencyCheckIncomplete` rather than claimed circular. A formula
+  a formula that apply would refuse. Before typing, the COM edit checks cycles through existing
+  formulas outside the edited cells by walking Excel's dependents transitively: after one probe
+  of the target's dependents, each filled cell whose new formula has references walks dependents
+  breadth-first from itself, compares every reached active-sheet cell with every new reference,
+  and adds an edge from the referencing cell to the filled cell whose dependents reached it,
+  without entering the target rectangle whose old formulas are being replaced. The graph over
+  the filled cells (references inside the rectangle plus these transitive hits) refuses as
+  `CircularReference` when it has a cycle; dependency areas on other sheets or workbooks are
+  ignored so their coordinates never become active-sheet matches. Dependency probes are capped
+  per answer, per probed rectangle and per check, cache a repeated query, honor the deadline and
+  cancellation, and run before the selection work and the final foreground, grid-focus and IME
+  checks so those checks stay immediately before the keys; genuinely unavailable dependency data
+  or no active-sheet dependent on the target skips the extra check, while an oversized answer,
+  an exhausted budget or a dependency answer that fails during the walk is refused as
+  `DependencyCheckIncomplete` rather than claimed circular. A formula
   entry is read back through `HasFormula` and `Formula`:
   a single cell or the top-left cell of a range must match the entered source without case or
   spacing, and every other filled cell must hold a formula, since Ctrl+Enter adjusts relative
@@ -82,8 +85,9 @@
   content, the range fill mapping and receipt, refusal of a non-empty, stale, moved (including a
   changed active sheet) or read-only range, refusal of range round-trip undo, the range target
   wiring, the formula grammar's accepted and refused values including the arity bounds and the
-  array rule for range references, reference shifting, rectangle intersection and clipping and
-  dependency graph cycle detection, circular-reference refusal for a cell edit and a range fill
+  array rule for range references, reference shifting, rectangle intersection, clipping and
+  subtraction and dependency graph cycle detection, circular-reference refusal for a cell edit
+  and a range fill
   (including pre-flight
   before any validation read), the formula read-back comparison, proposal binding to a range cell
   or an empty range descriptor inside a multi-node range read, no fallback of an Excel ref to an
@@ -96,7 +100,7 @@
   read-back the #554 gate already proved.
 
   The local gates pass: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets
-  --locked -- -D warnings`; `cargo test --workspace --locked` (2,823 passed, 19 ignored); and, with
+  --locked -- -D warnings`; `cargo test --workspace --locked` (2,824 passed, 19 ignored); and, with
   `PYTHONUTF8=1 py -3.12`, `scripts/tests` (407 passed), `scripts/ci_layers.py` (19 crates),
   `scripts/ci_i18n.py` (614 keys) and `scripts/ci_usecases.py` (7 scenarios, 65 cases).
   - Closes [#631](https://github.com/Jianyu010/tweakie/issues/631).

@@ -133,6 +133,37 @@ pub(super) fn intersect_rectangle(
     (top <= bottom && left <= right).then_some((top, left, bottom, right))
 }
 
+/// The parts of `area` outside `hole`, as non-overlapping rectangles.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn subtract_rectangle(
+    area: (u32, u32, u32, u32),
+    hole: (u32, u32, u32, u32),
+) -> Vec<(u32, u32, u32, u32)> {
+    let (top, left, bottom, right) = area;
+    let (hole_top, hole_left, hole_bottom, hole_right) = hole;
+    if intersect_rectangle(area, hole).is_none() {
+        return vec![area];
+    }
+    let mut parts = Vec::new();
+    if top < hole_top {
+        parts.push((top, left, hole_top - 1, right));
+    }
+    if bottom > hole_bottom {
+        parts.push((hole_bottom + 1, left, bottom, right));
+    }
+    let middle_top = top.max(hole_top);
+    let middle_bottom = bottom.min(hole_bottom);
+    if middle_top <= middle_bottom {
+        if left < hole_left {
+            parts.push((middle_top, left, middle_bottom, hole_left - 1));
+        }
+        if right > hole_right {
+            parts.push((middle_top, hole_right + 1, middle_bottom, right));
+        }
+    }
+    parts
+}
+
 /// Whether a directed graph has a cycle. `edges[from]` lists the nodes it points to.
 pub(super) fn has_cycle(edges: &[Vec<usize>]) -> bool {
     let mut indegree = vec![0usize; edges.len()];
@@ -628,6 +659,23 @@ mod tests {
             Some((3, 4, 5, 5))
         );
         assert_eq!(intersect_rectangle((1, 1, 2, 2), (3, 3, 4, 4)), None);
+    }
+
+    #[test]
+    fn subtracting_a_rectangle_splits_it_around_the_hole() {
+        assert_eq!(
+            subtract_rectangle((1, 1, 3, 3), (5, 5, 5, 5)),
+            vec![(1, 1, 3, 3)]
+        );
+        assert!(subtract_rectangle((2, 2, 4, 4), (1, 1, 5, 5)).is_empty());
+        assert_eq!(
+            subtract_rectangle((1, 1, 5, 5), (2, 2, 4, 4)),
+            vec![(1, 1, 1, 5), (5, 1, 5, 5), (2, 1, 4, 1), (2, 5, 4, 5),]
+        );
+        assert_eq!(
+            subtract_rectangle((2, 2, 5, 5), (3, 4, 4, 4)),
+            vec![(2, 2, 2, 5), (5, 2, 5, 5), (3, 2, 4, 3), (3, 5, 4, 5),]
+        );
     }
 
     #[test]

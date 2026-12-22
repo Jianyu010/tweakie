@@ -47,8 +47,8 @@ mod binding {
         ExcelRoundTrip, ExcelUndo, ExcelUndoOutcome, ExcelUndoReceipt, entry_text, literal_prefix,
     };
     use super::super::excel_formula::{
-        enters_as_formula, has_cycle, intersect_rectangle, normalize_formula, rectangles_intersect,
-        shifted_references,
+        enters_as_formula, has_cycle, normalize_formula, rectangles_intersect, shifted_references,
+        subtract_rectangle,
     };
     use super::super::{
         OfficeApp, OfficeBackend, OfficeSnapshot, bounded_count, counted, same_path,
@@ -916,6 +916,8 @@ mod binding {
         // the selection work and the final readiness checks that guard the keys.
         match dependents_circular(
             &state.sheet_object,
+            &state.document_id,
+            &state.sheet,
             (edit.row, edit.col, edit.row, edit.col),
             &edit.replacement,
             deadline,
@@ -1374,73 +1376,104 @@ mod binding {
     /// One rectangle in absolute 1-based sheet bounds.
     type ExcelRect = (u32, u32, u32, u32);
 
+    /// One dependency answer: Excel could not provide it, it was too large to inspect, or it is
+    /// the active-sheet areas it named.
+    enum DependencyAreas {
+        Unavailable,
+        Overflow,
+        Areas(Vec<ExcelRect>),
+    }
+
     /// The most areas one dependency property result may hold before the formula-cycle check
-    /// treats the answer as unavailable.
+    /// treats the answer as overflow rather than enumerating it.
     const MAX_DEPENDENCY_AREAS: i32 = 64;
 
-    /// The most dependency answers one formula-cycle check may read while resolving references
-    /// that touch existing dependents. Covers a 100-cell range fill with two references per cell.
-    const MAX_DEPENDENCY_QUERIES: usize = 256;
+    /// The most dependency answers one formula-cycle check may read while walking dependents
+    /// transitively. Covers a 100-cell range fill with a few hops per filled cell.
+    const MAX_DEPENDENCY_QUERIES: usize = 512;
 
-    /// The most cells one precedence probe rectangle may cover before its dependency answer is
-    /// treated as unavailable instead of asking Excel to enumerate a sheet-sized range.
+    /// The most cells one dependency probe rectangle may cover before its answer is treated as
+    /// unavailable instead of asking Excel to enumerate a sheet-sized range.
     const MAX_PRECEDENT_CELLS: u64 = 1024;
 
-    /// The areas of the `Dependents` or `Precedents` range property for `bounds` on the active
-    /// sheet. An unavailable or oversized answer returns `None` so the extra check stays best
-    /// effort where Excel exposes no dependency data; an empty list means no areas.
+    /// The active-sheet areas of the `Dependents` or `Precedents` range property for `bounds`.
+    /// Areas on other sheets or workbooks are ignored: their coordinates cannot be compared with
+    /// the active sheet's cells. An unreadable answer is `Unavailable` so the extra check stays
+    /// best effort where Excel exposes no dependency data; an oversized one is `Overflow`.
     fn sheet_dependency_areas(
         sheet: &Object,
-        bounds: (u32, u32, u32, u32),
+        document_id: &str,
+        sheet_name: &str,
+        bounds: ExcelRect,
         property: &str,
         deadline: Option<Instant>,
         cancel: &Cancel,
-    ) -> Result<Option<Vec<ExcelRect>>, Issue> {
+    ) -> Result<DependencyAreas, Issue> {
         check(deadline, cancel)?;
         let Ok(target) = sheet.call_text_object("Range", &range_address(bounds)) else {
-            return Ok(None);
+            return Ok(DependencyAreas::Unavailable);
         };
         let Ok(relation) = target.object(property) else {
-            return Ok(None);
+            return Ok(DependencyAreas::Unavailable);
         };
         let Ok(areas) = relation.object("Areas") else {
-            return Ok(None);
+            return Ok(DependencyAreas::Unavailable);
         };
         let Ok(count) = areas.integer("Count") else {
-            return Ok(None);
+            return Ok(DependencyAreas::Unavailable);
         };
         if count <= 0 {
-            return Ok(Some(Vec::new()));
+            return Ok(DependencyAreas::Areas(Vec::new()));
         }
         if count > MAX_DEPENDENCY_AREAS {
-            return Ok(None);
+            return Ok(DependencyAreas::Overflow);
         }
         let mut rectangles = Vec::with_capacity(count as usize);
         for index in 1..=count {
             check(deadline, cancel)?;
             let Ok(area) = areas.call_object("Item", index) else {
-                return Ok(None);
+                return Ok(DependencyAreas::Unavailable);
             };
-            let Ok(bounds) = excel_bounds(&area) else {
-                return Ok(None);
+            let Ok(worksheet) = area.object("Worksheet") else {
+                return Ok(DependencyAreas::Unavailable);
             };
-            rectangles.push(bounds);
+            let Ok(area_sheet) = worksheet.text("Name") else {
+                return Ok(DependencyAreas::Unavailable);
+            };
+            if area_sheet != sheet_name {
+                continue;
+            }
+            let Ok(workbook) = worksheet.object("Parent") else {
+                return Ok(DependencyAreas::Unavailable);
+            };
+            let full_name = workbook.text("FullName").unwrap_or_default();
+            let name = workbook.text("Name").unwrap_or_default();
+            if workbook_identity(&full_name, &name).0 != document_id {
+                continue;
+            }
+            let Ok(area_bounds) = excel_bounds(&area) else {
+                return Ok(DependencyAreas::Unavailable);
+            };
+            rectangles.push(area_bounds);
         }
-        Ok(Some(rectangles))
+        Ok(DependencyAreas::Areas(rectangles))
     }
 
     /// Whether entering `value` into every cell of `bounds` would close a dependency cycle
     /// through a formula already on the sheet. Cycles inside the rectangle are checked purely
-    /// earlier; here the new references are combined with Excel's own dependency information:
-    /// the whole rectangle's dependents are read first, and only references that touch one are
-    /// resolved through the overlapping dependent cells' precedents to the filled cells they
-    /// depend on, forming a graph over the filled cells whose cycle is the circular reference
-    /// Excel would reject. `Ok(None)` means a touch was seen but its dependency answer could not
-    /// be boundedly verified, so the caller refuses without claiming a circular reference;
-    /// unavailable dependency data with no touch skips the extra check.
+    /// earlier; here Excel's own dependency information is walked transitively in the dependents
+    /// direction from each filled cell that has references, so a chain of existing formulas
+    /// between a new reference and a filled cell is followed to its end. Every reached external
+    /// cell is compared with every new formula reference, and a hit adds an edge from that cell
+    /// to the filled cell whose dependents reached it; a cycle in that graph over the filled
+    /// cells is the circular reference Excel would reject. `Ok(None)` means a dependency answer
+    /// overflowed or the walk exceeded its budget, so the caller refuses without claiming a
+    /// circular reference; unavailable dependency data skips the extra check.
     fn dependents_circular(
         sheet: &Object,
-        bounds: (u32, u32, u32, u32),
+        document_id: &str,
+        sheet_name: &str,
+        bounds: ExcelRect,
         value: &str,
         deadline: Option<Instant>,
         cancel: &Cancel,
@@ -1455,7 +1488,7 @@ mod binding {
                 cells.push((row, col));
             }
         }
-        let references: Vec<Vec<(u32, u32, u32, u32)>> = cells
+        let references: Vec<Vec<ExcelRect>> = cells
             .iter()
             .map(|&(row, col)| {
                 shifted_references(value, i64::from(row - top), i64::from(col - left))
@@ -1464,7 +1497,7 @@ mod binding {
         if references.iter().all(Vec::is_empty) {
             return Ok(Some(false));
         }
-        let reached = |rectangles: &[(u32, u32, u32, u32)]| -> Vec<usize> {
+        let reached = |rectangles: &[ExcelRect]| -> Vec<usize> {
             cells
                 .iter()
                 .enumerate()
@@ -1482,54 +1515,104 @@ mod binding {
                 edges[from].extend(reached(std::slice::from_ref(reference)));
             }
         }
-        let Some(dependents) =
-            sheet_dependency_areas(sheet, bounds, "Dependents", deadline, cancel)?
-        else {
-            return Ok(Some(has_cycle(&edges)));
-        };
-        if cells.len() == 1 {
-            // A single cell referencing any cell that depends on it closes the cycle directly.
-            let circular = references[0].iter().any(|reference| {
-                rectangles_intersect(std::slice::from_ref(reference), &dependents)
-            });
-            return Ok(Some(circular || has_cycle(&edges)));
+        if has_cycle(&edges) {
+            return Ok(Some(true));
         }
-        let mut queries = 0usize;
-        // A dependent area and a reference rectangle resolve to the same target cells, so an
-        // overlap seen by several cells is queried once.
-        let mut resolved: Vec<(ExcelRect, Vec<usize>)> = Vec::new();
-        for (from, references) in references.iter().enumerate() {
-            for reference in references {
-                for area in &dependents {
-                    let Some(overlap) = intersect_rectangle(*reference, *area) else {
-                        continue;
+        let initial = match sheet_dependency_areas(
+            sheet,
+            document_id,
+            sheet_name,
+            bounds,
+            "Dependents",
+            deadline,
+            cancel,
+        )? {
+            DependencyAreas::Unavailable => return Ok(Some(false)),
+            DependencyAreas::Overflow => return Ok(None),
+            DependencyAreas::Areas(areas) if areas.is_empty() => return Ok(Some(false)),
+            DependencyAreas::Areas(areas) => areas,
+        };
+        let mut queries = 1usize;
+        // The same queried rectangle yields the same dependents, so it is asked only once.
+        let mut cache: Vec<(ExcelRect, Vec<ExcelRect>)> = if cells.len() == 1 {
+            vec![(bounds, initial)]
+        } else {
+            Vec::new()
+        };
+        for (origin_index, &(origin_row, origin_col)) in cells.iter().enumerate() {
+            if references[origin_index].is_empty() {
+                continue;
+            }
+            let origin = (origin_row, origin_col, origin_row, origin_col);
+            let mut frontier = vec![origin];
+            let mut seen = vec![origin];
+            while !frontier.is_empty() {
+                check(deadline, cancel)?;
+                let mut next = Vec::new();
+                for area in frontier {
+                    for (from, references) in references.iter().enumerate() {
+                        if references.is_empty() {
+                            continue;
+                        }
+                        if rectangles_intersect(references, std::slice::from_ref(&area))
+                            && !edges[from].contains(&origin_index)
+                        {
+                            edges[from].push(origin_index);
+                        }
+                    }
+                    if has_cycle(&edges) {
+                        return Ok(Some(true));
+                    }
+                    if range_cells(area) > MAX_PRECEDENT_CELLS {
+                        return Ok(None);
+                    }
+                    let dependents = if let Some((_, cached)) =
+                        cache.iter().find(|(rectangle, _)| *rectangle == area)
+                    {
+                        cached.clone()
+                    } else {
+                        if queries >= MAX_DEPENDENCY_QUERIES {
+                            return Ok(None);
+                        }
+                        queries += 1;
+                        match sheet_dependency_areas(
+                            sheet,
+                            document_id,
+                            sheet_name,
+                            area,
+                            "Dependents",
+                            deadline,
+                            cancel,
+                        )? {
+                            DependencyAreas::Areas(areas) => {
+                                cache.push((area, areas.clone()));
+                                areas
+                            }
+                            DependencyAreas::Overflow | DependencyAreas::Unavailable => {
+                                return Ok(None);
+                            }
+                        }
                     };
-                    if range_cells(overlap) > MAX_PRECEDENT_CELLS {
-                        return Ok(None);
+                    for dependent in dependents {
+                        for piece in subtract_rectangle(dependent, bounds) {
+                            if seen.iter().any(|outer| rectangle_contains(*outer, piece)) {
+                                continue;
+                            }
+                            seen.push(piece);
+                            if !next.contains(&piece) {
+                                next.push(piece);
+                            }
+                        }
                     }
-                    if let Some((_, targets)) = resolved.iter().find(|(rect, _)| *rect == overlap) {
-                        edges[from].extend(targets.iter().copied());
-                        continue;
-                    }
-                    if queries >= MAX_DEPENDENCY_QUERIES {
-                        return Ok(None);
-                    }
-                    queries += 1;
-                    let Some(precedents) =
-                        sheet_dependency_areas(sheet, overlap, "Precedents", deadline, cancel)?
-                    else {
-                        return Ok(None);
-                    };
-                    let targets = reached(&precedents);
-                    if targets.is_empty() {
-                        return Ok(None);
-                    }
-                    edges[from].extend(targets.iter().copied());
-                    resolved.push((overlap, targets));
                 }
+                frontier = next;
             }
         }
         Ok(Some(has_cycle(&edges)))
+    }
+
+    fn rectangle_contains(outer: ExcelRect, inner: ExcelRect) -> bool {
+        outer.0 <= inner.0 && outer.1 <= inner.1 && outer.2 >= inner.2 && outer.3 >= inner.3
     }
 
     /// The tool-facing range fill. Every cell must still be empty and the rectangle must still
@@ -1596,6 +1679,8 @@ mod binding {
         // before the selection work and the final readiness checks that guard the keys.
         match dependents_circular(
             &state.sheet_object,
+            &state.document_id,
+            &state.sheet,
             fill.bounds,
             &fill.replacement,
             deadline,
