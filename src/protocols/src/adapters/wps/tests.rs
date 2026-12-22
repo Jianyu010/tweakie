@@ -482,6 +482,64 @@ fn a_longer_file_name_does_not_match_the_com_document() {
 }
 
 #[test]
+fn a_url_named_wps_document_is_checked_against_the_com_document() {
+    let mut cloud = context("wps.exe", None);
+    cloud.url = Some("https://example.sharepoint.com/sites/team/notes.docx?download=1".into());
+    assert_eq!(wps_app(&cloud), Some(WpsApp::Writer));
+    assert!(wps_document_matches(
+        &cloud,
+        "https://example.sharepoint.com/sites/team/notes.docx",
+        "notes.docx"
+    ));
+    assert!(!wps_document_matches(
+        &cloud,
+        r"C:\docs\Report.docx",
+        "Report.docx"
+    ));
+}
+
+#[test]
+fn same_named_wps_documents_in_different_folders_do_not_match() {
+    let mut one = context("wps.exe", Some(r"C:\a\notes.docx"));
+    one.app.as_mut().unwrap().name = Some("WPS Office".into());
+    one.app.as_mut().unwrap().window_title = Some("notes.docx - WPS Office".into());
+    assert!(!wps_document_matches(
+        &one,
+        r"C:\b\notes.docx",
+        "notes.docx"
+    ));
+    assert!(!wps_document_matches(
+        &one,
+        r"D:\a\notes.docx",
+        "notes.docx"
+    ));
+    // The same path with another separator or ASCII case matches.
+    assert!(wps_document_matches(&one, "c:/A/Notes.docx", "Notes.docx"));
+    assert!(wps_document_matches(&one, r"C:\a\notes.docx", "notes.docx"));
+}
+
+#[test]
+fn editor_markers_do_not_refuse_the_focused_wps_document() {
+    let mut writer = context("wps.exe", None);
+    writer.app.as_mut().unwrap().name = Some("WPS Office".into());
+    for title in [
+        "notes.docx* [兼容模式] - WPS Office",
+        "● notes.docx - WPS Office",
+        "notes.docx • - WPS Office",
+        "notes.docx 已修改 - WPS Office",
+        "notes.docx 未保存 - WPS Office",
+        "notes.docx [Modified] - WPS Office",
+        "notes.docx* (只读) - WPS Office",
+    ] {
+        writer.app.as_mut().unwrap().window_title = Some(title.into());
+        assert!(
+            wps_document_matches(&writer, r"C:\docs\notes.docx", "notes.docx"),
+            "{title}"
+        );
+    }
+}
+
+#[test]
 fn a_position_read_refuses_another_wps_document() {
     let backend = FakeBackend::with(writer_snapshot());
     let provider = WpsPositionProvider::with_backends(backend, Arc::new(FakePdf::default()));

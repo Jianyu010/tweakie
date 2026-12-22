@@ -614,8 +614,9 @@ fn unsaved_document_module(name: &str) -> Option<WpsApp> {
     }
 }
 
-/// The document name the focused window shows, from its document path or window title. A title
-/// is `<document> - <app>`, or a bare document name; `None` when the context names no document.
+/// The document name the focused window shows, from its document path, URL or window title. A
+/// title is `<document> - <app>`, or a bare document name; `None` when the context names no
+/// document.
 pub(crate) fn focused_document_name(context: &ReaderContext) -> Option<String> {
     if let Some(path) = context
         .document_path
@@ -624,6 +625,17 @@ pub(crate) fn focused_document_name(context: &ReaderContext) -> Option<String> {
         .filter(|path| !path.is_empty())
     {
         let name = document_file_name(path);
+        if !name.is_empty() {
+            return Some(name.to_owned());
+        }
+    }
+    if let Some(url) = context
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+    {
+        let name = document_file_name(url);
         if !name.is_empty() {
             return Some(name.to_owned());
         }
@@ -679,10 +691,18 @@ pub(crate) fn focused_document_name(context: &ReaderContext) -> Option<String> {
 /// Whether the active WPS document is the one the focused window shows. A context that names no
 /// document cannot contradict the document and passes.
 pub(crate) fn wps_document_matches(context: &ReaderContext, full_name: &str, name: &str) -> bool {
+    // Two absolute local paths can decide on their own: same-named files in different folders
+    // are different documents.
+    if let (Some(focused_path), Some(live_path)) = (
+        context.document_path.as_deref().and_then(local_path_key),
+        local_path_key(full_name),
+    ) {
+        return focused_path == live_path;
+    }
     let Some(focused) = focused_document_name(context) else {
         return true;
     };
-    let focused = normalize_document_name(&focused);
+    let focused = without_editor_markers(&normalize_document_name(&focused));
     if focused.is_empty() {
         return true;
     }
@@ -694,12 +714,57 @@ pub(crate) fn wps_document_matches(context: &ReaderContext, full_name: &str, nam
         .any(|candidate| same_document_name(&focused, &candidate))
 }
 
+/// A comparable key for an absolute local path (drive, UNC or POSIX): separators unified and
+/// ASCII case folded. A URL or a bare name is not a local path.
+fn local_path_key(value: &str) -> Option<String> {
+    let value = value.trim().trim_matches('"');
+    if value.is_empty() || value.contains("://") {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    let drive = bytes.get(1) == Some(&b':') && matches!(bytes.get(2), Some(b'\\' | b'/'));
+    if !(drive || value.starts_with(r"\\") || value.starts_with('/')) {
+        return None;
+    }
+    let key = value.replace('\\', "/").to_ascii_lowercase();
+    Some(key.trim_end_matches('/').to_owned())
+}
+
 fn normalize_document_name(name: &str) -> String {
     name.trim()
         .trim_matches('"')
         .trim_matches('*')
         .trim()
         .to_ascii_lowercase()
+}
+
+/// A title-derived name without editor markers: the dirty markers (`*`, `●`, `[Modified]`,
+/// `已修改`, ...) and trailing bracketed or parenthesized status markers (`[兼容模式]`, `(只读)`).
+fn without_editor_markers(name: &str) -> String {
+    let mut value = name.to_owned();
+    for marker in crate::readers::DIRTY_MARKERS {
+        value = value.replace(&marker.to_lowercase(), " ");
+    }
+    loop {
+        let trimmed = value.trim_end();
+        let Some(open) = trimmed.rfind(['[', '(']) else {
+            break;
+        };
+        let close = if trimmed[open..].starts_with('[') {
+            ']'
+        } else {
+            ')'
+        };
+        if !trimmed.ends_with(close) || trimmed[..open].trim().is_empty() {
+            break;
+        }
+        let body = &trimmed[open + 1..trimmed.len() - 1];
+        if body.contains(['[', '(']) {
+            break;
+        }
+        value = trimmed[..open].to_owned();
+    }
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// A title may append editor markers after the name (`notes.docx [兼容模式]`, `notes.docx (只读)`);
