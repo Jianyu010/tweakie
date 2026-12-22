@@ -94,6 +94,7 @@ pub(super) fn formula_references(value: &str) -> Option<Vec<RefRange>> {
 
 /// The rectangles a safe formula refers to after Ctrl+Enter shifts its relative parts for a
 /// cell at the given offset from the formula's top-left cell.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn shifted_references(
     value: &str,
     row_shift: i64,
@@ -107,6 +108,7 @@ pub(super) fn shifted_references(
 }
 
 /// Whether any rectangle in `references` overlaps any rectangle in `others`.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn rectangles_intersect(
     references: &[(u32, u32, u32, u32)],
     others: &[(u32, u32, u32, u32)],
