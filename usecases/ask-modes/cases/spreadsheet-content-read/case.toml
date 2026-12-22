@@ -10,16 +10,21 @@ notes = """
 Ask "Summarize the range I have selected" over an open Excel workbook whose selection holds more
 non-empty cells than one page. The answer must come from `content.read` with the region target: a
 page of cell nodes, each with its sheet address and a four-part version, an opaque ref, and a
-cursor when the target continues. The runner cannot drive a tool round yet (the same blocker as
-`agent-loop-tool`), so the case is recorded but not yet replayable. Unblocks with the runner's
-tool-round support; then assert that one page returns at most 20 cells and at most 1,500
-characters per cell, that the cursor continues the range without resending earlier cells, that a
-cell longer than the cap carries a visible truncation marker, that a recognized secret in a cell
-is masked and flagged, that the whole sheet and its formula source are never returned, that a
-selection with several disjoint areas is refused rather than concatenated, and that the workbook
-and the selection are unchanged afterwards. The case is Windows only until the spreadsheet
-content channel has a macOS implementation; a recognized spreadsheet app on macOS currently
-answers that the channel is unsupported.
+cursor when the target continues. When the whole selection or used region is at most 100 cells,
+the read also returns a range descriptor node that names the rectangle and its non-empty cell
+count, and the same descriptor comes from `content.read` with `target = "range"` and an A1 range
+such as `C1:D5` (at most 100 cells), whose cells carry range-cell refs and whose cursor pages the
+range. The runner cannot drive a tool round yet (the same blocker as `agent-loop-tool`), so the
+case is recorded but not yet replayable. Unblocks with the runner's tool-round support; then
+assert that one page returns at most 20 cells and at most 1,500 characters per cell, that the
+cursor continues the range without resending earlier cells, that a cell longer than the cap
+carries a visible truncation marker, that a recognized secret in a cell is masked and flagged,
+that the whole sheet and its formula source are never returned, that a selection with several
+disjoint areas is refused rather than concatenated, and that a malformed, oversized or
+continuation-less range request is refused before any workbook call, and that the workbook and
+the selection are unchanged afterwards. The case is Windows only until the spreadsheet content
+channel has a macOS implementation; a recognized spreadsheet app on macOS currently answers that
+the channel is unsupported.
 """
 
 [setup]

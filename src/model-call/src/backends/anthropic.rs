@@ -1344,6 +1344,7 @@ mod tests {
             id: ToolCallId("toolu_1".into()),
             tool: TweakieTool::ContentRead {
                 target: None,
+                range: None,
                 workspace: None,
                 reference: Some(contracts::ContentRef("r-1".into())),
                 cursor: None,
@@ -1391,6 +1392,7 @@ mod tests {
             id: ToolCallId("toolu_3".into()),
             tool: TweakieTool::ContentRead {
                 target: None,
+                range: None,
                 workspace: None,
                 reference: Some(contracts::ContentRef("r-1".into())),
                 cursor: None,
@@ -1483,6 +1485,7 @@ mod tests {
             id: ToolCallId("toolu_4".into()),
             tool: TweakieTool::ContentRead {
                 target: None,
+                range: None,
                 workspace: None,
                 reference: Some(contracts::ContentRef("r-1".into())),
                 cursor: None,
@@ -1549,6 +1552,7 @@ mod tests {
             id: ToolCallId("toolu_2".into()),
             tool: TweakieTool::ContentRead {
                 target: None,
+                range: None,
                 workspace: None,
                 reference: Some(contracts::ContentRef("r-gone".into())),
                 cursor: None,
@@ -1736,6 +1740,7 @@ mod tests {
             call.tool,
             TweakieTool::ContentRead {
                 target: None,
+                range: None,
                 workspace: None,
                 reference: Some(contracts::ContentRef("r-2".into())),
                 cursor: None
@@ -1766,6 +1771,7 @@ mod tests {
             call.tool,
             TweakieTool::ContentRead {
                 target: None,
+                range: None,
                 workspace: None,
                 reference: Some(contracts::ContentRef("r-3".into())),
                 cursor: None
@@ -1796,6 +1802,7 @@ mod tests {
             call.tool,
             TweakieTool::ContentRead {
                 target: None,
+                range: None,
                 workspace: None,
                 reference: Some(contracts::ContentRef("r-1".into())),
                 cursor: None
@@ -1874,6 +1881,7 @@ mod tests {
             call.tool,
             TweakieTool::ContentRead {
                 target: None,
+                range: None,
                 workspace: None,
                 reference: Some(contracts::ContentRef("r-1".into())),
                 cursor: None

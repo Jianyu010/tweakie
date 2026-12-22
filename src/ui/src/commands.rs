@@ -220,6 +220,7 @@ impl LiveWorkspace {
             self.content.read(
                 &self.context,
                 request.target,
+                request.range.as_deref(),
                 reference,
                 request.cursor.as_deref(),
                 None,
@@ -229,6 +230,7 @@ impl LiveWorkspace {
             self.content.read_validation(
                 &self.context,
                 request.target,
+                request.range.as_deref(),
                 reference,
                 request.cursor.as_deref(),
                 None,
@@ -310,7 +312,11 @@ impl LiveWorkspace {
                 Some(protocols::api::LiveTextTarget::Selection)
             }
             Some(contracts::ContentTarget::Page) => Some(protocols::api::LiveTextTarget::Page),
-            Some(contracts::ContentTarget::Paragraph | contracts::ContentTarget::Region) => {
+            Some(
+                contracts::ContentTarget::Paragraph
+                | contracts::ContentTarget::Region
+                | contracts::ContentTarget::Range,
+            ) => {
                 return ContentRead::Failed(Issue::new(
                     IssueKind::Unsupported,
                     "the live-text channel exposes a selection or a page; that target is not read",
@@ -5373,6 +5379,7 @@ mod tests {
             id: contracts::ToolCallId("call-1".into()),
             tool: TweakieTool::ContentRead {
                 target: None,
+                range: None,
                 workspace: None,
                 reference: None,
                 cursor: None,

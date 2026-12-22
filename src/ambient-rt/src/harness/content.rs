@@ -73,6 +73,8 @@ pub trait WorkspaceReadPort: Send + Sync {
 pub struct ContentReadRequest {
     pub workspace: Option<WorkspaceId>,
     pub target: Option<ContentTarget>,
+    /// A spreadsheet rectangle in A1 notation, used with the range target.
+    pub range: Option<String>,
     pub reference: Option<ContentRef>,
     pub cursor: Option<String>,
 }
@@ -347,14 +349,16 @@ pub fn content_read_spec() -> AgentToolSpec {
         name: CONTENT_READ.into(),
         description: "Read a bounded slice of the bound document workspace: the selection by \
                       default (an empty selection falls back to the current page), or the \
-                      paragraph, page or spreadsheet region `target` names, or the node a \
-                      previous read returned by `ref`. Returns nodes with an opaque ref, the \
-                      actions each supports, a version and the channel used; pass the ref \
-                      unchanged into content.edit to edit that node. A paragraph may be empty \
-                      when the \
-                      caret sits in a blank paragraph; read target=page for the surrounding \
-                      text. Large targets are paged by cursor and truncated with a marker, \
-                      never returned whole. Read-only."
+                      paragraph, page, spreadsheet region or spreadsheet range (with `range`) \
+                      `target` names, or the node a previous read returned by `ref`. Returns \
+                      nodes with an opaque ref, the actions each supports, a version and the \
+                      channel used; pass the ref unchanged into content.edit to edit that \
+                      node. A paragraph may be empty when the caret sits in a blank paragraph; \
+                      read target=page for the surrounding text. A range read with \
+                      target=range and range (A1 notation, up to 100 cells) returns the \
+                      non-empty cells and a range node whose ref fills the whole rectangle \
+                      with one value when the range is empty. Large targets are paged by \
+                      cursor and truncated with a marker, never returned whole. Read-only."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
@@ -365,8 +369,12 @@ pub fn content_read_spec() -> AgentToolSpec {
                 },
                 "target": {
                     "type": "string",
-                    "enum": ["selection", "paragraph", "page", "region"],
-                    "description": "What to read when no ref or cursor is given: the selection (default), its paragraph, the current page, or a spreadsheet's used region."
+                    "enum": ["selection", "paragraph", "page", "region", "range"],
+                    "description": "What to read when no ref or cursor is given: the selection (default), its paragraph, the current page, a spreadsheet's used region, or a spreadsheet range named by `range`."
+                },
+                "range": {
+                    "type": "string",
+                    "description": "A spreadsheet rectangle in A1 notation such as C1:D5; read with target=range (up to 100 cells)."
                 },
                 "ref": {
                     "type": "string",
@@ -512,6 +520,7 @@ impl ContentTools {
         let TweakieTool::ContentRead {
             workspace,
             target,
+            range,
             reference,
             cursor,
         } = &call.tool
@@ -527,6 +536,7 @@ impl ContentTools {
         let request = ContentReadRequest {
             workspace: workspace.clone(),
             target: *target,
+            range: range.clone(),
             reference: reference.clone(),
             cursor: cursor.clone(),
         };
@@ -540,6 +550,7 @@ impl ContentTools {
             let page = ContentReadRequest {
                 workspace: request.workspace,
                 target: Some(ContentTarget::Page),
+                range: None,
                 reference: None,
                 cursor: None,
             };
@@ -889,6 +900,7 @@ impl ContentTools {
             &ContentReadRequest {
                 workspace: None,
                 target: None,
+                range: None,
                 reference: Some(request.reference.clone()),
                 cursor: None,
             },
@@ -925,13 +937,45 @@ impl ContentTools {
             }
             ContentRead::Failed(issue) => return ToolResult::failed(call.id.clone(), issue),
         };
-        let Some(node) = result.nodes.first() else {
+        // A range read returns its cells before its descriptor, so pick the node the request
+        // named rather than the first one. Only a non-Excel ref may resolve to a canonical node
+        // in a single-node read; an Excel ref already names its cell exactly, so another node
+        // there is an unrelated cell left after the referenced one became empty.
+        let node = result
+            .nodes
+            .iter()
+            .find(|node| node.reference.0 == request.reference.0)
+            .or_else(|| {
+                (result.nodes.len() == 1 && !request.reference.0.starts_with("excel:"))
+                    .then(|| &result.nodes[0])
+            });
+        let Some(node) = node else {
             return ToolResult::failed(
                 call.id.clone(),
-                Issue::new(IssueKind::Unsupported, "the target returned no node"),
+                Issue::new(
+                    IssueKind::Unsupported,
+                    if result.nodes.is_empty() {
+                        "the target returned no node".to_owned()
+                    } else {
+                        "the target read returned nodes that do not include the requested ref"
+                            .to_owned()
+                    },
+                ),
             );
         };
         if !node.declares(request.op.action()) {
+            if node.kind == ContentKind::Range && request.op == EditOp::Replace {
+                let message = if node.text.is_some() {
+                    "the range holds non-empty cells; edit a cell by its own ref or read an \
+                     empty range"
+                } else {
+                    "the workbook is read-only or protected, so the range cannot be written"
+                };
+                return ToolResult::failed(
+                    call.id.clone(),
+                    Issue::new(IssueKind::Unsupported, message),
+                );
+            }
             let actions = node
                 .actions
                 .iter()
@@ -964,6 +1008,8 @@ impl ContentTools {
         let original = match request.op {
             EditOp::Replace => match node.text.clone() {
                 Some(text) => text,
+                // An empty range descriptor offers Replace with no text; its original is empty.
+                None if node.kind == ContentKind::Range => String::new(),
                 None => {
                     return ToolResult::failed(
                         call.id.clone(),
@@ -1399,6 +1445,9 @@ fn empty_target_message(target: Option<ContentTarget>) -> &'static str {
         Some(ContentTarget::Region) => {
             "the region has no text; read the selection or a node ref from an earlier read"
         }
+        Some(ContentTarget::Range) => {
+            "the range has no cells to read; name the range in A1 notation with target=range"
+        }
     }
 }
 
@@ -1478,6 +1527,9 @@ fn content_block(result: &ContentReadResult) -> (String, bool) {
             Some(text) if !text.trim().is_empty() => part.push_str(text),
             _ if node.kind == ContentKind::Paragraph => {
                 part.push_str("(empty paragraph; read target=page to see the surrounding text)")
+            }
+            _ if node.kind == ContentKind::Range => {
+                part.push_str("(empty range; every cell in it is empty)")
             }
             _ => part.push_str("(empty)"),
         }
@@ -1921,6 +1973,7 @@ mod tests {
             id: ToolCallId("call-read".into()),
             tool: TweakieTool::ContentRead {
                 target: None,
+                range: None,
                 workspace: None,
                 reference: reference.map(|value| ContentRef(value.into())),
                 cursor: cursor.map(str::to_owned),
@@ -2022,6 +2075,7 @@ mod tests {
             Some(ContentReadRequest {
                 workspace: None,
                 target: None,
+                range: None,
                 reference: Some(ContentRef("word:ref:page:0".into())),
                 cursor: Some("page:42".into()),
             })
@@ -2100,6 +2154,7 @@ mod tests {
                     id: ToolCallId("call-read".into()),
                     tool: TweakieTool::ContentRead {
                         target: Some(ContentTarget::Selection),
+                        range: None,
                         workspace: None,
                         reference: None,
                         cursor: None,
@@ -2206,6 +2261,7 @@ mod tests {
             id: ToolCallId("call-read".into()),
             tool: TweakieTool::ContentRead {
                 target: Some(target),
+                range: None,
                 workspace: None,
                 reference: None,
                 cursor: None,
@@ -2346,10 +2402,199 @@ mod tests {
             Some(ContentReadRequest {
                 workspace: None,
                 target: None,
+                range: None,
                 reference: Some(ContentRef("word:ref:selection:120".into())),
                 cursor: None,
             })
         );
+    }
+
+    fn range_like_node(
+        reference: &str,
+        kind: ContentKind,
+        text: Option<&str>,
+        actions: Vec<ContentAction>,
+    ) -> ContentNode {
+        let mut node = node(text.unwrap_or(""));
+        node.reference = ContentRef(reference.into());
+        node.kind = kind;
+        node.text = text.map(str::to_owned);
+        node.actions = actions;
+        node
+    }
+
+    #[test]
+    fn a_range_descriptor_proposal_is_refused_when_the_range_holds_cells() {
+        let cell = range_like_node(
+            "excel:book:range:range:Data:1:1:2:2:1:1",
+            ContentKind::Cell,
+            Some("a"),
+            vec![ContentAction::Read, ContentAction::Replace],
+        );
+        let descriptor = range_like_node(
+            "excel:book:range:range:Data:1:1:2:2",
+            ContentKind::Range,
+            Some("1 non-empty cell(s) in this range"),
+            vec![ContentAction::Read],
+        );
+        let tools = content_tools(ContentRead::Nodes(ContentReadResult {
+            nodes: vec![cell.clone(), descriptor.clone()],
+            cursor: None,
+            redacted: false,
+            dirty: None,
+        }));
+        let mut request = propose_request("x");
+        request.reference = descriptor.reference.clone();
+        let result = tools.call(&edit(request), &Cancel::default());
+        assert_eq!(result.issues[0].kind, IssueKind::Unsupported);
+        assert!(
+            result.issues[0].message.contains("non-empty"),
+            "{:?}",
+            result.issues
+        );
+        assert!(result.bundle.evidence.is_empty());
+        assert!(tools.proposals.lock().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn a_proposal_for_a_range_cell_binds_that_cell_not_the_first_node() {
+        let other = range_like_node(
+            "excel:book:range:range:Data:1:1:2:2:1:1",
+            ContentKind::Cell,
+            Some("first"),
+            vec![ContentAction::Read, ContentAction::Replace],
+        );
+        let target = range_like_node(
+            "excel:book:range:range:Data:1:1:2:2:2:2",
+            ContentKind::Cell,
+            Some("second"),
+            vec![ContentAction::Read, ContentAction::Replace],
+        );
+        let descriptor = range_like_node(
+            "excel:book:range:range:Data:1:1:2:2",
+            ContentKind::Range,
+            Some("2 non-empty cell(s) in this range"),
+            vec![ContentAction::Read],
+        );
+        let tools = content_tools(ContentRead::Nodes(ContentReadResult {
+            nodes: vec![other, target.clone(), descriptor],
+            cursor: None,
+            redacted: false,
+            dirty: None,
+        }));
+        let mut request = propose_request("changed");
+        request.reference = target.reference.clone();
+        let result = tools.call(&edit(request), &Cancel::default());
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
+        assert!(evidence_text(&result).contains("ref: excel:book:range:range:Data:1:1:2:2:2:2"));
+        let store = tools.proposals.lock().unwrap();
+        assert_eq!(store.entries.front().unwrap().reference, target.reference);
+    }
+
+    #[test]
+    fn an_empty_range_descriptor_proposal_is_stored_against_the_descriptor() {
+        let descriptor = range_like_node(
+            "excel:book:range:range:Data:1:1:2:2",
+            ContentKind::Range,
+            None,
+            vec![ContentAction::Read, ContentAction::Replace],
+        );
+        let tools = content_tools(ContentRead::Nodes(ContentReadResult {
+            nodes: vec![descriptor.clone()],
+            cursor: None,
+            redacted: false,
+            dirty: None,
+        }));
+        let mut request = propose_request("hello");
+        request.reference = descriptor.reference.clone();
+        let result = tools.call(&edit(request), &Cancel::default());
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
+        let text = evidence_text(&result);
+        assert!(text.contains("ref: excel:book:range:range:Data:1:1:2:2"));
+        assert!(text.contains("+ hello"), "{text:?}");
+        let store = tools.proposals.lock().unwrap();
+        assert_eq!(
+            store.entries.front().unwrap().reference,
+            descriptor.reference
+        );
+    }
+
+    #[test]
+    fn a_multi_node_read_without_the_requested_ref_is_refused() {
+        let first = range_like_node(
+            "excel:book:range:range:Data:1:1:2:2:1:1",
+            ContentKind::Cell,
+            Some("a"),
+            vec![ContentAction::Read, ContentAction::Replace],
+        );
+        let second = range_like_node(
+            "excel:book:range:range:Data:1:1:2:2:1:2",
+            ContentKind::Cell,
+            Some("b"),
+            vec![ContentAction::Read, ContentAction::Replace],
+        );
+        let tools = content_tools(ContentRead::Nodes(ContentReadResult {
+            nodes: vec![first, second],
+            cursor: None,
+            redacted: false,
+            dirty: None,
+        }));
+        let mut request = propose_request("x");
+        request.reference = ContentRef("excel:book:range:range:Data:9:9:9:9:9:9".into());
+        let result = tools.call(&edit(request), &Cancel::default());
+        assert_eq!(result.issues[0].kind, IssueKind::Unsupported);
+        assert!(result.bundle.evidence.is_empty());
+        assert!(tools.proposals.lock().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn an_excel_ref_does_not_fall_back_to_an_unrelated_single_node() {
+        let later = range_like_node(
+            "excel:book:range:range:Data:1:1:2:2:1:2",
+            ContentKind::Cell,
+            Some("b"),
+            vec![ContentAction::Read, ContentAction::Replace],
+        );
+        let tools = content_tools(ContentRead::Nodes(ContentReadResult {
+            nodes: vec![later],
+            cursor: None,
+            redacted: false,
+            dirty: None,
+        }));
+        let mut request = propose_request("x");
+        request.reference = ContentRef("excel:book:range:range:Data:1:1:2:2:1:1".into());
+        let result = tools.call(&edit(request), &Cancel::default());
+        assert_eq!(result.issues[0].kind, IssueKind::Unsupported);
+        assert!(result.bundle.evidence.is_empty());
+        assert!(tools.proposals.lock().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn an_empty_read_only_range_descriptor_reports_read_only_not_content() {
+        let descriptor = range_like_node(
+            "excel:book:range:range:Data:1:1:2:2",
+            ContentKind::Range,
+            None,
+            vec![ContentAction::Read],
+        );
+        let tools = content_tools(ContentRead::Nodes(ContentReadResult {
+            nodes: vec![descriptor.clone()],
+            cursor: None,
+            redacted: false,
+            dirty: None,
+        }));
+        let mut request = propose_request("hello");
+        request.reference = descriptor.reference.clone();
+        let result = tools.call(&edit(request), &Cancel::default());
+        assert_eq!(result.issues[0].kind, IssueKind::Unsupported);
+        assert!(
+            result.issues[0].message.contains("read-only")
+                && !result.issues[0].message.contains("non-empty"),
+            "{:?}",
+            result.issues
+        );
+        assert!(result.bundle.evidence.is_empty());
+        assert!(tools.proposals.lock().unwrap().entries.is_empty());
     }
 
     #[test]

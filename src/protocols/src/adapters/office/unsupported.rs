@@ -12,8 +12,8 @@ use crate::adapters::live::WritePermit;
 
 use super::super::content::{ExcelContentBackend, ExcelContentSnapshot, ExcelTarget};
 use super::super::excel_edit::{
-    ExcelEdit, ExcelEditBackend, ExcelEditOutcome, ExcelFillRoundTrip, ExcelRegionFill,
-    ExcelRoundTrip,
+    ExcelEdit, ExcelEditBackend, ExcelEditOutcome, ExcelFillRoundTrip, ExcelRangeFill,
+    ExcelRangeFillOutcome, ExcelRegionFill, ExcelRoundTrip,
 };
 use super::super::{OfficeApp, OfficeBackend, OfficeSnapshot};
 
@@ -23,6 +23,7 @@ impl ExcelContentBackend for ComBackend {
     fn read(
         &self,
         _: ExcelTarget,
+        _: Option<(u32, u32, u32, u32)>,
         _: Option<(u32, u32)>,
         _: Option<Instant>,
         _: &Cancel,
@@ -63,6 +64,16 @@ impl ExcelEditBackend for ComBackend {
         _: &Cancel,
         _: WritePermit,
     ) -> Result<ExcelFillRoundTrip, Issue> {
+        Err(edit_unsupported())
+    }
+
+    fn fill_range(
+        &self,
+        _: ExcelRangeFill,
+        _: Option<Instant>,
+        _: &Cancel,
+        _: WritePermit,
+    ) -> Result<ExcelRangeFillOutcome, Issue> {
         Err(edit_unsupported())
     }
 }

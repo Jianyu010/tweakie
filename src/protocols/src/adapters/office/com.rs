@@ -36,14 +36,19 @@ mod binding {
     use crate::adapters::live::WritePermit;
 
     use super::super::content::{
-        ExcelContentBackend, ExcelContentSnapshot, ExcelTarget, cell_address, cell_version_hash,
-        scan_page,
+        ExcelCellSnapshot, ExcelContentBackend, ExcelContentSnapshot, ExcelTarget,
+        MAX_EXCEL_RANGE_CELLS, cell_address, cell_version_hash, range_address, range_cells,
+        range_hash, scan_page,
     };
     use super::super::excel_edit::{
         ExcelEdit, ExcelEditBackend, ExcelEditEffects, ExcelEditOutcome, ExcelEditReason,
         ExcelEditReceipt, ExcelEditRefusal, ExcelFillOutcome, ExcelFillReceipt, ExcelFillRoundTrip,
-        ExcelRegionFill, ExcelRoundTrip, ExcelUndo, ExcelUndoOutcome, ExcelUndoReceipt,
-        literal_prefix,
+        ExcelRangeFill, ExcelRangeFillOutcome, ExcelRangeFillReceipt, ExcelRegionFill,
+        ExcelRoundTrip, ExcelUndo, ExcelUndoOutcome, ExcelUndoReceipt, entry_text, literal_prefix,
+    };
+    use super::super::excel_formula::{
+        enters_as_formula, has_cycle, normalize_formula, rectangles_intersect, shifted_references,
+        subtract_rectangle, tile_rectangle,
     };
     use super::super::{
         OfficeApp, OfficeBackend, OfficeSnapshot, bounded_count, counted, same_path,
@@ -125,6 +130,7 @@ mod binding {
         fn read(
             &self,
             target: ExcelTarget,
+            requested_range: Option<(u32, u32, u32, u32)>,
             from: Option<(u32, u32)>,
             deadline: Option<Instant>,
             cancel: &Cancel,
@@ -213,6 +219,22 @@ mod binding {
                         format!("the used region could not be read: {}", error.message),
                     )
                 })?,
+                ExcelTarget::Range => {
+                    let Some(bounds) = requested_range else {
+                        return Err(Issue::new(
+                            IssueKind::Failed,
+                            "the range target needs a range such as C1:D5",
+                        ));
+                    };
+                    sheet
+                        .call_text_object("Range", &range_address(bounds))
+                        .map_err(|error| {
+                            Issue::new(
+                                IssueKind::Failed,
+                                format!("the range could not be read: {}", error.message),
+                            )
+                        })?
+                }
             };
             if range.object("Areas").is_err() {
                 return Err(Issue::new(
@@ -238,11 +260,13 @@ mod binding {
             }
             let bounds = excel_bounds(&range)?;
             // Empty cells carry no content, but scanning them must stay bounded: a sparse used
-            // region must not cost one COM call per empty cell in the sheet.
+            // region must not cost one COM call per empty cell in the sheet. The extra check for
+            // hidden content only runs on a rectangle small enough for the range descriptor.
+            let check_hidden = range_cells(bounds) <= MAX_EXCEL_RANGE_CELLS as u64;
             let (cells, next) = scan_page(bounds, from, |row, col| {
                 check(deadline, cancel)?;
-                // An empty cell is `Some("")`; an unreadable one is a failure, so it is never
-                // skipped as if the sheet held nothing there.
+                // A cell with no content is `None`; an unreadable one is a failure, so it is
+                // never skipped as if the sheet held nothing there.
                 let cell = sheet
                     .call2_object("Cells", row as i32, col as i32)
                     .map_err(|error| {
@@ -251,12 +275,14 @@ mod binding {
                             format!("an Excel cell could not be read: {}", error.message),
                         )
                     })?;
-                cell.text_or_empty("Text").map(Some).map_err(|error| {
+                let text = cell.text_or_empty("Text").map_err(|error| {
                     Issue::new(
                         IssueKind::Failed,
                         format!("an Excel cell's text could not be read: {}", error.message),
                     )
-                })
+                })?;
+                let occupied = !text.is_empty() || (check_hidden && cell_occupied(&cell, &text));
+                Ok(occupied.then_some(text))
             })?;
             Ok(Some(ExcelContentSnapshot {
                 full_name,
@@ -353,11 +379,29 @@ mod binding {
             };
             fill_inner(&application, fill, deadline, cancel, permit)
         }
+
+        fn fill_range(
+            &self,
+            fill: ExcelRangeFill,
+            deadline: Option<Instant>,
+            cancel: &Cancel,
+            permit: WritePermit,
+        ) -> Result<ExcelRangeFillOutcome, Issue> {
+            let _session = Session::enter("Office")?;
+            let Some(application) = attached_excel(deadline, cancel)? else {
+                return Ok(ExcelRangeFillOutcome::Refused(ExcelEditRefusal::new(
+                    ExcelEditReason::NoDocument,
+                )));
+            };
+            fill_range_inner(&application, fill, deadline, cancel, permit)
+        }
     }
 
     /// The workbook state a write re-checks, read from the active workbook in one pass.
     struct ExcelWriteState {
         document_id: String,
+        workbook_full_name: String,
+        workbook_name: String,
         sheet: String,
         sheet_object: Object,
         writable: bool,
@@ -383,6 +427,7 @@ mod binding {
     fn excel_write_state(
         application: &Object,
         target: ExcelTarget,
+        range_bounds: Option<(u32, u32, u32, u32)>,
     ) -> Result<ExcelWriteState, Issue> {
         let workbook = application.object("ActiveWorkbook").map_err(|error| {
             Issue::new(
@@ -427,11 +472,29 @@ mod binding {
                     format!("the used region could not be read: {}", error.message),
                 )
             })?,
+            ExcelTarget::Range => {
+                let Some(bounds) = range_bounds else {
+                    return Err(Issue::new(
+                        IssueKind::Failed,
+                        "the range target needs a range such as C1:D5",
+                    ));
+                };
+                sheet_object
+                    .call_text_object("Range", &range_address(bounds))
+                    .map_err(|error| {
+                        Issue::new(
+                            IssueKind::Failed,
+                            format!("the range could not be read: {}", error.message),
+                        )
+                    })?
+            }
         };
         single_area(&range)?;
         let bounds = excel_bounds(&range)?;
         Ok(ExcelWriteState {
             document_id,
+            workbook_full_name: full_name,
+            workbook_name: name,
             sheet,
             sheet_object,
             writable,
@@ -509,6 +572,19 @@ mod binding {
                 format!("an Excel cell's text could not be read: {}", error.message),
             )
         })
+    }
+
+    /// Whether a cell holds content even when its displayed text is empty: a formula returning
+    /// an empty string, or a stored value a number format hides. `Formula` reports the source of
+    /// a formula, the stored value of a hidden constant, and an empty string for an empty cell,
+    /// so one property read covers both cases. An unreadable property falls back to `Value2`, so
+    /// a fill never overwrites content through a read error.
+    fn cell_occupied(cell: &Object, text: &str) -> bool {
+        !text.is_empty()
+            || match cell.text_or_empty("Formula") {
+                Ok(formula) => !formula.is_empty(),
+                Err(_) => cell.value_is_blank("Value2").map_or(true, |blank| !blank),
+            }
     }
 
     fn cell_hash(state_sheet: &str, row: u32, col: u32, text: &str, edit: &ExcelEdit) -> String {
@@ -708,15 +784,13 @@ mod binding {
     }
 
     /// Enter `value` into the selected cell(s) as one native edit: Delete for an empty value,
-    /// otherwise the text committed with Ctrl+Enter. A formula-like value is typed with the
-    /// literal-text prefix so Excel stores it. Returns false only when no commit was sent; a
-    /// refused or partial entry is abandoned with Escape so the cell keeps its text.
-    fn enter_value(value: &str) -> bool {
+    /// otherwise the typed entry committed with Ctrl+Enter. Returns false only when no commit was
+    /// sent; a partial entry is abandoned with Escape so the cell keeps its text.
+    fn enter_entry(value: &str, entry: &str) -> bool {
         if value.is_empty() {
             return native_input::press(CellKey::Delete).is_ok();
         }
-        let entry = format!("{}{value}", literal_prefix(value));
-        if native_input::type_text(&entry).is_err() {
+        if native_input::type_text(entry).is_err() {
             // Even a fully refused batch may follow one that landed, so the editor can hold a
             // prefix; Escape abandons it uncommitted.
             let _ = native_input::press(CellKey::Escape);
@@ -735,6 +809,21 @@ mod binding {
         }
     }
 
+    /// Enter `value` for a cell edit. Only an arithmetic formula inside the narrow grammar is
+    /// typed as a formula; every other formula-like value carries the literal-text prefix so
+    /// Excel stores it as text.
+    fn enter_value(value: &str) -> bool {
+        let entry = entry_text(value);
+        enter_entry(value, &entry)
+    }
+
+    /// Enter `value` as literal text even when it looks like a formula. The live gate's region
+    /// fill types this way, so its read-back compares displayed text to the value it typed.
+    fn enter_literal(value: &str) -> bool {
+        let entry = format!("{}{value}", literal_prefix(value));
+        enter_entry(value, &entry)
+    }
+
     /// A cell read that tolerates the moment right after a typed commit, while Excel may still
     /// be busy. A read that never succeeds stays `None` rather than guessing.
     fn settled_cell_text(sheet: &Object, row: u32, col: u32) -> Option<String> {
@@ -743,6 +832,29 @@ mod binding {
                 return Some(text);
             }
             std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
+    /// The formula source of a cell: `Ok(None)` when the cell plainly holds no formula and `Err`
+    /// when the property could not be read.
+    fn cell_formula(sheet: &Object, row: u32, col: u32) -> Result<Option<String>, Issue> {
+        let cell = sheet.call2_object("Cells", row as i32, col as i32)?;
+        if !cell.boolean("HasFormula")? {
+            return Ok(None);
+        }
+        Ok(Some(cell.text("Formula")?))
+    }
+
+    /// The formula a cell holds right after a commit. A cell without a formula needs no retry;
+    /// only a failed property read is retried while Excel may still be busy.
+    fn settled_cell_formula(sheet: &Object, row: u32, col: u32) -> Option<String> {
+        for attempt in 0..10 {
+            match cell_formula(sheet, row, col) {
+                Ok(formula) => return formula,
+                Err(_) if attempt + 1 < 10 => std::thread::sleep(Duration::from_millis(20)),
+                Err(_) => return None,
+            }
         }
         None
     }
@@ -761,7 +873,10 @@ mod binding {
         cancel: &Cancel,
         permit: WritePermit,
     ) -> Result<ExcelEditOutcome, Issue> {
-        let state = excel_write_state(application, edit.target)?;
+        // A range-cell ref keeps the range target so its receipt maps back to the same ref
+        // form; the write still reads the rectangle's bounds to confirm the target did not move.
+        let range_bounds = (edit.target == ExcelTarget::Range).then_some(edit.bounds);
+        let state = excel_write_state(application, edit.target, range_bounds)?;
         check(deadline, cancel)?;
         if let Some(reason) = check_edit_target(&state, &edit) {
             return Ok(refused(reason));
@@ -779,7 +894,7 @@ mod binding {
                 "the Excel edit was not started because its caller stopped waiting",
             ));
         }
-        let state = excel_write_state(application, edit.target)?;
+        let state = excel_write_state(application, edit.target, range_bounds)?;
         if let Some(reason) = check_edit_target(&state, &edit) {
             return Ok(refused(reason));
         }
@@ -796,6 +911,27 @@ mod binding {
             .call2_object("Cells", edit.row as i32, edit.col as i32)?;
         if let Some(reason) = cell_input_blocker(&cell)? {
             return Ok(refused(reason));
+        }
+        let formula_before = cell_formula(&state.sheet_object, edit.row, edit.col)
+            .unwrap_or(None)
+            .map(|formula| normalize_formula(&formula));
+        // A formula may point at an existing cell that already depends on this one, which Excel
+        // rejects with a circular-reference modal. This probe makes COM calls, so it runs before
+        // the selection work and the final readiness checks that guard the keys.
+        match dependents_circular(
+            &state.sheet_object,
+            &state.document_id,
+            &state.workbook_full_name,
+            &state.workbook_name,
+            &state.sheet,
+            (edit.row, edit.col, edit.row, edit.col),
+            &edit.replacement,
+            deadline,
+            cancel,
+        )? {
+            Some(true) => return Ok(refused(ExcelEditReason::CircularReference)),
+            None => return Ok(refused(ExcelEditReason::DependencyCheckIncomplete)),
+            Some(false) => {}
         }
         // Typing reaches the foreground window's focused control, so Excel must be in front with
         // its grid focused. A user-granted write may bring it forward from Tweakie's own panel.
@@ -844,15 +980,31 @@ mod binding {
 
         // The write is done. Every observation below is best effort: an unreadable receipt must
         // not become an error the caller retries, because that would write twice.
+        let formula_entry = enters_as_formula(&edit.replacement);
         let read_back = settled_cell_text(&state.sheet_object, edit.row, edit.col);
+        let formula_after = if formula_entry {
+            settled_cell_formula(&state.sheet_object, edit.row, edit.col)
+                .map(|formula| normalize_formula(&formula))
+        } else {
+            None
+        };
+        let verified = if formula_entry {
+            formula_after.as_deref() == Some(normalize_formula(&edit.replacement).as_str())
+        } else {
+            read_back.as_deref() == Some(edit.replacement.as_str())
+        };
         restore_selection(previous.as_ref());
         let hash = read_back
             .as_deref()
             .map(|text| cell_hash(&state.sheet, edit.row, edit.col, text, &edit));
-        let expected_written =
-            cell_hash(&state.sheet, edit.row, edit.col, &edit.replacement, &edit);
-        let verified = hash.as_deref() == Some(expected_written.as_str());
-        let changed = hash.as_deref() != Some(edit.expected_hash.as_str());
+        // A formula can display the same text as before (3 → =1+2) or replace a formula with a
+        // literal of the same text, so equal display hashes alone do not mean nothing changed.
+        let changed = match &hash {
+            None => false,
+            Some(hash) if hash != &edit.expected_hash => true,
+            Some(_) if formula_entry => formula_after.as_deref() != formula_before.as_deref(),
+            Some(_) => formula_before.is_some(),
+        };
         Ok(ExcelEditOutcome::Applied(ExcelEditReceipt {
             document_id: edit.document_id.clone(),
             target: edit.target,
@@ -943,7 +1095,7 @@ mod binding {
         permit: WritePermit,
     ) -> Result<ExcelFillRoundTrip, Issue> {
         let started = Instant::now();
-        let state = excel_write_state(application, ExcelTarget::Selection)?;
+        let state = excel_write_state(application, ExcelTarget::Selection, None)?;
         check(deadline, cancel)?;
         if let Some(reason) = check_fill_target(&state, &fill) {
             return Ok(fill_refused(reason));
@@ -981,7 +1133,7 @@ mod binding {
                 "the Excel fill was not started because its caller stopped waiting",
             ));
         }
-        let state = excel_write_state(application, ExcelTarget::Selection)?;
+        let state = excel_write_state(application, ExcelTarget::Selection, None)?;
         if let Some(reason) = check_fill_target(&state, &fill) {
             return Ok(fill_refused(reason));
         }
@@ -1033,7 +1185,8 @@ mod binding {
             }
         }
         // One typed entry committed into the selected rectangle: one Excel edit, one undo step.
-        if !enter_value(&fill.value) {
+        // The gate fill types literal text so a formula-like value is stored as proposed.
+        if !enter_literal(&fill.value) {
             return Ok(fill_refused(ExcelEditReason::InputNotAccepted));
         }
         let fill_time = started.elapsed();
@@ -1144,6 +1297,625 @@ mod binding {
             fill_time: std::time::Duration::ZERO,
             undo_time: std::time::Duration::ZERO,
         }
+    }
+
+    fn check_range_fill_target(
+        state: &ExcelWriteState,
+        fill: &ExcelRangeFill,
+    ) -> Option<ExcelEditReason> {
+        if state.document_id != fill.document_id {
+            return Some(ExcelEditReason::DocumentChanged);
+        }
+        if !state.writable {
+            return Some(ExcelEditReason::ReadOnly);
+        }
+        if state.sheet != fill.sheet || state.bounds != fill.bounds {
+            return Some(ExcelEditReason::TargetMoved);
+        }
+        None
+    }
+
+    /// Read every cell of a rectangle as snapshot cells; an unreadable one is an error, never
+    /// skipped as if the cell were empty.
+    fn read_range_cells(
+        sheet: &Object,
+        bounds: (u32, u32, u32, u32),
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Vec<ExcelCellSnapshot>, Issue> {
+        let (top, left, bottom, right) = bounds;
+        let mut cells = Vec::new();
+        let mut row = top;
+        while row <= bottom {
+            let mut col = left;
+            while col <= right {
+                check(deadline, cancel)?;
+                let cell = sheet
+                    .call2_object("Cells", row as i32, col as i32)
+                    .map_err(|error| {
+                        Issue::new(
+                            IssueKind::Failed,
+                            format!("an Excel cell could not be read: {}", error.message),
+                        )
+                    })?;
+                let text = cell.text_or_empty("Text").map_err(|error| {
+                    Issue::new(
+                        IssueKind::Failed,
+                        format!("an Excel cell's text could not be read: {}", error.message),
+                    )
+                })?;
+                let occupied = cell_occupied(&cell, &text);
+                cells.push(ExcelCellSnapshot {
+                    row,
+                    col,
+                    text,
+                    occupied,
+                });
+                col += 1;
+            }
+            row += 1;
+        }
+        Ok(cells)
+    }
+
+    /// Refuse a rectangle when any cell carries a data-validation rule.
+    fn range_input_blocker(
+        sheet: &Object,
+        cells: &[ExcelCellSnapshot],
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<ExcelEditReason>, Issue> {
+        for cell in cells {
+            check(deadline, cancel)?;
+            let object = sheet.call2_object("Cells", cell.row as i32, cell.col as i32)?;
+            if let Some(reason) = cell_input_blocker(&object)? {
+                return Ok(Some(reason));
+            }
+        }
+        Ok(None)
+    }
+
+    fn range_refused(reason: ExcelEditReason) -> ExcelRangeFillOutcome {
+        ExcelRangeFillOutcome::Refused(ExcelEditRefusal::new(reason))
+    }
+
+    /// One rectangle in absolute 1-based sheet bounds.
+    type ExcelRect = (u32, u32, u32, u32);
+
+    /// One dependency area with the worksheet it lives on, so a cross-sheet dependent can still
+    /// be traversed through its own sheet.
+    #[derive(Clone)]
+    struct DependencyArea {
+        worksheet: Object,
+        document_id: String,
+        workbook_full_name: String,
+        workbook_name: String,
+        sheet_name: String,
+        bounds: ExcelRect,
+    }
+
+    /// One dependency answer: Excel could not provide the property, an area answer was partly
+    /// unreadable, it was too large to inspect, or it is the areas it named.
+    enum DependencyAreas {
+        Unavailable,
+        Incomplete,
+        Overflow,
+        Areas(Vec<DependencyArea>),
+    }
+
+    /// The most areas one dependency property result may hold before the formula-cycle check
+    /// treats the answer as overflow rather than enumerating it.
+    const MAX_DEPENDENCY_AREAS: i32 = 64;
+
+    /// The most dependency answers one formula-cycle check may read while walking dependents
+    /// transitively. Covers a 100-cell range fill with a few hops per filled cell.
+    const MAX_DEPENDENCY_QUERIES: usize = 512;
+
+    /// The most cells one dependency probe rectangle may cover before its answer is treated as
+    /// unavailable instead of asking Excel to enumerate a sheet-sized range.
+    const MAX_PRECEDENT_CELLS: u64 = 1024;
+
+    /// The areas of the `Dependents` or `Precedents` range property for `bounds` on `worksheet`,
+    /// retaining each area's owning worksheet. A missing property is an empty answer (Excel
+    /// returns `Nothing` when nothing depends on the range); a failed property read is
+    /// `Unavailable`; an unreadable or oversized area answer is `Incomplete` or `Overflow`.
+    fn worksheet_dependency_areas(
+        worksheet: &Object,
+        bounds: ExcelRect,
+        property: &str,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<DependencyAreas, Issue> {
+        check(deadline, cancel)?;
+        let Ok(target) = worksheet.call_text_object("Range", &range_address(bounds)) else {
+            return Ok(DependencyAreas::Unavailable);
+        };
+        let relation = match target.object_or_missing(property) {
+            Ok(Some(relation)) => relation,
+            Ok(None) => return Ok(DependencyAreas::Areas(Vec::new())),
+            Err(_) => return Ok(DependencyAreas::Unavailable),
+        };
+        let areas = match relation.object_or_missing("Areas") {
+            Ok(Some(areas)) => areas,
+            Ok(None) => return Ok(DependencyAreas::Areas(Vec::new())),
+            Err(_) => return Ok(DependencyAreas::Unavailable),
+        };
+        let Ok(count) = areas.integer("Count") else {
+            return Ok(DependencyAreas::Incomplete);
+        };
+        if count <= 0 {
+            return Ok(DependencyAreas::Areas(Vec::new()));
+        }
+        if count > MAX_DEPENDENCY_AREAS {
+            return Ok(DependencyAreas::Overflow);
+        }
+        let mut rectangles = Vec::with_capacity(count as usize);
+        for index in 1..=count {
+            check(deadline, cancel)?;
+            let Ok(area) = areas.call_object("Item", index) else {
+                return Ok(DependencyAreas::Incomplete);
+            };
+            let Ok(area_worksheet) = area.object("Worksheet") else {
+                return Ok(DependencyAreas::Incomplete);
+            };
+            let Ok(area_sheet) = area_worksheet.text("Name") else {
+                return Ok(DependencyAreas::Incomplete);
+            };
+            let Ok(workbook) = area_worksheet.object("Parent") else {
+                return Ok(DependencyAreas::Incomplete);
+            };
+            let full_name = workbook.text("FullName");
+            let name = workbook.text("Name");
+            let (full_name, name) = match (full_name, name) {
+                (Ok(full_name), Ok(name))
+                    if !full_name.trim().is_empty() || !name.trim().is_empty() =>
+                {
+                    (full_name, name)
+                }
+                (Ok(full_name), _) if !full_name.trim().is_empty() => (full_name, String::new()),
+                (_, Ok(name)) if !name.trim().is_empty() => (String::new(), name),
+                _ => return Ok(DependencyAreas::Incomplete),
+            };
+            let area_document_id = workbook_identity(&full_name, &name).0;
+            if area_document_id.is_empty() {
+                return Ok(DependencyAreas::Incomplete);
+            }
+            let Ok(area_bounds) = excel_bounds(&area) else {
+                return Ok(DependencyAreas::Incomplete);
+            };
+            rectangles.push(DependencyArea {
+                worksheet: area_worksheet,
+                document_id: area_document_id,
+                workbook_full_name: full_name,
+                workbook_name: name,
+                sheet_name: area_sheet,
+                bounds: area_bounds,
+            });
+        }
+        Ok(DependencyAreas::Areas(rectangles))
+    }
+
+    /// Whether entering `value` into every cell of `bounds` would close a dependency cycle
+    /// through a formula already on the sheet. Cycles inside the rectangle are checked purely
+    /// earlier; here Excel's own dependency information is walked transitively in the dependents
+    /// direction from each filled cell that has references, so a chain of existing formulas
+    /// between a new reference and a filled cell is followed to its end, across sheets when the
+    /// chain leaves the active sheet. Every reached active-sheet cell is compared with every new
+    /// formula reference, and a hit adds an edge from that cell to the filled cell whose
+    /// dependents reached it; a cycle in that graph over the filled cells is the circular
+    /// reference Excel would reject. Large dependent areas are tiled into bounded probes. `Ok(None)`
+    /// means a dependency answer was unreadable or overflowed or the walk exceeded its budget,
+    /// so the caller refuses without claiming a circular reference.
+    #[allow(clippy::too_many_arguments)]
+    fn dependents_circular(
+        sheet: &Object,
+        document_id: &str,
+        workbook_full_name: &str,
+        workbook_name: &str,
+        sheet_name: &str,
+        bounds: ExcelRect,
+        value: &str,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<bool>, Issue> {
+        if !enters_as_formula(value) {
+            return Ok(Some(false));
+        }
+        let (top, left, bottom, right) = bounds;
+        let mut cells = Vec::new();
+        for row in top..=bottom {
+            for col in left..=right {
+                cells.push((row, col));
+            }
+        }
+        let references: Vec<Vec<ExcelRect>> = cells
+            .iter()
+            .map(|&(row, col)| {
+                shifted_references(value, i64::from(row - top), i64::from(col - left))
+            })
+            .collect();
+        if references.iter().all(Vec::is_empty) {
+            return Ok(Some(false));
+        }
+        let reached = |rectangles: &[ExcelRect]| -> Vec<usize> {
+            cells
+                .iter()
+                .enumerate()
+                .filter(|&(_, &(row, col))| {
+                    rectangles
+                        .iter()
+                        .any(|&(r1, c1, r2, c2)| row >= r1 && row <= r2 && col >= c1 && col <= c2)
+                })
+                .map(|(index, _)| index)
+                .collect()
+        };
+        let mut edges = vec![Vec::new(); cells.len()];
+        for (from, references) in references.iter().enumerate() {
+            for reference in references {
+                edges[from].extend(reached(std::slice::from_ref(reference)));
+            }
+        }
+        if has_cycle(&edges) {
+            return Ok(Some(true));
+        }
+        let initial =
+            match worksheet_dependency_areas(sheet, bounds, "Dependents", deadline, cancel)? {
+                DependencyAreas::Unavailable
+                | DependencyAreas::Incomplete
+                | DependencyAreas::Overflow => return Ok(None),
+                DependencyAreas::Areas(areas) if areas.is_empty() => return Ok(Some(false)),
+                DependencyAreas::Areas(areas) => areas,
+            };
+        let mut queries = 1usize;
+        // The same queried rectangle on the same sheet yields the same dependents, so it is
+        // asked only once.
+        let mut cache: Vec<(String, String, String, ExcelRect, Vec<DependencyArea>)> =
+            if cells.len() == 1 {
+                vec![(
+                    document_id.to_owned(),
+                    workbook_full_name.to_owned(),
+                    sheet_name.to_owned(),
+                    bounds,
+                    initial,
+                )]
+            } else {
+                Vec::new()
+            };
+        let on_active_sheet = |area: &DependencyArea| -> bool {
+            let same_workbook = area.document_id == document_id
+                || (area.workbook_name == workbook_name
+                    && (area.workbook_full_name.trim().is_empty()
+                        || workbook_full_name.trim().is_empty()));
+            same_workbook && area.sheet_name == sheet_name
+        };
+        for (origin_index, &(origin_row, origin_col)) in cells.iter().enumerate() {
+            if references[origin_index].is_empty() {
+                continue;
+            }
+            let origin = DependencyArea {
+                worksheet: sheet.clone(),
+                document_id: document_id.to_owned(),
+                workbook_full_name: workbook_full_name.to_owned(),
+                workbook_name: workbook_name.to_owned(),
+                sheet_name: sheet_name.to_owned(),
+                bounds: (origin_row, origin_col, origin_row, origin_col),
+            };
+            let origin_bounds = origin.bounds;
+            let mut frontier = vec![origin];
+            let mut seen = vec![(
+                document_id.to_owned(),
+                workbook_full_name.to_owned(),
+                sheet_name.to_owned(),
+                origin_bounds,
+            )];
+            while !frontier.is_empty() {
+                check(deadline, cancel)?;
+                let mut next = Vec::new();
+                for area in frontier {
+                    if on_active_sheet(&area) {
+                        for (from, references) in references.iter().enumerate() {
+                            if references.is_empty() {
+                                continue;
+                            }
+                            if rectangles_intersect(references, std::slice::from_ref(&area.bounds))
+                                && !edges[from].contains(&origin_index)
+                            {
+                                edges[from].push(origin_index);
+                            }
+                        }
+                        if has_cycle(&edges) {
+                            return Ok(Some(true));
+                        }
+                    }
+                    let tiles = if range_cells(area.bounds) <= MAX_PRECEDENT_CELLS {
+                        1u64
+                    } else {
+                        let width = u64::from(area.bounds.3 - area.bounds.1 + 1);
+                        let height = u64::from(area.bounds.2 - area.bounds.0 + 1);
+                        if width > MAX_PRECEDENT_CELLS {
+                            width.div_ceil(MAX_PRECEDENT_CELLS).saturating_mul(height)
+                        } else {
+                            let rows = (MAX_PRECEDENT_CELLS / width).max(1);
+                            height.div_ceil(rows)
+                        }
+                    };
+                    if tiles > (MAX_DEPENDENCY_QUERIES - queries).max(1) as u64 {
+                        return Ok(None);
+                    }
+                    let probes = if tiles == 1 {
+                        vec![area.bounds]
+                    } else {
+                        tile_rectangle(area.bounds, MAX_PRECEDENT_CELLS)
+                    };
+                    for probe in probes {
+                        check(deadline, cancel)?;
+                        let dependents = if let Some((_, _, _, _, cached)) = cache.iter().find(
+                            |(document_id, workbook_full_name, sheet_name, rectangle, _)| {
+                                *document_id == area.document_id
+                                    && *workbook_full_name == area.workbook_full_name
+                                    && *sheet_name == area.sheet_name
+                                    && *rectangle == probe
+                            },
+                        ) {
+                            cached.clone()
+                        } else {
+                            if queries >= MAX_DEPENDENCY_QUERIES {
+                                return Ok(None);
+                            }
+                            queries += 1;
+                            match worksheet_dependency_areas(
+                                &area.worksheet,
+                                probe,
+                                "Dependents",
+                                deadline,
+                                cancel,
+                            )? {
+                                DependencyAreas::Areas(areas) => {
+                                    cache.push((
+                                        area.document_id.clone(),
+                                        area.workbook_full_name.clone(),
+                                        area.sheet_name.clone(),
+                                        probe,
+                                        areas.clone(),
+                                    ));
+                                    areas
+                                }
+                                DependencyAreas::Overflow
+                                | DependencyAreas::Incomplete
+                                | DependencyAreas::Unavailable => return Ok(None),
+                            }
+                        };
+                        for dependent in dependents {
+                            let pieces = if on_active_sheet(&dependent) {
+                                subtract_rectangle(dependent.bounds, bounds)
+                            } else {
+                                vec![dependent.bounds]
+                            };
+                            for piece in pieces {
+                                if seen.iter().any(
+                                    |(seen_document, seen_full, seen_sheet, outer)| {
+                                        *seen_document == dependent.document_id
+                                            && *seen_full == dependent.workbook_full_name
+                                            && *seen_sheet == dependent.sheet_name
+                                            && rectangle_contains(*outer, piece)
+                                    },
+                                ) {
+                                    continue;
+                                }
+                                seen.push((
+                                    dependent.document_id.clone(),
+                                    dependent.workbook_full_name.clone(),
+                                    dependent.sheet_name.clone(),
+                                    piece,
+                                ));
+                                if !next.iter().any(|existing: &DependencyArea| {
+                                    existing.document_id == dependent.document_id
+                                        && existing.workbook_full_name
+                                            == dependent.workbook_full_name
+                                        && existing.sheet_name == dependent.sheet_name
+                                        && existing.bounds == piece
+                                }) {
+                                    next.push(DependencyArea {
+                                        worksheet: dependent.worksheet.clone(),
+                                        document_id: dependent.document_id.clone(),
+                                        workbook_full_name: dependent.workbook_full_name.clone(),
+                                        workbook_name: dependent.workbook_name.clone(),
+                                        sheet_name: dependent.sheet_name.clone(),
+                                        bounds: piece,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                frontier = next;
+            }
+        }
+        Ok(Some(has_cycle(&edges)))
+    }
+
+    fn rectangle_contains(outer: ExcelRect, inner: ExcelRect) -> bool {
+        outer.0 <= inner.0 && outer.1 <= inner.1 && outer.2 >= inner.2 && outer.3 >= inner.3
+    }
+
+    /// The tool-facing range fill. Every cell must still be empty and the rectangle must still
+    /// hash to the read's hash; one typed commit enters the value into the selected rectangle as
+    /// one native edit, and the read-back names the rectangle's new hash. The undo is left to
+    /// the user, so `undo_record_closed` only says one Ctrl+Z would take it back.
+    fn fill_range_inner(
+        application: &Object,
+        fill: ExcelRangeFill,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+        permit: WritePermit,
+    ) -> Result<ExcelRangeFillOutcome, Issue> {
+        let state = excel_write_state(application, ExcelTarget::Range, Some(fill.bounds))?;
+        check(deadline, cancel)?;
+        if let Some(reason) = check_range_fill_target(&state, &fill) {
+            return Ok(range_refused(reason));
+        }
+        let before = read_range_cells(&state.sheet_object, fill.bounds, deadline, cancel)?;
+        if before.iter().any(|cell| cell.occupied) {
+            return Ok(range_refused(ExcelEditReason::RangeNotEmpty));
+        }
+        if range_hash(&fill.document_id, &state.sheet, fill.bounds, &before) != fill.expected_hash {
+            return Ok(range_refused(ExcelEditReason::TargetChanged));
+        }
+        // A validation rule anywhere in the rectangle can turn the one commit into a modal
+        // dialog; the gate refuses the whole fill before the permission is asked for.
+        if let Some(reason) = range_input_blocker(&state.sheet_object, &before, deadline, cancel)? {
+            return Ok(range_refused(reason));
+        }
+        if excel_ime_composing(application) {
+            return Ok(range_refused(ExcelEditReason::ImeComposing));
+        }
+        if !permit.begin() {
+            return Err(Issue::new(
+                IssueKind::Cancelled,
+                "the Excel range fill was not started because its caller stopped waiting",
+            ));
+        }
+        let state = excel_write_state(application, ExcelTarget::Range, Some(fill.bounds))?;
+        if let Some(reason) = check_range_fill_target(&state, &fill) {
+            return Ok(range_refused(reason));
+        }
+        let before_now = read_range_cells(&state.sheet_object, fill.bounds, deadline, cancel)?;
+        if before_now != before {
+            let reason = if before_now.iter().any(|cell| cell.occupied) {
+                ExcelEditReason::RangeNotEmpty
+            } else {
+                ExcelEditReason::TargetChanged
+            };
+            return Ok(range_refused(reason));
+        }
+        // A rule added while the permit was answered would also raise a modal on commit.
+        if let Some(reason) =
+            range_input_blocker(&state.sheet_object, &before_now, deadline, cancel)?
+        {
+            return Ok(range_refused(reason));
+        }
+        if excel_ime_composing(application) {
+            return Ok(range_refused(ExcelEditReason::ImeComposing));
+        }
+        // A formula may point at an existing cell that already depends on a filled cell, which
+        // Excel rejects with a circular-reference modal. This probe makes COM calls, so it runs
+        // before the selection work and the final readiness checks that guard the keys.
+        match dependents_circular(
+            &state.sheet_object,
+            &state.document_id,
+            &state.workbook_full_name,
+            &state.workbook_name,
+            &state.sheet,
+            fill.bounds,
+            &fill.replacement,
+            deadline,
+            cancel,
+        )? {
+            Some(true) => return Ok(range_refused(ExcelEditReason::CircularReference)),
+            None => return Ok(range_refused(ExcelEditReason::DependencyCheckIncomplete)),
+            Some(false) => {}
+        }
+        let (top, left, bottom, right) = fill.bounds;
+        let focus_before = foreground();
+        let previous = application.object("Selection").ok();
+        let range = state
+            .sheet_object
+            .call_text_object("Range", &range_address(fill.bounds))?;
+        match typing_ready(state.window, fill.user_initiated) {
+            TypingReadiness::Ready => {}
+            TypingReadiness::NotForeground => {
+                return Ok(range_refused(ExcelEditReason::NotForeground));
+            }
+            TypingReadiness::GridNotFocused => {
+                return Ok(range_refused(ExcelEditReason::GridNotFocused));
+            }
+        }
+        range.call("Select")?;
+        if !selection_covers(application, top, left, bottom, right) {
+            restore_selection(previous.as_ref());
+            return Ok(range_refused(ExcelEditReason::TargetMoved));
+        }
+        if !grid_has_focus(state.window) {
+            restore_selection(previous.as_ref());
+            return Ok(range_refused(ExcelEditReason::GridNotFocused));
+        }
+        if excel_ime_composing(application) {
+            restore_selection(previous.as_ref());
+            return Ok(range_refused(ExcelEditReason::ImeComposing));
+        }
+        // The selection work above makes COM calls; the foreground can change before the input,
+        // so the last check sits immediately before the keys.
+        match typing_ready(state.window, fill.user_initiated) {
+            TypingReadiness::Ready => {}
+            TypingReadiness::NotForeground => {
+                restore_selection(previous.as_ref());
+                return Ok(range_refused(ExcelEditReason::NotForeground));
+            }
+            TypingReadiness::GridNotFocused => {
+                restore_selection(previous.as_ref());
+                return Ok(range_refused(ExcelEditReason::GridNotFocused));
+            }
+        }
+        // One typed entry committed into the selected rectangle: one Excel edit, one undo step.
+        if !enter_value(&fill.replacement) {
+            restore_selection(previous.as_ref());
+            return Ok(range_refused(ExcelEditReason::InputNotAccepted));
+        }
+        let formula_entry = enters_as_formula(&fill.replacement);
+        let target_formula = normalize_formula(&fill.replacement);
+        let mut verified = true;
+        let mut readable = true;
+        let mut after = Vec::with_capacity(before.len());
+        for cell in &before {
+            let Some(text) = settled_cell_text(&state.sheet_object, cell.row, cell.col) else {
+                readable = false;
+                verified = false;
+                continue;
+            };
+            // A formula fill leaves content even when its displayed text is empty, and an empty
+            // literal entry must report a leftover formula as content, so both read the formula.
+            let formula = if formula_entry || text.is_empty() {
+                settled_cell_formula(&state.sheet_object, cell.row, cell.col)
+            } else {
+                None
+            };
+            // Ctrl+Enter adjusts relative references for each selected cell, so only the
+            // top-left cell must hold the entered source; every other cell must hold a formula.
+            let cell_verified = if formula_entry {
+                match ((cell.row, cell.col) == (top, left), &formula) {
+                    (true, Some(formula)) => normalize_formula(formula) == target_formula,
+                    (false, Some(_)) => true,
+                    _ => false,
+                }
+            } else {
+                text == fill.replacement
+            };
+            verified &= cell_verified;
+            let occupied = formula.is_some() || !text.is_empty();
+            after.push(ExcelCellSnapshot {
+                row: cell.row,
+                col: cell.col,
+                text,
+                occupied,
+            });
+        }
+        restore_selection(previous.as_ref());
+        let hash =
+            readable.then(|| range_hash(&fill.document_id, &state.sheet, fill.bounds, &after));
+        let changed = readable && hash.as_deref() != Some(fill.expected_hash.as_str());
+        Ok(ExcelRangeFillOutcome::Filled(ExcelRangeFillReceipt {
+            document_id: fill.document_id.clone(),
+            sheet: state.sheet,
+            bounds: fill.bounds,
+            cells: before.len(),
+            hash,
+            verified,
+            changed,
+            undo_record_closed: verified && changed,
+            effects: ExcelEditEffects {
+                focus_changed: focus_before != foreground(),
+            },
+        }))
     }
 
     /// The target range's absolute 1-based bounds.

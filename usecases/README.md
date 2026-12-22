@@ -89,6 +89,7 @@ Family `ask-modes` · floor `nightly` · status `active` · guards #425
 | [`spreadsheet-content-read`](ask-modes/cases/spreadsheet-content-read/case.toml) |  | An ask reads a bounded page of spreadsheet cells and pages by cursor | weekly | documented | windows | no |
 | [`spreadsheet-edit-apply`](ask-modes/cases/spreadsheet-edit-apply/case.toml) |  | An accepted ask fills the selected spreadsheet cells and one undo restores them | weekly | documented | windows | no |
 | [`spreadsheet-edit-propose`](ask-modes/cases/spreadsheet-edit-propose/case.toml) |  | An ask proposes a bounded cell edit and shows a diff without changing the workbook | weekly | documented | windows | no |
+| [`spreadsheet-range-fill`](ask-modes/cases/spreadsheet-range-fill/case.toml) |  | An accepted ask fills an empty spreadsheet range in one typed commit and one undo restores it | weekly | documented | windows | no |
 | [`workspace-current-metadata`](ask-modes/cases/workspace-current-metadata/case.toml) |  | An ask identifies the document it is working in without reading its text | weekly | documented | windows | no |
 | [`wps-document-read`](ask-modes/cases/wps-document-read/case.toml) |  | An ask reads a WPS Writer document through its read-only channel | weekly | documented | windows | no |
 

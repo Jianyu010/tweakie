@@ -128,6 +128,8 @@ pub enum TweakieTool {
         workspace: Option<WorkspaceId>,
         /// The part to read when no ref or cursor names one; the selection by default.
         target: Option<ContentTarget>,
+        /// A spreadsheet rectangle in A1 notation, used with the range target.
+        range: Option<String>,
         /// The node to read, as returned by an earlier read. Opaque.
         reference: Option<ContentRef>,
         cursor: Option<String>,
@@ -267,6 +269,7 @@ mod tests {
         assert_eq!(current.name(), WORKSPACE_CURRENT);
         let read = TweakieTool::ContentRead {
             target: None,
+            range: None,
             workspace: None,
             reference: Some(ContentRef("r-1".into())),
             cursor: None,
