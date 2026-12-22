@@ -828,7 +828,12 @@ impl WordContentReader {
         let snapshot = self.fetch(target, from, deadline, cancel)?;
         if self.channel == WordChannel::WpsWriter
             && let Some(snapshot) = &snapshot
-            && !wps_document_matches(context, &snapshot.full_name, &snapshot.name)
+            && !wps_document_matches(
+                context,
+                &snapshot.full_name,
+                &snapshot.path_hint,
+                &snapshot.name,
+            )
         {
             return Err(Issue::new(
                 IssueKind::Downgraded,

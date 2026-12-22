@@ -285,7 +285,12 @@ impl DocumentPositionProvider for WpsPositionProvider {
         let target = target_path(context);
         match self.run(app, target, deadline, cancel)? {
             Some(snapshot)
-                if !wps_document_matches(context, &snapshot.full_name, &snapshot.name) =>
+                if !wps_document_matches(
+                    context,
+                    &snapshot.full_name,
+                    &snapshot.path_hint,
+                    &snapshot.name,
+                ) =>
             {
                 Err(Issue::new(
                     IssueKind::Downgraded,
@@ -690,19 +695,24 @@ pub(crate) fn focused_document_name(context: &ReaderContext) -> Option<String> {
 
 /// Whether the active WPS document is the one the focused window shows. A context that names no
 /// document cannot contradict the document and passes.
-pub(crate) fn wps_document_matches(context: &ReaderContext, full_name: &str, name: &str) -> bool {
-    // Two absolute local paths can decide on their own: same-named files in different folders
-    // are different documents.
-    if let (Some(focused_path), Some(live_path)) = (
-        context.document_path.as_deref().and_then(local_path_key),
-        local_path_key(full_name),
+pub(crate) fn wps_document_matches(
+    context: &ReaderContext,
+    full_name: &str,
+    path_hint: &str,
+    name: &str,
+) -> bool {
+    // Two absolute locations decide on their own: same-named files in different folders or on
+    // different sites are different documents.
+    if let (Some(focused_location), Some(live_location)) = (
+        focused_document_location(context),
+        com_document_location(full_name, path_hint, name),
     ) {
-        return focused_path == live_path;
+        return focused_location == live_location;
     }
     let Some(focused) = focused_document_name(context) else {
         return true;
     };
-    let focused = without_editor_markers(&normalize_document_name(&focused));
+    let focused = normalize_document_name(&focused);
     if focused.is_empty() {
         return true;
     }
@@ -712,6 +722,74 @@ pub(crate) fn wps_document_matches(context: &ReaderContext, full_name: &str, nam
         .map(normalize_document_name)
         .filter(|candidate| !candidate.is_empty())
         .any(|candidate| same_document_name(&focused, &candidate))
+}
+
+/// The normalized full location the focused context names, from its document path, URL or a
+/// path- or URL-shaped window title.
+fn focused_document_location(context: &ReaderContext) -> Option<String> {
+    if let Some(key) = context.document_path.as_deref().and_then(location_key) {
+        return Some(key);
+    }
+    if let Some(key) = context.url.as_deref().and_then(location_key) {
+        return Some(key);
+    }
+    let app = context.app.as_ref()?;
+    let title = app
+        .window_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())?
+        .trim_matches('"');
+    let app_name = app
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    if let Some(head) = app_name.and_then(|name| {
+        title
+            .strip_suffix(name)
+            .and_then(|head| head.strip_suffix(" - ").or_else(|| head.strip_suffix(" -")))
+    }) && let Some(key) = location_key(head)
+    {
+        return Some(key);
+    }
+    let mut end = title.len();
+    while let Some(index) = title[..end].rfind(" - ") {
+        if let Some(key) = location_key(title[..index].trim()) {
+            return Some(key);
+        }
+        end = index;
+    }
+    location_key(title)
+}
+
+/// The normalized full location of the COM snapshot: its `FullName`, or its rooted `Path` joined
+/// with its name.
+fn com_document_location(full_name: &str, path_hint: &str, name: &str) -> Option<String> {
+    if let Some(key) = location_key(full_name) {
+        return Some(key);
+    }
+    let hint = path_hint.trim();
+    let name = name.trim().trim_matches('"');
+    if hint.is_empty() || name.is_empty() || local_path_key(hint).is_none() {
+        return None;
+    }
+    let joined = format!("{}\\{}", hint.trim_end_matches(['\\', '/']), name);
+    location_key(&joined)
+}
+
+/// A key for an absolute local path or a URL; paths and URLs carry distinct prefixes so one never
+/// equals the other. A relative path or bare name has no location key.
+fn location_key(value: &str) -> Option<String> {
+    let value = value.trim().trim_matches('"');
+    if value.contains("://") {
+        let path = value.split(['?', '#']).next().unwrap_or(value);
+        return Some(format!(
+            "u:{}",
+            path.trim_end_matches('/').to_ascii_lowercase()
+        ));
+    }
+    local_path_key(value).map(|key| format!("p:{key}"))
 }
 
 /// A comparable key for an absolute local path (drive, UNC or POSIX): separators unified and
@@ -738,49 +816,84 @@ fn normalize_document_name(name: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// A title-derived name without editor markers: the dirty markers (`*`, `●`, `[Modified]`,
-/// `已修改`, ...) and trailing bracketed or parenthesized status markers (`[兼容模式]`, `(只读)`).
-fn without_editor_markers(name: &str) -> String {
-    let mut value = name.to_owned();
-    for marker in crate::readers::DIRTY_MARKERS {
-        value = value.replace(&marker.to_lowercase(), " ");
-    }
-    loop {
-        let trimmed = value.trim_end();
-        let Some(open) = trimmed.rfind(['[', '(']) else {
-            break;
-        };
-        let close = if trimmed[open..].starts_with('[') {
-            ']'
-        } else {
-            ')'
-        };
-        if !trimmed.ends_with(close) || trimmed[..open].trim().is_empty() {
-            break;
-        }
-        let body = &trimmed[open + 1..trimmed.len() - 1];
-        if body.contains(['[', '(']) {
-            break;
-        }
-        value = trimmed[..open].to_owned();
-    }
-    value.split_whitespace().collect::<Vec<_>>().join(" ")
+/// A title may decorate the document name with editor markers: one outer bracket pair
+/// (`(notes.docx)`), a dirty symbol before it (`● notes.docx`), or dirty and status marker tokens
+/// after it (`notes.docx*`, `notes.docx [兼容模式]`, `notes.docx (只读)`, `notes.docx 已修改`).
+/// Only whole tokens count, so `notes.docx backup.docx` and a real file name containing marker
+/// text never match here.
+fn same_document_name(focused: &str, document: &str) -> bool {
+    [focused, unwrap_document_name(focused)]
+        .into_iter()
+        .any(|candidate| {
+            let trimmed = trim_editor_markers(candidate);
+            trimmed == document || trim_editor_markers(unwrap_document_name(trimmed)) == document
+        })
 }
 
-/// A title may append editor markers after the name (`notes.docx [兼容模式]`, `notes.docx (只读)`);
-/// nothing else may follow it, so `notes.docx` never matches `notes.docx backup.docx`.
-fn same_document_name(focused: &str, document: &str) -> bool {
-    if focused == document {
-        return true;
+/// The name without a leading dirty symbol (`● notes.docx`) or trailing dirty and status marker
+/// tokens and dirty stars (`notes.docx*`, `notes.docx [兼容模式]`, `notes.docx (只读)`,
+/// `notes.docx 已修改`). Only whole tokens count, so a real file name containing marker text and
+/// a distinct file such as `notes.docx backup.docx` are left unchanged.
+fn trim_editor_markers(name: &str) -> &str {
+    let mut rest = name.trim();
+    while let Some(split) = rest.find(char::is_whitespace) {
+        if !is_dirty_symbol(&rest[..split]) {
+            break;
+        }
+        rest = rest[split..].trim_start();
     }
-    focused.strip_prefix(document).is_some_and(|rest| {
-        let rest = rest.trim();
-        !rest.is_empty()
-            && rest.split_whitespace().all(|token| {
-                (token.starts_with('[') && token.ends_with(']'))
-                    || (token.starts_with('(') && token.ends_with(')'))
-            })
-    })
+    if is_dirty_symbol(rest) {
+        return "";
+    }
+    loop {
+        let trimmed = rest.trim_end();
+        if let Some(head) = trimmed.strip_suffix('*') {
+            rest = head.trim_end();
+            continue;
+        }
+        let Some(split) = trimmed.rfind(char::is_whitespace) else {
+            break;
+        };
+        let sep = trimmed[split..].chars().next().map_or(0, char::len_utf8);
+        if !is_trailing_marker(&trimmed[split + sep..]) {
+            break;
+        }
+        rest = trimmed[..split].trim_end();
+    }
+    rest
+}
+
+fn unwrap_document_name(name: &str) -> &str {
+    let name = name.trim();
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        if let Some(inner) = name
+            .strip_prefix(open)
+            .and_then(|inner| inner.strip_suffix(close))
+        {
+            let inner = inner.trim();
+            if !inner.is_empty() {
+                return inner;
+            }
+        }
+    }
+    name
+}
+
+fn is_dirty_symbol(token: &str) -> bool {
+    matches!(token, "*" | "●" | "•")
+}
+
+/// A trailing status token: a dirty marker from [`crate::readers::DIRTY_MARKERS`] or a bracketed
+/// or parenthesized status marker such as `[兼容模式]` or `(只读)`.
+fn is_trailing_marker(token: &str) -> bool {
+    let lower = token.to_lowercase();
+    let dirty = crate::readers::DIRTY_MARKERS
+        .iter()
+        .any(|marker| lower == marker.to_lowercase());
+    let bracketed = token.len() > 2
+        && ((token.starts_with('[') && token.ends_with(']'))
+            || (token.starts_with('(') && token.ends_with(')')));
+    dirty || bracketed
 }
 
 /// The process behind a focused WPS PDF view, when the context names one. The command line

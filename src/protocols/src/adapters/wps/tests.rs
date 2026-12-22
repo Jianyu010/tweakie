@@ -315,6 +315,7 @@ fn a_wps_writer_body_must_belong_to_the_focused_window_document() {
     assert!(wps_document_matches(
         &writer,
         r"C:\docs\notes.docx",
+        "",
         "notes.docx"
     ));
 
@@ -323,6 +324,7 @@ fn a_wps_writer_body_must_belong_to_the_focused_window_document() {
     assert!(wps_document_matches(
         &compat,
         r"C:\docs\notes.docx",
+        "",
         "notes.docx"
     ));
 
@@ -331,6 +333,7 @@ fn a_wps_writer_body_must_belong_to_the_focused_window_document() {
     assert!(!wps_document_matches(
         &unsaved,
         r"C:\docs\notes.docx",
+        "",
         "notes.docx"
     ));
 
@@ -339,6 +342,7 @@ fn a_wps_writer_body_must_belong_to_the_focused_window_document() {
     assert!(!wps_document_matches(
         &presentation,
         r"C:\docs\notes.docx",
+        "",
         "notes.docx"
     ));
 
@@ -347,6 +351,7 @@ fn a_wps_writer_body_must_belong_to_the_focused_window_document() {
     assert!(!wps_document_matches(
         &titled,
         r"C:\docs\notes.docx",
+        "",
         "notes.docx"
     ));
 
@@ -354,6 +359,7 @@ fn a_wps_writer_body_must_belong_to_the_focused_window_document() {
     assert!(wps_document_matches(
         &context("wps.exe", None),
         r"C:\docs\notes.docx",
+        "",
         "notes.docx"
     ));
 }
@@ -368,6 +374,7 @@ fn a_path_shaped_or_bare_wps_title_still_matches_the_focused_document() {
     assert!(wps_document_matches(
         &titled,
         r"C:\docs\notes.docx",
+        "",
         "notes.docx"
     ));
 
@@ -376,6 +383,7 @@ fn a_path_shaped_or_bare_wps_title_still_matches_the_focused_document() {
     assert!(wps_document_matches(
         &bare,
         r"C:\docs\notes.docx",
+        "",
         "notes.docx"
     ));
 
@@ -384,6 +392,7 @@ fn a_path_shaped_or_bare_wps_title_still_matches_the_focused_document() {
     assert!(wps_document_matches(
         &bare_name,
         r"C:\docs\notes.docx",
+        "",
         "notes.docx"
     ));
 
@@ -394,6 +403,7 @@ fn a_path_shaped_or_bare_wps_title_still_matches_the_focused_document() {
     assert!(wps_document_matches(
         &url,
         "https://example.sharepoint.com/sites/team/notes.docx",
+        "",
         "notes.docx"
     ));
 }
@@ -427,6 +437,7 @@ fn an_unsaved_title_with_another_app_name_is_checked_against_the_com_document() 
     assert!(!wps_document_matches(
         &writer,
         r"C:\docs\notes.docx",
+        "",
         "notes.docx"
     ));
 }
@@ -444,6 +455,7 @@ fn a_wps_filename_containing_a_hash_keeps_its_module() {
     assert!(wps_document_matches(
         &deck,
         r"C:\docs\deck #2.pptx",
+        "",
         "deck #2.pptx"
     ));
     // A URL's fragment still ends the URL path, not the file name.
@@ -464,7 +476,7 @@ fn a_longer_file_name_does_not_match_the_com_document() {
     ] {
         writer.app.as_mut().unwrap().window_title = Some(title.into());
         assert!(
-            !wps_document_matches(&writer, r"C:\docs\notes.docx", "notes.docx"),
+            !wps_document_matches(&writer, r"C:\docs\notes.docx", "", "notes.docx"),
             "{title}"
         );
     }
@@ -475,7 +487,7 @@ fn a_longer_file_name_does_not_match_the_com_document() {
     ] {
         writer.app.as_mut().unwrap().window_title = Some(title.into());
         assert!(
-            wps_document_matches(&writer, r"C:\docs\notes.docx", "notes.docx"),
+            wps_document_matches(&writer, r"C:\docs\notes.docx", "", "notes.docx"),
             "{title}"
         );
     }
@@ -489,11 +501,13 @@ fn a_url_named_wps_document_is_checked_against_the_com_document() {
     assert!(wps_document_matches(
         &cloud,
         "https://example.sharepoint.com/sites/team/notes.docx",
+        "",
         "notes.docx"
     ));
     assert!(!wps_document_matches(
         &cloud,
         r"C:\docs\Report.docx",
+        "",
         "Report.docx"
     ));
 }
@@ -506,16 +520,28 @@ fn same_named_wps_documents_in_different_folders_do_not_match() {
     assert!(!wps_document_matches(
         &one,
         r"C:\b\notes.docx",
+        "",
         "notes.docx"
     ));
     assert!(!wps_document_matches(
         &one,
         r"D:\a\notes.docx",
+        "",
         "notes.docx"
     ));
     // The same path with another separator or ASCII case matches.
-    assert!(wps_document_matches(&one, "c:/A/Notes.docx", "Notes.docx"));
-    assert!(wps_document_matches(&one, r"C:\a\notes.docx", "notes.docx"));
+    assert!(wps_document_matches(
+        &one,
+        "c:/A/Notes.docx",
+        "",
+        "Notes.docx"
+    ));
+    assert!(wps_document_matches(
+        &one,
+        r"C:\a\notes.docx",
+        "",
+        "notes.docx"
+    ));
 }
 
 #[test]
@@ -533,10 +559,108 @@ fn editor_markers_do_not_refuse_the_focused_wps_document() {
     ] {
         writer.app.as_mut().unwrap().window_title = Some(title.into());
         assert!(
-            wps_document_matches(&writer, r"C:\docs\notes.docx", "notes.docx"),
+            wps_document_matches(&writer, r"C:\docs\notes.docx", "", "notes.docx"),
             "{title}"
         );
     }
+}
+
+#[test]
+fn a_document_name_with_repeated_or_full_width_space_still_matches() {
+    let mut writer = context("wps.exe", None);
+    writer.app.as_mut().unwrap().name = Some("WPS Office".into());
+    for (title, full, name) in [
+        (
+            "Q3  Budget.docx - WPS Office",
+            r"C:\docs\Q3  Budget.docx",
+            "Q3  Budget.docx",
+        ),
+        (
+            "2026　年度报告.docx - WPS Office",
+            r"C:\docs\2026　年度报告.docx",
+            "2026　年度报告.docx",
+        ),
+    ] {
+        writer.app.as_mut().unwrap().window_title = Some(title.into());
+        assert!(wps_document_matches(&writer, full, "", name), "{title}");
+    }
+}
+
+#[test]
+fn real_file_names_containing_marker_text_still_match() {
+    let mut writer = context("wps.exe", None);
+    writer.app.as_mut().unwrap().name = Some("WPS Office".into());
+    for name in [
+        "未保存的草稿.docx",
+        "Project • Plan.docx",
+        "[Modified] notes.docx",
+        "已修改.docx",
+    ] {
+        writer.app.as_mut().unwrap().window_title = Some(format!("{name} - WPS Office"));
+        let full = format!(r"C:\docs\{name}");
+        assert!(wps_document_matches(&writer, &full, "", name), "{name}");
+        assert!(
+            !wps_document_matches(&writer, r"C:\docs\notes.docx", "", "notes.docx"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_wrapped_wps_document_title_still_matches() {
+    let mut writer = context("wps.exe", None);
+    writer.app.as_mut().unwrap().name = Some("WPS Office".into());
+    for title in ["(notes.docx) - WPS Office", "[notes.docx] - WPS Office"] {
+        writer.app.as_mut().unwrap().window_title = Some(title.into());
+        assert_eq!(wps_app(&writer), Some(WpsApp::Writer), "{title}");
+        assert!(
+            wps_document_matches(&writer, r"C:\docs\notes.docx", "", "notes.docx"),
+            "{title}"
+        );
+    }
+}
+
+#[test]
+fn a_full_wps_location_decides_when_both_sides_have_one() {
+    // COM full_name empty with a rooted path_hint: the formed path is compared.
+    let mut with_path = context("wps.exe", Some(r"C:\a\notes.docx"));
+    with_path.app.as_mut().unwrap().name = Some("WPS Office".into());
+    with_path.app.as_mut().unwrap().window_title = Some("notes.docx - WPS Office".into());
+    assert!(!wps_document_matches(&with_path, "", r"C:\b", "notes.docx"));
+    assert!(wps_document_matches(&with_path, "", r"C:\a", "notes.docx"));
+
+    // A path-shaped title gives the focused location.
+    let mut titled = context("wps.exe", None);
+    titled.app.as_mut().unwrap().name = Some("WPS Office".into());
+    titled.app.as_mut().unwrap().window_title = Some(r"C:\a\notes.docx - WPS Office".into());
+    assert!(!wps_document_matches(
+        &titled,
+        r"C:\b\notes.docx",
+        "",
+        "notes.docx"
+    ));
+    assert!(wps_document_matches(
+        &titled,
+        "c:/A/Notes.docx",
+        "",
+        "Notes.docx"
+    ));
+
+    // Two URLs are compared by their normalized URL.
+    let mut cloud = context("wps.exe", None);
+    cloud.url = Some("https://siteA/team/notes.docx".into());
+    assert!(!wps_document_matches(
+        &cloud,
+        "https://siteB/team/notes.docx",
+        "",
+        "notes.docx"
+    ));
+    assert!(wps_document_matches(
+        &cloud,
+        "https://sitea/team/notes.docx?x=1",
+        "",
+        "notes.docx"
+    ));
 }
 
 #[test]
