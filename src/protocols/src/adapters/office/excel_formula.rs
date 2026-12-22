@@ -120,6 +120,19 @@ pub(super) fn rectangles_intersect(
     })
 }
 
+/// The overlap of two rectangles, or `None` when they do not intersect.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn intersect_rectangle(
+    first: (u32, u32, u32, u32),
+    second: (u32, u32, u32, u32),
+) -> Option<(u32, u32, u32, u32)> {
+    let top = first.0.max(second.0);
+    let left = first.1.max(second.1);
+    let bottom = first.2.min(second.2);
+    let right = first.3.min(second.3);
+    (top <= bottom && left <= right).then_some((top, left, bottom, right))
+}
+
 /// Whether a directed graph has a cycle. `edges[from]` lists the nodes it points to.
 pub(super) fn has_cycle(edges: &[Vec<usize>]) -> bool {
     let mut indegree = vec![0usize; edges.len()];
@@ -610,6 +623,11 @@ mod tests {
         assert!(rectangles_intersect(&[(2, 1, 2, 2)], &references));
         assert!(!rectangles_intersect(&references, &[(2, 4, 2, 4)]));
         assert!(!rectangles_intersect(&references, &[]));
+        assert_eq!(
+            intersect_rectangle((1, 1, 5, 5), (3, 4, 6, 8)),
+            Some((3, 4, 5, 5))
+        );
+        assert_eq!(intersect_rectangle((1, 1, 2, 2), (3, 3, 4, 4)), None);
     }
 
     #[test]

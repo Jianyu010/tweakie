@@ -112,6 +112,9 @@ pub enum ExcelEditReason {
     /// filled cell, which Excel rejects as a circular reference; entering it would raise a
     /// modal dialog.
     CircularReference,
+    /// Excel's dependency information could not be read within the probe's bound, so a cycle
+    /// through existing formulas outside the target could not be ruled out; nothing was written.
+    DependencyCheckIncomplete,
     /// The range descriptor names a rectangle that holds non-empty cells, so filling it would
     /// overwrite them; its cells are edited by their own refs instead.
     RangeNotEmpty,
@@ -156,6 +159,10 @@ impl ExcelEditReason {
             Self::CircularReference => {
                 "the formula refers to the cell or range being written, which Excel rejects as a \
                  circular reference; nothing was written"
+            }
+            Self::DependencyCheckIncomplete => {
+                "the formula's dependencies outside the cell could not be checked for a circular \
+                 reference; nothing was written"
             }
             Self::RangeNotEmpty => {
                 "the range holds non-empty cells; edit a cell by its own ref or read an empty \

@@ -47,14 +47,17 @@
   its circular-reference modal. The reader's pre-flight check runs the value shape check and that
   rectangle cycle check before returning a ready edit, so the live gate never offers a card for
   a formula that apply would refuse. Before typing, the COM edit also asks Excel for the target's
-  dependent ranges; only when a shifted formula reference touches a dependent does it resolve
-  that reference's precedents to the filled cells it depends on, building a graph over the filled
-  cells together with references inside the rectangle and refusing as `CircularReference` when
-  that graph has a cycle through existing formulas outside the edited cells. The dependency
-  probes are capped per answer and per check, honor the deadline and cancellation, and run before
-  the selection work and the final foreground, grid-focus and IME checks so those checks stay
-  immediately before the keys; where Excel exposes no dependency data that extra check is skipped
-  and the rectangle check still applies. A formula
+  dependent ranges; only when a shifted formula reference overlaps a dependent area does it
+  query the overlap's precedents (never the full formula reference, and for a single-cell target
+  any overlap is immediately circular) to resolve the filled cells it depends on, reusing an
+  overlap already resolved, building a graph over the filled cells together with references
+  inside the rectangle and refusing as `CircularReference` when that graph has a cycle through
+  existing formulas outside the edited cells. The dependency probes are capped per answer, per
+  overlap size and per check, honor the deadline and cancellation, and run before the selection
+  work and the final foreground, grid-focus and IME checks so those checks stay immediately
+  before the keys; where Excel exposes no dependency data and no reference touches a dependent
+  that extra check is skipped, while a touch whose dependency answer cannot be verified within
+  those bounds is refused as `DependencyCheckIncomplete` rather than claimed circular. A formula
   entry is read back through `HasFormula` and `Formula`:
   a single cell or the top-left cell of a range must match the entered source without case or
   spacing, and every other filled cell must hold a formula, since Ctrl+Enter adjusts relative
@@ -79,8 +82,9 @@
   content, the range fill mapping and receipt, refusal of a non-empty, stale, moved (including a
   changed active sheet) or read-only range, refusal of range round-trip undo, the range target
   wiring, the formula grammar's accepted and refused values including the arity bounds and the
-  array rule for range references, reference shifting, rectangle intersection and dependency
-  graph cycle detection, circular-reference refusal for a cell edit and a range fill (including pre-flight
+  array rule for range references, reference shifting, rectangle intersection and clipping and
+  dependency graph cycle detection, circular-reference refusal for a cell edit and a range fill
+  (including pre-flight
   before any validation read), the formula read-back comparison, proposal binding to a range cell
   or an empty range descriptor inside a multi-node range read, no fallback of an Excel ref to an
   unrelated single node, the read-only empty range message, and the tool-side range validation.
