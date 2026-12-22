@@ -259,8 +259,8 @@ mod binding {
             // region must not cost one COM call per empty cell in the sheet.
             let (cells, next) = scan_page(bounds, from, |row, col| {
                 check(deadline, cancel)?;
-                // An empty cell is `Some("")`; an unreadable one is a failure, so it is never
-                // skipped as if the sheet held nothing there.
+                // A cell with no content is `None`; an unreadable one is a failure, so it is
+                // never skipped as if the sheet held nothing there.
                 let cell = sheet
                     .call2_object("Cells", row as i32, col as i32)
                     .map_err(|error| {
@@ -269,12 +269,13 @@ mod binding {
                             format!("an Excel cell could not be read: {}", error.message),
                         )
                     })?;
-                cell.text_or_empty("Text").map(Some).map_err(|error| {
+                let text = cell.text_or_empty("Text").map_err(|error| {
                     Issue::new(
                         IssueKind::Failed,
                         format!("an Excel cell's text could not be read: {}", error.message),
                     )
-                })
+                })?;
+                Ok(cell_occupied(&cell, &text).then_some(text))
             })?;
             Ok(Some(ExcelContentSnapshot {
                 full_name,
@@ -560,6 +561,16 @@ mod binding {
                 format!("an Excel cell's text could not be read: {}", error.message),
             )
         })
+    }
+
+    /// Whether a cell holds content even when its displayed text is empty: a formula returning
+    /// an empty string, or a stored value a number format hides. An unreadable state counts as
+    /// occupied for a formula and as absent for an empty cell, so a fill never overwrites a
+    /// cell that reported a formula.
+    fn cell_occupied(cell: &Object, text: &str) -> bool {
+        !text.is_empty()
+            || cell.boolean("HasFormula").ok() == Some(true)
+            || cell.value_is_blank("Value2").ok() == Some(false)
     }
 
     fn cell_hash(state_sheet: &str, row: u32, col: u32, text: &str, edit: &ExcelEdit) -> String {
@@ -852,7 +863,10 @@ mod binding {
         cancel: &Cancel,
         permit: WritePermit,
     ) -> Result<ExcelEditOutcome, Issue> {
-        let state = excel_write_state(application, edit.target, None)?;
+        // A range-cell ref keeps the range target so its receipt maps back to the same ref
+        // form; the write still reads the rectangle's bounds to confirm the target did not move.
+        let range_bounds = (edit.target == ExcelTarget::Range).then_some(edit.bounds);
+        let state = excel_write_state(application, edit.target, range_bounds)?;
         check(deadline, cancel)?;
         if let Some(reason) = check_edit_target(&state, &edit) {
             return Ok(refused(reason));
@@ -870,7 +884,7 @@ mod binding {
                 "the Excel edit was not started because its caller stopped waiting",
             ));
         }
-        let state = excel_write_state(application, edit.target, None)?;
+        let state = excel_write_state(application, edit.target, range_bounds)?;
         if let Some(reason) = check_edit_target(&state, &edit) {
             return Ok(refused(reason));
         }
@@ -1273,8 +1287,27 @@ mod binding {
             let mut col = left;
             while col <= right {
                 check(deadline, cancel)?;
-                let text = cell_text(sheet, row, col)?;
-                cells.push(ExcelCellSnapshot { row, col, text });
+                let cell = sheet
+                    .call2_object("Cells", row as i32, col as i32)
+                    .map_err(|error| {
+                        Issue::new(
+                            IssueKind::Failed,
+                            format!("an Excel cell could not be read: {}", error.message),
+                        )
+                    })?;
+                let text = cell.text_or_empty("Text").map_err(|error| {
+                    Issue::new(
+                        IssueKind::Failed,
+                        format!("an Excel cell's text could not be read: {}", error.message),
+                    )
+                })?;
+                let occupied = cell_occupied(&cell, &text);
+                cells.push(ExcelCellSnapshot {
+                    row,
+                    col,
+                    text,
+                    occupied,
+                });
                 col += 1;
             }
             row += 1;
@@ -1303,7 +1336,7 @@ mod binding {
             return Ok(range_refused(reason));
         }
         let before = read_range_cells(&state.sheet_object, fill.bounds, deadline, cancel)?;
-        if before.iter().any(|cell| !cell.text.is_empty()) {
+        if before.iter().any(|cell| cell.occupied) {
             return Ok(range_refused(ExcelEditReason::RangeNotEmpty));
         }
         if range_hash(&fill.document_id, &state.sheet, fill.bounds, &before) != fill.expected_hash {
@@ -1336,7 +1369,7 @@ mod binding {
         }
         let before_now = read_range_cells(&state.sheet_object, fill.bounds, deadline, cancel)?;
         if before_now != before {
-            let reason = if before_now.iter().any(|cell| !cell.text.is_empty()) {
+            let reason = if before_now.iter().any(|cell| cell.occupied) {
                 ExcelEditReason::RangeNotEmpty
             } else {
                 ExcelEditReason::TargetChanged
@@ -1402,18 +1435,30 @@ mod binding {
                 verified = false;
                 continue;
             };
-            verified &= read_back_verified(
-                &fill.replacement,
-                formula_entry,
-                Some(&text),
-                &state.sheet_object,
-                cell.row,
-                cell.col,
-            );
+            // Ctrl+Enter adjusts relative references for each selected cell, so only the
+            // top-left cell must hold the entered source; every other cell must hold a formula.
+            let cell_verified = if formula_entry {
+                if (cell.row, cell.col) == (top, left) {
+                    read_back_verified(
+                        &fill.replacement,
+                        true,
+                        Some(&text),
+                        &state.sheet_object,
+                        cell.row,
+                        cell.col,
+                    )
+                } else {
+                    settled_cell_formula(&state.sheet_object, cell.row, cell.col).is_some()
+                }
+            } else {
+                text == fill.replacement
+            };
+            verified &= cell_verified;
             after.push(ExcelCellSnapshot {
                 row: cell.row,
                 col: cell.col,
                 text,
+                occupied: !formula_entry && !fill.replacement.is_empty(),
             });
         }
         restore_selection(previous.as_ref());

@@ -119,7 +119,7 @@ impl ExcelTarget {
     }
 }
 
-/// One non-empty cell as the platform reported it.
+/// One cell as the platform reported it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExcelCellSnapshot {
     /// Absolute 1-based row and column.
@@ -127,6 +127,10 @@ pub struct ExcelCellSnapshot {
     pub col: u32,
     /// The sheet's displayed text for the cell; never formula source.
     pub text: String,
+    /// Whether the cell holds content, including a formula that returns an empty string or a
+    /// value its number format hides, so an empty displayed text is not mistaken for an empty
+    /// cell a fill may overwrite.
+    pub occupied: bool,
 }
 
 /// The raw read from the platform: the workbook identity, the target bounds and one page of
@@ -898,9 +902,10 @@ impl ExcelContentReader {
                     sheet,
                     bounds: ref_bounds,
                 } => {
-                    if sheet != &snapshot.sheet
-                        || !self.was_issued_range(&current_digest, *ref_target, sheet, *ref_bounds)
-                    {
+                    if sheet != &snapshot.sheet {
+                        return Err(Issue::new(IssueKind::Failed, REF_TARGET_MOVED));
+                    }
+                    if !self.was_issued_range(&current_digest, *ref_target, sheet, *ref_bounds) {
                         return Err(Issue::new(
                             IssueKind::Failed,
                             "the ref was not one content.read returned for this workbook; read \
@@ -918,9 +923,10 @@ impl ExcelContentReader {
                     row,
                     col,
                 } => {
-                    if sheet != &snapshot.sheet
-                        || !self.was_issued(&current_digest, *ref_target, sheet, *row, *col)
-                    {
+                    if sheet != &snapshot.sheet {
+                        return Err(Issue::new(IssueKind::Failed, REF_TARGET_MOVED));
+                    }
+                    if !self.was_issued(&current_digest, *ref_target, sheet, *row, *col) {
                         return Err(Issue::new(
                             IssueKind::Failed,
                             "the ref was not one content.read returned for this workbook; read \
@@ -1021,11 +1027,7 @@ impl ExcelContentReader {
             let reference = excel_range_ref(&document_id, target, &snapshot.sheet, bounds);
             let anchor = format!("{}!{}", snapshot.sheet, range_address(bounds));
             let hash = range_hash(&document_id, &snapshot.sheet, bounds, &snapshot.cells);
-            let non_empty = snapshot
-                .cells
-                .iter()
-                .filter(|cell| !cell.text.is_empty())
-                .count();
+            let non_empty = snapshot.cells.iter().filter(|cell| cell.occupied).count();
             let mut actions = vec![ContentAction::Read];
             if snapshot.writable && non_empty == 0 {
                 actions.push(ContentAction::Replace);
@@ -1942,7 +1944,8 @@ fn valid_bounds(parts: &[&str]) -> Option<(u32, u32, u32, u32)> {
         && bounds.0 <= bounds.2
         && bounds.1 <= bounds.3
         && bounds.2 <= MAX_EXCEL_ROW
-        && bounds.3 <= MAX_EXCEL_COLUMN)
+        && bounds.3 <= MAX_EXCEL_COLUMN
+        && range_cells(bounds) <= MAX_EXCEL_RANGE_CELLS as u64)
         .then_some(bounds)
 }
 
@@ -2075,7 +2078,7 @@ pub(super) fn range_hash(
         hasher.update(bound.to_le_bytes());
     }
     let mut non_empty: Vec<&ExcelCellSnapshot> =
-        cells.iter().filter(|cell| !cell.text.is_empty()).collect();
+        cells.iter().filter(|cell| cell.occupied).collect();
     non_empty.sort_by_key(|cell| (cell.row, cell.col));
     for cell in non_empty {
         hasher.update(cell.row.to_le_bytes());
@@ -2177,10 +2180,12 @@ fn cell_hash(
 #[cfg(any(windows, test))]
 pub(super) type ExcelPage = (Vec<ExcelCellSnapshot>, Option<(u32, u32)>);
 
-/// Walk one target row-major from `from` (its top-left when absent), collecting non-empty cells
-/// up to the node and scan caps, and report where the next page starts. An empty cell is skipped
-/// but still counts against the scan cap, so a sparse region never costs a COM call per empty
-/// cell in the whole sheet.
+/// Walk one target row-major from `from` (its top-left when absent), collecting occupied cells
+/// up to the node and scan caps, and report where the next page starts. `read_cell` returns
+/// `None` for an empty cell and `Some(text)` for an occupied one, even when the displayed text
+/// is empty (a formula returning `""` or a value hidden by a number format). An empty cell is
+/// skipped but still counts against the scan cap, so a sparse region never costs a COM call per
+/// empty cell in the whole sheet.
 #[cfg(any(windows, test))]
 pub(super) fn scan_page(
     bounds: (u32, u32, u32, u32),
@@ -2202,10 +2207,13 @@ pub(super) fn scan_page(
         && cells.len() < MAX_EXCEL_CELL_NODES
         && scanned < SCAN_CELLS_PER_READ
     {
-        if let Some(text) = read_cell(row, col)?
-            && !text.is_empty()
-        {
-            cells.push(ExcelCellSnapshot { row, col, text });
+        if let Some(text) = read_cell(row, col)? {
+            cells.push(ExcelCellSnapshot {
+                row,
+                col,
+                text,
+                occupied: true,
+            });
         }
         scanned += 1;
         if col == right {
@@ -2322,6 +2330,7 @@ mod tests {
                     row: *row,
                     col: *col,
                     text: (*text).into(),
+                    occupied: true,
                 })
                 .collect(),
             next,
@@ -2832,6 +2841,15 @@ mod tests {
             )),
             None
         );
+        // A range ref or cursor may not carry more cells than the range cap.
+        assert_eq!(
+            parse_ref(&format!(
+                "excel:{}:range:range:Data:1:1:1:200",
+                digest_of("book")
+            )),
+            None
+        );
+        assert_eq!(parse_cursor("excel:range:range:Data:1:1:1:200:1:1"), None);
     }
 
     /// The edit backend records what the content channel handed it and answers with a prepared
@@ -3370,12 +3388,14 @@ mod tests {
                     ExcelCellSnapshot {
                         row: 2,
                         col: 3,
-                        text: "a".into()
+                        text: "a".into(),
+                        occupied: true,
                     },
                     ExcelCellSnapshot {
                         row: 3,
                         col: 4,
-                        text: "b".into()
+                        text: "b".into(),
+                        occupied: true,
                     },
                 ]
             )
@@ -3578,6 +3598,64 @@ mod tests {
         let reader = ExcelContentReader::with_backend(backend);
         let read = cells(read_range(&reader, "A1:B2", None, None).unwrap());
         let descriptor = read.nodes[0].clone();
+        assert_eq!(
+            apply(&reader, &editor, &edit_for(&descriptor, "x")),
+            ExcelContentApply::NotDone(ExcelEditReason::TargetMoved)
+        );
+        assert!(edit_backend.edits().is_empty());
+    }
+
+    #[test]
+    fn a_formula_blank_cell_counts_as_content_and_withholds_replace() {
+        let bounds = (1, 1, 2, 2);
+        let snap = range_snapshot(&[(1, 1, "")], None, bounds, true);
+        let backend = FakeExcel::new(vec![Some(snap.clone()), Some(snap)]);
+        let reader = ExcelContentReader::with_backend(backend);
+        let read = cells(read_range(&reader, "A1:B2", None, None).unwrap());
+        let cell = read
+            .nodes
+            .iter()
+            .find(|node| node.kind == ContentKind::Cell)
+            .expect("an occupied blank cell is still shown");
+        assert_eq!(cell.text.as_deref(), Some(""));
+        let descriptor = read.nodes.last().unwrap().clone();
+        assert_eq!(descriptor.kind, ContentKind::Range);
+        assert_eq!(
+            descriptor.text.as_deref(),
+            Some("1 non-empty cell(s) in this range")
+        );
+        assert_eq!(
+            descriptor.actions,
+            vec![ContentAction::Read],
+            "content the display hides still withholds replace"
+        );
+        let edit_backend = FakeEdit::with_range(ExcelRangeFillOutcome::Filled(range_fill_receipt(
+            bounds,
+            Some("sha1:filled"),
+        )));
+        let editor = ExcelEditor::with_backend(edit_backend.clone());
+        assert_eq!(
+            apply(&reader, &editor, &edit_for(&descriptor, "x")),
+            ExcelContentApply::NotDone(ExcelEditReason::RangeNotEmpty)
+        );
+        assert!(edit_backend.edits().is_empty());
+    }
+
+    #[test]
+    fn a_range_descriptor_edit_after_a_sheet_switch_is_refused_as_moved() {
+        let bounds = (1, 1, 2, 2);
+        let empty = range_snapshot(&[], None, bounds, true);
+        let mut other_sheet = empty.clone();
+        other_sheet.sheet = "Other".into();
+        let backend = FakeExcel::new(vec![Some(empty), Some(other_sheet)]);
+        let reader = ExcelContentReader::with_backend(backend);
+        let read = cells(read_range(&reader, "A1:B2", None, None).unwrap());
+        let descriptor = read.nodes[0].clone();
+        let edit_backend = FakeEdit::with_range(ExcelRangeFillOutcome::Filled(range_fill_receipt(
+            bounds,
+            Some("sha1:filled"),
+        )));
+        let editor = ExcelEditor::with_backend(edit_backend.clone());
         assert_eq!(
             apply(&reader, &editor, &edit_for(&descriptor, "x")),
             ExcelContentApply::NotDone(ExcelEditReason::TargetMoved)

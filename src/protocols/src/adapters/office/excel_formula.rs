@@ -7,15 +7,18 @@
 
 use super::content::parse_a1_cell;
 
+/// The most arguments Excel accepts in one call.
+const MAX_ARGS: usize = 255;
+
 /// The functions a formula may call, with the fewest and most arguments each takes.
 const FUNCTIONS: [(&str, usize, usize); 7] = [
-    ("SUM", 1, usize::MAX),
-    ("AVERAGE", 1, usize::MAX),
-    ("MIN", 1, usize::MAX),
-    ("MAX", 1, usize::MAX),
-    ("COUNT", 1, usize::MAX),
+    ("SUM", 1, MAX_ARGS),
+    ("AVERAGE", 1, MAX_ARGS),
+    ("MIN", 1, MAX_ARGS),
+    ("MAX", 1, MAX_ARGS),
+    ("COUNT", 1, MAX_ARGS),
     ("ABS", 1, 1),
-    ("ROUND", 1, 2),
+    ("ROUND", 2, 2),
 ];
 
 /// The deepest nesting one formula may use, so a value full of parentheses cannot exhaust the
@@ -357,7 +360,6 @@ mod tests {
             "=MAX(1, 2)",
             "=COUNT(A1:A5)",
             "=ROUND(A1, 2)",
-            "=ROUND(A1)",
             "=ABS(-A1)",
             "=  SUM( A1 : A2 ) ",
             "=SUM(A1:A2)/COUNT(A1:A2)",
@@ -374,6 +376,7 @@ mod tests {
             "=",
             "=1+",
             "=SUM()",
+            "=ROUND(A1)",
             "=SUM(A1",
             "=SUM(A1,)",
             "=ABS(A1, 2)",
@@ -406,6 +409,10 @@ mod tests {
             ")".repeat(MAX_DEPTH + 2)
         );
         assert!(!is_safe_formula(&deep), "deep nesting is bounded");
+        let at_cap = format!("=SUM({})", vec!["1"; MAX_ARGS].join(","));
+        assert!(is_safe_formula(&at_cap), "255 arguments are accepted");
+        let over_cap = format!("=SUM({})", vec!["1"; MAX_ARGS + 1].join(","));
+        assert!(!is_safe_formula(&over_cap), "256 arguments are refused");
     }
 
     #[test]

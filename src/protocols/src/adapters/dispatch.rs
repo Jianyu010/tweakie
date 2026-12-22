@@ -127,6 +127,9 @@ mod binding {
         Bool(bool),
         Text(String),
         Object(Object),
+        /// A COM type the adapter does not convert, such as a floating-point number. Callers
+        /// that only need to know whether a property holds anything can treat it as present.
+        Other,
     }
 
     /// One automation object. It lives and dies on the worker's STA thread.
@@ -190,6 +193,17 @@ mod binding {
             match self.invoke(name, DISPATCH_PROPERTYGET, &mut [])? {
                 Value::Bool(value) => Ok(value),
                 _ => Err(self.type_issue(name, "a boolean")),
+            }
+        }
+
+        /// Whether a property holds nothing usable: a missing value or an empty string. Any
+        /// other COM type counts as a value, so a cell's stored number behind a blank number
+        /// format is not mistaken for an empty cell.
+        pub(crate) fn value_is_blank(&self, name: &str) -> Result<bool, Issue> {
+            match self.invoke(name, DISPATCH_PROPERTYGET, &mut [])? {
+                Value::Empty => Ok(true),
+                Value::Text(text) => Ok(text.is_empty()),
+                _ => Ok(false),
             }
         }
 
@@ -451,10 +465,7 @@ mod binding {
                     Some(object) => Ok(Value::Object(Object::from_dispatch(object, label))),
                     None => Ok(Value::Empty),
                 },
-                other => Err(Issue::new(
-                    IssueKind::Failed,
-                    format!("{label} returned an unsupported value type {}", other.0),
-                )),
+                _ => Ok(Value::Other),
             }
         }
     }
