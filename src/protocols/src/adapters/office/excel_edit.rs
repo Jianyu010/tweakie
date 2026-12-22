@@ -35,7 +35,7 @@ use contracts::{Issue, IssueKind};
 use super::super::live::{WritePermit, fresh_guards, run_bounded_write};
 use super::com::ComBackend;
 use super::content::{MAX_EXCEL_CELL_CHARS, MAX_EXCEL_RANGE_CELLS};
-use super::excel_formula::{enters_as_formula, is_safe_formula};
+use super::excel_formula::{enters_as_formula, formula_references, is_safe_formula};
 use super::{OfficeApp, office_app};
 use crate::readers::ReaderContext;
 
@@ -108,6 +108,10 @@ pub enum ExcelEditReason {
     /// The value is an `=` formula outside the arithmetic grammar, so it is refused rather than
     /// stored as text or evaluated with unrestricted Excel functions.
     UnsupportedFormula,
+    /// The formula refers to the cell or range being written, directly or through another
+    /// filled cell, which Excel rejects as a circular reference; entering it would raise a
+    /// modal dialog.
+    CircularReference,
     /// The range descriptor names a rectangle that holds non-empty cells, so filling it would
     /// overwrite them; its cells are edited by their own refs instead.
     RangeNotEmpty,
@@ -148,6 +152,10 @@ impl ExcelEditReason {
             Self::UnsupportedFormula => {
                 "the formula uses more than cell references, numbers, arithmetic and the listed \
                  functions; nothing was written"
+            }
+            Self::CircularReference => {
+                "the formula refers to the cell or range being written, which Excel rejects as a \
+                 circular reference; nothing was written"
             }
             Self::RangeNotEmpty => {
                 "the range holds non-empty cells; edit a cell by its own ref or read an empty \
@@ -493,7 +501,7 @@ impl ExcelEditor {
                 undo_time: Duration::ZERO,
             });
         }
-        if let Some(refusal) = check_value(&fill.value)? {
+        if let Some(refusal) = check_literal(&fill.value)? {
             return Ok(ExcelFillRoundTrip {
                 fill: ExcelFillOutcome::Refused(refusal),
                 undo_issue: None,
@@ -568,6 +576,11 @@ impl ExcelEditor {
                 ),
             ));
         }
+        if formula_circular(&fill.replacement, (top, left, bottom, right)) {
+            return Ok(ExcelRangeFillOutcome::Refused(ExcelEditRefusal::new(
+                ExcelEditReason::CircularReference,
+            )));
+        }
         let backend = Arc::clone(&self.backend);
         let fill = fill.clone();
         run_bounded_write(
@@ -594,8 +607,37 @@ impl ExcelEditor {
         if office_app(context) != Some(OfficeApp::Excel) {
             return Ok(Some(ExcelEditRefusal::new(ExcelEditReason::NotExcel)));
         }
-        check_value(&edit.replacement)
+        if let Some(refusal) = check_value(&edit.replacement)? {
+            return Ok(Some(refusal));
+        }
+        if formula_circular(&edit.replacement, (edit.row, edit.col, edit.row, edit.col)) {
+            return Ok(Some(ExcelEditRefusal::new(
+                ExcelEditReason::CircularReference,
+            )));
+        }
+        Ok(None)
     }
+}
+
+/// Refuse a value longer than the read cap or one a typed entry cannot carry, without the
+/// formula grammar check: the live gate's region fill always types literal text.
+fn check_literal(value: &str) -> Result<Option<ExcelEditRefusal>, Issue> {
+    // A typed entry cannot carry a line break or tab into one cell: those keys commit or move
+    // the selection instead of adding text, so the value would land differently than proposed.
+    if value.contains(['\r', '\n', '\t']) {
+        return Ok(Some(ExcelEditRefusal::new(
+            ExcelEditReason::UnsupportedText,
+        )));
+    }
+    if value.chars().count() > MAX_EXCEL_CELL_CHARS {
+        return Err(Issue::new(
+            IssueKind::OverBudget,
+            format!(
+                "the value is longer than {MAX_EXCEL_CELL_CHARS} characters; it was not applied"
+            ),
+        ));
+    }
+    Ok(None)
 }
 
 /// Refuse a value longer than the read cap or one a typed entry cannot carry. A value starting
@@ -623,6 +665,64 @@ fn check_value(value: &str) -> Result<Option<ExcelEditRefusal>, Issue> {
         ));
     }
     Ok(None)
+}
+
+/// Whether entering `value` into every cell of `bounds` as Ctrl+Enter would make a filled cell
+/// depend on itself, directly or through another filled cell. Relative references shift per
+/// cell the way Excel adjusts them; anything outside the rectangle cannot form a cycle here.
+/// Excel answers such a commit with a circular-reference modal.
+fn formula_circular(value: &str, bounds: (u32, u32, u32, u32)) -> bool {
+    if !enters_as_formula(value) {
+        return false;
+    }
+    let Some(references) = formula_references(value) else {
+        return false;
+    };
+    let (top, left, bottom, right) = bounds;
+    let width = (right - left + 1) as usize;
+    let height = (bottom - top + 1) as usize;
+    let index = |row: u32, col: u32| (row - top) as usize * width + (col - left) as usize;
+    let mut edges = vec![Vec::new(); width * height];
+    for row in top..=bottom {
+        for col in left..=right {
+            let row_shift = i64::from(row - top);
+            let col_shift = i64::from(col - left);
+            let from = index(row, col);
+            for reference in &references {
+                let Some((r1, c1, r2, c2)) = reference.shifted(row_shift, col_shift) else {
+                    continue;
+                };
+                if r2 < top || r1 > bottom || c2 < left || c1 > right {
+                    continue;
+                }
+                for r in r1.max(top)..=r2.min(bottom) {
+                    for c in c1.max(left)..=c2.min(right) {
+                        edges[from].push(index(r, c));
+                    }
+                }
+            }
+        }
+    }
+    // Kahn's algorithm: a cell that keeps a non-zero indegree once every source cell is peeled
+    // off lies on a cycle.
+    let mut indegree = vec![0usize; edges.len()];
+    for targets in &edges {
+        for &to in targets {
+            indegree[to] += 1;
+        }
+    }
+    let mut ready: Vec<usize> = (0..edges.len()).filter(|&i| indegree[i] == 0).collect();
+    let mut removed = 0;
+    while let Some(cell) = ready.pop() {
+        removed += 1;
+        for &to in &edges[cell] {
+            indegree[to] -= 1;
+            if indegree[to] == 0 {
+                ready.push(to);
+            }
+        }
+    }
+    removed < edges.len()
 }
 
 /// The prefix that makes a typed entry store `value` as literal text. Excel parses a leading
@@ -732,5 +832,35 @@ mod tests {
         assert_eq!(entry_text("-5 items"), "'-5 items");
         assert_eq!(entry_text("'quoted"), "''quoted");
         assert_eq!(entry_text("done"), "done");
+    }
+
+    #[test]
+    fn the_gate_fill_checks_only_the_text_shape() {
+        assert!(
+            check_literal("=TODAY()").unwrap().is_none(),
+            "the gate types literal text, not formulas"
+        );
+        assert_eq!(
+            check_literal("two\nlines").unwrap().unwrap().reason,
+            ExcelEditReason::UnsupportedText
+        );
+    }
+
+    #[test]
+    fn a_formula_that_reaches_the_cell_or_range_being_written_is_circular() {
+        assert!(formula_circular("=A1", (1, 1, 1, 1)));
+        assert!(formula_circular("=SUM(A1:B2)", (2, 2, 2, 2)));
+        assert!(!formula_circular("=B1", (1, 1, 1, 1)));
+        assert!(!formula_circular("=SUM(A1:A2)", (1, 2, 1, 2)));
+        // Filled down a column, =A2+1 refers to A2 in A1 and to A3 in A2: no cycle.
+        assert!(!formula_circular("=A2+1", (1, 1, 2, 1)));
+        // A1 refers to itself when Ctrl+Enter fills A1:A2.
+        assert!(formula_circular("=A1+1", (1, 1, 2, 1)));
+        // A2 refers to A3 and A3 refers back to A2, without either referring to itself.
+        assert!(formula_circular("=A1+A3", (2, 1, 3, 1)));
+        // An absolute reference stays on A1 in both cells.
+        assert!(!formula_circular("=$A$1+1", (2, 1, 3, 1)));
+        // Unsafe formulas are already refused by the grammar and stored as literal text.
+        assert!(!formula_circular("=TODAY()", (1, 1, 1, 1)));
     }
 }

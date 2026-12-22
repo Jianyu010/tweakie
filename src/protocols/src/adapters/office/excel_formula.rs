@@ -3,7 +3,9 @@
 //! Typing a value that starts with `=` as a real Excel formula would let the model write a
 //! formula that reaches outside the sheet (HYPERLINK, WEBSERVICE, DDE, named ranges) or calls
 //! an add-in. Only arithmetic over cell references and a short list of pure functions is
-//! accepted; every other `=` formula is refused before anything is written.
+//! accepted; every other `=` formula is refused before anything is written. A range reference is
+//! an array value: it is allowed only where an aggregate consumes it, never at the top level, so
+//! a dynamic-array result can never spill outside the cell or rectangle being edited.
 
 use super::content::parse_a1_cell;
 
@@ -25,22 +27,69 @@ const FUNCTIONS: [(&str, usize, usize); 7] = [
 /// stack.
 const MAX_DEPTH: usize = 32;
 
+/// One cell reference in a formula, with whether its row and column are absolute (`$`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CellRef {
+    pub row: u32,
+    pub col: u32,
+    pub row_abs: bool,
+    pub col_abs: bool,
+}
+
+/// One cell or range reference in a formula, as written for the top-left cell of the entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RefRange {
+    pub start: CellRef,
+    pub end: CellRef,
+}
+
+impl RefRange {
+    /// The rectangle this reference names after Excel shifts its relative parts for a cell at
+    /// the given offset from the formula's top-left cell. `None` when a shifted corner falls
+    /// outside the sheet.
+    pub(super) fn shifted(&self, row_shift: i64, col_shift: i64) -> Option<(u32, u32, u32, u32)> {
+        let row = |value: u32, abs: bool| -> Option<u32> {
+            let shifted = if abs {
+                i64::from(value)
+            } else {
+                i64::from(value) + row_shift
+            };
+            (1..=1_048_576).contains(&shifted).then_some(shifted as u32)
+        };
+        let col = |value: u32, abs: bool| -> Option<u32> {
+            let shifted = if abs {
+                i64::from(value)
+            } else {
+                i64::from(value) + col_shift
+            };
+            (1..=16_384).contains(&shifted).then_some(shifted as u32)
+        };
+        let r1 = row(self.start.row, self.start.row_abs)?;
+        let r2 = row(self.end.row, self.end.row_abs)?;
+        let c1 = col(self.start.col, self.start.col_abs)?;
+        let c2 = col(self.end.col, self.end.col_abs)?;
+        Some((r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
+    }
+}
+
 /// Whether `value` starts with `=` and the whole formula stays inside the arithmetic grammar:
 /// cell references (with `$` and `A1:B2` ranges), numbers, whitespace, `+ - * / ^ % ( )` and
-/// the whitelisted functions with comma-separated arguments.
+/// the whitelisted functions with comma-separated arguments. The top-level result must be a
+/// scalar, so a range is only consumed inside an aggregate.
 pub(super) fn is_safe_formula(value: &str) -> bool {
-    let Some(formula) = value.strip_prefix('=') else {
-        return false;
-    };
-    let mut parser = Parser {
-        bytes: formula.as_bytes(),
-        pos: 0,
-        depth: 0,
-    };
-    parser.expr().is_ok() && {
-        parser.skip_whitespace();
-        parser.pos == parser.bytes.len()
+    formula_references(value).is_some()
+}
+
+/// Every cell or range reference in a safe scalar formula, or `None` when the value is not one.
+pub(super) fn formula_references(value: &str) -> Option<Vec<RefRange>> {
+    let formula = value.strip_prefix('=')?;
+    let mut parser = Parser::new(formula);
+    let shape = parser.expr().ok()?;
+    parser.skip_whitespace();
+    if parser.pos != parser.bytes.len() || shape != Shape::Scalar {
+        return None;
     }
+    Some(parser.references)
 }
 
 /// Uppercase and drop whitespace so a read-back formula and the proposed one compare equal.
@@ -61,15 +110,43 @@ pub(super) fn enters_as_formula(value: &str) -> bool {
 #[derive(Debug)]
 struct Refused;
 
-type Parsed = Result<(), Refused>;
+/// A parsed expression's shape: a range reference is an array, arithmetic propagates it, and
+/// the aggregates collapse it back to a scalar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    Scalar,
+    Array,
+}
+
+impl Shape {
+    fn combine(self, other: Self) -> Self {
+        if self == Self::Array || other == Self::Array {
+            Self::Array
+        } else {
+            Self::Scalar
+        }
+    }
+}
+
+type Parsed = Result<Shape, Refused>;
 
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
+    references: Vec<RefRange>,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
+    fn new(formula: &'a str) -> Self {
+        Self {
+            bytes: formula.as_bytes(),
+            pos: 0,
+            depth: 0,
+            references: Vec::new(),
+        }
+    }
+
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
     }
@@ -80,7 +157,7 @@ impl Parser<'_> {
         }
     }
 
-    fn enter(&mut self) -> Parsed {
+    fn enter(&mut self) -> Result<(), Refused> {
         if self.depth >= MAX_DEPTH {
             return Err(Refused);
         }
@@ -89,42 +166,42 @@ impl Parser<'_> {
     }
 
     fn expr(&mut self) -> Parsed {
-        self.term()?;
+        let mut shape = self.term()?;
         loop {
             self.skip_whitespace();
             match self.peek() {
                 Some(b'+' | b'-') => {
                     self.pos += 1;
-                    self.term()?;
+                    shape = shape.combine(self.term()?);
                 }
-                _ => return Ok(()),
+                _ => return Ok(shape),
             }
         }
     }
 
     fn term(&mut self) -> Parsed {
-        self.power()?;
+        let mut shape = self.power()?;
         loop {
             self.skip_whitespace();
             match self.peek() {
                 Some(b'*' | b'/') => {
                     self.pos += 1;
-                    self.power()?;
+                    shape = shape.combine(self.power()?);
                 }
-                _ => return Ok(()),
+                _ => return Ok(shape),
             }
         }
     }
 
     fn power(&mut self) -> Parsed {
-        self.unary()?;
+        let mut shape = self.unary()?;
         loop {
             self.skip_whitespace();
             if self.peek() == Some(b'^') {
                 self.pos += 1;
-                self.unary()?;
+                shape = shape.combine(self.unary()?);
             } else {
-                return Ok(());
+                return Ok(shape);
             }
         }
     }
@@ -144,13 +221,13 @@ impl Parser<'_> {
     }
 
     fn postfix(&mut self) -> Parsed {
-        self.primary()?;
+        let shape = self.primary()?;
         loop {
             self.skip_whitespace();
             if self.peek() == Some(b'%') {
                 self.pos += 1;
             } else {
-                return Ok(());
+                return Ok(shape);
             }
         }
     }
@@ -163,14 +240,19 @@ impl Parser<'_> {
         if byte == b'(' {
             self.enter()?;
             self.pos += 1;
-            self.expr()?;
+            let parsed = self.expr();
+            if parsed.is_err() {
+                self.depth -= 1;
+            }
+            let shape = parsed?;
             self.skip_whitespace();
             if self.peek() != Some(b')') {
+                self.depth -= 1;
                 return Err(Refused);
             }
             self.pos += 1;
             self.depth -= 1;
-            return Ok(());
+            return Ok(shape);
         }
         if byte.is_ascii_digit() || byte == b'.' {
             return self.number();
@@ -204,7 +286,7 @@ impl Parser<'_> {
         {
             return Err(Refused);
         }
-        Ok(())
+        Ok(Shape::Scalar)
     }
 
     fn name_or_ref(&mut self) -> Parsed {
@@ -231,12 +313,10 @@ impl Parser<'_> {
         }
         let has_digits = self.pos > digits_start;
         if has_digits {
-            let cell = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| Refused)?;
-            if parse_a1_cell(cell).is_none() {
-                return Err(Refused);
-            }
+            let first = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| Refused)?;
+            let first_cell = parse_ref_cell(first).ok_or(Refused)?;
             self.skip_whitespace();
-            if self.peek() == Some(b':') {
+            let (end_cell, array) = if self.peek() == Some(b':') {
                 self.pos += 1;
                 self.skip_whitespace();
                 let second_start = self.pos;
@@ -262,10 +342,11 @@ impl Parser<'_> {
                 }
                 let second = std::str::from_utf8(&self.bytes[second_start..self.pos])
                     .map_err(|_| Refused)?;
-                if parse_a1_cell(second).is_none() {
-                    return Err(Refused);
-                }
-            }
+                let second_cell = parse_ref_cell(second).ok_or(Refused)?;
+                (second_cell, true)
+            } else {
+                (first_cell, false)
+            };
             // A reference touching a letter or a call is not a complete reference.
             if self
                 .peek()
@@ -273,7 +354,11 @@ impl Parser<'_> {
             {
                 return Err(Refused);
             }
-            return Ok(());
+            self.references.push(RefRange {
+                start: first_cell,
+                end: end_cell,
+            });
+            return Ok(if array { Shape::Array } else { Shape::Scalar });
         }
         // A bare name is only valid as a whitelisted function followed by its argument list; a
         // `$` beside the letters makes it neither a reference nor a function.
@@ -295,6 +380,7 @@ impl Parser<'_> {
         self.pos += 1;
         self.enter()?;
         let mut args = 0usize;
+        let mut arg_shape = Shape::Scalar;
         self.skip_whitespace();
         if self.peek() == Some(b')') {
             self.pos += 1;
@@ -302,10 +388,14 @@ impl Parser<'_> {
         } else {
             loop {
                 let parsed = self.expr();
-                if parsed.is_err() {
-                    self.depth -= 1;
-                }
-                parsed?;
+                let shape = match parsed {
+                    Ok(shape) => shape,
+                    Err(error) => {
+                        self.depth -= 1;
+                        return Err(error);
+                    }
+                };
+                arg_shape = arg_shape.combine(shape);
                 args += 1;
                 self.skip_whitespace();
                 match self.peek() {
@@ -330,8 +420,26 @@ impl Parser<'_> {
         if self.peek().is_some_and(|b| b.is_ascii_alphanumeric()) {
             return Err(Refused);
         }
-        Ok(())
+        let collapses = matches!(name.as_str(), "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT");
+        Ok(if collapses { Shape::Scalar } else { arg_shape })
     }
+}
+
+fn parse_ref_cell(text: &str) -> Option<CellRef> {
+    let (row, col) = parse_a1_cell(text)?;
+    let bytes = text.as_bytes();
+    let col_abs = bytes.first() == Some(&b'$');
+    let row_abs = if col_abs {
+        bytes[1..].contains(&b'$')
+    } else {
+        bytes.contains(&b'$')
+    };
+    Some(CellRef {
+        row,
+        col,
+        row_abs,
+        col_abs,
+    })
 }
 
 #[cfg(test)]
@@ -353,7 +461,6 @@ mod tests {
             "=50%",
             "=1+2",
             "=sum(a1:b2)*2",
-            "=$A$1:$B$2",
             "=SUM(A1:A2)",
             "=AVERAGE(A1:A10, B1)",
             "=MIN(A1:A2, 3)",
@@ -363,10 +470,12 @@ mod tests {
             "=ABS(-A1)",
             "=  SUM( A1 : A2 ) ",
             "=SUM(A1:A2)/COUNT(A1:A2)",
+            "=SUM(A1:B2+1)",
             "=----5",
         ] {
             assert!(is_safe_formula(value), "{value:?}");
             assert!(enters_as_formula(value), "{value:?}");
+            assert!(formula_references(value).is_some(), "{value:?}");
         }
     }
 
@@ -398,10 +507,19 @@ mod tests {
             "=A1 B1",
             "=SUM(A1)2",
             "=SUM(A1)(2)",
+            // A range is an array and may not be the top-level result or leak through arithmetic.
+            "=A1:B2",
+            "=$A$1:$B$2",
+            "=A1:A2+1",
+            "=1+A1:A2",
+            "=ABS(A1:A2)",
+            "=ROUND(A1:B2, 2)",
+            "=SUM(A1:A2)+A3:B4",
             "A1+B1",
             "",
         ] {
             assert!(!is_safe_formula(value), "{value:?}");
+            assert!(formula_references(value).is_none(), "{value:?}");
         }
         let deep = format!(
             "={}1{}",
@@ -418,5 +536,18 @@ mod tests {
     #[test]
     fn a_read_back_formula_compares_without_case_or_spacing() {
         assert_eq!(normalize_formula("= sum( a1 : b2 ) + 1"), "=SUM(A1:B2)+1");
+    }
+
+    #[test]
+    fn formula_references_keep_absolute_flags_and_shift_relative_parts() {
+        let references = formula_references("=SUM($A1:B$2)+$C$3").expect("safe formula");
+        assert_eq!(references.len(), 2);
+        let shifted = references[0].shifted(1, 1).unwrap();
+        // $A1 moves down only; B$2 moves right only.
+        assert_eq!(shifted, (2, 1, 2, 3));
+        assert_eq!(references[1].shifted(5, 5).unwrap(), (3, 3, 3, 3));
+        let single = formula_references("=A1+2").expect("safe formula");
+        assert_eq!(single[0].shifted(0, 0).unwrap(), (1, 1, 1, 1));
+        assert!(single[0].shifted(-10, 0).is_none());
     }
 }

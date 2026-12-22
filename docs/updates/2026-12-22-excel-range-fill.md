@@ -12,7 +12,9 @@
   empty), the shared `read` action and `replace` only when the workbook is writable and every
   cell is empty. A cell whose displayed text is empty but that holds a formula or a stored value
   still counts as non-empty and keeps `replace` off, so the display never hides content from the
-  fill check. The descriptor is emitted only when the read starts at the target's beginning
+  fill check; that hidden-content check runs only on targets within the 100-cell cap, so a
+  large sparse read keeps its bounded scan. The descriptor is emitted only when the read starts
+  at the target's beginning
   (no `from` and no cursor or ref); a continuation read pages on without repeating it. Range cells
   carry refs ending in `:{row}:{col}`, the range cursor as `excel:range:{target}:…` pages the
   rectangle without resending earlier cells, and ref/cursor parsing rejects a plain cell form
@@ -34,10 +36,24 @@
   MIN, MAX, COUNT, ABS and ROUND with comma-separated arguments (ROUND takes two, and any
   function at most 255), bounded in nesting depth; any other `=` formula is refused before
   anything is written as `UnsupportedFormula`, and other formula-like values keep their
-  literal-text entry path. A formula entry is read back through `HasFormula` and `Formula`: a
-  single cell or the top-left cell of a range must match the entered source without case or
+  literal-text entry path. A range reference is an array value: it is accepted only where an
+  aggregate (SUM, AVERAGE, MIN, MAX, COUNT) consumes it, arithmetic and ABS/ROUND keep an array an
+  array, and the top-level result must be a scalar, so a dynamic-array formula can never spill
+  outside the cell or rectangle being written. A formula that refers to the cell being written,
+  or that forms a dependency cycle among the cells of a filled rectangle after Ctrl+Enter's
+  relative adjustment, is refused as `CircularReference` before typing because Excel would show
+  its circular-reference modal. A formula entry is read back through `HasFormula` and `Formula`:
+  a single cell or the top-left cell of a range must match the entered source without case or
   spacing, and every other filled cell must hold a formula, since Ctrl+Enter adjusts relative
-  references per cell. A literal entry is compared by its displayed text.
+  references per cell. A formula read is retried only while the property read fails, not for a
+  cell that plainly holds no formula. A formula fill marks every read-back cell that holds a
+  formula as occupied even when its displayed text is empty, hashes the rectangle from that
+  state and derives `changed` from the hash; a single-cell formula entry also compares the
+  read-back formula source with the formula held before the write, so replacing a literal with a
+  formula of the same displayed text still reports a change. A literal entry is compared by its
+  displayed text; the live gate's region fill always types literal text, carrying the text marker
+  for formula-like values. The range fill re-checks every cell's data-validation rule again after
+  the permit and before typing.
 
   The shared tool schema and model-side validation carry the new target and `range` property, the
   ambient harness describes it and renders an empty range, the workspace reader maps a range
@@ -49,12 +65,14 @@
   cell counting as content, the range fill mapping and receipt, refusal of a non-empty, stale,
   moved (including a changed active sheet) or read-only range, refusal of range round-trip undo,
   the range target wiring, the formula grammar's accepted and refused values including the
-  arity bounds, the formula read-back comparison, and the tool-side range validation. No live
-  workbook was driven in this change; the typed path uses the same native input and read-back
-  the #554 gate already proved.
+  arity bounds and the array rule for range references, circular-reference refusal for a cell
+  edit and a range fill, the formula read-back comparison, proposal binding to a range cell or
+  an empty range descriptor inside a multi-node range read, and the tool-side range validation.
+  No live workbook was driven in this change; the typed path uses the same native input and
+  read-back the #554 gate already proved.
 
   The local gates pass: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets
-  --locked -- -D warnings`; `cargo test --workspace --locked` (2,806 passed, 19 ignored); and, with
+  --locked -- -D warnings`; `cargo test --workspace --locked` (2,815 passed, 19 ignored); and, with
   `PYTHONUTF8=1 py -3.12`, `scripts/tests` (407 passed), `scripts/ci_layers.py` (19 crates),
   `scripts/ci_i18n.py` (614 keys) and `scripts/ci_usecases.py` (7 scenarios, 65 cases).
   - Closes [#631](https://github.com/Jianyu010/tweakie/issues/631).

@@ -36,14 +36,15 @@ mod binding {
     use crate::adapters::live::WritePermit;
 
     use super::super::content::{
-        ExcelCellSnapshot, ExcelContentBackend, ExcelContentSnapshot, ExcelTarget, cell_address,
-        cell_version_hash, range_address, range_hash, scan_page,
+        ExcelCellSnapshot, ExcelContentBackend, ExcelContentSnapshot, ExcelTarget,
+        MAX_EXCEL_RANGE_CELLS, cell_address, cell_version_hash, range_address, range_cells,
+        range_hash, scan_page,
     };
     use super::super::excel_edit::{
         ExcelEdit, ExcelEditBackend, ExcelEditEffects, ExcelEditOutcome, ExcelEditReason,
         ExcelEditReceipt, ExcelEditRefusal, ExcelFillOutcome, ExcelFillReceipt, ExcelFillRoundTrip,
         ExcelRangeFill, ExcelRangeFillOutcome, ExcelRangeFillReceipt, ExcelRegionFill,
-        ExcelRoundTrip, ExcelUndo, ExcelUndoOutcome, ExcelUndoReceipt, entry_text,
+        ExcelRoundTrip, ExcelUndo, ExcelUndoOutcome, ExcelUndoReceipt, entry_text, literal_prefix,
     };
     use super::super::excel_formula::{enters_as_formula, normalize_formula};
     use super::super::{
@@ -256,7 +257,9 @@ mod binding {
             }
             let bounds = excel_bounds(&range)?;
             // Empty cells carry no content, but scanning them must stay bounded: a sparse used
-            // region must not cost one COM call per empty cell in the sheet.
+            // region must not cost one COM call per empty cell in the sheet. The extra check for
+            // hidden content only runs on a rectangle small enough for the range descriptor.
+            let check_hidden = range_cells(bounds) <= MAX_EXCEL_RANGE_CELLS as u64;
             let (cells, next) = scan_page(bounds, from, |row, col| {
                 check(deadline, cancel)?;
                 // A cell with no content is `None`; an unreadable one is a failure, so it is
@@ -275,7 +278,8 @@ mod binding {
                         format!("an Excel cell's text could not be read: {}", error.message),
                     )
                 })?;
-                Ok(cell_occupied(&cell, &text).then_some(text))
+                let occupied = !text.is_empty() || (check_hidden && cell_occupied(&cell, &text));
+                Ok(occupied.then_some(text))
             })?;
             Ok(Some(ExcelContentSnapshot {
                 full_name,
@@ -564,13 +568,16 @@ mod binding {
     }
 
     /// Whether a cell holds content even when its displayed text is empty: a formula returning
-    /// an empty string, or a stored value a number format hides. An unreadable state counts as
-    /// occupied for a formula and as absent for an empty cell, so a fill never overwrites a
-    /// cell that reported a formula.
+    /// an empty string, or a stored value a number format hides. `Formula` reports the source of
+    /// a formula, the stored value of a hidden constant, and an empty string for an empty cell,
+    /// so one property read covers both cases. An unreadable property falls back to `Value2`, so
+    /// a fill never overwrites content through a read error.
     fn cell_occupied(cell: &Object, text: &str) -> bool {
         !text.is_empty()
-            || cell.boolean("HasFormula").ok() == Some(true)
-            || cell.value_is_blank("Value2").ok() == Some(false)
+            || match cell.text_or_empty("Formula") {
+                Ok(formula) => !formula.is_empty(),
+                Err(_) => cell.value_is_blank("Value2").ok() == Some(false),
+            }
     }
 
     fn cell_hash(state_sheet: &str, row: u32, col: u32, text: &str, edit: &ExcelEdit) -> String {
@@ -770,16 +777,13 @@ mod binding {
     }
 
     /// Enter `value` into the selected cell(s) as one native edit: Delete for an empty value,
-    /// otherwise the entry text committed with Ctrl+Enter. Only an arithmetic formula inside the
-    /// narrow grammar is typed as a formula; every other formula-like value carries the
-    /// literal-text prefix so Excel stores it as text. Returns false only when no commit was
-    /// sent; a refused or partial entry is abandoned with Escape so the cell keeps its text.
-    fn enter_value(value: &str) -> bool {
+    /// otherwise the typed entry committed with Ctrl+Enter. Returns false only when no commit was
+    /// sent; a partial entry is abandoned with Escape so the cell keeps its text.
+    fn enter_entry(value: &str, entry: &str) -> bool {
         if value.is_empty() {
             return native_input::press(CellKey::Delete).is_ok();
         }
-        let entry = entry_text(value);
-        if native_input::type_text(&entry).is_err() {
+        if native_input::type_text(entry).is_err() {
             // Even a fully refused batch may follow one that landed, so the editor can hold a
             // prefix; Escape abandons it uncommitted.
             let _ = native_input::press(CellKey::Escape);
@@ -798,6 +802,21 @@ mod binding {
         }
     }
 
+    /// Enter `value` for a cell edit. Only an arithmetic formula inside the narrow grammar is
+    /// typed as a formula; every other formula-like value carries the literal-text prefix so
+    /// Excel stores it as text.
+    fn enter_value(value: &str) -> bool {
+        let entry = entry_text(value);
+        enter_entry(value, &entry)
+    }
+
+    /// Enter `value` as literal text even when it looks like a formula. The live gate's region
+    /// fill types this way, so its read-back compares displayed text to the value it typed.
+    fn enter_literal(value: &str) -> bool {
+        let entry = format!("{}{value}", literal_prefix(value));
+        enter_entry(value, &entry)
+    }
+
     /// A cell read that tolerates the moment right after a typed commit, while Excel may still
     /// be busy. A read that never succeeds stays `None` rather than guessing.
     fn settled_cell_text(sheet: &Object, row: u32, col: u32) -> Option<String> {
@@ -810,43 +829,27 @@ mod binding {
         None
     }
 
-    /// The formula source of a cell that holds a formula, so a read-back of an `=` entry is
-    /// compared by formula rather than by the computed display text.
-    fn cell_formula(sheet: &Object, row: u32, col: u32) -> Option<String> {
-        let cell = sheet.call2_object("Cells", row as i32, col as i32).ok()?;
-        if cell.boolean("HasFormula").ok() != Some(true) {
-            return None;
+    /// The formula source of a cell: `Ok(None)` when the cell plainly holds no formula and `Err`
+    /// when the property could not be read.
+    fn cell_formula(sheet: &Object, row: u32, col: u32) -> Result<Option<String>, Issue> {
+        let cell = sheet.call2_object("Cells", row as i32, col as i32)?;
+        if !cell.boolean("HasFormula")? {
+            return Ok(None);
         }
-        cell.text("Formula").ok()
+        Ok(Some(cell.text("Formula")?))
     }
 
+    /// The formula a cell holds right after a commit. A cell without a formula needs no retry;
+    /// only a failed property read is retried while Excel may still be busy.
     fn settled_cell_formula(sheet: &Object, row: u32, col: u32) -> Option<String> {
-        for _ in 0..10 {
-            if let Some(formula) = cell_formula(sheet, row, col) {
-                return Some(formula);
+        for attempt in 0..10 {
+            match cell_formula(sheet, row, col) {
+                Ok(formula) => return formula,
+                Err(_) if attempt + 1 < 10 => std::thread::sleep(Duration::from_millis(20)),
+                Err(_) => return None,
             }
-            std::thread::sleep(Duration::from_millis(20));
         }
         None
-    }
-
-    /// Whether the read-back cell holds the proposed value: the literal text itself, or for an
-    /// arithmetic formula, a formula whose source matches once case and spacing are normalized.
-    fn read_back_verified(
-        replacement: &str,
-        formula_entry: bool,
-        text: Option<&str>,
-        sheet: &Object,
-        row: u32,
-        col: u32,
-    ) -> bool {
-        if formula_entry {
-            let target = normalize_formula(replacement);
-            settled_cell_formula(sheet, row, col)
-                .is_some_and(|formula| normalize_formula(&formula) == target)
-        } else {
-            text == Some(replacement)
-        }
     }
 
     fn refused(reason: ExcelEditReason) -> ExcelEditOutcome {
@@ -902,6 +905,9 @@ mod binding {
         if let Some(reason) = cell_input_blocker(&cell)? {
             return Ok(refused(reason));
         }
+        let formula_before = cell_formula(&state.sheet_object, edit.row, edit.col)
+            .unwrap_or(None)
+            .map(|formula| normalize_formula(&formula));
         // Typing reaches the foreground window's focused control, so Excel must be in front with
         // its grid focused. A user-granted write may bring it forward from Tweakie's own panel.
         match typing_ready(state.window, edit.user_initiated) {
@@ -949,20 +955,31 @@ mod binding {
 
         // The write is done. Every observation below is best effort: an unreadable receipt must
         // not become an error the caller retries, because that would write twice.
+        let formula_entry = enters_as_formula(&edit.replacement);
         let read_back = settled_cell_text(&state.sheet_object, edit.row, edit.col);
-        let verified = read_back_verified(
-            &edit.replacement,
-            enters_as_formula(&edit.replacement),
-            read_back.as_deref(),
-            &state.sheet_object,
-            edit.row,
-            edit.col,
-        );
+        let formula_after = if formula_entry {
+            settled_cell_formula(&state.sheet_object, edit.row, edit.col)
+                .map(|formula| normalize_formula(&formula))
+        } else {
+            None
+        };
+        let verified = if formula_entry {
+            formula_after.as_deref() == Some(normalize_formula(&edit.replacement).as_str())
+        } else {
+            read_back.as_deref() == Some(edit.replacement.as_str())
+        };
         restore_selection(previous.as_ref());
         let hash = read_back
             .as_deref()
             .map(|text| cell_hash(&state.sheet, edit.row, edit.col, text, &edit));
-        let changed = hash.as_deref() != Some(edit.expected_hash.as_str());
+        // A formula can display the same text as before (3 → =1+2) or replace a formula with a
+        // literal of the same text, so equal display hashes alone do not mean nothing changed.
+        let changed = match &hash {
+            None => false,
+            Some(hash) if hash != &edit.expected_hash => true,
+            Some(_) if formula_entry => formula_after.as_deref() != formula_before.as_deref(),
+            Some(_) => formula_before.is_some(),
+        };
         Ok(ExcelEditOutcome::Applied(ExcelEditReceipt {
             document_id: edit.document_id.clone(),
             target: edit.target,
@@ -1143,7 +1160,8 @@ mod binding {
             }
         }
         // One typed entry committed into the selected rectangle: one Excel edit, one undo step.
-        if !enter_value(&fill.value) {
+        // The gate fill types literal text so a formula-like value is stored as proposed.
+        if !enter_literal(&fill.value) {
             return Ok(fill_refused(ExcelEditReason::InputNotAccepted));
         }
         let fill_time = started.elapsed();
@@ -1315,6 +1333,23 @@ mod binding {
         Ok(cells)
     }
 
+    /// Refuse a rectangle when any cell carries a data-validation rule.
+    fn range_input_blocker(
+        sheet: &Object,
+        cells: &[ExcelCellSnapshot],
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<ExcelEditReason>, Issue> {
+        for cell in cells {
+            check(deadline, cancel)?;
+            let object = sheet.call2_object("Cells", cell.row as i32, cell.col as i32)?;
+            if let Some(reason) = cell_input_blocker(&object)? {
+                return Ok(Some(reason));
+            }
+        }
+        Ok(None)
+    }
+
     fn range_refused(reason: ExcelEditReason) -> ExcelRangeFillOutcome {
         ExcelRangeFillOutcome::Refused(ExcelEditRefusal::new(reason))
     }
@@ -1344,15 +1379,8 @@ mod binding {
         }
         // A validation rule anywhere in the rectangle can turn the one commit into a modal
         // dialog; the gate refuses the whole fill before the permission is asked for.
-        for cell in &before {
-            check(deadline, cancel)?;
-            let object =
-                state
-                    .sheet_object
-                    .call2_object("Cells", cell.row as i32, cell.col as i32)?;
-            if let Some(reason) = cell_input_blocker(&object)? {
-                return Ok(range_refused(reason));
-            }
+        if let Some(reason) = range_input_blocker(&state.sheet_object, &before, deadline, cancel)? {
+            return Ok(range_refused(reason));
         }
         if excel_ime_composing(application) {
             return Ok(range_refused(ExcelEditReason::ImeComposing));
@@ -1374,6 +1402,12 @@ mod binding {
             } else {
                 ExcelEditReason::TargetChanged
             };
+            return Ok(range_refused(reason));
+        }
+        // A rule added while the permit was answered would also raise a modal on commit.
+        if let Some(reason) =
+            range_input_blocker(&state.sheet_object, &before_now, deadline, cancel)?
+        {
             return Ok(range_refused(reason));
         }
         if excel_ime_composing(application) {
@@ -1426,6 +1460,7 @@ mod binding {
             return Ok(range_refused(ExcelEditReason::InputNotAccepted));
         }
         let formula_entry = enters_as_formula(&fill.replacement);
+        let target_formula = normalize_formula(&fill.replacement);
         let mut verified = true;
         let mut readable = true;
         let mut after = Vec::with_capacity(before.len());
@@ -1435,40 +1470,37 @@ mod binding {
                 verified = false;
                 continue;
             };
+            // A formula fill leaves content even when its displayed text is empty, and an empty
+            // literal entry must report a leftover formula as content, so both read the formula.
+            let formula = if formula_entry || text.is_empty() {
+                settled_cell_formula(&state.sheet_object, cell.row, cell.col)
+            } else {
+                None
+            };
             // Ctrl+Enter adjusts relative references for each selected cell, so only the
             // top-left cell must hold the entered source; every other cell must hold a formula.
             let cell_verified = if formula_entry {
-                if (cell.row, cell.col) == (top, left) {
-                    read_back_verified(
-                        &fill.replacement,
-                        true,
-                        Some(&text),
-                        &state.sheet_object,
-                        cell.row,
-                        cell.col,
-                    )
-                } else {
-                    settled_cell_formula(&state.sheet_object, cell.row, cell.col).is_some()
+                match ((cell.row, cell.col) == (top, left), &formula) {
+                    (true, Some(formula)) => normalize_formula(formula) == target_formula,
+                    (false, Some(_)) => true,
+                    _ => false,
                 }
             } else {
                 text == fill.replacement
             };
             verified &= cell_verified;
+            let occupied = formula.is_some() || !text.is_empty();
             after.push(ExcelCellSnapshot {
                 row: cell.row,
                 col: cell.col,
                 text,
-                occupied: !formula_entry && !fill.replacement.is_empty(),
+                occupied,
             });
         }
         restore_selection(previous.as_ref());
         let hash =
             readable.then(|| range_hash(&fill.document_id, &state.sheet, fill.bounds, &after));
-        let changed = readable
-            && before
-                .iter()
-                .zip(&after)
-                .any(|(before, after)| before.text != after.text);
+        let changed = readable && hash.as_deref() != Some(fill.expected_hash.as_str());
         Ok(ExcelRangeFillOutcome::Filled(ExcelRangeFillReceipt {
             document_id: fill.document_id.clone(),
             sheet: state.sheet,

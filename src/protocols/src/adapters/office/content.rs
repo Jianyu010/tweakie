@@ -1905,7 +1905,7 @@ fn parse_a1_range(text: &str) -> Option<(u32, u32, u32, u32)> {
 }
 
 /// How many cells a rectangle covers.
-fn range_cells(bounds: (u32, u32, u32, u32)) -> u64 {
+pub(super) fn range_cells(bounds: (u32, u32, u32, u32)) -> u64 {
     let rows = u64::from(bounds.2 - bounds.0) + 1;
     let cols = u64::from(bounds.3 - bounds.1) + 1;
     rows * cols
@@ -3231,11 +3231,26 @@ mod tests {
         ))));
         let editor = ExcelEditor::with_backend(edit_backend.clone());
         let ExcelContentApply::Applied(_) =
-            apply(&reader, &editor, &edit_for(&node, "=SUM(A1:A2)"))
+            apply(&reader, &editor, &edit_for(&node, "=SUM(B1:B2)"))
         else {
             panic!("an arithmetic formula is accepted, not refused");
         };
         assert_eq!(edit_backend.edits().len(), 1);
+    }
+
+    #[test]
+    fn a_formula_referring_to_the_edited_cell_is_refused_before_the_backend() {
+        let snap = snapshot(&[(1, 1, "alpha")], None, (1, 1, 1, 1));
+        let (reader, _, node) = primed(vec![Some(snap.clone()), Some(snap)]);
+        let edit_backend = FakeEdit::new(ExcelEditOutcome::Applied(edit_receipt(Some(
+            "sha1:written",
+        ))));
+        let editor = ExcelEditor::with_backend(edit_backend.clone());
+        assert_eq!(
+            apply(&reader, &editor, &edit_for(&node, "=SUM(A1:A2)")),
+            ExcelContentApply::NotDone(ExcelEditReason::CircularReference)
+        );
+        assert!(edit_backend.edits().is_empty());
     }
 
     #[test]
@@ -3507,7 +3522,7 @@ mod tests {
         )));
         let editor = ExcelEditor::with_backend(edit_backend.clone());
         let ExcelContentApply::Applied(applied) =
-            apply(&reader, &editor, &edit_for(&descriptor, "=SUM(A1:A2)"))
+            apply(&reader, &editor, &edit_for(&descriptor, "=SUM(C1:C2)"))
         else {
             panic!("a prepared range fill must map to an applied answer");
         };
@@ -3523,8 +3538,28 @@ mod tests {
         let sent = edit_backend.edits();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].target, ExcelTarget::Range);
-        assert_eq!(sent[0].replacement, "=SUM(A1:A2)");
+        assert_eq!(sent[0].replacement, "=SUM(C1:C2)");
         assert_eq!(sent[0].expected_hash, descriptor.version.target_hash.0);
+    }
+
+    #[test]
+    fn a_circular_formula_range_fill_is_refused_before_the_backend() {
+        let bounds = (1, 1, 2, 2);
+        let snap = range_snapshot(&[], None, bounds, true);
+        let backend = FakeExcel::new(vec![Some(snap.clone()), Some(snap)]);
+        let reader = ExcelContentReader::with_backend(backend);
+        let read = cells(read_range(&reader, "A1:B2", None, None).unwrap());
+        let descriptor = read.nodes[0].clone();
+        let edit_backend = FakeEdit::with_range(ExcelRangeFillOutcome::Filled(range_fill_receipt(
+            bounds,
+            Some("sha1:filled"),
+        )));
+        let editor = ExcelEditor::with_backend(edit_backend.clone());
+        assert_eq!(
+            apply(&reader, &editor, &edit_for(&descriptor, "=SUM(A1:A2)")),
+            ExcelContentApply::NotDone(ExcelEditReason::CircularReference)
+        );
+        assert!(edit_backend.edits().is_empty());
     }
 
     #[test]
