@@ -664,7 +664,14 @@ unsaved: the locator carries the display name and the `Path` property is never u
 while an empty `FullName` with a rooted `Path` and a name forms the file path. The same focused,
 active, first-document choice and the same per-app worker guards as Office apply; a Writer
 document that is not the active one withholds its window-scoped page and selection with a note,
-as Spreadsheet and Presentation already do. The WPS PDF view has no COM server: its path comes
+as Spreadsheet and Presentation already do. WPS Office 12 runs all three modules through one
+`wps.exe`, so a `wps.exe` window's module comes from the document name the focused context shows
+(its path, URL or window title, including WPS's numbered unsaved names such as `工作簿1` or
+`演示文稿1`), then from a module-specific app name, and falls back to Writer only when none names
+a WPS module. A WPS live position or Writer content read refuses a COM document whose absolute
+location (path or URL) or, failing that, whose name differs from the focused window's document; a
+titled WPS window whose title names no document is refused, while a context with no document
+path, URL or title passes. The WPS PDF view has no COM server: its path comes
 from the process command line and its page/total from the UI Automation tree, and the two reads
 have separate busy guards so a hung tree read cannot block the cheap path read. The PDF seam
 applies only when the focused context itself names a PDF (a `.pdf` path, URL or window-title

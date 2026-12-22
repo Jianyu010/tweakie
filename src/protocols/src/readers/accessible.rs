@@ -623,6 +623,27 @@ mod tests {
     }
 
     #[test]
+    fn a_wps_presentation_window_is_not_read_through_the_writer_com_channel() {
+        let driver = Arc::new(FakeDriver::new(Ok(Some(no_pattern()))));
+        let wps = FakeWps::new(Some(wps_snapshot()));
+        let reader = LiveTextReader::with_wps(driver, wps.reader());
+        let mut context = wps_context();
+        context.app.as_mut().unwrap().id =
+            Some(r"C:\Program Files\WPS Office\12\office6\wps.exe".into());
+        context.app.as_mut().unwrap().name = Some("WPS Office".into());
+        context.app.as_mut().unwrap().window_title = Some("deck.pptx - WPS Office".into());
+        let failure = reader
+            .read(&context, Budget::default(), &Cancel::default())
+            .expect_err("a presentation window has no Writer body");
+        assert_eq!(failure.issue.kind, IssueKind::Downgraded);
+        assert!(
+            failure.issue.message.contains("no document text"),
+            "{failure:?}"
+        );
+        assert_eq!(wps.calls(), 0);
+    }
+
+    #[test]
     fn a_wps_writer_page_is_read_through_com_when_uia_has_no_document() {
         let driver = Arc::new(FakeDriver::new(Ok(Some(no_pattern()))));
         let wps = FakeWps::new(Some(wps_snapshot()));
@@ -904,7 +925,7 @@ mod tests {
                 id: Some(r"C:\Program Files\Kingsoft\WPS Office\wps.exe".into()),
                 name: Some("WPS Writer".into()),
                 pid: Some(43),
-                window_title: Some("Untitled".into()),
+                window_title: Some("notes.wps - WPS Writer".into()),
             }),
             live: Some(LiveHandle {
                 app_id: Some("wps.exe".into()),

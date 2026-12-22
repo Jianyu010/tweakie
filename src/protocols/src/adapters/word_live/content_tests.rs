@@ -1164,6 +1164,32 @@ fn a_wps_channel_reads_the_page_read_only() {
     assert!(!slice.editable, "WPS Writer is read-only");
     assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
 
+    // The channel does not return another document's text under the focused window's title.
+    let mismatch = ReaderContext {
+        app: Some(ReaderApp {
+            id: Some("wps.exe".into()),
+            name: Some("WPS Office".into()),
+            window_title: Some("notes.docx - WPS Office".into()),
+            ..ReaderApp::default()
+        }),
+        ..ReaderContext::default()
+    };
+    let issue = WordContentReader::with_channel(
+        WordChannel::WpsWriter,
+        FakeContentBackend::with("other body"),
+    )
+    .read(
+        &mismatch,
+        Some(WordTarget::Page),
+        None,
+        None,
+        None,
+        &common::Cancel::default(),
+    )
+    .expect_err("another document's body is not this window's");
+    assert_eq!(issue.kind, IssueKind::Downgraded);
+    assert!(issue.message.contains("different document"), "{issue:?}");
+
     // The Word channel does not claim a WPS Writer window, so no COM call is made.
     let word = WordContentReader::with_backend(backend.clone());
     assert_eq!(
@@ -1172,6 +1198,36 @@ fn a_wps_channel_reads_the_page_read_only() {
         WordContentRead::NotWord
     );
     assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_wps_body_read_reports_a_refused_foreign_document() {
+    let mismatch = ReaderContext {
+        app: Some(ReaderApp {
+            id: Some("wps.exe".into()),
+            name: Some("WPS Office".into()),
+            window_title: Some("notes.docx - WPS Office".into()),
+            ..ReaderApp::default()
+        }),
+        ..ReaderContext::default()
+    };
+    let reader = WordContentReader::with_channel(
+        WordChannel::WpsWriter,
+        FakeContentBackend::with("foreign body"),
+    );
+    for include_selection in [true, false] {
+        let issue = reader
+            .read_body(
+                &mismatch,
+                TextBudget::from_tokens(50),
+                include_selection,
+                None,
+                &common::Cancel::default(),
+            )
+            .expect_err("another document's body is refused, not reported empty");
+        assert_eq!(issue.kind, IssueKind::Downgraded);
+        assert!(issue.message.contains("different document"), "{issue:?}");
+    }
 }
 
 #[cfg(not(windows))]
