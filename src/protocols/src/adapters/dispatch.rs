@@ -133,6 +133,7 @@ mod binding {
     }
 
     /// One automation object. It lives and dies on the worker's STA thread.
+    #[derive(Clone)]
     pub(crate) struct Object {
         dispatch: IDispatch,
         label: &'static str,
@@ -144,8 +145,19 @@ mod binding {
         }
 
         pub(crate) fn object(&self, name: &str) -> Result<Self, Issue> {
+            match self.object_or_missing(name)? {
+                Some(object) => Ok(object),
+                None => Err(self.type_issue(name, "an object")),
+            }
+        }
+
+        /// A property that holds an object, treating a missing value as `None`: Excel returns
+        /// `Nothing` for `Range.Dependents`/`Range.Precedents` when there is no such range,
+        /// which is a normal empty answer rather than a failed read.
+        pub(crate) fn object_or_missing(&self, name: &str) -> Result<Option<Self>, Issue> {
             match self.invoke(name, DISPATCH_PROPERTYGET, &mut [])? {
-                Value::Object(object) => Ok(object),
+                Value::Object(object) => Ok(Some(object)),
+                Value::Empty => Ok(None),
                 _ => Err(self.type_issue(name, "an object")),
             }
         }

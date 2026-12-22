@@ -1376,12 +1376,23 @@ mod binding {
     /// One rectangle in absolute 1-based sheet bounds.
     type ExcelRect = (u32, u32, u32, u32);
 
-    /// One dependency answer: Excel could not provide it, it was too large to inspect, or it is
-    /// the active-sheet areas it named.
+    /// One dependency area with the worksheet it lives on, so a cross-sheet dependent can still
+    /// be traversed through its own sheet.
+    #[derive(Clone)]
+    struct DependencyArea {
+        worksheet: Object,
+        document_id: String,
+        sheet_name: String,
+        bounds: ExcelRect,
+    }
+
+    /// One dependency answer: Excel could not provide the property, an area answer was partly
+    /// unreadable, it was too large to inspect, or it is the areas it named.
     enum DependencyAreas {
         Unavailable,
+        Incomplete,
         Overflow,
-        Areas(Vec<ExcelRect>),
+        Areas(Vec<DependencyArea>),
     }
 
     /// The most areas one dependency property result may hold before the formula-cycle check
@@ -1396,31 +1407,33 @@ mod binding {
     /// unavailable instead of asking Excel to enumerate a sheet-sized range.
     const MAX_PRECEDENT_CELLS: u64 = 1024;
 
-    /// The active-sheet areas of the `Dependents` or `Precedents` range property for `bounds`.
-    /// Areas on other sheets or workbooks are ignored: their coordinates cannot be compared with
-    /// the active sheet's cells. An unreadable answer is `Unavailable` so the extra check stays
-    /// best effort where Excel exposes no dependency data; an oversized one is `Overflow`.
-    fn sheet_dependency_areas(
-        sheet: &Object,
-        document_id: &str,
-        sheet_name: &str,
+    /// The areas of the `Dependents` or `Precedents` range property for `bounds` on `worksheet`,
+    /// retaining each area's owning worksheet. A missing property is an empty answer (Excel
+    /// returns `Nothing` when nothing depends on the range); a failed property read is
+    /// `Unavailable`; an unreadable or oversized area answer is `Incomplete` or `Overflow`.
+    fn worksheet_dependency_areas(
+        worksheet: &Object,
         bounds: ExcelRect,
         property: &str,
         deadline: Option<Instant>,
         cancel: &Cancel,
     ) -> Result<DependencyAreas, Issue> {
         check(deadline, cancel)?;
-        let Ok(target) = sheet.call_text_object("Range", &range_address(bounds)) else {
+        let Ok(target) = worksheet.call_text_object("Range", &range_address(bounds)) else {
             return Ok(DependencyAreas::Unavailable);
         };
-        let Ok(relation) = target.object(property) else {
-            return Ok(DependencyAreas::Unavailable);
+        let relation = match target.object_or_missing(property) {
+            Ok(Some(relation)) => relation,
+            Ok(None) => return Ok(DependencyAreas::Areas(Vec::new())),
+            Err(_) => return Ok(DependencyAreas::Unavailable),
         };
-        let Ok(areas) = relation.object("Areas") else {
-            return Ok(DependencyAreas::Unavailable);
+        let areas = match relation.object_or_missing("Areas") {
+            Ok(Some(areas)) => areas,
+            Ok(None) => return Ok(DependencyAreas::Areas(Vec::new())),
+            Err(_) => return Ok(DependencyAreas::Unavailable),
         };
         let Ok(count) = areas.integer("Count") else {
-            return Ok(DependencyAreas::Unavailable);
+            return Ok(DependencyAreas::Incomplete);
         };
         if count <= 0 {
             return Ok(DependencyAreas::Areas(Vec::new()));
@@ -1432,29 +1445,42 @@ mod binding {
         for index in 1..=count {
             check(deadline, cancel)?;
             let Ok(area) = areas.call_object("Item", index) else {
-                return Ok(DependencyAreas::Unavailable);
+                return Ok(DependencyAreas::Incomplete);
             };
-            let Ok(worksheet) = area.object("Worksheet") else {
-                return Ok(DependencyAreas::Unavailable);
+            let Ok(area_worksheet) = area.object("Worksheet") else {
+                return Ok(DependencyAreas::Incomplete);
             };
-            let Ok(area_sheet) = worksheet.text("Name") else {
-                return Ok(DependencyAreas::Unavailable);
+            let Ok(area_sheet) = area_worksheet.text("Name") else {
+                return Ok(DependencyAreas::Incomplete);
             };
-            if area_sheet != sheet_name {
-                continue;
-            }
-            let Ok(workbook) = worksheet.object("Parent") else {
-                return Ok(DependencyAreas::Unavailable);
+            let Ok(workbook) = area_worksheet.object("Parent") else {
+                return Ok(DependencyAreas::Incomplete);
             };
-            let full_name = workbook.text("FullName").unwrap_or_default();
-            let name = workbook.text("Name").unwrap_or_default();
-            if workbook_identity(&full_name, &name).0 != document_id {
-                continue;
+            let full_name = workbook.text("FullName");
+            let name = workbook.text("Name");
+            let (full_name, name) = match (full_name, name) {
+                (Ok(full_name), Ok(name))
+                    if !full_name.trim().is_empty() || !name.trim().is_empty() =>
+                {
+                    (full_name, name)
+                }
+                (Ok(full_name), _) if !full_name.trim().is_empty() => (full_name, String::new()),
+                (_, Ok(name)) if !name.trim().is_empty() => (String::new(), name),
+                _ => return Ok(DependencyAreas::Incomplete),
+            };
+            let area_document_id = workbook_identity(&full_name, &name).0;
+            if area_document_id.is_empty() {
+                return Ok(DependencyAreas::Incomplete);
             }
             let Ok(area_bounds) = excel_bounds(&area) else {
-                return Ok(DependencyAreas::Unavailable);
+                return Ok(DependencyAreas::Incomplete);
             };
-            rectangles.push(area_bounds);
+            rectangles.push(DependencyArea {
+                worksheet: area_worksheet,
+                document_id: area_document_id,
+                sheet_name: area_sheet,
+                bounds: area_bounds,
+            });
         }
         Ok(DependencyAreas::Areas(rectangles))
     }
@@ -1463,12 +1489,13 @@ mod binding {
     /// through a formula already on the sheet. Cycles inside the rectangle are checked purely
     /// earlier; here Excel's own dependency information is walked transitively in the dependents
     /// direction from each filled cell that has references, so a chain of existing formulas
-    /// between a new reference and a filled cell is followed to its end. Every reached external
-    /// cell is compared with every new formula reference, and a hit adds an edge from that cell
-    /// to the filled cell whose dependents reached it; a cycle in that graph over the filled
-    /// cells is the circular reference Excel would reject. `Ok(None)` means a dependency answer
-    /// overflowed or the walk exceeded its budget, so the caller refuses without claiming a
-    /// circular reference; unavailable dependency data skips the extra check.
+    /// between a new reference and a filled cell is followed to its end, across sheets when the
+    /// chain leaves the active sheet. Every reached active-sheet cell is compared with every new
+    /// formula reference, and a hit adds an edge from that cell to the filled cell whose
+    /// dependents reached it; a cycle in that graph over the filled cells is the circular
+    /// reference Excel would reject. `Ok(None)` means a dependency answer overflowed, was partly
+    /// unreadable or the walk exceeded its budget, so the caller refuses without claiming a
+    /// circular reference; a genuinely unavailable dependency property skips the extra check.
     fn dependents_circular(
         sheet: &Object,
         document_id: &str,
@@ -1518,24 +1545,23 @@ mod binding {
         if has_cycle(&edges) {
             return Ok(Some(true));
         }
-        let initial = match sheet_dependency_areas(
-            sheet,
-            document_id,
-            sheet_name,
-            bounds,
-            "Dependents",
-            deadline,
-            cancel,
-        )? {
-            DependencyAreas::Unavailable => return Ok(Some(false)),
-            DependencyAreas::Overflow => return Ok(None),
-            DependencyAreas::Areas(areas) if areas.is_empty() => return Ok(Some(false)),
-            DependencyAreas::Areas(areas) => areas,
-        };
+        let initial =
+            match worksheet_dependency_areas(sheet, bounds, "Dependents", deadline, cancel)? {
+                DependencyAreas::Unavailable => return Ok(Some(false)),
+                DependencyAreas::Incomplete | DependencyAreas::Overflow => return Ok(None),
+                DependencyAreas::Areas(areas) if areas.is_empty() => return Ok(Some(false)),
+                DependencyAreas::Areas(areas) => areas,
+            };
         let mut queries = 1usize;
-        // The same queried rectangle yields the same dependents, so it is asked only once.
-        let mut cache: Vec<(ExcelRect, Vec<ExcelRect>)> = if cells.len() == 1 {
-            vec![(bounds, initial)]
+        // The same queried rectangle on the same sheet yields the same dependents, so it is
+        // asked only once.
+        let mut cache: Vec<(String, String, ExcelRect, Vec<DependencyArea>)> = if cells.len() == 1 {
+            vec![(
+                document_id.to_owned(),
+                sheet_name.to_owned(),
+                bounds,
+                initial,
+            )]
         } else {
             Vec::new()
         };
@@ -1543,64 +1569,105 @@ mod binding {
             if references[origin_index].is_empty() {
                 continue;
             }
-            let origin = (origin_row, origin_col, origin_row, origin_col);
+            let origin = DependencyArea {
+                worksheet: sheet.clone(),
+                document_id: document_id.to_owned(),
+                sheet_name: sheet_name.to_owned(),
+                bounds: (origin_row, origin_col, origin_row, origin_col),
+            };
+            let origin_bounds = origin.bounds;
             let mut frontier = vec![origin];
-            let mut seen = vec![origin];
+            let mut seen = vec![(document_id.to_owned(), sheet_name.to_owned(), origin_bounds)];
             while !frontier.is_empty() {
                 check(deadline, cancel)?;
                 let mut next = Vec::new();
                 for area in frontier {
-                    for (from, references) in references.iter().enumerate() {
-                        if references.is_empty() {
-                            continue;
+                    let active = area.document_id == document_id && area.sheet_name == sheet_name;
+                    if active {
+                        for (from, references) in references.iter().enumerate() {
+                            if references.is_empty() {
+                                continue;
+                            }
+                            if rectangles_intersect(references, std::slice::from_ref(&area.bounds))
+                                && !edges[from].contains(&origin_index)
+                            {
+                                edges[from].push(origin_index);
+                            }
                         }
-                        if rectangles_intersect(references, std::slice::from_ref(&area))
-                            && !edges[from].contains(&origin_index)
-                        {
-                            edges[from].push(origin_index);
+                        if has_cycle(&edges) {
+                            return Ok(Some(true));
                         }
                     }
-                    if has_cycle(&edges) {
-                        return Ok(Some(true));
-                    }
-                    if range_cells(area) > MAX_PRECEDENT_CELLS {
+                    if range_cells(area.bounds) > MAX_PRECEDENT_CELLS {
                         return Ok(None);
                     }
-                    let dependents = if let Some((_, cached)) =
-                        cache.iter().find(|(rectangle, _)| *rectangle == area)
-                    {
+                    let dependents = if let Some((_, _, _, cached)) =
+                        cache
+                            .iter()
+                            .find(|(document_id, sheet_name, rectangle, _)| {
+                                *document_id == area.document_id
+                                    && *sheet_name == area.sheet_name
+                                    && *rectangle == area.bounds
+                            }) {
                         cached.clone()
                     } else {
                         if queries >= MAX_DEPENDENCY_QUERIES {
                             return Ok(None);
                         }
                         queries += 1;
-                        match sheet_dependency_areas(
-                            sheet,
-                            document_id,
-                            sheet_name,
-                            area,
+                        match worksheet_dependency_areas(
+                            &area.worksheet,
+                            area.bounds,
                             "Dependents",
                             deadline,
                             cancel,
                         )? {
                             DependencyAreas::Areas(areas) => {
-                                cache.push((area, areas.clone()));
+                                cache.push((
+                                    area.document_id.clone(),
+                                    area.sheet_name.clone(),
+                                    area.bounds,
+                                    areas.clone(),
+                                ));
                                 areas
                             }
-                            DependencyAreas::Overflow | DependencyAreas::Unavailable => {
-                                return Ok(None);
-                            }
+                            DependencyAreas::Overflow
+                            | DependencyAreas::Incomplete
+                            | DependencyAreas::Unavailable => return Ok(None),
                         }
                     };
                     for dependent in dependents {
-                        for piece in subtract_rectangle(dependent, bounds) {
-                            if seen.iter().any(|outer| rectangle_contains(*outer, piece)) {
+                        let on_active = dependent.document_id == document_id
+                            && dependent.sheet_name == sheet_name;
+                        let pieces = if on_active {
+                            subtract_rectangle(dependent.bounds, bounds)
+                        } else {
+                            vec![dependent.bounds]
+                        };
+                        for piece in pieces {
+                            if seen.iter().any(|(seen_document, seen_sheet, outer)| {
+                                *seen_document == dependent.document_id
+                                    && *seen_sheet == dependent.sheet_name
+                                    && rectangle_contains(*outer, piece)
+                            }) {
                                 continue;
                             }
-                            seen.push(piece);
-                            if !next.contains(&piece) {
-                                next.push(piece);
+                            seen.push((
+                                dependent.document_id.clone(),
+                                dependent.sheet_name.clone(),
+                                piece,
+                            ));
+                            if !next.iter().any(|existing: &DependencyArea| {
+                                existing.document_id == dependent.document_id
+                                    && existing.sheet_name == dependent.sheet_name
+                                    && existing.bounds == piece
+                            }) {
+                                next.push(DependencyArea {
+                                    worksheet: dependent.worksheet.clone(),
+                                    document_id: dependent.document_id.clone(),
+                                    sheet_name: dependent.sheet_name.clone(),
+                                    bounds: piece,
+                                });
                             }
                         }
                     }

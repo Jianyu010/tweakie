@@ -51,16 +51,19 @@
   of the target's dependents, each filled cell whose new formula has references walks dependents
   breadth-first from itself, compares every reached active-sheet cell with every new reference,
   and adds an edge from the referencing cell to the filled cell whose dependents reached it,
-  without entering the target rectangle whose old formulas are being replaced. The graph over
-  the filled cells (references inside the rectangle plus these transitive hits) refuses as
-  `CircularReference` when it has a cycle; dependency areas on other sheets or workbooks are
-  ignored so their coordinates never become active-sheet matches. Dependency probes are capped
-  per answer, per probed rectangle and per check, cache a repeated query, honor the deadline and
-  cancellation, and run before the selection work and the final foreground, grid-focus and IME
-  checks so those checks stay immediately before the keys; genuinely unavailable dependency data
-  or no active-sheet dependent on the target skips the extra check, while an oversized answer,
-  an exhausted budget or a dependency answer that fails during the walk is refused as
-  `DependencyCheckIncomplete` rather than claimed circular. A formula
+  without entering the target rectangle whose old formulas are being replaced. A missing
+  dependency property (`Nothing`) is a leaf with no dependents, not a failed read. Cross-sheet
+  dependency areas keep their owning worksheet and are traversed on that sheet, while only
+  active-sheet areas are compared with the new references, so a chain can leave the active
+  sheet and still be followed back to it. The graph over the filled cells (references inside the
+  rectangle plus these transitive hits) refuses as `CircularReference` when it has a cycle.
+  Dependency probes are capped per answer, per probed rectangle and per check, cache a repeated
+  query, honor the deadline and cancellation, and run before the selection work and the final
+  foreground, grid-focus and IME checks so those checks stay immediately before the keys;
+  genuinely unavailable dependency data with no dependents skips the extra check, while an
+  oversized answer, unreadable area metadata or identity, an exhausted budget or a dependency
+  answer that fails during the walk is refused as `DependencyCheckIncomplete` rather than
+  claimed circular. A formula
   entry is read back through `HasFormula` and `Formula`:
   a single cell or the top-left cell of a range must match the entered source without case or
   spacing, and every other filled cell must hold a formula, since Ctrl+Enter adjusts relative
