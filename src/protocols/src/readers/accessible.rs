@@ -925,7 +925,7 @@ mod tests {
                 id: Some(r"C:\Program Files\Kingsoft\WPS Office\wps.exe".into()),
                 name: Some("WPS Writer".into()),
                 pid: Some(43),
-                window_title: Some("Untitled".into()),
+                window_title: Some("notes.wps - WPS Writer".into()),
             }),
             live: Some(LiveHandle {
                 app_id: Some("wps.exe".into()),

@@ -668,8 +668,10 @@ as Spreadsheet and Presentation already do. WPS Office 12 runs all three modules
 `wps.exe`, so a `wps.exe` window's module comes from the document name the focused context shows
 (its path, URL or window title, including WPS's numbered unsaved names such as `工作簿1` or
 `演示文稿1`), then from a module-specific app name, and falls back to Writer only when none names
-a WPS module. A WPS live position or Writer content read refuses a COM document whose name
-differs from the focused window's document. The WPS PDF view has no COM server: its path comes
+a WPS module. A WPS live position or Writer content read refuses a COM document whose absolute
+location (path or URL) or, failing that, whose name differs from the focused window's document; a
+titled WPS window whose title names no document is refused, while a context with no document
+path, URL or title passes. The WPS PDF view has no COM server: its path comes
 from the process command line and its page/total from the UI Automation tree, and the two reads
 have separate busy guards so a hung tree read cannot block the cheap path read. The PDF seam
 applies only when the focused context itself names a PDF (a `.pdf` path, URL or window-title

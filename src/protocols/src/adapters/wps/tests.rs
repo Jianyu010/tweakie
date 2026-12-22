@@ -664,6 +664,130 @@ fn a_full_wps_location_decides_when_both_sides_have_one() {
 }
 
 #[test]
+fn a_wps_title_separator_without_a_leading_space_still_names_the_document() {
+    let mut writer = context("wps.exe", None);
+    writer.app.as_mut().unwrap().window_title = Some("notes.docx -WPS Office".into());
+    assert_eq!(wps_app(&writer), Some(WpsApp::Writer));
+    assert!(wps_document_matches(
+        &writer,
+        r"C:\docs\notes.docx",
+        "",
+        "notes.docx"
+    ));
+    assert!(!wps_document_matches(
+        &writer,
+        r"C:\docs\report.docx",
+        "",
+        "report.docx"
+    ));
+
+    // A path-shaped title with the same suffix keys the document path.
+    let mut titled = writer.clone();
+    titled.app.as_mut().unwrap().window_title = Some(r"C:\a\notes.docx -WPS Office".into());
+    assert!(!wps_document_matches(
+        &titled,
+        r"C:\b\notes.docx",
+        "",
+        "notes.docx"
+    ));
+    assert!(wps_document_matches(
+        &titled,
+        r"C:\a\notes.docx",
+        "",
+        "notes.docx"
+    ));
+
+    // A titled window whose title names no document cannot be confirmed.
+    let mut unnamed = context("wps.exe", None);
+    unnamed.app.as_mut().unwrap().name = Some("WPS Office".into());
+    unnamed.app.as_mut().unwrap().window_title = Some("无标题".into());
+    assert!(!wps_document_matches(
+        &unnamed,
+        r"C:\docs\notes.docx",
+        "",
+        "notes.docx"
+    ));
+}
+
+#[test]
+fn attached_wps_editor_markers_do_not_refuse_the_focused_document() {
+    let mut writer = context("wps.exe", None);
+    writer.app.as_mut().unwrap().name = Some("WPS Office".into());
+    for title in [
+        "notes.docx[兼容模式] - WPS Office",
+        "notes.docx*(只读) - WPS Office",
+        "●notes.docx - WPS Office",
+        "notes.docx[兼容模式]",
+    ] {
+        writer.app.as_mut().unwrap().window_title = Some(title.into());
+        assert!(
+            wps_document_matches(&writer, r"C:\docs\notes.docx", "", "notes.docx"),
+            "{title}"
+        );
+    }
+}
+
+#[test]
+fn a_decorated_wps_path_or_url_title_keys_its_document_location() {
+    let mut writer = context("wps.exe", None);
+    writer.app.as_mut().unwrap().name = Some("WPS Office".into());
+    for title in [
+        r"C:\docs\notes.docx* - WPS Office",
+        r"C:\docs\notes.docx [兼容模式] - WPS Office",
+        r"(C:\docs\notes.docx) - WPS Office",
+        r"C:\docs\notes.docx -WPS Office",
+    ] {
+        writer.app.as_mut().unwrap().window_title = Some(title.into());
+        assert!(
+            wps_document_matches(&writer, r"C:\docs\notes.docx", "", "notes.docx"),
+            "{title}"
+        );
+        assert!(
+            !wps_document_matches(&writer, r"C:\other\notes.docx", "", "notes.docx"),
+            "{title}"
+        );
+    }
+    let mut cloud = writer.clone();
+    cloud.app.as_mut().unwrap().window_title =
+        Some("https://example.sharepoint.com/sites/team/notes.docx [兼容模式] - WPS Office".into());
+    assert!(wps_document_matches(
+        &cloud,
+        "https://example.sharepoint.com/sites/team/notes.docx",
+        "",
+        "notes.docx"
+    ));
+}
+
+#[test]
+fn a_bare_path_title_with_a_dash_in_its_name_keeps_the_whole_path() {
+    let mut writer = context("wps.exe", None);
+    writer.app.as_mut().unwrap().name = Some("WPS Office".into());
+    writer.app.as_mut().unwrap().window_title = Some(r"C:\docs\report - final.docx".into());
+    assert!(wps_document_matches(
+        &writer,
+        r"C:\docs\report - final.docx",
+        "",
+        "report - final.docx"
+    ));
+    assert!(!wps_document_matches(
+        &writer,
+        r"C:\docs\report.docx",
+        "",
+        "report.docx"
+    ));
+
+    let mut url = context("wps.exe", None);
+    url.app.as_mut().unwrap().window_title =
+        Some("https://example.sharepoint.com/sites/team/notes - final.docx".into());
+    assert!(wps_document_matches(
+        &url,
+        "https://example.sharepoint.com/sites/team/notes - final.docx",
+        "",
+        "notes - final.docx"
+    ));
+}
+
+#[test]
 fn a_position_read_refuses_another_wps_document() {
     let backend = FakeBackend::with(writer_snapshot());
     let provider = WpsPositionProvider::with_backends(backend, Arc::new(FakePdf::default()));

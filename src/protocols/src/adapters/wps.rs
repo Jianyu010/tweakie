@@ -524,7 +524,7 @@ fn module_in_value(value: &str) -> Option<WpsApp> {
         return Some(app);
     }
     let mut end = value.len();
-    while let Some(index) = value[..end].rfind(" - ") {
+    while let Some(index) = value[..end].rfind(" -") {
         if let Some(app) = module_of_name(value[..index].trim()) {
             return Some(app);
         }
@@ -679,7 +679,7 @@ pub(crate) fn focused_document_name(context: &ReaderContext) -> Option<String> {
     // over a shorter prefix, and an unnamed unsaved document still yields its title prefix.
     let mut fallback = None;
     let mut end = title.len();
-    while let Some(index) = title[..end].rfind(" - ") {
+    while let Some(index) = title[..end].rfind(" -") {
         let head = title[..index].trim();
         let name = document_file_name(head);
         if !name.is_empty() {
@@ -693,8 +693,9 @@ pub(crate) fn focused_document_name(context: &ReaderContext) -> Option<String> {
     fallback
 }
 
-/// Whether the active WPS document is the one the focused window shows. A context that names no
-/// document cannot contradict the document and passes.
+/// Whether the active WPS document is the one the focused window shows. A context with no
+/// document path, URL or window title cannot contradict the document and passes; a titled WPS
+/// window whose title names no document cannot be confirmed and is refused.
 pub(crate) fn wps_document_matches(
     context: &ReaderContext,
     full_name: &str,
@@ -709,12 +710,20 @@ pub(crate) fn wps_document_matches(
     ) {
         return focused_location == live_location;
     }
+    let untitled = || {
+        context
+            .app
+            .as_ref()
+            .and_then(|app| app.window_title.as_deref())
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+    };
     let Some(focused) = focused_document_name(context) else {
-        return true;
+        return untitled();
     };
     let focused = normalize_document_name(&focused);
     if focused.is_empty() {
-        return true;
+        return untitled();
     }
     let file_name = document_file_name(full_name);
     [name, file_name]
@@ -749,18 +758,25 @@ fn focused_document_location(context: &ReaderContext) -> Option<String> {
         title
             .strip_suffix(name)
             .and_then(|head| head.strip_suffix(" - ").or_else(|| head.strip_suffix(" -")))
-    }) && let Some(key) = location_key(head)
+    }) && let Some(key) = location_candidate_key(head)
+    {
+        return Some(key);
+    }
+    // A bare title that names a document file is the location itself, even when its own name
+    // contains the separator.
+    if module_of_name(title).is_some()
+        && let Some(key) = location_candidate_key(title)
     {
         return Some(key);
     }
     let mut end = title.len();
-    while let Some(index) = title[..end].rfind(" - ") {
-        if let Some(key) = location_key(title[..index].trim()) {
+    while let Some(index) = title[..end].rfind(" -") {
+        if let Some(key) = location_candidate_key(&title[..index]) {
             return Some(key);
         }
         end = index;
     }
-    location_key(title)
+    location_candidate_key(title)
 }
 
 /// The normalized full location of the COM snapshot: its `FullName`, or its rooted `Path` joined
@@ -790,6 +806,15 @@ fn location_key(value: &str) -> Option<String> {
         ));
     }
     local_path_key(value).map(|key| format!("p:{key}"))
+}
+
+/// The location key of a title-derived path or URL after removing editor markers and one outer
+/// bracket pair, so a decorated title still keys its real document.
+fn location_candidate_key(value: &str) -> Option<String> {
+    let trimmed = trim_editor_markers(value.trim().trim_matches('"'));
+    [trimmed, trim_editor_markers(unwrap_document_name(trimmed))]
+        .into_iter()
+        .find_map(location_key)
 }
 
 /// A comparable key for an absolute local path (drive, UNC or POSIX): separators unified and
@@ -830,19 +855,20 @@ fn same_document_name(focused: &str, document: &str) -> bool {
         })
 }
 
-/// The name without a leading dirty symbol (`● notes.docx`) or trailing dirty and status marker
-/// tokens and dirty stars (`notes.docx*`, `notes.docx [兼容模式]`, `notes.docx (只读)`,
-/// `notes.docx 已修改`). Only whole tokens count, so a real file name containing marker text and
-/// a distinct file such as `notes.docx backup.docx` are left unchanged.
+/// The name without a leading dirty symbol (`● notes.docx`, `●notes.docx`) or trailing dirty and
+/// status markers, attached or spaced (`notes.docx*`, `notes.docx [兼容模式]`,
+/// `notes.docx[兼容模式]`, `notes.docx (只读)`, `notes.docx 已修改`). Marker words and brackets
+/// count only as whole trailing tokens after a document name, so a real file name containing
+/// marker text and a distinct file such as `notes.docx backup.docx` are left unchanged.
 fn trim_editor_markers(name: &str) -> &str {
     let mut rest = name.trim();
-    while let Some(split) = rest.find(char::is_whitespace) {
-        if !is_dirty_symbol(&rest[..split]) {
+    while let Some(character) = rest.chars().next() {
+        if !is_dirty_symbol(character) {
             break;
         }
-        rest = rest[split..].trim_start();
+        rest = rest[character.len_utf8()..].trim_start();
     }
-    if is_dirty_symbol(rest) {
+    if rest.is_empty() {
         return "";
     }
     loop {
@@ -850,6 +876,13 @@ fn trim_editor_markers(name: &str) -> &str {
         if let Some(head) = trimmed.strip_suffix('*') {
             rest = head.trim_end();
             continue;
+        }
+        if let Some(head) = attached_bracket_head(trimmed) {
+            let head = head.trim_end();
+            if module_of_name(head).is_some() {
+                rest = head;
+                continue;
+            }
         }
         let Some(split) = trimmed.rfind(char::is_whitespace) else {
             break;
@@ -861,6 +894,23 @@ fn trim_editor_markers(name: &str) -> &str {
         rest = trimmed[..split].trim_end();
     }
     rest
+}
+
+/// The head before a bracketed or parenthesized group attached at the end (`notes.docx[兼容模式]`).
+fn attached_bracket_head(name: &str) -> Option<&str> {
+    for (open, close) in [('[', ']'), ('(', ')')] {
+        let Some(body) = name.strip_suffix(close) else {
+            continue;
+        };
+        let Some(index) = body.rfind(open) else {
+            continue;
+        };
+        let inner = &body[index + open.len_utf8()..];
+        if index > 0 && !inner.is_empty() && !inner.contains(open) {
+            return Some(&name[..index]);
+        }
+    }
+    None
 }
 
 fn unwrap_document_name(name: &str) -> &str {
@@ -879,8 +929,8 @@ fn unwrap_document_name(name: &str) -> &str {
     name
 }
 
-fn is_dirty_symbol(token: &str) -> bool {
-    matches!(token, "*" | "●" | "•")
+fn is_dirty_symbol(character: char) -> bool {
+    matches!(character, '*' | '●' | '•')
 }
 
 /// A trailing status token: a dirty marker from [`crate::readers::DIRTY_MARKERS`] or a bracketed
