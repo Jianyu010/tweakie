@@ -732,6 +732,9 @@ fn attached_parenthesized_markers_keep_the_module_and_whole_title() {
     for (title, app) in [
         ("deck.pptx(只读) - WPS Office", WpsApp::Presentation),
         ("budget.xlsx(只读) - WPS Office", WpsApp::Spreadsheet),
+        ("deck.pptx*(只读) - WPS Office", WpsApp::Presentation),
+        ("budget.xlsx*(只读)", WpsApp::Spreadsheet),
+        ("工作簿1*(只读)", WpsApp::Spreadsheet),
         ("notes.docx*(只读)", WpsApp::Writer),
     ] {
         let mut document = context("wps.exe", None);

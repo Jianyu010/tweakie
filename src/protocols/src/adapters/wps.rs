@@ -559,19 +559,18 @@ fn document_file_name(value: &str) -> &str {
 /// A name without trailing editor markers (`[兼容模式]`, `(只读)`, `*`), so its extension is
 /// still found.
 fn strip_document_markers(name: &str) -> &str {
-    let mut name = name.trim().trim_end_matches('*').trim_end();
+    let mut name = name.trim();
     loop {
         let trimmed = name.trim_end().trim_end_matches('*').trim_end();
         let Some(head) = attached_bracket_head(trimmed) else {
-            break;
+            return trimmed;
         };
         let head = head.trim_end();
         if head.is_empty() {
-            break;
+            return trimmed;
         }
         name = head;
     }
-    name
 }
 
 fn module_of_file_name(name: &str) -> Option<WpsApp> {
