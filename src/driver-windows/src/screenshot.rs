@@ -8,8 +8,9 @@
 //! frame, so one capture yields both images (ADR-0003).
 //!
 //! Tweakie's own windows are marked `WDA_EXCLUDEFROMCAPTURE` before the capture. Since the
-//! capture runs at submit, with the panel possibly in front (#605), any visible own window that
-//! cannot be excluded (Windows before 10 2004) fails the capture: the panel is never captured.
+//! capture runs at submit, with the panel possibly in front (#605), any visible own window with
+//! pixels that cannot be excluded (Windows before 10 2004) fails the capture: the panel is never
+//! captured. A visible helper window with no area draws nothing and needs no affinity (#633).
 //!
 //! Hardware D3D11 comes first with a WARP fallback. `E_ACCESSDENIED` is a real permission block and
 //! maps to `PermissionDenied`; every other failure is an `Os` note with a short message.
@@ -176,8 +177,9 @@ fn ensure_winrt() {
     }
 }
 
-/// Hide Tweakie's own top-level windows from capture. Fails when a visible own window cannot be
-/// excluded (Windows before 10 2004), so the capture does not include the panel (#605).
+/// Hide Tweakie's own top-level windows from capture. Fails when a visible own window with
+/// capture area cannot be excluded (Windows before 10 2004), so the capture does not include the
+/// panel (#605).
 fn exclude_own_windows() -> Result<()> {
     let mut excluded = true;
     // SAFETY: the callback only reads window state and sets a display affinity on our own windows;
@@ -197,11 +199,27 @@ fn exclude_own_windows() -> Result<()> {
     Ok(())
 }
 
+/// Whether a window can put pixels into a capture: it must be visible and have a non-empty
+/// rectangle. Windows rejects the affinity for some visible helper windows with no area — the
+/// console host's `PseudoConsoleWindow` is `WS_VISIBLE` at 0×0 — and such a window draws
+/// nothing, so it must not fail the exclusion of Tweakie's real windows (#633).
+fn draws_in_capture(visible: bool, rect: &RECT) -> bool {
+    visible && rect.right > rect.left && rect.bottom > rect.top
+}
+
 unsafe extern "system" fn exclude_window(window: HWND, excluded: LPARAM) -> BOOL {
     let mut pid = 0u32;
     // SAFETY: `pid` is a valid out-pointer.
     unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
-    if pid == std::process::id() && unsafe { IsWindowVisible(window) }.as_bool() {
+    if pid != std::process::id() {
+        return TRUE;
+    }
+    // SAFETY: plain state queries on a handle from EnumWindows. A rectangle that cannot be read
+    // does not describe a window that can draw.
+    let visible = unsafe { IsWindowVisible(window) }.as_bool();
+    let mut rect = RECT::default();
+    let readable = unsafe { GetWindowRect(window, &mut rect) }.is_ok();
+    if readable && draws_in_capture(visible, &rect) {
         // SAFETY: `excluded` points to the caller's live bool; older Windows builds do not
         // support this affinity.
         if unsafe { SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE) }.is_err() {
@@ -1245,6 +1263,78 @@ mod tests {
         let image = RgbImage::new(200, 100);
         assert!(optional_crop(&image, Some(request)).is_some());
         assert!(optional_crop(&image, None).is_none());
+    }
+
+    #[test]
+    fn a_visible_window_without_area_needs_no_exclusion() {
+        assert!(!draws_in_capture(
+            true,
+            &RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            }
+        ));
+        assert!(!draws_in_capture(
+            true,
+            &RECT {
+                left: 10,
+                top: 10,
+                right: 10,
+                bottom: 40,
+            }
+        ));
+        assert!(!draws_in_capture(
+            false,
+            &RECT {
+                left: 0,
+                top: 0,
+                right: 100,
+                bottom: 50,
+            }
+        ));
+        assert!(draws_in_capture(
+            true,
+            &RECT {
+                left: -20,
+                top: 0,
+                right: 100,
+                bottom: 50,
+            }
+        ));
+    }
+
+    #[test]
+    fn a_visible_zero_area_own_window_is_skipped_by_the_exclusion() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP, WS_VISIBLE,
+        };
+        use windows::core::w;
+        // SAFETY: a 0×0 popup of the system `STATIC` class, destroyed before the test returns.
+        unsafe {
+            let window = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("own helper window");
+            let visible = IsWindowVisible(window).as_bool();
+            let mut rect = RECT::default();
+            let readable = GetWindowRect(window, &mut rect).is_ok();
+            let _ = DestroyWindow(window);
+            assert!(visible && readable);
+            assert!(!draws_in_capture(visible, &rect));
+        }
     }
 
     #[test]
