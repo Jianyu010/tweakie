@@ -556,18 +556,20 @@ fn document_file_name(value: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path).trim()
 }
 
-/// A name without trailing editor markers (`[兼容模式]`, `*`), so its extension is still found.
+/// A name without trailing editor markers (`[兼容模式]`, `(只读)`, `*`), so its extension is
+/// still found.
 fn strip_document_markers(name: &str) -> &str {
     let mut name = name.trim().trim_end_matches('*').trim_end();
-    while name.ends_with(']') {
-        let Some(open) = name.rfind('[') else {
+    loop {
+        let trimmed = name.trim_end().trim_end_matches('*').trim_end();
+        let Some(head) = attached_bracket_head(trimmed) else {
             break;
         };
-        let before = name[..open].trim_end();
-        if before.is_empty() || name[open + 1..name.len() - 1].contains('[') {
+        let head = head.trim_end();
+        if head.is_empty() {
             break;
         }
-        name = before.trim_end_matches('*').trim_end();
+        name = head;
     }
     name
 }
@@ -847,6 +849,10 @@ fn normalize_document_name(name: &str) -> String {
 /// Only whole tokens count, so `notes.docx backup.docx` and a real file name containing marker
 /// text never match here.
 fn same_document_name(focused: &str, document: &str) -> bool {
+    // An exact name always wins, so a real file name that looks like a marker is not trimmed.
+    if focused == document || unwrap_document_name(focused) == document {
+        return true;
+    }
     [focused, unwrap_document_name(focused)]
         .into_iter()
         .any(|candidate| {

@@ -728,6 +728,51 @@ fn attached_wps_editor_markers_do_not_refuse_the_focused_document() {
 }
 
 #[test]
+fn attached_parenthesized_markers_keep_the_module_and_whole_title() {
+    for (title, app) in [
+        ("deck.pptx(只读) - WPS Office", WpsApp::Presentation),
+        ("budget.xlsx(只读) - WPS Office", WpsApp::Spreadsheet),
+        ("notes.docx*(只读)", WpsApp::Writer),
+    ] {
+        let mut document = context("wps.exe", None);
+        document.app.as_mut().unwrap().name = Some("WPS Office".into());
+        document.app.as_mut().unwrap().window_title = Some(title.into());
+        assert_eq!(wps_app(&document), Some(app), "{title}");
+    }
+
+    let mut titled = context("wps.exe", None);
+    titled.app.as_mut().unwrap().name = Some("WPS Office".into());
+    titled.app.as_mut().unwrap().window_title = Some(r"C:\docs\report - final.docx(只读)".into());
+    assert!(wps_document_matches(
+        &titled,
+        r"C:\docs\report - final.docx",
+        "",
+        "report - final.docx"
+    ));
+    assert!(!wps_document_matches(
+        &titled,
+        r"C:\docs\report.docx",
+        "",
+        "report.docx"
+    ));
+}
+
+#[test]
+fn a_real_document_name_starting_with_a_bullet_still_matches() {
+    let mut writer = context("wps.exe", None);
+    writer.app.as_mut().unwrap().name = Some("WPS Office".into());
+    for name in ["• Review.docx", "● Notes.docx"] {
+        writer.app.as_mut().unwrap().window_title = Some(format!("{name} - WPS Office"));
+        let full = format!(r"C:\docs\{name}");
+        assert!(wps_document_matches(&writer, &full, "", name), "{name}");
+        assert!(
+            !wps_document_matches(&writer, r"C:\docs\report.docx", "", "report.docx"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn a_decorated_wps_path_or_url_title_keys_its_document_location() {
     let mut writer = context("wps.exe", None);
     writer.app.as_mut().unwrap().name = Some("WPS Office".into());
