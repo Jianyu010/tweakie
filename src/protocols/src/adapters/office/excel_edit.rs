@@ -35,7 +35,7 @@ use contracts::{Issue, IssueKind};
 use super::super::live::{WritePermit, fresh_guards, run_bounded_write};
 use super::com::ComBackend;
 use super::content::{MAX_EXCEL_CELL_CHARS, MAX_EXCEL_RANGE_CELLS};
-use super::excel_formula::{enters_as_formula, formula_references, is_safe_formula};
+use super::excel_formula::{enters_as_formula, formula_references, has_cycle, is_safe_formula};
 use super::{OfficeApp, office_app};
 use crate::readers::ReaderContext;
 
@@ -706,24 +706,7 @@ pub(super) fn formula_circular(value: &str, bounds: (u32, u32, u32, u32)) -> boo
     }
     // Kahn's algorithm: a cell that keeps a non-zero indegree once every source cell is peeled
     // off lies on a cycle.
-    let mut indegree = vec![0usize; edges.len()];
-    for targets in &edges {
-        for &to in targets {
-            indegree[to] += 1;
-        }
-    }
-    let mut ready: Vec<usize> = (0..edges.len()).filter(|&i| indegree[i] == 0).collect();
-    let mut removed = 0;
-    while let Some(cell) = ready.pop() {
-        removed += 1;
-        for &to in &edges[cell] {
-            indegree[to] -= 1;
-            if indegree[to] == 0 {
-                ready.push(to);
-            }
-        }
-    }
-    removed < edges.len()
+    has_cycle(&edges)
 }
 
 /// The prefix that makes a typed entry store `value` as literal text. Excel parses a leading

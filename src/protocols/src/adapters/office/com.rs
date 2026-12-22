@@ -47,7 +47,7 @@ mod binding {
         ExcelRoundTrip, ExcelUndo, ExcelUndoOutcome, ExcelUndoReceipt, entry_text, literal_prefix,
     };
     use super::super::excel_formula::{
-        enters_as_formula, normalize_formula, rectangles_intersect, shifted_references,
+        enters_as_formula, has_cycle, normalize_formula, rectangles_intersect, shifted_references,
     };
     use super::super::{
         OfficeApp, OfficeBackend, OfficeSnapshot, bounded_count, counted, same_path,
@@ -910,6 +910,18 @@ mod binding {
         let formula_before = cell_formula(&state.sheet_object, edit.row, edit.col)
             .unwrap_or(None)
             .map(|formula| normalize_formula(&formula));
+        // A formula may point at an existing cell that already depends on this one, which Excel
+        // rejects with a circular-reference modal. This probe makes COM calls, so it runs before
+        // the selection work and the final readiness checks that guard the keys.
+        if dependents_circular(
+            &state.sheet_object,
+            (edit.row, edit.col, edit.row, edit.col),
+            &edit.replacement,
+            deadline,
+            cancel,
+        )? {
+            return Ok(refused(ExcelEditReason::CircularReference));
+        }
         // Typing reaches the foreground window's focused control, so Excel must be in front with
         // its grid focused. A user-granted write may bring it forward from Tweakie's own panel.
         match typing_ready(state.window, edit.user_initiated) {
@@ -947,16 +959,6 @@ mod binding {
                 restore_selection(previous.as_ref());
                 return Ok(refused(ExcelEditReason::GridNotFocused));
             }
-        }
-        // A formula may point at an existing cell that already depends on this one, which
-        // Excel rejects with a circular-reference modal.
-        if dependents_circular(
-            &state.sheet_object,
-            (edit.row, edit.col, edit.row, edit.col),
-            &edit.replacement,
-        ) {
-            restore_selection(previous.as_ref());
-            return Ok(refused(ExcelEditReason::CircularReference));
         }
         // The one side-effecting step: a native entry of the value, committed as a single Excel
         // edit so one Ctrl+Z takes it back.
@@ -1366,72 +1368,140 @@ mod binding {
         ExcelRangeFillOutcome::Refused(ExcelEditRefusal::new(reason))
     }
 
-    /// The cells that depend, directly or indirectly, on `bounds` on the active sheet. An
-    /// unavailable or unreadable dependency property returns `None` so a formula edit is not
-    /// blocked where Excel offers no dependency data; an empty list means no dependents.
-    fn sheet_dependents(
+    /// One rectangle in absolute 1-based sheet bounds.
+    type ExcelRect = (u32, u32, u32, u32);
+
+    /// The most areas one dependency property result may hold before the formula-cycle check
+    /// treats the answer as unavailable.
+    const MAX_DEPENDENCY_AREAS: i32 = 64;
+
+    /// The most dependency answers one formula-cycle check may read while resolving references
+    /// that touch existing dependents.
+    const MAX_DEPENDENCY_QUERIES: usize = 64;
+
+    /// The areas of the `Dependents` or `Precedents` range property for `bounds` on the active
+    /// sheet. An unavailable or oversized answer returns `None` so the extra check stays best
+    /// effort where Excel exposes no dependency data; an empty list means no areas.
+    fn sheet_dependency_areas(
         sheet: &Object,
         bounds: (u32, u32, u32, u32),
-    ) -> Option<Vec<(u32, u32, u32, u32)>> {
-        let target = sheet
-            .call_text_object("Range", &range_address(bounds))
-            .ok()?;
-        let dependents = target.object("Dependents").ok()?;
-        let areas = dependents.object("Areas").ok()?;
-        let count = areas.integer("Count").ok()?;
+        property: &str,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<Vec<ExcelRect>>, Issue> {
+        check(deadline, cancel)?;
+        let Ok(target) = sheet.call_text_object("Range", &range_address(bounds)) else {
+            return Ok(None);
+        };
+        let Ok(relation) = target.object(property) else {
+            return Ok(None);
+        };
+        let Ok(areas) = relation.object("Areas") else {
+            return Ok(None);
+        };
+        let Ok(count) = areas.integer("Count") else {
+            return Ok(None);
+        };
         if count <= 0 {
-            return Some(Vec::new());
+            return Ok(Some(Vec::new()));
+        }
+        if count > MAX_DEPENDENCY_AREAS {
+            return Ok(None);
         }
         let mut rectangles = Vec::with_capacity(count as usize);
         for index in 1..=count {
-            let area = areas.call_object("Item", index).ok()?;
-            rectangles.push(excel_bounds(&area).ok()?);
+            check(deadline, cancel)?;
+            let Ok(area) = areas.call_object("Item", index) else {
+                return Ok(None);
+            };
+            let Ok(bounds) = excel_bounds(&area) else {
+                return Ok(None);
+            };
+            rectangles.push(bounds);
         }
-        Some(rectangles)
+        Ok(Some(rectangles))
     }
 
-    /// Whether a formula edit would form a circular reference through a formula already on the
-    /// sheet: a cell that depends on one of the target cells must not be referenced by the
-    /// formula entered into that cell. Cycles inside the filled rectangle are refused earlier.
-    fn dependents_circular(sheet: &Object, bounds: (u32, u32, u32, u32), value: &str) -> bool {
+    /// Whether entering `value` into every cell of `bounds` would close a dependency cycle
+    /// through a formula already on the sheet. Cycles inside the rectangle are checked purely
+    /// earlier; here the new references are combined with Excel's own dependency information:
+    /// the whole rectangle's dependents are read first, and only when a new reference touches one
+    /// is that reference's precedents resolved to the filled cells it depends on, forming a
+    /// graph over the filled cells whose cycle is the circular reference Excel would reject.
+    /// Unreadable or oversized dependency data skips the check, except once a touch is seen,
+    /// where it refuses conservatively so Excel's modal is not reached.
+    fn dependents_circular(
+        sheet: &Object,
+        bounds: (u32, u32, u32, u32),
+        value: &str,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<bool, Issue> {
         if !enters_as_formula(value) {
-            return false;
+            return Ok(false);
         }
         let (top, left, bottom, right) = bounds;
-        let references_for = |row: u32, col: u32| {
-            shifted_references(value, i64::from(row - top), i64::from(col - left))
-        };
-        let Some(dependents) = sheet_dependents(sheet, bounds) else {
-            return false;
-        };
-        let mut touches = false;
-        'outer: for row in top..=bottom {
-            for col in left..=right {
-                if rectangles_intersect(&references_for(row, col), &dependents) {
-                    touches = true;
-                    break 'outer;
-                }
-            }
-        }
-        if !touches {
-            return false;
-        }
-        if top == bottom && left == right {
-            return true;
-        }
-        // A dependent of the rectangle may depend on a different filled cell; confirm at least
-        // one filled cell references a dependent of that same cell.
+        let mut cells = Vec::new();
         for row in top..=bottom {
             for col in left..=right {
-                let Some(cell_dependents) = sheet_dependents(sheet, (row, col, row, col)) else {
-                    continue;
-                };
-                if rectangles_intersect(&references_for(row, col), &cell_dependents) {
-                    return true;
-                }
+                cells.push((row, col));
             }
         }
-        false
+        let references: Vec<Vec<(u32, u32, u32, u32)>> = cells
+            .iter()
+            .map(|&(row, col)| {
+                shifted_references(value, i64::from(row - top), i64::from(col - left))
+            })
+            .collect();
+        if references.iter().all(Vec::is_empty) {
+            return Ok(false);
+        }
+        let reached = |rectangles: &[(u32, u32, u32, u32)]| -> Vec<usize> {
+            cells
+                .iter()
+                .enumerate()
+                .filter(|&(_, &(row, col))| {
+                    rectangles
+                        .iter()
+                        .any(|&(r1, c1, r2, c2)| row >= r1 && row <= r2 && col >= c1 && col <= c2)
+                })
+                .map(|(index, _)| index)
+                .collect()
+        };
+        let mut edges = vec![Vec::new(); cells.len()];
+        for (from, references) in references.iter().enumerate() {
+            for reference in references {
+                edges[from].extend(reached(std::slice::from_ref(reference)));
+            }
+        }
+        let Some(dependents) =
+            sheet_dependency_areas(sheet, bounds, "Dependents", deadline, cancel)?
+        else {
+            return Ok(has_cycle(&edges));
+        };
+        let mut queries = 0usize;
+        for (from, references) in references.iter().enumerate() {
+            for reference in references {
+                if !rectangles_intersect(std::slice::from_ref(reference), &dependents) {
+                    continue;
+                }
+                if queries >= MAX_DEPENDENCY_QUERIES {
+                    return Ok(true);
+                }
+                queries += 1;
+                let Some(precedents) =
+                    sheet_dependency_areas(sheet, *reference, "Precedents", deadline, cancel)?
+                else {
+                    return Ok(true);
+                };
+                let targets = reached(&precedents);
+                if targets.is_empty() {
+                    return Ok(true);
+                }
+                edges[from].extend(targets);
+            }
+        }
+        Ok(has_cycle(&edges))
     }
 
     /// The tool-facing range fill. Every cell must still be empty and the rectangle must still
@@ -1493,6 +1563,18 @@ mod binding {
         if excel_ime_composing(application) {
             return Ok(range_refused(ExcelEditReason::ImeComposing));
         }
+        // A formula may point at an existing cell that already depends on a filled cell, which
+        // Excel rejects with a circular-reference modal. This probe makes COM calls, so it runs
+        // before the selection work and the final readiness checks that guard the keys.
+        if dependents_circular(
+            &state.sheet_object,
+            fill.bounds,
+            &fill.replacement,
+            deadline,
+            cancel,
+        )? {
+            return Ok(range_refused(ExcelEditReason::CircularReference));
+        }
         let (top, left, bottom, right) = fill.bounds;
         let focus_before = foreground();
         let previous = application.object("Selection").ok();
@@ -1533,12 +1615,6 @@ mod binding {
                 restore_selection(previous.as_ref());
                 return Ok(range_refused(ExcelEditReason::GridNotFocused));
             }
-        }
-        // A formula may point at an existing cell that already depends on a filled cell, which
-        // Excel rejects with a circular-reference modal.
-        if dependents_circular(&state.sheet_object, fill.bounds, &fill.replacement) {
-            restore_selection(previous.as_ref());
-            return Ok(range_refused(ExcelEditReason::CircularReference));
         }
         // One typed entry committed into the selected rectangle: one Excel edit, one undo step.
         if !enter_value(&fill.replacement) {

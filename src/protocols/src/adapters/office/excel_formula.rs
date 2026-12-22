@@ -120,6 +120,28 @@ pub(super) fn rectangles_intersect(
     })
 }
 
+/// Whether a directed graph has a cycle. `edges[from]` lists the nodes it points to.
+pub(super) fn has_cycle(edges: &[Vec<usize>]) -> bool {
+    let mut indegree = vec![0usize; edges.len()];
+    for targets in edges {
+        for &to in targets {
+            indegree[to] += 1;
+        }
+    }
+    let mut ready: Vec<usize> = (0..edges.len()).filter(|&i| indegree[i] == 0).collect();
+    let mut removed = 0;
+    while let Some(node) = ready.pop() {
+        removed += 1;
+        for &to in &edges[node] {
+            indegree[to] -= 1;
+            if indegree[to] == 0 {
+                ready.push(to);
+            }
+        }
+    }
+    removed < edges.len()
+}
+
 /// Uppercase and drop whitespace so a read-back formula and the proposed one compare equal.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn normalize_formula(value: &str) -> String {
@@ -564,6 +586,17 @@ mod tests {
     #[test]
     fn a_read_back_formula_compares_without_case_or_spacing() {
         assert_eq!(normalize_formula("= sum( a1 : b2 ) + 1"), "=SUM(A1:B2)+1");
+    }
+
+    #[test]
+    fn has_cycle_finds_cycles_in_a_dependency_graph() {
+        assert!(!has_cycle(&[]));
+        assert!(!has_cycle(&[vec![1], vec![]]));
+        assert!(has_cycle(&[vec![0]]));
+        assert!(has_cycle(&[vec![1], vec![0]]));
+        // A path into a target cell that does not lead back is not a cycle.
+        assert!(!has_cycle(&[vec![1], vec![2], vec![]]));
+        assert!(has_cycle(&[vec![1], vec![2], vec![0]]));
     }
 
     #[test]
