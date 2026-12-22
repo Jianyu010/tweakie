@@ -1,0 +1,31 @@
+id = "spreadsheet-range-fill"
+title = "An accepted ask fills an empty spreadsheet range in one typed commit and one undo restores it"
+tier = "weekly"
+status = "documented"
+differs_by = "state"
+platforms = ["windows"]
+backends = ["anthropic-api"]
+budget_minutes = 5
+notes = """
+Ask "Fill the empty block C3:D6 with 'pending'" over an open Excel workbook. The model reads the
+range with `content.read` (`target = "range"`, `range = "C3:D6"`), receives the range descriptor
+node with its version and `replace` action, and answers with `content.edit` in apply mode against
+that descriptor ref. The answer must show an authorization card first, and only after it is
+accepted may the rectangle be filled. The fill applies only when every cell in the rectangle is
+empty, the echoed range version still matches, no cell in the rectangle has a data-validation
+rule, the workbook is writable and the active sheet and bounds still match; otherwise it is
+refused without writing. The stored rectangle is selected and one value is typed and committed
+with Ctrl+Enter, which fills the whole selection in one Excel edit; each cell is read back and one
+Ctrl+Z restores all of them. The previous selection is restored after the fill. The receipt names
+the sheet, bounds, cell count, read-back verification and one undo step. The runner cannot drive
+a tool round yet (the same blocker as `agent-loop-tool`), so the case is recorded but not yet
+replayable. Unblocks with the runner's tool-round support; then assert that an empty range fills
+through one card and one undo, that a range with any non-empty cell or validation rule is refused
+before typing, that a stale or moved range version is refused as a conflict, that a read-only or
+protected workbook never offers the action, that a descriptor ref from another workbook or sheet
+is refused, and that a continuation read of the range does not repeat the descriptor. The case
+is Windows only until the spreadsheet content channel has a macOS implementation.
+"""
+
+[setup]
+recent_activity = false

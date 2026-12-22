@@ -78,6 +78,8 @@ pub enum ContentKind {
     Paragraph,
     Table,
     Cell,
+    /// A rectangle of cells as one target, even when every cell in it is empty.
+    Range,
     Slide,
     Message,
     Thread,
@@ -96,6 +98,7 @@ impl ContentKind {
             Self::Paragraph => "paragraph",
             Self::Table => "table",
             Self::Cell => "cell",
+            Self::Range => "range",
             Self::Slide => "slide",
             Self::Message => "message",
             Self::Thread => "thread",
@@ -118,6 +121,8 @@ pub enum ContentTarget {
     /// The whole region a grid workspace reports holding content, such as a spreadsheet's used
     /// range. Word-like workspaces have no region target.
     Region,
+    /// A rectangle a spreadsheet read names in the request's own `range` argument.
+    Range,
 }
 
 impl ContentTarget {
@@ -127,6 +132,7 @@ impl ContentTarget {
             Self::Paragraph => "paragraph",
             Self::Page => "page",
             Self::Region => "region",
+            Self::Range => "range",
         }
     }
 
@@ -136,6 +142,7 @@ impl ContentTarget {
             "paragraph" => Some(Self::Paragraph),
             "page" => Some(Self::Page),
             "region" => Some(Self::Region),
+            "range" => Some(Self::Range),
             _ => None,
         }
     }
@@ -530,6 +537,7 @@ mod tests {
             ContentKind::Paragraph,
             ContentKind::Table,
             ContentKind::Cell,
+            ContentKind::Range,
             ContentKind::Slide,
             ContentKind::Message,
             ContentKind::Thread,

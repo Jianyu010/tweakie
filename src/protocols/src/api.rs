@@ -14,10 +14,12 @@ pub use crate::adapters::office::{
     ExcelContentEdit, ExcelContentRead, ExcelContentReader, ExcelContentResult,
     ExcelContentRoundTrip, ExcelEdit, ExcelEditEffects, ExcelEditOutcome, ExcelEditReason,
     ExcelEditReceipt, ExcelEditRefusal, ExcelEditor, ExcelFillOutcome, ExcelFillReceipt,
-    ExcelFillRoundTrip, ExcelRegionFill, ExcelRoundTrip, ExcelTarget, ExcelUndo, ExcelUndoOutcome,
-    ExcelUndoReceipt, ExcelWorkspaceRead, ExcelWorkspaceReader, MAX_EXCEL_CELL_CHARS,
-    MAX_EXCEL_CELL_NODES, MAX_EXCEL_FILL_CELLS, OFFICE_COM_TIMEOUT, OFFICE_DIRTY_SOURCE,
-    OfficePositionProvider, excel_cursor, excel_ref,
+    ExcelFillRoundTrip, ExcelRangeFill, ExcelRangeFillOutcome, ExcelRangeFillReceipt,
+    ExcelRegionFill, ExcelRoundTrip, ExcelTarget, ExcelUndo, ExcelUndoOutcome, ExcelUndoReceipt,
+    ExcelWorkspaceRead, ExcelWorkspaceReader, MAX_EXCEL_CELL_CHARS, MAX_EXCEL_CELL_NODES,
+    MAX_EXCEL_FILL_CELLS, MAX_EXCEL_RANGE_CELLS, OFFICE_COM_TIMEOUT, OFFICE_DIRTY_SOURCE,
+    OfficePositionProvider, excel_cursor, excel_range_cell_ref, excel_range_cursor,
+    excel_range_ref, excel_ref,
 };
 pub use crate::adapters::word_live::content::{
     MAX_CONTENT_NODE_CHARS, WordBody, WordBodyRead, WordContentApplied, WordContentApply,

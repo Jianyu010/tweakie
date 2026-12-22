@@ -777,6 +777,7 @@ fn excel_gate(args: Vec<String>) -> ExitCode {
             None,
             None,
             None,
+            None,
             &cancel,
         ) {
             Ok(read) => read,
@@ -804,15 +805,27 @@ fn excel_gate(args: Vec<String>) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let Some(cell) = result.nodes.first().cloned() else {
-            println!("excel gate: the selection page held no cell");
+        let Some(cell) = result
+            .nodes
+            .iter()
+            .find(|node| node.kind == contracts::ContentKind::Cell)
+            .cloned()
+        else {
+            println!(
+                "excel gate: the selection has no non-empty cell (run {run}); select a cell with \
+                 text and rerun"
+            );
             return ExitCode::FAILURE;
         };
         if run == 1 {
+            let cells = result
+                .nodes
+                .iter()
+                .filter(|node| node.kind == contracts::ContentKind::Cell)
+                .count();
             println!(
-                "excel gate: selection of {} non-empty cells, bounds rows {}..{} columns {}..{}, \
-                 redacted={}, dirty={}",
-                result.nodes.len(),
+                "excel gate: selection of {cells} non-empty cells, bounds rows {}..{} columns \
+                 {}..{}, redacted={}, dirty={}",
                 result.bounds.0,
                 result.bounds.2,
                 result.bounds.1,
@@ -1638,11 +1651,13 @@ impl ContentReadPort for ProposalContent {
         let target = match request.target {
             Some(ContentTarget::Selection) => Some(ExcelTarget::Selection),
             Some(ContentTarget::Region) => Some(ExcelTarget::Region),
+            Some(ContentTarget::Range) => Some(ExcelTarget::Range),
             Some(ContentTarget::Paragraph | ContentTarget::Page) | None => None,
         };
         match self.reader.read(
             &self.context,
             target,
+            request.range.as_deref(),
             request
                 .reference
                 .as_ref()
@@ -1723,6 +1738,7 @@ fn excel_content_gate(apps: &[RunningApp], runs: usize) -> ExitCode {
             None,
             None,
             None,
+            None,
             &cancel,
         ) {
             Ok(read) => read,
@@ -1735,8 +1751,12 @@ fn excel_content_gate(apps: &[RunningApp], runs: usize) -> ExitCode {
             ExcelContentRead::Cells(result) => {
                 samples.push(started.elapsed());
                 if run == 1 {
-                    let chars: usize = result
+                    let cells: Vec<_> = result
                         .nodes
+                        .iter()
+                        .filter(|node| node.kind == contracts::ContentKind::Cell)
+                        .collect();
+                    let chars: usize = cells
                         .iter()
                         .filter_map(|node| node.text.as_deref())
                         .map(|text| text.chars().count())
@@ -1744,7 +1764,7 @@ fn excel_content_gate(apps: &[RunningApp], runs: usize) -> ExitCode {
                     println!(
                         "content gate: selection page of {} cells, {} chars, redacted={}, \
                          continues={}, dirty={}",
-                        result.nodes.len(),
+                        cells.len(),
                         chars,
                         result.redacted,
                         result.cursor.is_some(),
@@ -1775,7 +1795,7 @@ fn excel_content_gate(apps: &[RunningApp], runs: usize) -> ExitCode {
         }
     }
     let first = first.expect("the loop read at least once");
-    if first.nodes.len() > MAX_EXCEL_CELL_NODES {
+    if cell_node_count(&first.nodes) > MAX_EXCEL_CELL_NODES {
         println!("content gate: the selection page exceeded the node cap");
         return ExitCode::FAILURE;
     }
@@ -1784,15 +1804,18 @@ fn excel_content_gate(apps: &[RunningApp], runs: usize) -> ExitCode {
             &context,
             Some(ExcelTarget::Selection),
             None,
+            None,
             Some(&cursor),
             None,
             &cancel,
         ) {
-            Ok(ExcelContentRead::Cells(result)) if result.nodes.len() <= MAX_EXCEL_CELL_NODES => {
+            Ok(ExcelContentRead::Cells(result))
+                if cell_node_count(&result.nodes) <= MAX_EXCEL_CELL_NODES =>
+            {
                 println!(
                     "content gate: the cursor continued with {} cells; no whole target was \
                      returned",
-                    result.nodes.len()
+                    cell_node_count(&result.nodes)
                 );
             }
             Ok(other) => {
@@ -1810,11 +1833,18 @@ fn excel_content_gate(apps: &[RunningApp], runs: usize) -> ExitCode {
     } else {
         println!("content gate: the selection fits one page; no cursor was offered");
     }
-    if first.nodes.is_empty() {
+    if cell_node_count(&first.nodes) == 0 {
         println!("content gate: the first page scanned only empty cells; the ref case was skipped");
     } else {
-        let reference = first.nodes[0].reference.0.clone();
-        match reader.read(&context, None, Some(&reference), None, None, &cancel) {
+        let reference = first
+            .nodes
+            .iter()
+            .find(|node| node.kind == contracts::ContentKind::Cell)
+            .expect("a cell node was counted")
+            .reference
+            .0
+            .clone();
+        match reader.read(&context, None, None, Some(&reference), None, None, &cancel) {
             Ok(ExcelContentRead::Cells(result))
                 if result
                     .nodes
@@ -1840,7 +1870,11 @@ fn excel_content_gate(apps: &[RunningApp], runs: usize) -> ExitCode {
     // write, so the gate proves the read-only path: a proposal id and a bounded diff, no action,
     // and the cell's version unchanged afterwards. The receipt's text carries the cell's own
     // text and is never printed; only counts and flags leave this block.
-    if let Some(cell) = first.nodes.first() {
+    if let Some(cell) = first
+        .nodes
+        .iter()
+        .find(|node| node.kind == contracts::ContentKind::Cell)
+    {
         let tools = ContentTools::new(
             Arc::new(ProposalWorkspace),
             Arc::new(ProposalContent {
@@ -1900,7 +1934,7 @@ fn excel_content_gate(apps: &[RunningApp], runs: usize) -> ExitCode {
             return ExitCode::FAILURE;
         }
         let reference = cell.reference.0.clone();
-        match reader.read(&context, None, Some(&reference), None, None, &cancel) {
+        match reader.read(&context, None, None, Some(&reference), None, None, &cancel) {
             Ok(ExcelContentRead::Cells(after))
                 if after.nodes.first().is_some_and(|node| {
                     node.reference.0 == reference
@@ -1947,17 +1981,18 @@ fn excel_content_gate(apps: &[RunningApp], runs: usize) -> ExitCode {
         None,
         None,
         None,
+        None,
         &cancel,
     ) {
         Ok(ExcelContentRead::Cells(result)) => {
             samples.push(region_started.elapsed());
-            if result.nodes.len() > MAX_EXCEL_CELL_NODES {
+            let cells = cell_node_count(&result.nodes);
+            if cells > MAX_EXCEL_CELL_NODES {
                 println!("content gate: the used region page exceeded the node cap");
                 return ExitCode::FAILURE;
             }
             println!(
-                "content gate: used region page of {} cells, continues={}",
-                result.nodes.len(),
+                "content gate: used region page of {cells} cells, continues={}",
                 result.cursor.is_some()
             );
         }
@@ -1987,7 +2022,7 @@ fn excel_content_gate(apps: &[RunningApp], runs: usize) -> ExitCode {
             }),
             ..ReaderContext::default()
         };
-        match reader.read(&context, None, None, None, None, &cancel) {
+        match reader.read(&context, None, None, None, None, None, &cancel) {
             Ok(ExcelContentRead::NotExcel) => {
                 println!("content gate: a non-Excel app answers not-a-workspace")
             }
@@ -2010,6 +2045,14 @@ fn excel_content_gate(apps: &[RunningApp], runs: usize) -> ExitCode {
         millis(p95)
     );
     ExitCode::SUCCESS
+}
+
+/// Only cell nodes count against the cell cap; a range descriptor node rides beside them.
+fn cell_node_count(nodes: &[contracts::ContentNode]) -> usize {
+    nodes
+        .iter()
+        .filter(|node| node.kind == contracts::ContentKind::Cell)
+        .count()
 }
 
 /// A digest of the document id, not the id itself: the probe prints no document path or name.

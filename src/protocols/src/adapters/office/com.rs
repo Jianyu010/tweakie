@@ -36,15 +36,16 @@ mod binding {
     use crate::adapters::live::WritePermit;
 
     use super::super::content::{
-        ExcelContentBackend, ExcelContentSnapshot, ExcelTarget, cell_address, cell_version_hash,
-        scan_page,
+        ExcelCellSnapshot, ExcelContentBackend, ExcelContentSnapshot, ExcelTarget, cell_address,
+        cell_version_hash, range_address, range_hash, scan_page,
     };
     use super::super::excel_edit::{
         ExcelEdit, ExcelEditBackend, ExcelEditEffects, ExcelEditOutcome, ExcelEditReason,
         ExcelEditReceipt, ExcelEditRefusal, ExcelFillOutcome, ExcelFillReceipt, ExcelFillRoundTrip,
-        ExcelRegionFill, ExcelRoundTrip, ExcelUndo, ExcelUndoOutcome, ExcelUndoReceipt,
-        literal_prefix,
+        ExcelRangeFill, ExcelRangeFillOutcome, ExcelRangeFillReceipt, ExcelRegionFill,
+        ExcelRoundTrip, ExcelUndo, ExcelUndoOutcome, ExcelUndoReceipt, entry_text,
     };
+    use super::super::excel_formula::{enters_as_formula, normalize_formula};
     use super::super::{
         OfficeApp, OfficeBackend, OfficeSnapshot, bounded_count, counted, same_path,
         select_document, workbook_identity,
@@ -125,6 +126,7 @@ mod binding {
         fn read(
             &self,
             target: ExcelTarget,
+            requested_range: Option<(u32, u32, u32, u32)>,
             from: Option<(u32, u32)>,
             deadline: Option<Instant>,
             cancel: &Cancel,
@@ -213,6 +215,22 @@ mod binding {
                         format!("the used region could not be read: {}", error.message),
                     )
                 })?,
+                ExcelTarget::Range => {
+                    let Some(bounds) = requested_range else {
+                        return Err(Issue::new(
+                            IssueKind::Failed,
+                            "the range target needs a range such as C1:D5",
+                        ));
+                    };
+                    sheet
+                        .call_text_object("Range", &range_address(bounds))
+                        .map_err(|error| {
+                            Issue::new(
+                                IssueKind::Failed,
+                                format!("the range could not be read: {}", error.message),
+                            )
+                        })?
+                }
             };
             if range.object("Areas").is_err() {
                 return Err(Issue::new(
@@ -353,6 +371,22 @@ mod binding {
             };
             fill_inner(&application, fill, deadline, cancel, permit)
         }
+
+        fn fill_range(
+            &self,
+            fill: ExcelRangeFill,
+            deadline: Option<Instant>,
+            cancel: &Cancel,
+            permit: WritePermit,
+        ) -> Result<ExcelRangeFillOutcome, Issue> {
+            let _session = Session::enter("Office")?;
+            let Some(application) = attached_excel(deadline, cancel)? else {
+                return Ok(ExcelRangeFillOutcome::Refused(ExcelEditRefusal::new(
+                    ExcelEditReason::NoDocument,
+                )));
+            };
+            fill_range_inner(&application, fill, deadline, cancel, permit)
+        }
     }
 
     /// The workbook state a write re-checks, read from the active workbook in one pass.
@@ -383,6 +417,7 @@ mod binding {
     fn excel_write_state(
         application: &Object,
         target: ExcelTarget,
+        range_bounds: Option<(u32, u32, u32, u32)>,
     ) -> Result<ExcelWriteState, Issue> {
         let workbook = application.object("ActiveWorkbook").map_err(|error| {
             Issue::new(
@@ -427,6 +462,22 @@ mod binding {
                     format!("the used region could not be read: {}", error.message),
                 )
             })?,
+            ExcelTarget::Range => {
+                let Some(bounds) = range_bounds else {
+                    return Err(Issue::new(
+                        IssueKind::Failed,
+                        "the range target needs a range such as C1:D5",
+                    ));
+                };
+                sheet_object
+                    .call_text_object("Range", &range_address(bounds))
+                    .map_err(|error| {
+                        Issue::new(
+                            IssueKind::Failed,
+                            format!("the range could not be read: {}", error.message),
+                        )
+                    })?
+            }
         };
         single_area(&range)?;
         let bounds = excel_bounds(&range)?;
@@ -708,14 +759,15 @@ mod binding {
     }
 
     /// Enter `value` into the selected cell(s) as one native edit: Delete for an empty value,
-    /// otherwise the text committed with Ctrl+Enter. A formula-like value is typed with the
-    /// literal-text prefix so Excel stores it. Returns false only when no commit was sent; a
-    /// refused or partial entry is abandoned with Escape so the cell keeps its text.
+    /// otherwise the entry text committed with Ctrl+Enter. Only an arithmetic formula inside the
+    /// narrow grammar is typed as a formula; every other formula-like value carries the
+    /// literal-text prefix so Excel stores it as text. Returns false only when no commit was
+    /// sent; a refused or partial entry is abandoned with Escape so the cell keeps its text.
     fn enter_value(value: &str) -> bool {
         if value.is_empty() {
             return native_input::press(CellKey::Delete).is_ok();
         }
-        let entry = format!("{}{value}", literal_prefix(value));
+        let entry = entry_text(value);
         if native_input::type_text(&entry).is_err() {
             // Even a fully refused batch may follow one that landed, so the editor can hold a
             // prefix; Escape abandons it uncommitted.
@@ -747,6 +799,45 @@ mod binding {
         None
     }
 
+    /// The formula source of a cell that holds a formula, so a read-back of an `=` entry is
+    /// compared by formula rather than by the computed display text.
+    fn cell_formula(sheet: &Object, row: u32, col: u32) -> Option<String> {
+        let cell = sheet.call2_object("Cells", row as i32, col as i32).ok()?;
+        if cell.boolean("HasFormula").ok() != Some(true) {
+            return None;
+        }
+        cell.text("Formula").ok()
+    }
+
+    fn settled_cell_formula(sheet: &Object, row: u32, col: u32) -> Option<String> {
+        for _ in 0..10 {
+            if let Some(formula) = cell_formula(sheet, row, col) {
+                return Some(formula);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
+    /// Whether the read-back cell holds the proposed value: the literal text itself, or for an
+    /// arithmetic formula, a formula whose source matches once case and spacing are normalized.
+    fn read_back_verified(
+        replacement: &str,
+        formula_entry: bool,
+        text: Option<&str>,
+        sheet: &Object,
+        row: u32,
+        col: u32,
+    ) -> bool {
+        if formula_entry {
+            let target = normalize_formula(replacement);
+            settled_cell_formula(sheet, row, col)
+                .is_some_and(|formula| normalize_formula(&formula) == target)
+        } else {
+            text == Some(replacement)
+        }
+    }
+
     fn refused(reason: ExcelEditReason) -> ExcelEditOutcome {
         ExcelEditOutcome::Refused(ExcelEditRefusal::new(reason))
     }
@@ -761,7 +852,7 @@ mod binding {
         cancel: &Cancel,
         permit: WritePermit,
     ) -> Result<ExcelEditOutcome, Issue> {
-        let state = excel_write_state(application, edit.target)?;
+        let state = excel_write_state(application, edit.target, None)?;
         check(deadline, cancel)?;
         if let Some(reason) = check_edit_target(&state, &edit) {
             return Ok(refused(reason));
@@ -779,7 +870,7 @@ mod binding {
                 "the Excel edit was not started because its caller stopped waiting",
             ));
         }
-        let state = excel_write_state(application, edit.target)?;
+        let state = excel_write_state(application, edit.target, None)?;
         if let Some(reason) = check_edit_target(&state, &edit) {
             return Ok(refused(reason));
         }
@@ -845,13 +936,18 @@ mod binding {
         // The write is done. Every observation below is best effort: an unreadable receipt must
         // not become an error the caller retries, because that would write twice.
         let read_back = settled_cell_text(&state.sheet_object, edit.row, edit.col);
+        let verified = read_back_verified(
+            &edit.replacement,
+            enters_as_formula(&edit.replacement),
+            read_back.as_deref(),
+            &state.sheet_object,
+            edit.row,
+            edit.col,
+        );
         restore_selection(previous.as_ref());
         let hash = read_back
             .as_deref()
             .map(|text| cell_hash(&state.sheet, edit.row, edit.col, text, &edit));
-        let expected_written =
-            cell_hash(&state.sheet, edit.row, edit.col, &edit.replacement, &edit);
-        let verified = hash.as_deref() == Some(expected_written.as_str());
         let changed = hash.as_deref() != Some(edit.expected_hash.as_str());
         Ok(ExcelEditOutcome::Applied(ExcelEditReceipt {
             document_id: edit.document_id.clone(),
@@ -943,7 +1039,7 @@ mod binding {
         permit: WritePermit,
     ) -> Result<ExcelFillRoundTrip, Issue> {
         let started = Instant::now();
-        let state = excel_write_state(application, ExcelTarget::Selection)?;
+        let state = excel_write_state(application, ExcelTarget::Selection, None)?;
         check(deadline, cancel)?;
         if let Some(reason) = check_fill_target(&state, &fill) {
             return Ok(fill_refused(reason));
@@ -981,7 +1077,7 @@ mod binding {
                 "the Excel fill was not started because its caller stopped waiting",
             ));
         }
-        let state = excel_write_state(application, ExcelTarget::Selection)?;
+        let state = excel_write_state(application, ExcelTarget::Selection, None)?;
         if let Some(reason) = check_fill_target(&state, &fill) {
             return Ok(fill_refused(reason));
         }
@@ -1144,6 +1240,203 @@ mod binding {
             fill_time: std::time::Duration::ZERO,
             undo_time: std::time::Duration::ZERO,
         }
+    }
+
+    fn check_range_fill_target(
+        state: &ExcelWriteState,
+        fill: &ExcelRangeFill,
+    ) -> Option<ExcelEditReason> {
+        if state.document_id != fill.document_id {
+            return Some(ExcelEditReason::DocumentChanged);
+        }
+        if !state.writable {
+            return Some(ExcelEditReason::ReadOnly);
+        }
+        if state.sheet != fill.sheet || state.bounds != fill.bounds {
+            return Some(ExcelEditReason::TargetMoved);
+        }
+        None
+    }
+
+    /// Read every cell of a rectangle as snapshot cells; an unreadable one is an error, never
+    /// skipped as if the cell were empty.
+    fn read_range_cells(
+        sheet: &Object,
+        bounds: (u32, u32, u32, u32),
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Vec<ExcelCellSnapshot>, Issue> {
+        let (top, left, bottom, right) = bounds;
+        let mut cells = Vec::new();
+        let mut row = top;
+        while row <= bottom {
+            let mut col = left;
+            while col <= right {
+                check(deadline, cancel)?;
+                let text = cell_text(sheet, row, col)?;
+                cells.push(ExcelCellSnapshot { row, col, text });
+                col += 1;
+            }
+            row += 1;
+        }
+        Ok(cells)
+    }
+
+    fn range_refused(reason: ExcelEditReason) -> ExcelRangeFillOutcome {
+        ExcelRangeFillOutcome::Refused(ExcelEditRefusal::new(reason))
+    }
+
+    /// The tool-facing range fill. Every cell must still be empty and the rectangle must still
+    /// hash to the read's hash; one typed commit enters the value into the selected rectangle as
+    /// one native edit, and the read-back names the rectangle's new hash. The undo is left to
+    /// the user, so `undo_record_closed` only says one Ctrl+Z would take it back.
+    fn fill_range_inner(
+        application: &Object,
+        fill: ExcelRangeFill,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+        permit: WritePermit,
+    ) -> Result<ExcelRangeFillOutcome, Issue> {
+        let state = excel_write_state(application, ExcelTarget::Range, Some(fill.bounds))?;
+        check(deadline, cancel)?;
+        if let Some(reason) = check_range_fill_target(&state, &fill) {
+            return Ok(range_refused(reason));
+        }
+        let before = read_range_cells(&state.sheet_object, fill.bounds, deadline, cancel)?;
+        if before.iter().any(|cell| !cell.text.is_empty()) {
+            return Ok(range_refused(ExcelEditReason::RangeNotEmpty));
+        }
+        if range_hash(&fill.document_id, &state.sheet, fill.bounds, &before) != fill.expected_hash {
+            return Ok(range_refused(ExcelEditReason::TargetChanged));
+        }
+        // A validation rule anywhere in the rectangle can turn the one commit into a modal
+        // dialog; the gate refuses the whole fill before the permission is asked for.
+        for cell in &before {
+            check(deadline, cancel)?;
+            let object =
+                state
+                    .sheet_object
+                    .call2_object("Cells", cell.row as i32, cell.col as i32)?;
+            if let Some(reason) = cell_input_blocker(&object)? {
+                return Ok(range_refused(reason));
+            }
+        }
+        if excel_ime_composing(application) {
+            return Ok(range_refused(ExcelEditReason::ImeComposing));
+        }
+        if !permit.begin() {
+            return Err(Issue::new(
+                IssueKind::Cancelled,
+                "the Excel range fill was not started because its caller stopped waiting",
+            ));
+        }
+        let state = excel_write_state(application, ExcelTarget::Range, Some(fill.bounds))?;
+        if let Some(reason) = check_range_fill_target(&state, &fill) {
+            return Ok(range_refused(reason));
+        }
+        let before_now = read_range_cells(&state.sheet_object, fill.bounds, deadline, cancel)?;
+        if before_now != before {
+            let reason = if before_now.iter().any(|cell| !cell.text.is_empty()) {
+                ExcelEditReason::RangeNotEmpty
+            } else {
+                ExcelEditReason::TargetChanged
+            };
+            return Ok(range_refused(reason));
+        }
+        if excel_ime_composing(application) {
+            return Ok(range_refused(ExcelEditReason::ImeComposing));
+        }
+        let (top, left, bottom, right) = fill.bounds;
+        let focus_before = foreground();
+        let previous = application.object("Selection").ok();
+        let range = state
+            .sheet_object
+            .call_text_object("Range", &range_address(fill.bounds))?;
+        match typing_ready(state.window, fill.user_initiated) {
+            TypingReadiness::Ready => {}
+            TypingReadiness::NotForeground => {
+                return Ok(range_refused(ExcelEditReason::NotForeground));
+            }
+            TypingReadiness::GridNotFocused => {
+                return Ok(range_refused(ExcelEditReason::GridNotFocused));
+            }
+        }
+        range.call("Select")?;
+        if !selection_covers(application, top, left, bottom, right) {
+            restore_selection(previous.as_ref());
+            return Ok(range_refused(ExcelEditReason::TargetMoved));
+        }
+        if !grid_has_focus(state.window) {
+            restore_selection(previous.as_ref());
+            return Ok(range_refused(ExcelEditReason::GridNotFocused));
+        }
+        if excel_ime_composing(application) {
+            restore_selection(previous.as_ref());
+            return Ok(range_refused(ExcelEditReason::ImeComposing));
+        }
+        // The selection work above makes COM calls; the foreground can change before the input,
+        // so the last check sits immediately before the keys.
+        match typing_ready(state.window, fill.user_initiated) {
+            TypingReadiness::Ready => {}
+            TypingReadiness::NotForeground => {
+                restore_selection(previous.as_ref());
+                return Ok(range_refused(ExcelEditReason::NotForeground));
+            }
+            TypingReadiness::GridNotFocused => {
+                restore_selection(previous.as_ref());
+                return Ok(range_refused(ExcelEditReason::GridNotFocused));
+            }
+        }
+        // One typed entry committed into the selected rectangle: one Excel edit, one undo step.
+        if !enter_value(&fill.replacement) {
+            restore_selection(previous.as_ref());
+            return Ok(range_refused(ExcelEditReason::InputNotAccepted));
+        }
+        let formula_entry = enters_as_formula(&fill.replacement);
+        let mut verified = true;
+        let mut readable = true;
+        let mut after = Vec::with_capacity(before.len());
+        for cell in &before {
+            let Some(text) = settled_cell_text(&state.sheet_object, cell.row, cell.col) else {
+                readable = false;
+                verified = false;
+                continue;
+            };
+            verified &= read_back_verified(
+                &fill.replacement,
+                formula_entry,
+                Some(&text),
+                &state.sheet_object,
+                cell.row,
+                cell.col,
+            );
+            after.push(ExcelCellSnapshot {
+                row: cell.row,
+                col: cell.col,
+                text,
+            });
+        }
+        restore_selection(previous.as_ref());
+        let hash =
+            readable.then(|| range_hash(&fill.document_id, &state.sheet, fill.bounds, &after));
+        let changed = readable
+            && before
+                .iter()
+                .zip(&after)
+                .any(|(before, after)| before.text != after.text);
+        Ok(ExcelRangeFillOutcome::Filled(ExcelRangeFillReceipt {
+            document_id: fill.document_id.clone(),
+            sheet: state.sheet,
+            bounds: fill.bounds,
+            cells: before.len(),
+            hash,
+            verified,
+            changed,
+            undo_record_closed: verified && changed,
+            effects: ExcelEditEffects {
+                focus_changed: focus_before != foreground(),
+            },
+        }))
     }
 
     /// The target range's absolute 1-based bounds.

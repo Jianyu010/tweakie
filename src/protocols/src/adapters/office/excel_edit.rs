@@ -17,8 +17,10 @@
 //! user-granted write may bring Excel forward from Tweakie's own panel, and the user's selection
 //! is restored afterwards. The live gate also fills one rectangle it read the same way — it
 //! selects the stored address, Ctrl+Enter enters one value into every selected cell — and proves
-//! one undo restores them all. The tool-facing apply never writes more than the one cell its
-//! proposal named.
+//! one undo restores them all. The tool-facing apply writes one cell, or fills one read empty
+//! range with one value the same way (#631). A value that starts with `=` is typed as a real
+//! formula only when the whole formula stays inside the narrow arithmetic grammar of
+//! [`super::excel_formula`]; every other formula-like value keeps the literal-text entry.
 //!
 //! The COM binding is Windows-only. Other platforms report `Unsupported` for a recognized Excel,
 //! the same convention as the read.
@@ -32,7 +34,8 @@ use contracts::{Issue, IssueKind};
 
 use super::super::live::{WritePermit, fresh_guards, run_bounded_write};
 use super::com::ComBackend;
-use super::content::MAX_EXCEL_CELL_CHARS;
+use super::content::{MAX_EXCEL_CELL_CHARS, MAX_EXCEL_RANGE_CELLS};
+use super::excel_formula::{enters_as_formula, is_safe_formula};
 use super::{OfficeApp, office_app};
 use crate::readers::ReaderContext;
 
@@ -102,6 +105,12 @@ pub enum ExcelEditReason {
     /// The value contains a line break or tab, which cannot be entered into one cell as typed
     /// text without changing what the commit means.
     UnsupportedText,
+    /// The value is an `=` formula outside the arithmetic grammar, so it is refused rather than
+    /// stored as text or evaluated with unrestricted Excel functions.
+    UnsupportedFormula,
+    /// The range descriptor names a rectangle that holds non-empty cells, so filling it would
+    /// overwrite them; its cells are edited by their own refs instead.
+    RangeNotEmpty,
     /// An undo was asked for without a verified post-edit hash, so it could take back a user's
     /// later action instead of this one.
     UnverifiedUndo,
@@ -135,6 +144,14 @@ impl ExcelEditReason {
             Self::UnsupportedText => {
                 "the value contains a line break or tab, which a typed cell entry cannot hold; \
                  nothing was written"
+            }
+            Self::UnsupportedFormula => {
+                "the formula uses more than cell references, numbers, arithmetic and the listed \
+                 functions; nothing was written"
+            }
+            Self::RangeNotEmpty => {
+                "the range holds non-empty cells; edit a cell by its own ref or read an empty \
+                 range; nothing was written"
             }
             Self::UnverifiedUndo => {
                 "the applied value could not be verified after the edit, so it was not undone"
@@ -296,6 +313,48 @@ pub struct ExcelFillRoundTrip {
     pub undo_time: Duration,
 }
 
+/// One value entered into every cell of an empty rectangle a read named (#631). The range hash
+/// and bounds are the target: the write happens only while every cell is still empty and the
+/// rectangle still hashes to `expected_hash`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExcelRangeFill {
+    /// The workbook id the read reported.
+    pub document_id: String,
+    pub sheet: String,
+    /// The range's absolute 1-based bounds: top row, left column, bottom row, right column.
+    pub bounds: (u32, u32, u32, u32),
+    /// The read's hash for the rectangle.
+    pub expected_hash: String,
+    /// The value entered into every cell, at most [`MAX_EXCEL_CELL_CHARS`] characters.
+    pub replacement: String,
+    /// Whether the user's own action authorizes bringing Excel forward, as for [`ExcelEdit`].
+    pub user_initiated: bool,
+}
+
+/// One range fill. `hash` is the hash of what the rectangle holds now (`None` when Excel could
+/// not be read back); `verified` says every cell read back as the replacement (or, for an `=`
+/// formula, every cell reports a formula and the top-left one is the proposed formula);
+/// `changed` says the rectangle holds different content than before; `undo_record_closed` says
+/// the fill was one native entry and changed something, so one Ctrl+Z takes it back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExcelRangeFillReceipt {
+    pub document_id: String,
+    pub sheet: String,
+    pub bounds: (u32, u32, u32, u32),
+    pub cells: usize,
+    pub hash: Option<String>,
+    pub verified: bool,
+    pub changed: bool,
+    pub undo_record_closed: bool,
+    pub effects: ExcelEditEffects,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExcelRangeFillOutcome {
+    Filled(ExcelRangeFillReceipt),
+    Refused(ExcelEditRefusal),
+}
+
 /// The platform write behind [`ExcelEditor`]. A refusal is a normal answer; an [`Issue`] is a COM
 /// failure. COM objects never cross the worker boundary.
 pub(crate) trait ExcelEditBackend: Send + Sync {
@@ -322,6 +381,14 @@ pub(crate) trait ExcelEditBackend: Send + Sync {
         cancel: &Cancel,
         permit: WritePermit,
     ) -> Result<ExcelFillRoundTrip, Issue>;
+
+    fn fill_range(
+        &self,
+        fill: ExcelRangeFill,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+        permit: WritePermit,
+    ) -> Result<ExcelRangeFillOutcome, Issue>;
 }
 
 /// The only live Excel write channel. Each call runs on a bounded STA worker; a worker that has
@@ -467,6 +534,56 @@ impl ExcelEditor {
         )
     }
 
+    /// Fills one rectangle a read named with one value, without undoing it. The worker re-checks
+    /// the workbook, sheet and range hash and every cell's validation rule before typing.
+    pub fn fill_range(
+        &self,
+        context: &ReaderContext,
+        fill: &ExcelRangeFill,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<ExcelRangeFillOutcome, Issue> {
+        if office_app(context) != Some(OfficeApp::Excel) {
+            return Ok(ExcelRangeFillOutcome::Refused(ExcelEditRefusal::new(
+                ExcelEditReason::NotExcel,
+            )));
+        }
+        if let Some(refusal) = check_value(&fill.replacement)? {
+            return Ok(ExcelRangeFillOutcome::Refused(refusal));
+        }
+        let (top, left, bottom, right) = fill.bounds;
+        if top == 0 || left == 0 || top > bottom || left > right {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                "the range is empty or its bounds are not absolute positions",
+            ));
+        }
+        let cells = u64::from(bottom - top + 1) * u64::from(right - left + 1);
+        if cells > MAX_EXCEL_RANGE_CELLS as u64 {
+            return Err(Issue::new(
+                IssueKind::OverBudget,
+                format!(
+                    "the range holds {cells} cells; a range fill writes at most \
+                     {MAX_EXCEL_RANGE_CELLS}"
+                ),
+            ));
+        }
+        let backend = Arc::clone(&self.backend);
+        let fill = fill.clone();
+        run_bounded_write(
+            Arc::clone(&self.busy),
+            "Excel",
+            "edit",
+            EXCEL_WRITE_TIMEOUT,
+            deadline,
+            cancel,
+            "tweakie-excel-range-fill",
+            move |limit, worker_cancel, permit| {
+                backend.fill_range(fill, limit, &worker_cancel, permit)
+            },
+        )
+    }
+
     /// The checks that need no COM call: the app and the value's shape and size. A multi-line
     /// value is refused here too, so no caller can type it into a cell.
     fn refuse(
@@ -481,15 +598,20 @@ impl ExcelEditor {
     }
 }
 
-/// Refuse a value longer than the read cap or one a typed entry cannot carry. A formula-like
-/// value is not refused: [`literal_prefix`] makes the entry text, so Excel stores the value
-/// exactly as proposed instead of evaluating it.
+/// Refuse a value longer than the read cap or one a typed entry cannot carry. A value starting
+/// with `=` must stay inside the arithmetic formula grammar; every other formula-like value is
+/// not refused: [`literal_prefix`] makes the entry text, so Excel stores it as proposed.
 fn check_value(value: &str) -> Result<Option<ExcelEditRefusal>, Issue> {
     // A typed entry cannot carry a line break or tab into one cell: those keys commit or move
     // the selection instead of adding text, so the value would land differently than proposed.
     if value.contains(['\r', '\n', '\t']) {
         return Ok(Some(ExcelEditRefusal::new(
             ExcelEditReason::UnsupportedText,
+        )));
+    }
+    if value.starts_with('=') && !is_safe_formula(value) {
+        return Ok(Some(ExcelEditRefusal::new(
+            ExcelEditReason::UnsupportedFormula,
         )));
     }
     if value.chars().count() > MAX_EXCEL_CELL_CHARS {
@@ -508,7 +630,6 @@ fn check_value(value: &str) -> Result<Option<ExcelEditRefusal>, Issue> {
 /// preceded by the apostrophe text marker, which Excel stores nothing of. A leading apostrophe
 /// in the value itself is a text marker too, so it needs one more to survive. A negative number
 /// is typed as is: Excel stores it as a value, not a formula.
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn literal_prefix(value: &str) -> &'static str {
     let trimmed = value.trim_start();
     let formula_like = match trimmed.chars().next() {
@@ -520,6 +641,17 @@ pub(super) fn literal_prefix(value: &str) -> &'static str {
         "'"
     } else {
         ""
+    }
+}
+
+/// The text typed for one entry: an accepted arithmetic formula is typed as is so Excel
+/// evaluates it; every other value keeps [`literal_prefix`] and is stored as text.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn entry_text(value: &str) -> String {
+    if enters_as_formula(value) {
+        value.to_owned()
+    } else {
+        format!("{}{value}", literal_prefix(value))
     }
 }
 
@@ -567,5 +699,38 @@ mod tests {
         for value in ["done", "-5", "0.5", "", "a b  c"] {
             assert_eq!(reason(value), None, "{value:?}");
         }
+    }
+
+    #[test]
+    fn a_safe_arithmetic_formula_is_typed_as_a_formula() {
+        for value in ["=SUM(A1:A2)", "=A1+B1*2", "=ROUND(A1,2)"] {
+            assert_eq!(reason(value), None, "{value:?}");
+            assert_eq!(entry_text(value), value, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_formula_outside_the_grammar_is_refused_before_it_is_written() {
+        for value in [
+            "=TODAY()",
+            "=HYPERLINK(\"http://example.com\")",
+            "=SUM(A1:A2",
+            "=A1&\"x\"",
+        ] {
+            assert_eq!(
+                reason(value),
+                Some(ExcelEditReason::UnsupportedFormula),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_formula_like_values_keep_their_literal_entry() {
+        assert_eq!(entry_text("+1 555 0100"), "'+1 555 0100");
+        assert_eq!(entry_text("@5"), "'@5");
+        assert_eq!(entry_text("-5 items"), "'-5 items");
+        assert_eq!(entry_text("'quoted"), "''quoted");
+        assert_eq!(entry_text("done"), "done");
     }
 }

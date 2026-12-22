@@ -347,6 +347,7 @@ mod tests {
             &host,
             TweakieTool::ContentRead {
                 target: None,
+                range: None,
                 workspace: None,
                 reference: None,
                 cursor: None,
@@ -460,6 +461,7 @@ mod tests {
             TweakieTool::ContentRead {
                 workspace: None,
                 target: None,
+                range: None,
                 reference: None,
                 cursor: None,
             },

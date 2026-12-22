@@ -202,23 +202,31 @@ impl OfficeContentReader {
                 "this channel has no used-region target; read the selection, its paragraph or \
                  the page",
             )),
+            Some(ContentTarget::Range) => Err(Issue::new(
+                IssueKind::Unsupported,
+                "this channel has no range target; read the selection, its paragraph or the page",
+            )),
             None => Ok(None),
         }
     }
 
     /// Reads one bounded page from the captured app's channel. A target the channel does not
     /// serve is refused with its reason; a capture with no content channel costs no COM call.
+    /// `range` names a rectangle in A1 notation with the range target.
     #[allow(clippy::too_many_arguments)]
     pub fn read(
         &self,
         context: &ReaderContext,
         target: Option<ContentTarget>,
+        range: Option<&str>,
         reference: Option<&str>,
         cursor: Option<&str>,
         deadline: Option<Instant>,
         cancel: &Cancel,
     ) -> Result<OfficeContentRead, Issue> {
-        self.read_with(context, target, reference, cursor, deadline, cancel, true)
+        self.read_with(
+            context, target, range, reference, cursor, deadline, cancel, true,
+        )
     }
 
     /// [`Self::read`] for an internal validation read (building a proposal diff): it must not
@@ -228,12 +236,15 @@ impl OfficeContentReader {
         &self,
         context: &ReaderContext,
         target: Option<ContentTarget>,
+        range: Option<&str>,
         reference: Option<&str>,
         cursor: Option<&str>,
         deadline: Option<Instant>,
         cancel: &Cancel,
     ) -> Result<OfficeContentRead, Issue> {
-        self.read_with(context, target, reference, cursor, deadline, cancel, false)
+        self.read_with(
+            context, target, range, reference, cursor, deadline, cancel, false,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -241,6 +252,7 @@ impl OfficeContentReader {
         &self,
         context: &ReaderContext,
         target: Option<ContentTarget>,
+        range: Option<&str>,
         reference: Option<&str>,
         cursor: Option<&str>,
         deadline: Option<Instant>,
@@ -263,21 +275,23 @@ impl OfficeContentReader {
                 let target = match target {
                     Some(ContentTarget::Selection) => Some(ExcelTarget::Selection),
                     Some(ContentTarget::Region) => Some(ExcelTarget::Region),
+                    Some(ContentTarget::Range) => Some(ExcelTarget::Range),
                     Some(ContentTarget::Paragraph | ContentTarget::Page) => {
                         return Err(Issue::new(
                             IssueKind::Unsupported,
-                            "Excel reads the selection or the used region; read the selection or \
-                             ask for the region",
+                            "Excel reads the selection, the used region or a range such as \
+                             C1:D5; read one of them",
                         ));
                     }
                     None => None,
                 };
                 let read = if remember {
                     self.excel
-                        .read(context, target, reference, cursor, deadline, cancel)
+                        .read(context, target, range, reference, cursor, deadline, cancel)
                 } else {
-                    self.excel
-                        .read_validation(context, target, reference, cursor, deadline, cancel)
+                    self.excel.read_validation(
+                        context, target, range, reference, cursor, deadline, cancel,
+                    )
                 };
                 read.map(OfficeContentRead::Excel)
             }
@@ -593,7 +607,15 @@ mod tests {
         id: &str,
         target: Option<ContentTarget>,
     ) -> Result<OfficeContentRead, Issue> {
-        reader.read(&context(id), target, None, None, None, &Cancel::default())
+        reader.read(
+            &context(id),
+            target,
+            None,
+            None,
+            None,
+            None,
+            &Cancel::default(),
+        )
     }
 
     #[test]
@@ -615,6 +637,18 @@ mod tests {
             assert_eq!(issue.kind, IssueKind::Unsupported);
             assert!(issue.message.contains("used region"));
         }
+    }
+
+    #[test]
+    fn an_excel_range_target_needs_a_range_and_a_word_capture_refuses_one() {
+        let issue =
+            content_read(&content_reader(), "excel.exe", Some(ContentTarget::Range)).unwrap_err();
+        assert_eq!(issue.kind, IssueKind::Failed);
+        assert!(issue.message.contains("needs a range"));
+        let issue =
+            content_read(&content_reader(), "winword.exe", Some(ContentTarget::Range)).unwrap_err();
+        assert_eq!(issue.kind, IssueKind::Unsupported);
+        assert!(issue.message.contains("range"));
     }
 
     #[test]

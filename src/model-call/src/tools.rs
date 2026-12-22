@@ -16,6 +16,7 @@ pub(crate) fn tool_input(tool: &TweakieTool) -> Value {
         TweakieTool::ContentRead {
             workspace,
             target,
+            range,
             reference,
             cursor,
         } => {
@@ -25,6 +26,9 @@ pub(crate) fn tool_input(tool: &TweakieTool) -> Value {
             }
             if let Some(target) = target {
                 object.insert("target".into(), target.as_str().into());
+            }
+            if let Some(range) = range {
+                object.insert("range".into(), range.clone().into());
             }
             if let Some(reference) = reference {
                 object.insert("ref".into(), reference.0.clone().into());
@@ -197,16 +201,30 @@ fn parse_content_read(input: &Value) -> Result<TweakieTool, String> {
     let object = input
         .as_object()
         .ok_or("the arguments must be a JSON object")?;
-    let target = match optional_text(object, "target")? {
-        Some(value) => Some(
-            ContentTarget::parse(&value)
-                .ok_or("`target` must be one of `selection`, `paragraph`, `page` or `region`")?,
-        ),
+    let mut target = match optional_text(object, "target")? {
+        Some(value) => Some(ContentTarget::parse(&value).ok_or(
+            "`target` must be one of `selection`, `paragraph`, `page`, `region` or `range`",
+        )?),
         None => None,
     };
+    let range = optional_text(object, "range")?;
+    match (&target, &range) {
+        (Some(ContentTarget::Range), None) => {
+            return Err("`target=range` needs a `range` such as `C1:C2`".into());
+        }
+        (Some(other), Some(_)) if *other != ContentTarget::Range => {
+            return Err(format!(
+                "`range` is read with `target=range`, not `target={}`",
+                other.as_str()
+            ));
+        }
+        (None, Some(_)) => target = Some(ContentTarget::Range),
+        _ => {}
+    }
     Ok(TweakieTool::ContentRead {
         workspace: optional_text(object, "workspace")?.map(WorkspaceId),
         target,
+        range,
         reference: optional_text(object, "ref")?.map(ContentRef),
         cursor: optional_text(object, "cursor")?,
     })
@@ -457,6 +475,7 @@ mod tests {
             tool,
             TweakieTool::ContentRead {
                 target: None,
+                range: None,
                 workspace: Some(WorkspaceId("w-1".into())),
                 reference: Some(ContentRef("r-1".into())),
                 cursor: Some("c-1".into()),
@@ -472,6 +491,7 @@ mod tests {
             bare,
             TweakieTool::ContentRead {
                 target: None,
+                range: None,
                 workspace: None,
                 reference: None,
                 cursor: None,
@@ -484,16 +504,44 @@ mod tests {
             TweakieTool::ContentRead {
                 workspace: None,
                 target: Some(ContentTarget::Page),
+                range: None,
                 reference: None,
                 cursor: None,
             }
         );
         assert_eq!(tool_input(&paged), serde_json::json!({ "target": "page" }));
+        let range = parse_tool(
+            "content.read",
+            &serde_json::json!({ "target": "range", "range": "C1:C2" }),
+        );
+        assert_eq!(
+            range,
+            TweakieTool::ContentRead {
+                workspace: None,
+                target: Some(ContentTarget::Range),
+                range: Some("C1:C2".into()),
+                reference: None,
+                cursor: None,
+            }
+        );
+        assert_eq!(
+            tool_input(&range),
+            serde_json::json!({ "target": "range", "range": "C1:C2" }),
+            "a range read echoes both arguments"
+        );
+        assert_eq!(
+            parse_tool("content.read", &serde_json::json!({ "range": "C1:C2" })),
+            range,
+            "a bare range names the range target"
+        );
         for input in [
             serde_json::json!({ "ref": " " }),
             serde_json::json!({ "ref": 7 }),
             serde_json::json!({ "cursor": {} }),
             serde_json::json!({ "target": "document" }),
+            serde_json::json!({ "target": "range" }),
+            serde_json::json!({ "target": "page", "range": "C1:C2" }),
+            serde_json::json!({ "range": " " }),
         ] {
             let tool = parse_tool("content.read", &input);
             assert!(
@@ -529,12 +577,13 @@ mod tests {
     fn null_optional_fields_parse_as_absent() {
         let read = parse_tool(
             "content.read",
-            &serde_json::json!({ "workspace": null, "ref": null, "cursor": null }),
+            &serde_json::json!({ "workspace": null, "ref": null, "cursor": null, "range": null }),
         );
         assert_eq!(
             read,
             TweakieTool::ContentRead {
                 target: None,
+                range: None,
                 workspace: None,
                 reference: None,
                 cursor: None,

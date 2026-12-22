@@ -73,6 +73,8 @@ pub trait WorkspaceReadPort: Send + Sync {
 pub struct ContentReadRequest {
     pub workspace: Option<WorkspaceId>,
     pub target: Option<ContentTarget>,
+    /// A spreadsheet rectangle in A1 notation, used with the range target.
+    pub range: Option<String>,
     pub reference: Option<ContentRef>,
     pub cursor: Option<String>,
 }
@@ -347,14 +349,16 @@ pub fn content_read_spec() -> AgentToolSpec {
         name: CONTENT_READ.into(),
         description: "Read a bounded slice of the bound document workspace: the selection by \
                       default (an empty selection falls back to the current page), or the \
-                      paragraph, page or spreadsheet region `target` names, or the node a \
-                      previous read returned by `ref`. Returns nodes with an opaque ref, the \
-                      actions each supports, a version and the channel used; pass the ref \
-                      unchanged into content.edit to edit that node. A paragraph may be empty \
-                      when the \
-                      caret sits in a blank paragraph; read target=page for the surrounding \
-                      text. Large targets are paged by cursor and truncated with a marker, \
-                      never returned whole. Read-only."
+                      paragraph, page, spreadsheet region or spreadsheet range (with `range`) \
+                      `target` names, or the node a previous read returned by `ref`. Returns \
+                      nodes with an opaque ref, the actions each supports, a version and the \
+                      channel used; pass the ref unchanged into content.edit to edit that \
+                      node. A paragraph may be empty when the caret sits in a blank paragraph; \
+                      read target=page for the surrounding text. A range read with \
+                      target=range and range (A1 notation, up to 100 cells) returns the \
+                      non-empty cells and a range node whose ref fills the whole rectangle \
+                      with one value when the range is empty. Large targets are paged by \
+                      cursor and truncated with a marker, never returned whole. Read-only."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
@@ -365,8 +369,12 @@ pub fn content_read_spec() -> AgentToolSpec {
                 },
                 "target": {
                     "type": "string",
-                    "enum": ["selection", "paragraph", "page", "region"],
-                    "description": "What to read when no ref or cursor is given: the selection (default), its paragraph, the current page, or a spreadsheet's used region."
+                    "enum": ["selection", "paragraph", "page", "region", "range"],
+                    "description": "What to read when no ref or cursor is given: the selection (default), its paragraph, the current page, a spreadsheet's used region, or a spreadsheet range named by `range`."
+                },
+                "range": {
+                    "type": "string",
+                    "description": "A spreadsheet rectangle in A1 notation such as C1:D5; read with target=range (up to 100 cells)."
                 },
                 "ref": {
                     "type": "string",
@@ -512,6 +520,7 @@ impl ContentTools {
         let TweakieTool::ContentRead {
             workspace,
             target,
+            range,
             reference,
             cursor,
         } = &call.tool
@@ -527,6 +536,7 @@ impl ContentTools {
         let request = ContentReadRequest {
             workspace: workspace.clone(),
             target: *target,
+            range: range.clone(),
             reference: reference.clone(),
             cursor: cursor.clone(),
         };
@@ -540,6 +550,7 @@ impl ContentTools {
             let page = ContentReadRequest {
                 workspace: request.workspace,
                 target: Some(ContentTarget::Page),
+                range: None,
                 reference: None,
                 cursor: None,
             };
@@ -889,6 +900,7 @@ impl ContentTools {
             &ContentReadRequest {
                 workspace: None,
                 target: None,
+                range: None,
                 reference: Some(request.reference.clone()),
                 cursor: None,
             },
@@ -1399,6 +1411,9 @@ fn empty_target_message(target: Option<ContentTarget>) -> &'static str {
         Some(ContentTarget::Region) => {
             "the region has no text; read the selection or a node ref from an earlier read"
         }
+        Some(ContentTarget::Range) => {
+            "the range has no cells to read; name the range in A1 notation with target=range"
+        }
     }
 }
 
@@ -1478,6 +1493,9 @@ fn content_block(result: &ContentReadResult) -> (String, bool) {
             Some(text) if !text.trim().is_empty() => part.push_str(text),
             _ if node.kind == ContentKind::Paragraph => {
                 part.push_str("(empty paragraph; read target=page to see the surrounding text)")
+            }
+            _ if node.kind == ContentKind::Range => {
+                part.push_str("(empty range; every cell in it is empty)")
             }
             _ => part.push_str("(empty)"),
         }
@@ -1921,6 +1939,7 @@ mod tests {
             id: ToolCallId("call-read".into()),
             tool: TweakieTool::ContentRead {
                 target: None,
+                range: None,
                 workspace: None,
                 reference: reference.map(|value| ContentRef(value.into())),
                 cursor: cursor.map(str::to_owned),
@@ -2022,6 +2041,7 @@ mod tests {
             Some(ContentReadRequest {
                 workspace: None,
                 target: None,
+                range: None,
                 reference: Some(ContentRef("word:ref:page:0".into())),
                 cursor: Some("page:42".into()),
             })
@@ -2100,6 +2120,7 @@ mod tests {
                     id: ToolCallId("call-read".into()),
                     tool: TweakieTool::ContentRead {
                         target: Some(ContentTarget::Selection),
+                        range: None,
                         workspace: None,
                         reference: None,
                         cursor: None,
@@ -2206,6 +2227,7 @@ mod tests {
             id: ToolCallId("call-read".into()),
             tool: TweakieTool::ContentRead {
                 target: Some(target),
+                range: None,
                 workspace: None,
                 reference: None,
                 cursor: None,
@@ -2346,6 +2368,7 @@ mod tests {
             Some(ContentReadRequest {
                 workspace: None,
                 target: None,
+                range: None,
                 reference: Some(ContentRef("word:ref:selection:120".into())),
                 cursor: None,
             })

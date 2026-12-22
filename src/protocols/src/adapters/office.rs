@@ -44,19 +44,22 @@ use super::live::{document_identity, fresh_guards, run_bounded, target_path};
 mod com;
 mod content;
 mod excel_edit;
+mod excel_formula;
 #[cfg(windows)]
 mod native_input;
 
 pub use content::{
     ExcelContentApplied, ExcelContentApply, ExcelContentEdit, ExcelContentRead, ExcelContentReader,
     ExcelContentResult, ExcelContentRoundTrip, ExcelTarget, MAX_EXCEL_CELL_CHARS,
-    MAX_EXCEL_CELL_NODES, excel_cursor, excel_ref,
+    MAX_EXCEL_CELL_NODES, MAX_EXCEL_RANGE_CELLS, excel_cursor, excel_range_cell_ref,
+    excel_range_cursor, excel_range_ref, excel_ref,
 };
 pub use excel_edit::{
     EXCEL_WRITE_TIMEOUT, ExcelEdit, ExcelEditEffects, ExcelEditOutcome, ExcelEditReason,
     ExcelEditReceipt, ExcelEditRefusal, ExcelEditor, ExcelFillOutcome, ExcelFillReceipt,
-    ExcelFillRoundTrip, ExcelRegionFill, ExcelRoundTrip, ExcelUndo, ExcelUndoOutcome,
-    ExcelUndoReceipt, MAX_EXCEL_FILL_CELLS,
+    ExcelFillRoundTrip, ExcelRangeFill, ExcelRangeFillOutcome, ExcelRangeFillReceipt,
+    ExcelRegionFill, ExcelRoundTrip, ExcelUndo, ExcelUndoOutcome, ExcelUndoReceipt,
+    MAX_EXCEL_FILL_CELLS,
 };
 
 /// The opener property the saved flag comes from; recorded as the report's dirty source.
