@@ -1,7 +1,7 @@
 # `make check` is the full gate and is exactly what CI runs (ADR-0001). One job so a failure is
 # obvious. Drafts are skipped; mark the PR ready to run it. PR hygiene is its own workflow,
-# .github/workflows/hygiene.yml. The runner is a Linux box on hp-laptop, so the macOS build of
-# ui is checked on a Mac with `make check-mac` before a PR is marked ready.
+# .github/workflows/hygiene.yml. The hosted Linux runner has no macOS toolchain, so the macOS
+# build of ui is still checked on a Mac with `make check-mac` before a PR is marked ready.
 name: CI
 
 on:
@@ -21,13 +21,12 @@ jobs:
   check:
     # The job name is the required check; keep it `check`.
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
-    runs-on: [self-hosted, tweakie-gate] # hp-laptop; hosted runners are billing-blocked
+    runs-on: ubuntu-24.04 # GitHub-hosted (#640)
     timeout-minutes: 15
     steps:
-      # No git from github.com (#41): hp-laptop often reaches api.github.com while github.com
-      # times out. The tree is the API tarball at github.sha (for a PR its merge commit, as
-      # actions/checkout took), as in PPMA's ci.yml. The job's read-only token goes only to the
-      # steps that call the API, and nothing keeps it.
+      # The tree is the API tarball at github.sha (for a PR its merge commit, as actions/checkout
+      # takes), as in PPMA's ci.yml. The job's read-only token goes only to the steps that call
+      # the API, and nothing keeps it.
       - name: Fetch the tree (API tarball, no git)
         timeout-minutes: 5
         env:
@@ -42,8 +41,8 @@ jobs:
           tar -xzf "$RUNNER_TEMP/tree.tar.gz" -C "$GITHUB_WORKSPACE" --strip-components=1 \
             --no-same-owner
           rm -f "$RUNNER_TEMP/tree.tar.gz"
-      # The runner sandbox has the system python3 (no pytest, no venv/ensurepip) and reaches PyPI
-      # only through the Tsinghua mirror; install the pinned test deps into a temp dir.
+      # The runner has the system python3 (no pytest); install the pinned test deps into a temp
+      # dir.
       - name: Test deps (pytest)
         env:
           PIP_INDEX_URL: https://pypi.tuna.tsinghua.edu.cn/simple

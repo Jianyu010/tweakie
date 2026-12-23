@@ -50,31 +50,34 @@ make hygiene      # Verify PR rules for the current branch's PR against GitHub
 
 ## 3. CI architecture and runner separation
 
-Tweakie runs CI workflows on dedicated self-hosted runners hosted on `hp-laptop`, except the
-`gate.yml` guard job on GitHub-hosted `ubuntu-24.04`: since the repository is public, GitHub
-refuses `pull_request_target` workflows on self-hosted runners there and fails the run at startup
-(#622). Untrusted PR code and trusted write operations are strictly partitioned:
+Tweakie runs CI workflows on GitHub-hosted runners (#640), except the two jobs that need the local
+model gateway on `hp-laptop`. Untrusted PR code and trusted write operations are still strictly
+partitioned:
 
-- **`tweakie-gate` (`hp-laptop-tweakie-gate-1`..`-4`)**: Untrusted execution pool. Runs PR code in
-  `ci.yml`, `rust.yml`, and `hygiene.yml`. Holds no privileged secrets or write tokens.
-- **`tweakie-merge`**: Trusted runner pool with write tokens. Never executes untrusted PR code.
-  Runs the gate queue and auto-merger (`gate-queue.yml`), the review's `wake-gate` job
-  (`opencode-review.yml`), label automation (`auto-label.yml`, `label-lint.yml`), and issue
-  protection (`protect-issues.yml`).
-- **`tweakie-tick`**: Trusted runner pool dedicated exclusively to `gate-tick.yml`, executing the
-  15-minute queue sweep chain.
-- **`opencode-review`**: Runs PPMA's tool-less OpenCode reviewer on PR diffs (`opencode-review.yml`,
-  [ADR-0005](../adr/0005-ai-review-gate.md)).
+- **GitHub-hosted `ubuntu-24.04`**: `ci.yml`, `hygiene.yml`, the Linux and macOS-target jobs of
+  `rust.yml`, the gate jobs (`gate.yml`, `gate-queue.yml`, `gate-tick.yml`), the review's
+  `wake-gate` job (`opencode-review.yml`), and the label and issue bots (`label-lint.yml`,
+  `protect-issues.yml`). Each job starts on a fresh runner, so nothing is kept between jobs.
+  `gate.yml`'s guard must be hosted: a public repository refuses `pull_request_target` workflows
+  on self-hosted runners at startup (#622).
+- **GitHub-hosted `windows-2025`**: the `windows` job of `rust.yml` links the Windows target
+  natively (no cargo-xwin or SDK download).
+- **`tweakie-merge` (self-hosted on hp-laptop)**: runs `auto-label.yml`, which calls the local
+  model gateway. Never executes PR code.
+- **`opencode-review` (self-hosted on hp-laptop)**: Runs PPMA's tool-less OpenCode reviewer on PR
+  diffs (`opencode-review.yml`, [ADR-0005](../adr/0005-ai-review-gate.md)).
 
-No CI runner is macOS or Windows; platform evidence must be provided by the author before merge.
+No runner builds `ui` for Linux or macOS or runs the Windows tests; platform evidence must be
+provided by the author before merge.
 
 ## 4. CI workflows and merge-gate lifecycle
 
 - **`ci.yml`**: Triggered on PRs (drafts skipped) and pushes to `main`. Executes `make check` (helper
   script tests, layer dependency rules, use-case tree validation).
 - **`rust.yml`**: Triggered on PRs (drafts skipped) and pushes touching `Cargo.*` or `src/**`. Runs
-  `cargo fmt --check`, `cargo clippy -D warnings`, and `cargo test` on Linux (skipping `ui`, which
-  requires GTK), plus clippy type-checks for macOS and Windows targets.
+  in parallel hosted jobs: `linux` (fmt, clippy and tests on Linux, skipping `ui`, plus clippy for
+  the Windows target), `macos` (clippy for the macOS target), `windows` (native Windows build and
+  test link), and `check` (the required check, green only when all three succeeded).
 - **`hygiene.yml`**: Validates PR metadata (`scripts/ci_hygiene.py`): ensures a linked issue
   (`Closes #n`), a Conventional Commit title, and no closing keywords targeting protected issues
   (`.github/protected-issues.txt`, such as #81).
@@ -91,8 +94,8 @@ No CI runner is macOS or Windows; platform evidence must be provided by the auth
   (`OWNER`, `MEMBER`, `COLLABORATOR`) (never on drafts, failed PRs, or a trusted author's PR that
   changes only record docs under `docs/updates/`, `docs/status/`, `docs/lessons/` or
   `docs/research/`, ADR-0014). Posts a review with findings. When the run ends, its `wake-gate` job
-  dispatches `gate-queue.yml` for the PR on `tweakie-merge`; if GitHub leaves the dispatched run
-  with no jobs, it dispatches again (#94, #622). An
+  dispatches `gate-queue.yml` for the PR on GitHub-hosted `ubuntu-24.04`; if GitHub leaves the
+  dispatched run with no jobs, it dispatches again (#94, #622). An
   outsider's PR is not reviewed
   automatically; a collaborator (role `write`, `maintain` or `admin`) adds the `ai-review` label to
   start its review, and the label persists across new commits (ADR-0015).
@@ -104,8 +107,8 @@ No CI runner is macOS or Windows; platform evidence must be provided by the auth
     `pr/hold`, has no merge conflicts, and no other open PR shares its head.
   - `merge`: Merges eligible green PRs of trusted authors, oldest first, pinned to head
     (`scripts/ci_merge.py`). An outsider's PR is never merged automatically: a person merges it.
-- **`gate-tick.yml`**: Dispatches the queue sweep every 15 minutes from the `tweakie-tick` runner to
-  compensate for GitHub Actions cron scheduling jitter.
+- **`gate-tick.yml`**: Dispatches the queue sweep every 15 minutes from a GitHub-hosted
+  `ubuntu-24.04` job to compensate for GitHub Actions cron scheduling jitter.
 
 ## 5. Troubleshooting CI failures
 

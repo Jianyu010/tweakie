@@ -78,8 +78,9 @@ logs the result.
 ## Issues and labels
 
 Every issue follows [LABELING.md](LABELING.md): at least one `type/*` and `source/*`, exactly
-one `priority/*`. New issues are labeled by the auto-label bot and checked by label lint (both
-run on the trusted self-hosted `tweakie-merge` runners on hp-laptop, which never run PR code). After editing the manifest, run
+one `priority/*`. New issues are labeled by the auto-label bot on hp-laptop's trusted
+`tweakie-merge` runner (it calls the local model gateway) and checked by label lint on
+GitHub-hosted `ubuntu-24.04`; neither runs PR code. After editing the manifest, run
 `scripts/sync-labels.sh --repo Jianyu010/tweakie`; the bot's tests run with
 `python3 -m pytest scripts/tests`.
 

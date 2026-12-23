@@ -10,8 +10,8 @@
 # dispatches the protected-issue sweep (protect-issues.yml), whose own schedule is just as late;
 # a failed dispatch of that only warns. It runs no repo code.
 #
-# It sleeps between ticks, so it has its own trusted runner, `tweakie-tick` (hp-laptop), and never
-# holds a `tweakie-merge` runner the gate needs or a `tweakie-gate` one, which runs PR code.
+# It sleeps between ticks, so it runs on GitHub-hosted ubuntu-24.04 (#640), never a self-hosted
+# runner the gate needs or one that runs PR code.
 name: Gate tick
 
 on:
@@ -27,7 +27,7 @@ concurrency:
 
 jobs:
   tick:
-    runs-on: [self-hosted, tweakie-tick] # hp-laptop: a trusted runner of its own, never PR code
+    runs-on: ubuntu-24.04 # GitHub-hosted: runs no repo code (#640)
     timeout-minutes: 270
     permissions:
       actions: write # dispatch gate-queue.yml and this workflow

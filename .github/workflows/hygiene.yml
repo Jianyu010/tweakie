@@ -18,13 +18,12 @@ permissions:
 jobs:
   hygiene:
     if: ${{ !github.event.pull_request.draft }}
-    runs-on: [self-hosted, tweakie-gate] # hp-laptop; hosted runners are billing-blocked
+    runs-on: ubuntu-24.04 # GitHub-hosted (#640)
     timeout-minutes: 5
     steps:
-      # No git from github.com (#41): hp-laptop often reaches api.github.com while github.com
-      # times out. The tree is the API tarball at github.sha (for a PR its merge commit, as
-      # actions/checkout took), as in PPMA's ci.yml. The job's read-only token goes only to the
-      # steps that call the API, and nothing keeps it.
+      # The tree is the API tarball at github.sha (for a PR its merge commit, as actions/checkout
+      # takes), as in PPMA's ci.yml. The job's read-only token goes only to the steps that call
+      # the API, and nothing keeps it.
       - name: Fetch the tree (API tarball, no git)
         timeout-minutes: 5
         env:
