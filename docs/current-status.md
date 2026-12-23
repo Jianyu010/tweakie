@@ -105,9 +105,12 @@ Updated 2026-12-18. This page is mutable current guidance, not a history log.
   `desktop.read` take an explicit `background` choice, and on Windows a read may describe the
   bound window while another app is in front after the same binding, allowlist and pause checks;
   macOS reports both as unsupported.
-- **Automation and CI infrastructure**: self-hosted CI gate (`tweakie-gate`), AI review gate
-  (`opencode-review`, [ADR-0005](adr/0005-ai-review-gate.md)), automatic merger (`tweakie-merge`,
-  [ADR-0002](adr/0002-merge-gate-and-merger.md)), and 15-minute `gate-tick` sweep (`tweakie-tick`, #92).
+- **Automation and CI infrastructure**: CI, hygiene, gate, merger, and the 15-minute `gate-tick`
+  sweep run on GitHub-hosted runners (`ubuntu-24.04`, `windows-2025` for the Rust Windows link;
+  #640), with the AI review gate on hp-laptop's `opencode-review` runner
+  ([ADR-0005](adr/0005-ai-review-gate.md)), the automatic merger
+  ([ADR-0002](adr/0002-merge-gate-and-merger.md)), and the auto-label bot on hp-laptop's
+  `tweakie-merge` runner (local model gateway).
   There is no review-override label: a collaborator's `ai-review` label starts the AI review of an
   outsider's PR, and the merger leaves outsider PRs to a person ([ADR-0015](adr/0015-collaborator-ai-review-label.md), #615).
 - **Owner-approved self-evolving documentation governance** (#211): concise static [AGENTS.md](../AGENTS.md)

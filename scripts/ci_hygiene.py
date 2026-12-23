@@ -17,8 +17,7 @@ Warnings (shown on the PR, never fail):
 In CI it reads the ``pull_request`` event (``GITHUB_EVENT_PATH``). Locally:
 ``python scripts/ci_hygiene.py --from-gh`` (the current branch's PR via ``gh``), or pass
 ``--title``/``--body`` yourself. Changed files come from ``git diff <base>...HEAD``, or with
-``--pr N`` from the REST API (``pulls/N/files``): CI uses that, since hp-laptop's runners often
-reach api.github.com while git over github.com times out (#41). The API needs ``GH_TOKEN``,
+``--pr N`` from the REST API (``pulls/N/files``): CI uses that. The API needs ``GH_TOKEN``,
 ``GITHUB_REPOSITORY`` and ``GITHUB_API_URL`` (the defaults in a workflow).
 """
 

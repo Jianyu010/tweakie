@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from scripts.ci_gate import REVIEW_RUN_NAME
+from scripts.ci_gate import REVIEW_RUN_NAME, TIER1_WORKFLOW_PATHS
 
 WORKFLOWS = Path(__file__).resolve().parents[2] / ".github/workflows"
 
@@ -89,7 +89,7 @@ def test_a_finished_review_wakes_the_gate_from_a_trusted_runner() -> None:
     assert "actions: write" not in review  # the reviewer's job never holds it
     assert "needs: review" in wake
     assert "if: always() && github.ref == 'refs/heads/main'" in wake
-    assert "runs-on: [self-hosted, tweakie-merge]" in wake
+    assert "runs-on: ubuntu-24.04" in wake
     assert "actions: write" in wake
     assert "/actions/workflows/gate-queue.yml/dispatches" in wake
     assert '*[!0-9]*' in wake  # the PR input is checked to be a number before it is sent
@@ -135,28 +135,72 @@ def test_no_gate_job_runs_pr_code_or_shares_the_pr_code_runner() -> None:
         source = (WORKFLOWS / name).read_text(encoding="utf-8")
         assert "actions/checkout" not in source
         assert "github.event.pull_request.head" not in source
-    # The queue jobs hold write tokens, so they run on the trusted `tweakie-merge` runners, never on
-    # `tweakie-gate`, which runs PR code (ci.yml, rust.yml, hygiene.yml). The guard job of gate.yml
-    # runs on GitHub-hosted ubuntu-24.04: in a public repository GitHub refuses
-    # `pull_request_target` workflows on self-hosted runners at startup (#622).
+    # The gate jobs hold write tokens and run only main's code, on GitHub-hosted runners (#640).
+    # The guard job of gate.yml runs on GitHub-hosted ubuntu-24.04: in a public repository GitHub
+    # refuses `pull_request_target` workflows on self-hosted runners at startup (#622).
     gate = (WORKFLOWS / "gate.yml").read_text()
     queue = (WORKFLOWS / "gate-queue.yml").read_text()
     assert gate.count("runs-on: ubuntu-24.04") == 1
     assert "runs-on: [self-hosted" not in gate
-    assert queue.count("runs-on: [self-hosted, tweakie-merge]") == 3
-    assert "tweakie-gate]" not in gate + queue
+    assert queue.count("runs-on: ubuntu-24.04") == 3
+    assert "self-hosted" not in queue
     for name in ("ci.yml", "rust.yml", "hygiene.yml"):
-        assert "tweakie-merge" not in (WORKFLOWS / name).read_text()
+        assert "self-hosted" not in (WORKFLOWS / name).read_text()
 
 
-def test_the_label_bots_hold_write_tokens_so_they_run_on_the_trusted_runners() -> None:
-    # auto-label and label-lint can write to issues, and `tweakie-gate` keeps $HOME between jobs,
-    # so a PR job could leave something there for them to pick up (#89).
-    for name in ("auto-label.yml", "label-lint.yml", "protect-issues.yml"):
+def test_the_label_bots_hold_write_tokens_so_they_never_run_pr_code() -> None:
+    # label-lint and protect-issues can write to issues; they run on GitHub-hosted runners, which
+    # never keep state between jobs (#640). auto-label still runs the local model gateway, so it
+    # stays on the self-hosted runners, never on `tweakie-gate`, which runs PR code (#89).
+    for name in ("label-lint.yml", "protect-issues.yml"):
         source = (WORKFLOWS / name).read_text(encoding="utf-8")
-        assert source.count("runs-on: [self-hosted, tweakie-merge]") == 1
-        assert "tweakie-gate]" not in source
+        assert source.count("runs-on: ubuntu-24.04") == 1
+        assert "self-hosted" not in source
         assert "actions/checkout" not in source
+    auto = (WORKFLOWS / "auto-label.yml").read_text(encoding="utf-8")
+    assert auto.count("runs-on: [self-hosted, tweakie-merge]") == 1
+    assert "tweakie-gate]" not in auto
+    assert "actions/checkout" not in auto
+
+
+def test_the_rust_jobs_run_on_hosted_runners_and_check_waits_for_all_of_them() -> None:
+    triggers, jobs = _parts("rust.yml")
+    assert triggers == {"pull_request", "push"}
+    assert re.findall(r"(?m)^  ([\w-]+):", jobs) == [
+        "linux", "macos", "windows-target", "windows", "check",
+    ]
+    source = (WORKFLOWS / "rust.yml").read_text(encoding="utf-8")
+    assert "self-hosted" not in source
+    assert jobs.count("runs-on: ubuntu-24.04") == 4
+    assert jobs.count("runs-on: windows-2025") == 1
+    linux, rest = jobs.split("  macos:", 1)
+    macos, rest = rest.split("  windows-target:", 1)
+    windows_target, rest = rest.split("  windows:", 1)
+    windows, check = rest.split("  check:", 1)
+    assert "cargo fmt --all --check" in linux
+    assert "cargo test --workspace --exclude ui --locked" in linux
+    assert "--target x86_64-pc-windows-msvc" not in linux
+    assert "--target x86_64-pc-windows-msvc" in windows_target
+    # cargo-xwin and its SDK download are gone: windows-2025 links natively
+    assert "cargo xwin" not in source and "cargo-xwin" not in source
+    assert "${{ github.workspace }}/target" in linux + macos + windows_target + windows
+    assert "--target aarch64-apple-darwin" in macos and "--exclude ui" in macos
+    # one build invocation links every binary and test harness: a second `cargo test --no-run`
+    # would recompile the dependency graph for the dev-dependency feature set
+    assert (
+        "cargo build --workspace --locked --target x86_64-pc-windows-msvc --all-targets"
+        in windows
+    )
+    assert "run: cargo test --no-run" not in windows
+    assert "CARGO_PROFILE_DEV_DEBUG: 0" in windows
+    assert "actions/cache@v4" in windows
+    # checkout must not leave the job token in .git/config for PR code to read
+    assert source.count("persist-credentials: false") == 4
+    # the required check name stays `check`, and it fails when any job did not succeed
+    assert "needs: [linux, macos, windows-target, windows]" in check
+    assert "if: always()" in check
+    for result in ("failure", "cancelled", "skipped"):
+        assert f"contains(needs.*.result, '{result}')" in check
 
 
 def test_required_checks_are_the_same_in_every_job() -> None:
@@ -166,6 +210,21 @@ def test_required_checks_are_the_same_in_every_job() -> None:
         values += re.findall(r"(?m)^\s*REQUIRED_CHECKS: (\S+)$", source)
     assert values
     assert set(values) == {"check,hygiene"}
+
+
+def test_tier1_workflows_are_the_queue_list_minus_gate() -> None:
+    """The gate reads workflow runs only for the workflows whose completion wakes the queue."""
+    queue = (WORKFLOWS / "gate-queue.yml").read_text(encoding="utf-8")
+    listed = re.search(r"workflows: \[([^\]]+)\]", queue)
+    assert listed is not None
+    names = {name.strip() for name in listed.group(1).split(",")}
+    tier1 = set()
+    for path in TIER1_WORKFLOW_PATHS:
+        text = (WORKFLOWS / Path(path).name).read_text(encoding="utf-8")
+        name = re.search(r"(?m)^name: (.+)$", text)
+        assert name is not None
+        tier1.add(name.group(1).strip())
+    assert tier1 == names - {"Gate"}
 
 
 def test_queue_jobs_start_only_on_runs_that_can_change_a_gate() -> None:
@@ -209,10 +268,10 @@ def test_the_tick_dispatches_the_sweep_from_its_own_trusted_runner() -> None:
     triggers, jobs = _parts("gate-tick.yml")
     assert triggers == {"schedule", "workflow_dispatch"}
     source = (WORKFLOWS / "gate-tick.yml").read_text(encoding="utf-8")
-    # Its own runner: it sleeps between ticks, so it must not hold a tweakie-merge runner, and it
-    # holds actions: write, so never a tweakie-gate one (PR code).
-    assert jobs.count("runs-on: [self-hosted, tweakie-tick]") == 1
-    assert "tweakie-gate]" not in source and "tweakie-merge]" not in source
+    # GitHub-hosted (#640): it sleeps between ticks and holds actions: write, so it must never
+    # hold a self-hosted runner the gate needs or one that runs PR code.
+    assert jobs.count("runs-on: ubuntu-24.04") == 1
+    assert "runs-on: [self-hosted" not in source
     assert "actions/checkout" not in source
     assert "permissions: {}" in source and "actions: write" in source
     # One chain: a newer run waits for the running one instead of cancelling it.

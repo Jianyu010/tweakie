@@ -28,7 +28,7 @@ concurrency:
 
 jobs:
   reopen:
-    runs-on: [self-hosted, tweakie-merge] # trusted hp-laptop runners: write token, never PR code (#89)
+    runs-on: ubuntu-24.04 # GitHub-hosted: write token, never PR code (#89, #640)
     timeout-minutes: 5
     steps:
       - uses: actions/github-script@v9

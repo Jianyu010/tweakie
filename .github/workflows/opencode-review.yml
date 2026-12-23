@@ -69,14 +69,14 @@ jobs:
   # A run the gate dispatched with the workflow token starts no `workflow_run` when it ends, so the
   # gate would wait for the next sweep (#94). This job dispatches `gate-queue.yml` for the PR at
   # once; GitHub can leave a dispatched run queued with no jobs (#622), so it checks that the new
-  # run has jobs and dispatches again when it does not. It runs on the trusted gate runners and is
-  # the only job allowed to start workflows; the reviewer's never is.
+  # run has jobs and dispatches again when it does not. It runs on GitHub-hosted ubuntu-24.04: it
+  # never runs PR code and is the only job allowed to start workflows; the reviewer's never is.
   # It cannot fail the run: a lost wake leaves the PR to the next sweep, never the review uncounted
   # (the gate reads the `review` job, not the run).
   wake-gate:
     needs: review
     if: always() && github.ref == 'refs/heads/main'
-    runs-on: [self-hosted, tweakie-merge]
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     continue-on-error: true
     permissions:

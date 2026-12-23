@@ -1,15 +1,20 @@
 # Rust workspace gate (issue #11): fmt, clippy and tests on Linux, plus clippy against the
 # Windows and macOS targets so a change on one platform cannot silently break the other's
-# driver. The Windows target is also linked with cargo-xwin (#65): every crate and test binary
-# becomes a real .exe, but nothing runs; Windows runtime evidence is the probe-cli output in
-# the PR (docs/windows-driver.md). The macOS target check type-checks only.
+# driver. The Windows target is also linked natively on windows-2025 (#640): every crate and
+# test binary becomes a real .exe, but nothing runs; Windows runtime evidence is the probe-cli
+# output in the PR (docs/windows-driver.md). The macOS target check type-checks only.
 #
 # The Tauri app (ui) needs GTK/WebKitGTK headers to build for Linux, and for macOS it
-# compiles Objective-C (objc2-exception-helper, via wry), which the runner's cc cannot target.
-# So only the Windows target check and link cover it here; build it natively on a Mac before
-# merging.
+# compiles Objective-C (objc2-exception-helper, via wry), which the Linux runner's cc cannot
+# target. So only the Windows target check and link cover it here; build it natively on a Mac
+# before merging.
 #
 # Drafts are skipped, as in ci.yml: mark the PR ready to run it (#84).
+#
+# The jobs run in parallel on GitHub-hosted runners (#640), one per check so the slowest job
+# bounds the wall time. The gate reads `check`, which only succeeds when every other job
+# succeeded; without it a red job would be a check outside the required names and the gate
+# could turn green again.
 name: Rust
 
 on:
@@ -27,80 +32,98 @@ concurrency:
   group: rust-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_INCREMENTAL: 0
+
 jobs:
-  check:
+  linux:
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
-    runs-on: [self-hosted, tweakie-gate] # hp-laptop; hosted runners are billing-blocked
-    timeout-minutes: 30 # the first run on a fresh $HOME downloads ~1 GB of MSVC CRT/SDK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       RUSTFLAGS: -D warnings
     steps:
-      # No git from github.com (#41): hp-laptop often reaches api.github.com while github.com
-      # times out. The tree is the API tarball at github.sha (for a PR its merge commit, as
-      # actions/checkout took), as in PPMA's ci.yml. The job's read-only token goes only to the
-      # steps that call the API, and nothing keeps it.
-      - name: Fetch the tree (API tarball, no git)
-        timeout-minutes: 5
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
-          curl -sSfL --connect-timeout 10 --max-time 120 --retry 5 --retry-all-errors \
-            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-            -o "$RUNNER_TEMP/tree.tar.gz" \
-            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"
-          tar -xzf "$RUNNER_TEMP/tree.tar.gz" -C "$GITHUB_WORKSPACE" --strip-components=1 \
-            --no-same-owner
-          rm -f "$RUNNER_TEMP/tree.tar.gz"
-      # The runner lives in a bwrap sandbox whose $HOME persists between jobs
-      # (~/gh-runner/state/tweakie-gate-<n>/home on the box), so rustup installs once per runner.
-      # crates.io and static.rust-lang.org are slow from the box: use the rsproxy mirror.
-      - name: Toolchain
-        env:
-          RUSTUP_DIST_SERVER: https://rsproxy.cn
-          RUSTUP_UPDATE_ROOT: https://rsproxy.cn/rustup
-        run: |
-          if [ ! -x "$HOME/.cargo/bin/cargo" ]; then
-            curl --proto '=https' --tlsv1.2 -sSf https://rsproxy.cn/rustup-init.sh \
-              | sh -s -- -y --no-modify-path --profile minimal -c clippy,rustfmt
-            printf '[source.crates-io]\nreplace-with = "rsproxy-sparse"\n[source.rsproxy-sparse]\nregistry = "sparse+https://rsproxy.cn/index/"\n' \
-              > "$HOME/.cargo/config.toml"
-          fi
-          "$HOME/.cargo/bin/rustup" target add x86_64-pc-windows-msvc aarch64-apple-darwin
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          "$HOME/.cargo/bin/cargo" --version
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false # PR code must not find the job token in .git/config
+      - run: |
+          rustup component add clippy rustfmt
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --exclude ui --all-targets --locked -- -D warnings
       - run: cargo test --workspace --exclude ui --locked
-      - name: Windows target
-        run: cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
-      # Windows link (#65). cargo-xwin downloads the MSVC CRT and Windows SDK once (~1.1 GB,
-      # about 3 minutes) into $HOME/.cache/cargo-xwin, which persists like the toolchain. The box
-      # has no clang or lld (and no sudo), so lld-link is the toolchain's own rust-lld: lld picks
-      # its flavor from the name it is called by. No Windows dependency compiles C today; one that
-      # does will need clang-cl here. ui links, but its resources (icon, manifest) are
-      # not compiled, as there is no rc.
-      - name: Windows link tools
-        timeout-minutes: 10
-        run: |
-          set -euo pipefail
-          if [ "$(cargo xwin --version 2>/dev/null)" != "cargo-xwin 0.23.1" ]; then
-            # Not our code: the job's -D warnings must not fail a third-party build.
-            RUSTFLAGS= cargo install cargo-xwin --version 0.23.1 --locked
-          fi
-          host="$(rustc -vV | sed -n 's/^host: //p')"
-          lld="$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld"
-          test -x "$lld" || { echo "rust-lld not found at $lld" >&2; exit 1; }
-          mkdir -p "$HOME/.local/bin"
-          ln -sf "$lld" "$HOME/.local/bin/lld-link"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      # The cold CRT/SDK download happens here, inside the first cargo xwin call.
-      - name: Windows link
-        timeout-minutes: 25
-        run: |
-          cargo xwin build --workspace --locked --target x86_64-pc-windows-msvc
-          cargo xwin test --no-run --workspace --locked --target x86_64-pc-windows-msvc
+
+  macos:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false # PR code must not find the job token in .git/config
+      - run: |
+          rustup component add clippy
+          rustup target add aarch64-apple-darwin
       - name: macOS target
         run: cargo clippy --workspace --exclude ui --all-targets --locked --target aarch64-apple-darwin -- -D warnings
+
+  windows-target:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false # PR code must not find the job token in .git/config
+      - run: |
+          rustup component add clippy
+          rustup target add x86_64-pc-windows-msvc
+      - name: Windows target
+        run: cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
+
+  windows:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      RUSTFLAGS: -D warnings
+      CARGO_PROFILE_DEV_DEBUG: 0 # no debug info on Windows: nothing runs there, and it halves link time
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false # PR code must not find the job token in .git/config
+      - id: toolchain
+        shell: bash
+        run: |
+          echo "release=$(rustc -vV | sed -n 's/^release: //p')" >> "$GITHUB_OUTPUT"
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ github.workspace }}/target
+            ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-${{ steps.toolchain.outputs.release }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ steps.toolchain.outputs.release }}-
+      # One invocation: `cargo build` and `cargo test --no-run` resolve different dev-dependency
+      # features (tokio's `macros`), so running both recompiles the whole dependency graph.
+      - name: Windows build and test link
+        run: cargo build --workspace --locked --target x86_64-pc-windows-msvc --all-targets
+
+  check:
+    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    needs: [linux, macos, windows-target, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
+        run: |
+          echo "::error::a Rust job did not succeed"
+          exit 1

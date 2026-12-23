@@ -113,24 +113,24 @@ history.
   linked issue and Conventional Commit title. Their tests are in `scripts/tests/`.
 - `scripts/ci_layers.py` is the Rust layer and facade check (§1); it reads the crate manifests and
   `lib.rs` files, so it needs no Rust toolchain.
-- `make check` (the scripts tests and the layer check) is exactly what `ci.yml` runs on the
-  self-hosted `tweakie-gate` runner. `rust.yml` runs `cargo fmt`, clippy and `cargo test` on Linux
-  and clippy for the Windows and macOS targets, but cannot build `ui` for Linux or macOS.
-  `make check-mac` on a Mac (`check` and `make rust`) is the full build (ADR-0001).
+- `make check` (the scripts tests and the layer check) is exactly what `ci.yml` runs on
+  GitHub-hosted `ubuntu-24.04` (#640). `rust.yml` runs parallel hosted jobs: `cargo fmt`, clippy
+  and `cargo test` on Linux, Windows-target clippy, macOS-target clippy, and a native Windows
+  build and test link (one `--all-targets` build, cached) on `windows-2025`; the required `check`
+  job passes only when all four did. Neither builds `ui` for Linux or macOS; `make check-mac` on a Mac (`check` and
+  `make rust`) is the full build (ADR-0001).
 - The merge gate is a second layer (ADR-0002): `scripts/ci_gate.py` posts the `merge-gate` commit
   status from `main` (`gate.yml`), and `scripts/ci_merge.py` merges every eligible green PR,
-  oldest first (`gate-queue.yml`). `gate.yml`'s guard runs on GitHub-hosted `ubuntu-24.04` (a
-  public repository refuses `pull_request_target` workflows on self-hosted runners, #622);
-  `gate-queue.yml` runs on the trusted `tweakie-merge` runners (never on `tweakie-gate`, which
-  runs PR code). All fetch their scripts from `main`, so no PR code judges or merges a PR; a draft
-  or a `pr/hold` PR never merges.
-  `gate-tick.yml` dispatches the 15-minute sweep from its own `tweakie-tick` runner, because
-  GitHub's schedule fires only every few hours (#92).
+  oldest first (`gate-queue.yml`). The gate jobs run on GitHub-hosted `ubuntu-24.04` (#640; a
+  public repository refuses `pull_request_target` workflows on self-hosted runners, #622). All
+  fetch their scripts from `main`, so no PR code judges or merges a PR; a draft or a `pr/hold` PR
+  never merges. `gate-tick.yml` dispatches the 15-minute sweep from a hosted job, because GitHub's
+  schedule fires only every few hours (#92).
 - The AI review is part of that gate (ADR-0005): once tier 1 passed, the gate dispatches
   `opencode-review.yml` on `main`, which runs PPMA's tool-less OpenCode reviewer on the PR's diff
   on hp-laptop's `opencode-review` runner. `merge-gate` goes green only on a clean review of the
   head with every finding answered (or, for a trusted author's record-docs-only PR, without one);
   an outsider's PR starts its review when a collaborator adds `ai-review` and is merged by a
   person (ADR-0015). When the review run ends, its `wake-gate` job dispatches the gate queue for
-  that PR on `tweakie-merge` (#94), dispatching again if GitHub leaves the new run with no jobs
-  (#622).
+  that PR on GitHub-hosted `ubuntu-24.04` (#94, #640), dispatching again if GitHub leaves the new
+  run with no jobs (#622).

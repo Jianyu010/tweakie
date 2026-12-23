@@ -421,6 +421,39 @@ def test_runs_of_an_unknown_workflow_all_count() -> None:
     ]
 
 
+def test_a_running_workflow_with_no_required_check_yet_keeps_the_gate_pending() -> None:
+    """``rust.yml``'s ``check`` starts only after the platform jobs; while Rust runs without it,
+    the required ``check`` from ci.yml must not pass the gate."""
+    ci = {"path": ".github/workflows/ci.yml", "name": "CI", "event": "pull_request", "id": 2,
+          "status": "completed", "conclusion": "success"}
+    rust = {"path": ".github/workflows/rust.yml", "name": "Rust", "event": "pull_request", "id": 3,
+            "status": "in_progress", "conclusion": None}
+    gh = FakeGitHub()
+    gh.workflow_run_list = [ci, rust]
+    assert _state(gh) == "pending"
+    assert gh.posted[-1][2].endswith("`Rust` is still in_progress")
+    # A newer completed run of the same workflow replaces the running one.
+    gh = FakeGitHub()
+    gh.workflow_run_list = [rust, {**rust, "id": 4, "status": "completed", "conclusion": "success"}]
+    assert _state(gh) == "success"
+    # Push runs and pull_request_target (Gate) runs are not tier 1.
+    gh = FakeGitHub()
+    gh.workflow_run_list = [ci, {**rust, "event": "push"}, {**rust, "id": 5, "event": "pull_request_target"}]
+    assert _state(gh) == "success"
+    # Nor is a pull_request workflow outside the gate's tier-1 list: revoke never wakes for it.
+    gh = FakeGitHub()
+    gh.workflow_run_list = [
+        ci,
+        {"path": ".github/workflows/lint.yml", "name": "Lint", "event": "pull_request",
+         "id": 6, "status": "completed", "conclusion": "failure"},
+    ]
+    assert _state(gh) == "success"
+    # Unreadable workflow runs fail closed.
+    gh = FakeGitHub()
+    gh.workflow_run_fail = True
+    assert _state(gh) == "pending"
+
+
 def test_check_runs_are_tagged_with_their_workflow(capsys: pytest.CaptureFixture[str]) -> None:
     """The check suite of each run maps to the workflow run, whose path names the workflow."""
 
@@ -1477,3 +1510,15 @@ def test_the_sweep_leaves_a_green_pr_alone() -> None:
     gh.gates[SHA] = AUTO_SUCCESS
     sweep(gh, REQUIRED, "run")
     assert gh.posted == []
+
+
+def test_auto_preserves_startup_failure_without_a_check_run() -> None:
+    gh = FakeGitHub()
+    gh.gates[SHA] = "Rust concluded startup_failure; fix it and push"
+    failed = {"path": ".github/workflows/rust.yml", "name": "Rust", "event": "pull_request",
+              "id": 3, "status": "completed", "conclusion": "startup_failure"}
+    gh.workflow_run_list = [failed, {**failed, "id": 4, "conclusion": "cancelled"}]
+    auto(gh, 7, REQUIRED, "run")
+    assert gh.posted == []
+    gh.workflow_run_list.append({**failed, "id": 5, "conclusion": "success"})
+    assert _state(gh) == "success"

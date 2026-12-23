@@ -1,8 +1,8 @@
 """The merger: merge every PR with a green ``merge-gate``, oldest first (ported from PPMA's
 scripts/ci_merge.py).
 
-Runs as the ``merge`` job of ``.github/workflows/gate-queue.yml`` (main's code, a ``tweakie-gate``
-runner) after every gate event, on the 15-minute sweep and on a dispatch, from the fetched
+Runs as the ``merge`` job of ``.github/workflows/gate-queue.yml`` (main's code, a GitHub-hosted
+``ubuntu-24.04`` runner) after every gate event, on the 15-minute sweep and on a dispatch, from the fetched
 scripts' root: ``python3 -m scripts.ci_merge [--dry-run]``. Standard library only; the rules that
 decide what counts as a green tier 1 come from ``scripts/ci_gate.py``.
 
@@ -53,6 +53,7 @@ from scripts.ci_gate import (
     TRUSTED_AUTHORS,
     GitHub,
     tier1_problems,
+    tier1_workflow_problems,
 )
 
 BASE = "main"
@@ -129,6 +130,11 @@ def gate_state(gh: GitHub, sha: str) -> str:
     return state
 
 
+def _tier1_problems(checks: GitHub, sha: str, required: list[str]) -> list[str]:
+    """Recheck whole workflows too: Rust may have no aggregate check yet."""
+    return tier1_problems(checks.check_runs(sha), required) + tier1_workflow_problems(checks, sha)
+
+
 def still_mergeable(
     gh: GitHub,
     number: int,
@@ -161,7 +167,7 @@ def still_mergeable(
     gate = gate_state(checks, sha)
     if gate != "success":
         return f"`{CONTEXT}` is {gate} now"
-    problems = tier1_problems(checks.check_runs(sha), required) if required else []
+    problems = _tier1_problems(checks, sha, required) if required else []
     if problems:
         return problems[0]
     return None
@@ -188,7 +194,7 @@ def facts(gh: GitHub, required: list[str], checks: GitHub | None = None) -> list
             )
             continue
         gate = gate_state(checks, sha)
-        if gate == "success" and tier1_problems(checks.check_runs(sha), required):
+        if gate == "success" and _tier1_problems(checks, sha, required):
             gate = "pending"
         if gate != "success":
             # One read, no wait: a conflict stops tier 1 itself, so it is reported either way.
