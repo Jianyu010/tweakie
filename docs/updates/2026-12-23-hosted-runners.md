@@ -7,10 +7,11 @@
   every Rust job; the Windows target links natively on `windows-2025` without cargo-xwin or the
   SDK download. The hosted Rust probe took 9m39s cold as one job; the parallel layout took about
   6m50s, dominated by the Windows link job. `scripts/ci_gate.py`'s automatic route now also
-  treats a queued or running tier-1 workflow run on the head as pending: the `check` job that
-  waits on other jobs has no check run until it starts, so the gate reads the workflow runs
-  themselves as well. `ci.yml` installs pytest from the default PyPI index (the China mirror was
-  for hp-laptop), and the Rust checkouts use `persist-credentials: false`.
+  reads the tier-1 workflow runs on the head (`tier1_workflow_problems`): one queued, running, or
+  completed without success (e.g. `startup_failure` before its check runs exist) counts as
+  pending, and `scripts/ci_merge.py` re-checks the same way before merging. `ci.yml` installs
+  pytest from the default PyPI index (the China mirror was for hp-laptop), and the Rust checkouts
+  use `persist-credentials: false`.
   `opencode-review.yml`'s `review` job and `auto-label.yml` stay on hp-laptop, which run the
   local model gateway. The temporary `probe-prt.yml` workflow is removed.
 
