@@ -1,0 +1,15 @@
+# Temporary probe for #635: does a minimal pull_request_target workflow start on a hosted runner?
+name: Probe PRT
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled, converted_to_draft, ready_for_review]
+
+permissions: {}
+
+jobs:
+  guard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: echo "pull_request_target started on a hosted runner"
