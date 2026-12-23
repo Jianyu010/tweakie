@@ -41,6 +41,8 @@ jobs:
       RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false # PR code must not find the job token in .git/config
       - run: |
           rustup component add clippy rustfmt
           rustup target add x86_64-pc-windows-msvc
@@ -59,6 +61,8 @@ jobs:
       RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false # PR code must not find the job token in .git/config
       - run: |
           rustup component add clippy
           rustup target add aarch64-apple-darwin
@@ -74,10 +78,13 @@ jobs:
       RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v4
-      - name: Windows link
-        run: |
-          cargo build --workspace --locked --target x86_64-pc-windows-msvc
-          cargo test --no-run --workspace --locked --target x86_64-pc-windows-msvc
+        with:
+          persist-credentials: false # PR code must not find the job token in .git/config
+      # Separate steps: pwsh only surfaces the last native exit code of a step.
+      - name: Windows build
+        run: cargo build --workspace --locked --target x86_64-pc-windows-msvc
+      - name: Windows test link
+        run: cargo test --no-run --workspace --locked --target x86_64-pc-windows-msvc
 
   check:
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)

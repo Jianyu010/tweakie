@@ -421,6 +421,31 @@ def test_runs_of_an_unknown_workflow_all_count() -> None:
     ]
 
 
+def test_a_running_workflow_with_no_required_check_yet_keeps_the_gate_pending() -> None:
+    """``rust.yml``'s ``check`` starts only after the platform jobs; while Rust runs without it,
+    the required ``check`` from ci.yml must not pass the gate."""
+    ci = {"path": ".github/workflows/ci.yml", "name": "CI", "event": "pull_request", "id": 2,
+          "status": "completed", "conclusion": "success"}
+    rust = {"path": ".github/workflows/rust.yml", "name": "Rust", "event": "pull_request", "id": 3,
+            "status": "in_progress", "conclusion": None}
+    gh = FakeGitHub()
+    gh.workflow_run_list = [ci, rust]
+    assert _state(gh) == "pending"
+    assert gh.posted[-1][2].endswith("`Rust` is still in_progress")
+    # A newer completed run of the same workflow replaces the running one.
+    gh = FakeGitHub()
+    gh.workflow_run_list = [rust, {**rust, "id": 4, "status": "completed", "conclusion": "success"}]
+    assert _state(gh) == "success"
+    # Push runs and pull_request_target (Gate) runs are not tier 1.
+    gh = FakeGitHub()
+    gh.workflow_run_list = [ci, {**rust, "event": "push"}, {**rust, "id": 5, "event": "pull_request_target"}]
+    assert _state(gh) == "success"
+    # Unreadable workflow runs fail closed.
+    gh = FakeGitHub()
+    gh.workflow_run_fail = True
+    assert _state(gh) == "pending"
+
+
 def test_check_runs_are_tagged_with_their_workflow(capsys: pytest.CaptureFixture[str]) -> None:
     """The check suite of each run maps to the workflow run, whose path names the workflow."""
 

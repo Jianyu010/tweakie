@@ -44,8 +44,6 @@ jobs:
       # The runner has the system python3 (no pytest); install the pinned test deps into a temp
       # dir.
       - name: Test deps (pytest)
-        env:
-          PIP_INDEX_URL: https://pypi.tuna.tsinghua.edu.cn/simple
         run: |
           python3 -m pip install -q --disable-pip-version-check --target "$RUNNER_TEMP/pydeps" pytest==9.1.1
           echo "PYTHONPATH=$RUNNER_TEMP/pydeps" >> "$GITHUB_ENV"

@@ -461,6 +461,33 @@ def _started(run: dict[str, Any]) -> tuple[int, bool, str, int]:
     return int(run.get("workflow_run_id") or 0), not started, started, int(run.get("id") or 0)
 
 
+def tier1_pending_workflows(gh: GitHub, sha: str) -> list[str]:
+    """Tier-1 workflow runs on ``sha`` that are still queued or running, by name.
+
+    The check runs of a job that waits on others (rust.yml's ``check`` needs ``linux``,
+    ``macos`` and ``windows``) do not exist until it starts, so ``tier1_problems`` alone would
+    pass the gate while such a run is still going; read the workflow runs themselves too. True
+    when the runs cannot be read (fail closed).
+    """
+    try:
+        runs = gh.workflow_runs(sha)
+    except (urllib.error.URLError, TimeoutError) as exc:
+        print(f"::warning::workflow runs of {sha} unreadable ({exc}); tier 1 counts as pending")
+        return ["tier 1 workflow runs could not be read"]
+    latest: dict[Any, dict[str, Any]] = {}
+    for run in runs:
+        if run.get("event") != "pull_request":
+            continue
+        key = run.get("path")
+        if key not in latest or int(run.get("id") or 0) > int(latest[key].get("id") or 0):
+            latest[key] = run
+    return [
+        f"`{run.get('name') or run.get('path')}` is still {run.get('status') or 'pending'}"
+        for run in latest.values()
+        if run.get("status") != "completed"
+    ]
+
+
 def review_requested(pull: dict[str, Any]) -> bool:
     """Whether a collaborator has put the ``ai-review`` label on the PR."""
     return REVIEW_LABEL in {label.get("name") for label in pull.get("labels", [])}
@@ -734,7 +761,7 @@ def auto_problems(gh: GitHub, pull: dict[str, Any], required: list[str]) -> list
         for r in latest_runs(runs, n)
     ):
         return ["tier 1 ran before the PR's base changed; push to run it again"]
-    problems = tier1_problems(runs, required)
+    problems = tier1_problems(runs, required) + tier1_pending_workflows(gh, sha)
     trusted = str(pull.get("author_association") or "") in TRUSTED_AUTHORS
     if trusted and review_exempt(gh.files(number)):
         return problems

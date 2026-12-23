@@ -182,6 +182,8 @@ def test_the_rust_jobs_run_on_hosted_runners_and_check_waits_for_all_of_them() -
     assert "--target aarch64-apple-darwin" in macos and "--exclude ui" in macos
     assert "cargo build --workspace --locked --target x86_64-pc-windows-msvc" in windows
     assert "cargo test --no-run --workspace --locked --target x86_64-pc-windows-msvc" in windows
+    # checkout must not leave the job token in .git/config for PR code to read
+    assert source.count("persist-credentials: false") == 3
     # the required check name stays `check`, and it fails when any job did not succeed
     assert "needs: [linux, macos, windows]" in check
     assert "if: always()" in check
