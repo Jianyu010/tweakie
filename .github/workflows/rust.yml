@@ -101,7 +101,8 @@ jobs:
           persist-credentials: false # PR code must not find the job token in .git/config
       - id: toolchain
         shell: bash
-        run: echo "release=$(rustc -vV | sed -n 's/^release: //p')" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "release=$(rustc -vV | sed -n 's/^release: //p')" >> "$GITHUB_OUTPUT"
       - name: Cache cargo
         uses: actions/cache@v4
         with:
