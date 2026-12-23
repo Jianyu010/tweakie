@@ -1,0 +1,15 @@
+# Temporary probe for #635: does pull_request_target start on a hosted runner in this repo?
+name: Probe PRT
+
+on:
+  pull_request_target:
+    types: [opened, synchronize]
+
+permissions: {}
+
+jobs:
+  guard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: echo "pull_request_target started on a hosted runner"
