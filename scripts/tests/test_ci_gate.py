@@ -1502,3 +1502,15 @@ def test_the_sweep_leaves_a_green_pr_alone() -> None:
     gh.gates[SHA] = AUTO_SUCCESS
     sweep(gh, REQUIRED, "run")
     assert gh.posted == []
+
+
+def test_auto_preserves_startup_failure_without_a_check_run() -> None:
+    gh = FakeGitHub()
+    gh.gates[SHA] = "Rust concluded startup_failure; fix it and push"
+    failed = {"path": ".github/workflows/rust.yml", "name": "Rust", "event": "pull_request",
+              "id": 3, "status": "completed", "conclusion": "startup_failure"}
+    gh.workflow_run_list = [failed, {**failed, "id": 4, "conclusion": "cancelled"}]
+    auto(gh, 7, REQUIRED, "run")
+    assert gh.posted == []
+    gh.workflow_run_list.append({**failed, "id": 5, "conclusion": "success"})
+    assert _state(gh) == "success"

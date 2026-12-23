@@ -461,13 +461,13 @@ def _started(run: dict[str, Any]) -> tuple[int, bool, str, int]:
     return int(run.get("workflow_run_id") or 0), not started, started, int(run.get("id") or 0)
 
 
-def tier1_pending_workflows(gh: GitHub, sha: str) -> list[str]:
-    """Tier-1 workflow runs on ``sha`` that are still queued or running, by name.
+def tier1_workflow_problems(gh: GitHub, sha: str) -> list[str]:
+    """Pending and failed tier-1 workflows, including failures before any job starts.
 
     The check runs of a job that waits on others (rust.yml's ``check`` needs ``linux``,
     ``macos`` and ``windows``) do not exist until it starts, so ``tier1_problems`` alone would
-    pass the gate while such a run is still going; read the workflow runs themselves too. True
-    when the runs cannot be read (fail closed).
+    pass the gate while such a run is still going; read the workflow runs themselves too. Ignore skipped
+    and cancelled runs, which carry no verdict. Unreadable runs block the gate.
     """
     try:
         runs = gh.workflow_runs(sha)
@@ -476,16 +476,19 @@ def tier1_pending_workflows(gh: GitHub, sha: str) -> list[str]:
         return ["tier 1 workflow runs could not be read"]
     latest: dict[Any, dict[str, Any]] = {}
     for run in runs:
-        if run.get("event") != "pull_request":
+        if run.get("event") != "pull_request" or run.get("conclusion") in NO_VERDICT:
             continue
         key = run.get("path")
         if key not in latest or int(run.get("id") or 0) > int(latest[key].get("id") or 0):
             latest[key] = run
-    return [
-        f"`{run.get('name') or run.get('path')}` is still {run.get('status') or 'pending'}"
-        for run in latest.values()
-        if run.get("status") != "completed"
-    ]
+    problems = []
+    for run in latest.values():
+        name = run.get("name") or run.get("path")
+        if run.get("status") != "completed":
+            problems.append(f"`{name}` is still {run.get('status') or 'pending'}")
+        elif run.get("conclusion") != "success":
+            problems.append(f"`{name}` concluded {run.get('conclusion')}")
+    return problems
 
 
 def review_requested(pull: dict[str, Any]) -> bool:
@@ -761,7 +764,7 @@ def auto_problems(gh: GitHub, pull: dict[str, Any], required: list[str]) -> list
         for r in latest_runs(runs, n)
     ):
         return ["tier 1 ran before the PR's base changed; push to run it again"]
-    problems = tier1_problems(runs, required) + tier1_pending_workflows(gh, sha)
+    problems = tier1_problems(runs, required) + tier1_workflow_problems(gh, sha)
     trusted = str(pull.get("author_association") or "") in TRUSTED_AUTHORS
     if trusted and review_exempt(gh.files(number)):
         return problems
@@ -954,7 +957,7 @@ def sweep(gh: GitHub, required: list[str], run_url: str, budget_s: float = SWEEP
             # been superseded since: it is re-judged once no tier-1 workflow's latest run failed.
             failure = description.endswith(TIER1_FAILED)
             if failure and not legacy:
-                if tier1_workflow_failed(gh, sha):
+                if tier1_workflow_problems(gh, sha):
                     continue
             elif not (
                 legacy
@@ -1064,29 +1067,6 @@ def revoke(
         f"{workflow} concluded {conclusion}{TIER1_FAILED}",
         run_url,
     )
-
-
-def tier1_workflow_failed(gh: GitHub, sha: str) -> bool:
-    """Whether the latest ``pull_request`` run of some workflow on ``sha`` has not passed.
-
-    These are the runs ``revoke`` reacts to; their conclusion covers every job, also one outside
-    the required checks, and a workflow that failed to start. Runs that carry no verdict are left
-    out. A latest run still queued or running counts as not passed: it has no verdict yet, and
-    its success re-judges the gate anyway. True when the runs cannot be read.
-    """
-    try:
-        runs = gh.workflow_runs(sha)
-    except (urllib.error.URLError, TimeoutError) as exc:
-        print(f"::warning::workflow runs of {sha} unreadable ({exc}); the failure stands")
-        return True
-    latest: dict[Any, dict[str, Any]] = {}
-    for run in runs:
-        if run.get("event") != "pull_request" or run.get("conclusion") in NO_VERDICT:
-            continue
-        key = run.get("path")
-        if key not in latest or int(run.get("id") or 0) > int(latest[key].get("id") or 0):
-            latest[key] = run
-    return any(run.get("conclusion") != "success" for run in latest.values())
 
 
 def _superseded(gh: GitHub, sha: str, run_id: int) -> bool:

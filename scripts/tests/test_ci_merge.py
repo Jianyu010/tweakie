@@ -428,3 +428,24 @@ def test_the_hold_label_check_reads_the_label_the_merger_stops_on() -> None:
 def test_the_labeling_manifest_lists_the_hold_label() -> None:
     manifest = Path(__file__).resolve().parents[2].joinpath("LABELING.md").read_text()
     assert f"| {HOLD} |" in manifest
+
+
+@pytest.mark.parametrize(
+    "status, conclusion",
+    [("queued", None), ("in_progress", None), ("completed", "startup_failure")],
+)
+def test_workflow_without_a_check_blocks_both_merge_reads(
+    status: str, conclusion: str | None,
+) -> None:
+    class Reader(FakeGitHub):
+        def workflow_runs(self, sha: str) -> list[dict[str, Any]]:
+            return [{"path": ".github/workflows/rust.yml", "name": "Rust", "event": "pull_request",
+                     "id": 3, "status": status, "conclusion": conclusion}]
+
+    gh = FakeGitHub([_api_pull(5)])
+    reader = Reader([_api_pull(5)])
+    steps = plan(facts(gh, REQUIRED))
+    assert _actions(steps) == [("merge", 5)]
+    apply(gh, steps, "run", required=REQUIRED, checks=reader)
+    assert gh.writes == []
+    assert facts(gh, REQUIRED, reader)[0].gate == "pending"
