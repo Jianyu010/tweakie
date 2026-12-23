@@ -14,7 +14,8 @@
   automatic route now also reads the tier-1 workflow runs on the head
   (`tier1_workflow_problems`): one queued, running, or
   completed without success (e.g. `startup_failure` before its check runs exist) counts as
-  pending, and `scripts/ci_merge.py` re-checks the same way before merging. `ci.yml` installs
+  pending, only for the workflows in `gate-queue.yml`'s `workflow_run` list (CI, PR hygiene,
+  Rust), and `scripts/ci_merge.py` re-checks the same way before merging. `ci.yml` installs
   pytest from the default PyPI index (the China mirror was for hp-laptop), and the Rust checkouts
   use `persist-credentials: false`.
   `opencode-review.yml`'s `review` job and `auto-label.yml` stay on hp-laptop, which run the

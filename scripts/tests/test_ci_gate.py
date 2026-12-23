@@ -440,6 +440,14 @@ def test_a_running_workflow_with_no_required_check_yet_keeps_the_gate_pending() 
     gh = FakeGitHub()
     gh.workflow_run_list = [ci, {**rust, "event": "push"}, {**rust, "id": 5, "event": "pull_request_target"}]
     assert _state(gh) == "success"
+    # Nor is a pull_request workflow outside the gate's tier-1 list: revoke never wakes for it.
+    gh = FakeGitHub()
+    gh.workflow_run_list = [
+        ci,
+        {"path": ".github/workflows/lint.yml", "name": "Lint", "event": "pull_request",
+         "id": 6, "status": "completed", "conclusion": "failure"},
+    ]
+    assert _state(gh) == "success"
     # Unreadable workflow runs fail closed.
     gh = FakeGitHub()
     gh.workflow_run_fail = True

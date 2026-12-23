@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from scripts.ci_gate import REVIEW_RUN_NAME
+from scripts.ci_gate import REVIEW_RUN_NAME, TIER1_WORKFLOW_PATHS
 
 WORKFLOWS = Path(__file__).resolve().parents[2] / ".github/workflows"
 
@@ -210,6 +210,21 @@ def test_required_checks_are_the_same_in_every_job() -> None:
         values += re.findall(r"(?m)^\s*REQUIRED_CHECKS: (\S+)$", source)
     assert values
     assert set(values) == {"check,hygiene"}
+
+
+def test_tier1_workflows_are_the_queue_list_minus_gate() -> None:
+    """The gate reads workflow runs only for the workflows whose completion wakes the queue."""
+    queue = (WORKFLOWS / "gate-queue.yml").read_text(encoding="utf-8")
+    listed = re.search(r"workflows: \[([^\]]+)\]", queue)
+    assert listed is not None
+    names = {name.strip() for name in listed.group(1).split(",")}
+    tier1 = set()
+    for path in TIER1_WORKFLOW_PATHS:
+        text = (WORKFLOWS / Path(path).name).read_text(encoding="utf-8")
+        name = re.search(r"(?m)^name: (.+)$", text)
+        assert name is not None
+        tier1.add(name.group(1).strip())
+    assert tier1 == names - {"Gate"}
 
 
 def test_queue_jobs_start_only_on_runs_that_can_change_a_gate() -> None:

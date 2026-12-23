@@ -99,6 +99,14 @@ REVIEW_CLEAN = "**Verdict: ✅ no blocking findings.**"
 # Authors whose PRs the gate dispatches the review for (the reviewer's own rule in PPMA).
 TRUSTED_AUTHORS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 TIER1_CONCLUDED = re.compile(r"`[^`]+` concluded ")  # tier1_problems' failed-run wording
+# The pull_request workflows whose runs are tier 1 (the workflows in gate-queue.yml's workflow_run
+# list are CI, PR hygiene, Rust and Gate; Gate itself runs on pull_request_target). A workflow
+# outside this set is not required and never holds the gate.
+TIER1_WORKFLOW_PATHS = frozenset({
+    ".github/workflows/ci.yml",
+    ".github/workflows/hygiene.yml",
+    ".github/workflows/rust.yml",
+})
 # The end of every tier-1 failure the gate posts (revoke's, and guard's on a base change).
 TIER1_FAILED = "; fix it and push"
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
@@ -466,8 +474,10 @@ def tier1_workflow_problems(gh: GitHub, sha: str) -> list[str]:
 
     The check runs of a job that waits on others (rust.yml's ``check`` needs ``linux``,
     ``macos`` and ``windows``) do not exist until it starts, so ``tier1_problems`` alone would
-    pass the gate while such a run is still going; read the workflow runs themselves too. Ignore skipped
-    and cancelled runs, which carry no verdict. Unreadable runs block the gate.
+    pass the gate while such a run is still going; read the workflow runs themselves too. Only
+    the tier-1 workflows count: revoke and auto wake on gate-queue.yml's workflow_run list, so a
+    failure of any other workflow would have no one to fail the gate for it. Ignore skipped and
+    cancelled runs, which carry no verdict. Unreadable runs block the gate.
     """
     try:
         runs = gh.workflow_runs(sha)
@@ -476,7 +486,11 @@ def tier1_workflow_problems(gh: GitHub, sha: str) -> list[str]:
         return ["tier 1 workflow runs could not be read"]
     latest: dict[Any, dict[str, Any]] = {}
     for run in runs:
-        if run.get("event") != "pull_request" or run.get("conclusion") in NO_VERDICT:
+        if (
+            run.get("event") != "pull_request"
+            or run.get("path") not in TIER1_WORKFLOW_PATHS
+            or run.get("conclusion") in NO_VERDICT
+        ):
             continue
         key = run.get("path")
         if key not in latest or int(run.get("id") or 0) > int(latest[key].get("id") or 0):
