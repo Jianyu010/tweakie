@@ -75,9 +75,10 @@ provided by the author before merge.
 - **`ci.yml`**: Triggered on PRs (drafts skipped) and pushes to `main`. Executes `make check` (helper
   script tests, layer dependency rules, use-case tree validation).
 - **`rust.yml`**: Triggered on PRs (drafts skipped) and pushes touching `Cargo.*` or `src/**`. Runs
-  in parallel hosted jobs: `linux` (fmt, clippy and tests on Linux, skipping `ui`, plus clippy for
-  the Windows target), `macos` (clippy for the macOS target), `windows` (native Windows build and
-  test link), and `check` (the required check, green only when all three succeeded).
+  in parallel hosted jobs: `linux` (fmt, clippy and tests on Linux, skipping `ui`), `macos`
+  (clippy for the macOS target), `windows-target` (clippy for the Windows target), `windows`
+  (one native Windows build and test link, with a cargo cache), and `check` (the required
+  check, green only when all four succeeded).
 - **`hygiene.yml`**: Validates PR metadata (`scripts/ci_hygiene.py`): ensures a linked issue
   (`Closes #n`), a Conventional Commit title, and no closing keywords targeting protected issues
   (`.github/protected-issues.txt`, such as #81).

@@ -115,9 +115,9 @@ history.
   `lib.rs` files, so it needs no Rust toolchain.
 - `make check` (the scripts tests and the layer check) is exactly what `ci.yml` runs on
   GitHub-hosted `ubuntu-24.04` (#640). `rust.yml` runs parallel hosted jobs: `cargo fmt`, clippy
-  and `cargo test` on Linux plus Windows-target clippy, macOS-target clippy, and a native
-  Windows build and test link on `windows-2025`; the required `check` job passes only when all
-  three did. Neither builds `ui` for Linux or macOS; `make check-mac` on a Mac (`check` and
+  and `cargo test` on Linux, Windows-target clippy, macOS-target clippy, and a native Windows
+  build and test link (one `--all-targets` build, cached) on `windows-2025`; the required `check`
+  job passes only when all four did. Neither builds `ui` for Linux or macOS; `make check-mac` on a Mac (`check` and
   `make rust`) is the full build (ADR-0001).
 - The merge gate is a second layer (ADR-0002): `scripts/ci_gate.py` posts the `merge-gate` commit
   status from `main` (`gate.yml`), and `scripts/ci_merge.py` merges every eligible green PR,

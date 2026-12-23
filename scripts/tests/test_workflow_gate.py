@@ -166,26 +166,38 @@ def test_the_label_bots_hold_write_tokens_so_they_never_run_pr_code() -> None:
 def test_the_rust_jobs_run_on_hosted_runners_and_check_waits_for_all_of_them() -> None:
     triggers, jobs = _parts("rust.yml")
     assert triggers == {"pull_request", "push"}
-    assert re.findall(r"(?m)^  (\w+):", jobs) == ["linux", "macos", "windows", "check"]
+    assert re.findall(r"(?m)^  ([\w-]+):", jobs) == [
+        "linux", "macos", "windows-target", "windows", "check",
+    ]
     source = (WORKFLOWS / "rust.yml").read_text(encoding="utf-8")
     assert "self-hosted" not in source
-    assert jobs.count("runs-on: ubuntu-24.04") == 3
+    assert jobs.count("runs-on: ubuntu-24.04") == 4
     assert jobs.count("runs-on: windows-2025") == 1
     linux, rest = jobs.split("  macos:", 1)
-    macos, rest = rest.split("  windows:", 1)
+    macos, rest = rest.split("  windows-target:", 1)
+    windows_target, rest = rest.split("  windows:", 1)
     windows, check = rest.split("  check:", 1)
     assert "cargo fmt --all --check" in linux
-    assert "--target x86_64-pc-windows-msvc" in linux
+    assert "cargo test --workspace --exclude ui --locked" in linux
+    assert "--target x86_64-pc-windows-msvc" not in linux
+    assert "--target x86_64-pc-windows-msvc" in windows_target
     # cargo-xwin and its SDK download are gone: windows-2025 links natively
     assert "cargo xwin" not in source and "cargo-xwin" not in source
-    assert "${{ github.workspace }}/target" in linux + macos + windows
+    assert "${{ github.workspace }}/target" in linux + macos + windows_target + windows
     assert "--target aarch64-apple-darwin" in macos and "--exclude ui" in macos
-    assert "cargo build --workspace --locked --target x86_64-pc-windows-msvc" in windows
-    assert "cargo test --no-run --workspace --locked --target x86_64-pc-windows-msvc" in windows
+    # one build invocation links every binary and test harness: a second `cargo test --no-run`
+    # would recompile the dependency graph for the dev-dependency feature set
+    assert (
+        "cargo build --workspace --locked --target x86_64-pc-windows-msvc --all-targets"
+        in windows
+    )
+    assert "run: cargo test --no-run" not in windows
+    assert "CARGO_PROFILE_DEV_DEBUG: 0" in windows
+    assert "actions/cache@v4" in windows
     # checkout must not leave the job token in .git/config for PR code to read
-    assert source.count("persist-credentials: false") == 3
+    assert source.count("persist-credentials: false") == 4
     # the required check name stays `check`, and it fails when any job did not succeed
-    assert "needs: [linux, macos, windows]" in check
+    assert "needs: [linux, macos, windows-target, windows]" in check
     assert "if: always()" in check
     for result in ("failure", "cancelled", "skipped"):
         assert f"contains(needs.*.result, '{result}')" in check
