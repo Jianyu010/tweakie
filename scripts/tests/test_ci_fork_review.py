@@ -185,13 +185,29 @@ def test_the_model_request_is_tool_less_bounded_and_reads_content(monkeypatch) -
     assert "tools" not in body
 
 
-def test_a_model_envelope_without_content_returns_none(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "body",
+    [b'{"choices":[]}', b'{"choices":[{"message":{}}]}', b"not json", bytes([0xFF, 0xFE])],
+)
+def test_a_malformed_model_envelope_is_retryable(monkeypatch, body: bytes) -> None:
     monkeypatch.setattr(
         ci_fork_review.urllib.request,
         "urlopen",
-        lambda request, timeout: _Response(b'{"choices":[]}'),
+        lambda request, timeout: _Response(body),
     )
-    assert ci_fork_review.ask_model([], "http://x", "m") is None
+    with pytest.raises(ci_fork_review.GatewayError):
+        ci_fork_review.ask_model([], "http://x", "m")
+
+
+def test_a_gateway_error_returns_failure_for_retry(monkeypatch) -> None:
+    gh = FakeGitHub()
+
+    def bad_envelope(*args: Any, **kwargs: Any) -> Any:
+        raise ci_fork_review.GatewayError("gateway response has no choices")
+
+    monkeypatch.setattr(ci_fork_review, "ask_model", bad_envelope)
+    assert run(gh, 7, SHA, 55, 2, "https://github.com/o/r/actions/runs/55") == 1
+    assert gh.statuses == [] and gh.comments == []
 
 
 # --- run --------------------------------------------------------------------------------------

@@ -163,14 +163,18 @@ def _outcome_comment(sha: str, run_id: int, heading: str, lines: list[str]) -> s
     return "\n".join([f"{FORK_REVIEW_HEADING} {heading}", *lines])
 
 
+class GatewayError(Exception):
+    """The model gateway returned an unusable HTTP envelope; retry rather than blame the model."""
+
+
 def ask_model(
     messages: list[dict[str, str]],
     base_url: str,
     model: str,
     api_key: str = "",
     timeout: float = 120.0,
-) -> str | None:
-    """Call the tool-less local chat-completions gateway; return the message content (or None)."""
+) -> str:
+    """Call the tool-less local chat-completions gateway; return the message content."""
     url = base_url.rstrip("/") + "/chat/completions"
     body = {
         "model": model,
@@ -186,13 +190,19 @@ def ask_model(
     if api_key:
         request.add_header("Authorization", f"Bearer {api_key}")
     with urllib.request.urlopen(request, timeout=timeout) as response:
-        data = json.loads(response.read().decode("utf-8"))
+        raw = response.read()
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except ValueError as exc:
+        raise GatewayError(f"unreadable gateway response: {exc}") from exc
     choices = data.get("choices") if isinstance(data, dict) else None
     if not isinstance(choices, list) or not choices:
-        return None
+        raise GatewayError("gateway response has no choices")
     message = choices[0].get("message") if isinstance(choices[0], dict) else None
     content = message.get("content") if isinstance(message, dict) else None
-    return content if isinstance(content, str) else None
+    if not isinstance(content, str):
+        raise GatewayError("gateway response has no message content")
+    return content
 
 
 def run(
@@ -231,10 +241,10 @@ def run(
             for item in files
             for key in ("filename", "previous_filename")
         } - {""}
+        # Envelope failures raise GatewayError (retried by the sweep); only the model's own
+        # content is judged here and deliberately not retried.
+        content = ask_model(fork_review_messages(files), base_url, model, api_key)
         try:
-            content = ask_model(
-                fork_review_messages(files), base_url, model, api_key
-            )
             findings = parse_fork_review(content, paths)
             invalid = ""
         except ValueError as exc:
@@ -317,7 +327,7 @@ def run(
         )
         print(f"fork review: #{number}: clean status posted for {sha[:7]}")
         return 0
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, GatewayError) as exc:
         print(f"::error::fork review #{number} failed: {exc}")
         return 1
 
