@@ -178,13 +178,19 @@ pub fn image_part(
 /// frames and no return-tail image, so this decision covers everything the user's consent reaches.
 /// `Fallback` sends when the reader found no usable body or one below the floor; a sufficient
 /// body for a `Text` app leaves the screen out. A `Visual` app sends regardless of body length.
-/// The caller still combines this with the provider's image capability.
+/// The caller still combines this with the provider's image capability. `override_image` is the
+/// one-shot per-question choice from the ask panel: `Some` replaces the consent policy for this
+/// turn alone and is never written to rules.
 pub fn ask_sends_image(
     consent: ImageConsent,
     body_tokens: Option<u64>,
     text_floor: TextBudget,
     visual_app: bool,
+    override_image: Option<bool>,
 ) -> bool {
+    if let Some(send) = override_image {
+        return send;
+    }
     match consent {
         ImageConsent::Never => false,
         ImageConsent::Always => true,
@@ -233,12 +239,17 @@ pub fn limit_ask_images(bundle: &mut ContextBundle, send_image: bool) {
 /// Why a dialogue turn carries its image. A `Visual` app (spec §9) is the strongest reason, since
 /// its text read is the one the gate found insufficient, and a body below the floor is the
 /// fallback case. A sufficient body for a `Text` app is the user's own dialogue turn rather than a
-/// failed read; `ask_sends_image` decides whether that turn carries the image at all.
+/// failed read; `ask_sends_image` decides whether that turn carries the image at all. An explicit
+/// per-question include records `UserAsked`, since the user chose the image for this turn.
 pub fn dialogue_image_reason(
     body_tokens: Option<u64>,
     text_floor: TextBudget,
     visual_app: bool,
+    override_image: Option<bool>,
 ) -> ImageReason {
+    if override_image == Some(true) {
+        return ImageReason::UserAsked;
+    }
     if visual_app {
         return ImageReason::VisualApp;
     }
@@ -607,9 +618,36 @@ mod tests {
             (ImageConsent::Fallback, Some(0), 0, false, true),
         ] {
             assert_eq!(
-                ask_sends_image(consent, body, TextBudget::from_tokens(floor), visual),
+                ask_sends_image(consent, body, TextBudget::from_tokens(floor), visual, None),
                 sends,
                 "consent {consent:?}, body {body:?}, floor {floor}, visual {visual}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_ask_override_replaces_the_consent_for_one_turn() {
+        for (consent, body, visual) in [
+            (ImageConsent::Never, None, false),
+            (ImageConsent::Never, Some(2000), true),
+            (ImageConsent::Fallback, Some(2000), false),
+            (ImageConsent::Fallback, None, true),
+            (ImageConsent::Always, None, false),
+            (ImageConsent::Always, Some(2000), true),
+        ] {
+            let floor = TextBudget::from_tokens(200);
+            assert!(
+                ask_sends_image(consent, body, floor, visual, Some(true)),
+                "explicit include sends for {consent:?}"
+            );
+            assert!(
+                !ask_sends_image(consent, body, floor, visual, Some(false)),
+                "explicit exclude drops for {consent:?}"
+            );
+            assert_eq!(
+                dialogue_image_reason(body, floor, visual, Some(true)),
+                ImageReason::UserAsked,
+                "explicit include names the user as the reason"
             );
         }
     }
@@ -625,11 +663,11 @@ mod tests {
             let tokens = text_tokens(&body);
             assert_eq!(tokens, 200);
             assert!(
-                !ask_sends_image(ImageConsent::Fallback, Some(tokens), floor, false),
+                !ask_sends_image(ImageConsent::Fallback, Some(tokens), floor, false, None),
                 "a body at the floor is not thin"
             );
             assert_eq!(
-                dialogue_image_reason(Some(tokens), floor, false),
+                dialogue_image_reason(Some(tokens), floor, false, None),
                 ImageReason::UserAsked
             );
         }
@@ -751,23 +789,23 @@ mod tests {
     #[test]
     fn the_dialogue_reason_follows_the_body_and_the_app_class() {
         assert_eq!(
-            dialogue_image_reason(None, TextBudget::from_tokens(40), false),
+            dialogue_image_reason(None, TextBudget::from_tokens(40), false, None),
             ImageReason::TextTooShort
         );
         assert_eq!(
-            dialogue_image_reason(Some(0), TextBudget::from_tokens(40), false),
+            dialogue_image_reason(Some(0), TextBudget::from_tokens(40), false, None),
             ImageReason::TextTooShort
         );
         assert_eq!(
-            dialogue_image_reason(Some(39), TextBudget::from_tokens(40), false),
+            dialogue_image_reason(Some(39), TextBudget::from_tokens(40), false, None),
             ImageReason::TextTooShort
         );
         assert_eq!(
-            dialogue_image_reason(Some(40), TextBudget::from_tokens(40), false),
+            dialogue_image_reason(Some(40), TextBudget::from_tokens(40), false, None),
             ImageReason::UserAsked
         );
         assert_eq!(
-            dialogue_image_reason(Some(400), TextBudget::from_tokens(40), true),
+            dialogue_image_reason(Some(400), TextBudget::from_tokens(40), true, None),
             ImageReason::VisualApp,
             "a measured `Visual` app keeps the image reason whatever the body"
         );

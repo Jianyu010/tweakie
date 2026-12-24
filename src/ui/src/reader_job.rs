@@ -247,11 +247,16 @@ pub fn apply_bundle(
             tokens,
             rules.proactive.text_floor_tokens,
             false,
+            None,
         )
     {
         if let Some(image) = &mut payload.image {
-            image.reason =
-                probe::api::dialogue_image_reason(tokens, rules.proactive.text_floor_tokens, false);
+            image.reason = probe::api::dialogue_image_reason(
+                tokens,
+                rules.proactive.text_floor_tokens,
+                false,
+                None,
+            );
         }
     } else {
         // The panel and the request must agree: a body the fallback does not need (or a `never`

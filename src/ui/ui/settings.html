@@ -475,10 +475,10 @@
           <div class="row">
             <span class="row-text">
               <span class="row-title" data-i18n="settings.model.question-sends.screenshot">Screenshot</span>
-              <span class="row-desc" data-i18n="settings.model.question-sends.screenshot-desc">Whether a screenshot may go with a question: never, only when the text is thin, or always.</span>
+              <span class="row-desc" data-i18n="settings.model.question-sends.screenshot-desc">Default for a question: never, only when the text is thin, or always. The chatbox can override it for a single question.</span>
             </span>
             <select id="q-image-consent" aria-label="Screenshot policy" data-field="imageConsent" data-group="ask" data-rule-key="proactive.image-consent" data-i18n-aria-label="settings.model.question-sends.screenshot-aria_label">
-              <option value="never" data-i18n="settings.model.question-sends.never">Never send</option>
+              <option value="never" data-i18n="settings.model.question-sends.never">Never by default</option>
               <option value="fallback" data-i18n="settings.model.question-sends.when-the-text-is-thin">When the text is thin</option>
               <option value="always" data-i18n="settings.model.question-sends.always">Always send</option>
             </select>
@@ -488,7 +488,7 @@
             <div class="field-input"><input id="q-text-floor" type="number" min="0" max="600" step="50" data-default="200" data-field="textFloorTokens" data-group="ask" data-rule-key="proactive.text-floor-tokens"></div>
             <div class="field-note" data-i18n="settings.model.question-sends.floor-note">Only used with “When the text is thin”.</div>
           </div>
-          <div class="card-note" data-i18n="settings.model.question-sends.note">A question carries at most one screenshot: the current screen, taken when you press Send with Tweakie’s own windows left out. Earlier screens travel as text. “Never send” means no screenshot is taken at all.</div>
+          <div class="card-note" data-i18n="settings.model.question-sends.note">These policies are the default for new questions. A question carries at most one screenshot: the current screen, taken when you press Send with Tweakie’s own windows left out. Earlier screens travel as text. Even with “Never by default”, the chatbox’s Include choice attaches a screenshot for that one question without changing this setting.</div>
           <div class="save-bar">
             <span id="question-sends-status" class="status" data-status></span>
             <span class="form-state" data-form-state></span>
