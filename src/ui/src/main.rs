@@ -557,6 +557,14 @@ impl App {
         // reflected on the next snapshot, and the tray's title names what a click does next.
         *lock(&self.guard_note) = self.guard.policy_note();
         commands::refresh_action_item(self, actions_stopped);
+        // The screenshot hint shows what "auto" does under the saved policy.
+        let (image_consent, text_floor_tokens) = {
+            let rules = lock(&self.rules);
+            (
+                rules.proactive.image_consent,
+                rules.proactive.text_floor_tokens.tokens(),
+            )
+        };
         let session = lock(&self.session);
         let mut snapshot = session.snapshot(self.panel_notes_for(session.run_id()));
         snapshot.vision = vision;
@@ -565,6 +573,8 @@ impl App {
         snapshot.agent_loop_reason = agent_loop_reason;
         snapshot.actions_stopped = actions_stopped;
         snapshot.action = self.action_view();
+        snapshot.image_consent = image_consent;
+        snapshot.text_floor_tokens = text_floor_tokens;
         snapshot
     }
 
@@ -1250,7 +1260,7 @@ pub(crate) fn wire_reader_job(app: &AppHandle, job: Arc<ReaderJob>) {
             && payload.reader.is_none()
             && let Some(read) = current.try_take()
         {
-            reader_job::apply_read(payload, &read, &rules, supports_images);
+            reader_job::apply_read(payload, &read, &rules, supports_images, None);
             Some(read.issues)
         } else {
             None
@@ -1296,7 +1306,7 @@ pub(crate) fn wire_reader_job(app: &AppHandle, job: Arc<ReaderJob>) {
         let applied = if let Some(payload) = session.payload_mut()
             && payload.reader.is_none()
         {
-            reader_job::apply_read(payload, &read, &rules, supports_images);
+            reader_job::apply_read(payload, &read, &rules, supports_images, None);
             true
         } else {
             false

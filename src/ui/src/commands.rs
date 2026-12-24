@@ -1846,8 +1846,17 @@ fn submit_screenshot(
     }
 }
 
+/// The consent the request records for this turn: an explicit per-question include is the
+/// user's own request, so it records `Always` without touching the saved policy.
+fn effective_image_consent(consent: ImageConsent, override_image: Option<bool>) -> ImageConsent {
+    match override_image {
+        Some(true) => ImageConsent::Always,
+        _ => consent,
+    }
+}
+
 #[tauri::command]
-pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
+pub fn submit(app: AppHandle, state: State<'_, App>, question: String, screenshot: Option<bool>) {
     let policy_revision = state.driver.capture_policy_revision();
     // The cache session this ask belongs to, captured before anything else can switch the
     // conversation: a later clear makes it stale and the hunt's inserts are refused (#4).
@@ -1940,7 +1949,8 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         // The loaded rules decide the text floor and the image consent for this ask.
         let rules = lock(&state.rules).clone();
         let text_floor = rules.proactive.text_floor_tokens;
-        let image_consent = rules.proactive.image_consent;
+        let override_image = screenshot;
+        let image_consent = effective_image_consent(rules.proactive.image_consent, override_image);
         let dialogue_body = rules.proactive.dialogue_body_tokens;
         let registry = Arc::clone(&state.readers);
         // No built-in Visual class remains after #417; the screen follows the text floor.
@@ -1981,10 +1991,12 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                         .and_then(crate::reader_job::ReaderRung::body_tokens),
                     text_floor,
                     visual_app,
+                    override_image,
                 );
             // The opening ask serves a pre-read and keeps the screen; a follow-up has no
-            // pre-read and takes the ladder's usual replacement rule.
-            let keep_screen = readers.is_some();
+            // pre-read and takes the ladder's usual replacement rule. An explicit include keeps
+            // the screen for this turn even without a pre-read.
+            let keep_screen = readers.is_some() || override_image == Some(true);
             // #605: the hotkey capture kept no pixels; take the screenshot now, only when the
             // ask sends an image, and hunt the packet that carries it.
             let mut captured_packet = None;
@@ -2009,6 +2021,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                             .and_then(crate::reader_job::ReaderRung::body_tokens),
                         text_floor,
                         visual_app,
+                        override_image,
                     );
                     let (image, issues) = probe::api::image_part(
                         &updated,
@@ -2173,6 +2186,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                             &applied_issues,
                             &payload_rules,
                             supports_images,
+                            override_image,
                         );
                     } else {
                         payload.reader = None;
@@ -2243,6 +2257,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 reader_body,
                 final_rules.proactive.text_floor_tokens,
                 visual_app,
+                override_image,
             );
         probe::api::limit_ask_images(&mut request.bundle, send_images);
         // Mirror what the filtered request actually keeps, not what it intended to keep: the
@@ -2268,8 +2283,12 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                             reader_body,
                             final_rules.proactive.text_floor_tokens,
                             visual_app,
+                            override_image,
                         );
-                        image.consent = final_rules.proactive.image_consent;
+                        image.consent = effective_image_consent(
+                            final_rules.proactive.image_consent,
+                            override_image,
+                        );
                         image
                     });
                 if let Some(payload) = session.payload_mut() {
@@ -6146,5 +6165,21 @@ mod tests {
         let mut dialogue = base.clone();
         dialogue.dialogue_body_tokens = TextBudget::from_tokens(1_000);
         assert!(ask_rules_changed(&base, &dialogue));
+    }
+
+    #[test]
+    fn an_explicit_include_records_always_without_changing_the_policy() {
+        for policy in [
+            ImageConsent::Never,
+            ImageConsent::Fallback,
+            ImageConsent::Always,
+        ] {
+            assert_eq!(
+                effective_image_consent(policy, Some(true)),
+                ImageConsent::Always
+            );
+            assert_eq!(effective_image_consent(policy, Some(false)), policy);
+            assert_eq!(effective_image_consent(policy, None), policy);
+        }
     }
 }

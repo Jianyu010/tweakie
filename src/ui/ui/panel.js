@@ -36,7 +36,8 @@ const { listen } = TAURI.event;
  *   readOnly: boolean, vision: boolean, reading: boolean, usage: Usage | null,
  *   mode: string, agentLoopAvailable: boolean, agentLoopReason: string | null,
  *   runUsage: RunUsage | null, action: ActionView | null,
- *   actionsStopped: boolean }} PanelState
+ *   actionsStopped: boolean, imageConsent: string, textFloorTokens: number,
+ *   conversationEpoch: number }} PanelState
  * @typedef {{ body: string, subject: string, recipient: string, context: string,
  *   source: string, commentary: string }} DraftCard
  * @typedef {{ id: string, title: string, turns: number, updatedAt: number | null }} HistoryItem
@@ -67,6 +68,11 @@ const modeRow = $("mode-row");
 const modeDirect = /** @type {HTMLButtonElement} */ ($("mode-direct"));
 const modeSteps = /** @type {HTMLButtonElement} */ ($("mode-steps"));
 const modeHint = $("mode-hint");
+const shotGroup = $("shot-group");
+const shotAuto = /** @type {HTMLButtonElement} */ ($("shot-auto"));
+const shotInclude = /** @type {HTMLButtonElement} */ ($("shot-include"));
+const shotExclude = /** @type {HTMLButtonElement} */ ($("shot-exclude"));
+const shotHint = $("shot-hint");
 const actionCard = $("action-card");
 const actionTitle = $("action-title");
 const actionDetail = $("action-detail");
@@ -127,6 +133,12 @@ let detailsKey = "";
 /** Why the last mode switch was refused; the panel state does not carry a refusal. */
 /** @type {string | null} */
 let modeError = null;
+/** The one-shot screenshot choice for the next ask: "auto", "include" or "exclude". */
+/** @type {"auto" | "include" | "exclude"} */
+let shotChoice = "auto";
+/** The conversation the choice belongs to; a changed epoch drops a stale selection. */
+/** @type {number | null} */
+let shotEpoch = null;
 /** The draft card shown by this open; only its body is ever copied. */
 /** @type {DraftCard | null} */
 let openedDraft = null;
@@ -134,6 +146,11 @@ let openedDraft = null;
 /** @param {PanelState} next */
 function render(next) {
   state = next;
+  // A replaced conversation (new, resumed, policy reset, deleted-open row) ends the previous
+  // conversation's one-shot choice even when no panel-open event follows.
+  const epoch = Number(next.conversationEpoch ?? 0);
+  if (shotEpoch !== null && shotEpoch !== epoch) shotChoice = "auto";
+  shotEpoch = epoch;
   // A refusal explains the last attempt, not this view: any re-render (a state push, reopening
   // the panel, entering or leaving History) answers it (#442 review F3).
   modeError = null;
@@ -179,6 +196,7 @@ function render(next) {
   updateStatus(context, notes);
   renderSuggestions(context);
   updateMode();
+  updateShot();
   updateAction();
   updateActionControls();
   updateComposer();
@@ -676,6 +694,89 @@ function updateMode() {
   modeHint.hidden = hint === "";
 }
 
+/**
+ * The one-shot screenshot choice. Auto follows the saved policy and names what that currently
+ * does; Include or Exclude overrides this question only and resets after sending. A text-only
+ * model disables the whole group with the reason.
+ */
+function updateShot() {
+  const readOnly = state?.readOnly === true;
+  const visible = !showingHistory && !readOnly;
+  shotGroup.hidden = !visible;
+  if (!visible) {
+    shotHint.hidden = true;
+    return;
+  }
+  const vision = state?.vision === true;
+  // A hidden choice must not reappear when a vision-capable model returns.
+  if (!vision) shotChoice = "auto";
+  shotGroup.setAttribute("aria-disabled", String(!vision));
+  const pressed = vision ? shotChoice : "auto";
+  shotAuto.setAttribute("aria-pressed", String(pressed === "auto"));
+  shotInclude.setAttribute("aria-pressed", String(pressed === "include"));
+  shotExclude.setAttribute("aria-pressed", String(pressed === "exclude"));
+  shotInclude.classList.toggle("override", vision && pressed === "include");
+  shotExclude.classList.toggle("override", vision && pressed === "exclude");
+  for (const button of [shotAuto, shotInclude, shotExclude]) button.disabled = !vision;
+  let hint = "";
+  let kind = "";
+  if (!vision) {
+    hint = t(
+      "panel.shot.unavailable",
+      "This model does not accept images, so a screenshot cannot be attached.",
+    );
+    kind = "warn";
+  } else if (shotChoice === "include") {
+    hint = t(
+      "panel.shot.hint-include",
+      "This question brings a screenshot, taken when you send (Tweakie’s own windows stay out). It resets to Auto after sending.",
+    );
+  } else if (shotChoice === "exclude") {
+    hint = t(
+      "panel.shot.hint-exclude",
+      "This question sends no screenshot and takes none. It resets to Auto after sending.",
+    );
+  } else {
+    const consent = state?.imageConsent ?? "fallback";
+    const floor = Number(state?.textFloorTokens ?? 0);
+    if (consent === "never") {
+      hint = t(
+        "panel.shot.hint-auto-never",
+        "Follows settings: no screenshot by default; choose Include to attach one for this question only.",
+      );
+    } else if (consent === "always") {
+      hint = t(
+        "panel.shot.hint-auto-always",
+        "Follows settings: every question includes a screenshot. This choice applies to this question only.",
+      );
+    } else if (floor > 0) {
+      hint = tf(
+        t(
+          "panel.shot.hint-auto-thin",
+          "Follows settings: screenshot only when the text is thin (under {floor} estimated tokens). This choice applies to this question only.",
+        ),
+        { floor },
+      );
+    } else {
+      hint = t(
+        "panel.shot.hint-auto",
+        "Follows settings: screenshot when the text is thin. This choice applies to this question only.",
+      );
+    }
+  }
+  shotHint.className = kind ? `shot-hint ${kind}` : "shot-hint";
+  shotHint.textContent = hint;
+  shotHint.hidden = hint === "";
+}
+
+/** @param {"auto" | "include" | "exclude"} choice */
+function chooseShot(choice) {
+  if (!state || state.readOnly === true || state.vision !== true) return;
+  shotChoice = choice;
+  updateShot();
+  fit();
+}
+
 /** A readable app name from the stable id: a Windows path ends in the executable, a bundle id
  * keeps its last part. The card is a glance, not a policy statement. */
 function appLabel(/** @type {string} */ id) {
@@ -846,7 +947,14 @@ function submitQuestion(/** @type {string} */ wanted) {
   submitPending = true;
   input.value = "";
   updateComposer();
-  invoke("submit", { question });
+  // The choice is one-shot: read it for this ask, then return to Auto for the next one.
+  const screen = state.vision !== true
+    ? null
+    : shotChoice === "include" ? true : shotChoice === "exclude" ? false : null;
+  shotChoice = "auto";
+  updateShot();
+  fit();
+  invoke("submit", { question, screenshot: screen });
   input.focus();
 }
 
@@ -895,6 +1003,7 @@ async function showHistory(error = null) {
       );
       open.onclick = async () => {
         leaveHistory();
+        shotChoice = "auto";
         await invoke("resume", { id: item.id });
         focusComposer();
       };
@@ -923,6 +1032,7 @@ async function showHistory(error = null) {
           const reset = await invoke("delete_conversation", { id: item.id });
           if (reset) {
             leaveHistory();
+            shotChoice = "auto";
             if (state) render(state);
             focusComposer();
           } else if (showingHistory) {
@@ -1070,6 +1180,7 @@ function close() {
   leaveHistory();
   setDetails(false);
   showDraft(null);
+  shotChoice = "auto";
   invoke("close_panel");
 }
 
@@ -1080,6 +1191,7 @@ function newConversation() {
   setDetails(false);
   showDraft(null);
   input.value = "";
+  shotChoice = "auto";
   invoke("new_conversation");
   focusComposer();
 }
@@ -1145,6 +1257,9 @@ $("new-btn").title = t(
 $("new-btn").onclick = newConversation;
 modeDirect.onclick = () => chooseMode("single-turn");
 modeSteps.onclick = () => chooseMode("agent-loop");
+shotAuto.onclick = () => chooseShot("auto");
+shotInclude.onclick = () => chooseShot("include");
+shotExclude.onclick = () => chooseShot("exclude");
 actionConfirm.onclick = () => {
   const ticket = state?.action?.ticket;
   if (ticket == null) return;
@@ -1254,6 +1369,7 @@ listen("panel-opened", (/** @type {{ payload: { prefill?: string | null, draft?:
   lastBusy = false;
   lastError = null;
   modeError = null;
+  shotChoice = "auto";
   live.textContent = "";
   // `panel-state` is emitted before this event; re-render so a history view from the previous
   // open cannot survive into the new conversation.

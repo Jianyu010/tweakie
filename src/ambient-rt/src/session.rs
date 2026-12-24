@@ -7,8 +7,8 @@ use std::time::{Instant, SystemTime};
 
 use contracts::{
     AttentionClip, AttentionTail, ContextBundle, ContextPacket, ContextPayload, ContextSummary,
-    Evidence, ImagePart, Issue, ModelMode, TailKind, UsageMode, UsageOutcome, UsageRecord,
-    UsageTrigger,
+    DEFAULT_TEXT_FLOOR, Evidence, ImageConsent, ImagePart, Issue, ModelMode, TailKind, UsageMode,
+    UsageOutcome, UsageRecord, UsageTrigger,
 };
 use media_manager::api::{Conversation, ConversationTurn};
 use model_call::api::{AgentOutput, AskRequest};
@@ -70,6 +70,9 @@ pub struct Session {
     read_only: bool,
     /// Bumped whenever a run starts or is abandoned, so late output from it is dropped.
     run: u64,
+    /// Bumped whenever the conversation is replaced (new, resumed, policy reset), so the panel
+    /// can drop per-conversation view state without the backend emitting a separate event.
+    conversation_epoch: u64,
     /// Model-call usage: the persisted hourly buckets plus this run's detail ring (ADR-0009).
     ledger: Ledger,
     /// When the run started, then the moment of the last usage charge. Each record's latency
@@ -156,6 +159,14 @@ pub struct PanelState {
     /// Whether the action e-stop is set, from the runtime flag or the persisted policy. The
     /// panel shows the stopped state and offers the explicit resume on this. The app fills it.
     pub actions_stopped: bool,
+    /// The saved image-consent policy, display only: the panel's per-question screenshot control
+    /// explains what "auto" does under it. The request still re-reads rules at submit.
+    pub image_consent: ImageConsent,
+    /// The saved text floor in estimated tokens, display only, for the same hint.
+    pub text_floor_tokens: usize,
+    /// Changes whenever the conversation is replaced, so the page can drop per-conversation
+    /// view state (the one-shot screenshot choice) even when no panel-open event follows.
+    pub conversation_epoch: u64,
 }
 
 /// One action as the panel's card shows it. It names the app, the verb and a structural target
@@ -288,6 +299,7 @@ impl Session {
             busy: false,
             read_only: false,
             run: 0,
+            conversation_epoch: 0,
             ledger,
             last_charge: None,
             usage_model: None,
@@ -595,6 +607,7 @@ impl Session {
     /// screen.
     pub fn resume(&mut self, conversation: Conversation) {
         self.cancel();
+        self.conversation_epoch = self.conversation_epoch.wrapping_add(1);
         self.conversation = conversation;
         self.read_only = false;
         // A resumed conversation has no capture of its own, and a new one re-binds after its
@@ -1023,6 +1036,10 @@ impl Session {
             // The session does not own the action policy; `App::panel_snapshot` fills these.
             action: None,
             actions_stopped: false,
+            // The session does not own rules; `App::panel_snapshot` fills these.
+            image_consent: ImageConsent::default(),
+            text_floor_tokens: DEFAULT_TEXT_FLOOR.tokens(),
+            conversation_epoch: self.conversation_epoch,
         }
     }
 }
@@ -1704,6 +1721,9 @@ mod tests {
         assert_eq!(value["context"]["screenshot"], false);
         assert_eq!(value["readOnly"], false);
         assert_eq!(value["vision"], false);
+        assert_eq!(value["imageConsent"], "fallback");
+        assert_eq!(value["textFloorTokens"], 200);
+        assert_eq!(value["conversationEpoch"], 1);
         assert_eq!(value["mode"], "single-turn");
         assert_eq!(value["agentLoopAvailable"], false);
         assert!(value["agentLoopReason"].is_null());

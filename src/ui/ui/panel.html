@@ -254,7 +254,7 @@
 
     /* The answer-mode choice is a plain two-way switch, not a permission: the labels name the
        execution shape, and the hint says what the loop costs and what it never grants. */
-    .mode-row { display: flex; align-items: center; gap: 8px; }
+    .mode-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
     .mode-row[hidden], .mode-hint[hidden] { display: none; }
     .mode-label {
       flex: 0 0 auto;
@@ -296,6 +296,20 @@
       color: var(--pet-muted);
     }
     .mode-hint.warn { color: var(--warn); }
+    /* The one-shot screenshot choice sits beside the answer mode: an explicit include or exclude
+       overrides the saved policy for this question only and is never written to rules. */
+    .mode-btn.override[aria-pressed="true"] { color: var(--pet-accent-text); }
+    .shot-group { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+    .shot-group[hidden] { display: none; }
+    .shot-group[aria-disabled="true"] { opacity: 0.62; }
+    .shot-hint {
+      margin: -4px 0 0;
+      font-size: 11px;
+      line-height: 1.35;
+      color: var(--pet-muted);
+    }
+    .shot-hint.warn { color: var(--warn); }
+    .shot-hint[hidden] { display: none; }
 
     /* The action card: what the agent asked for, and — only while it waits — the two answers
        the user can give. */
@@ -600,8 +614,17 @@
         <button id="mode-direct" class="mode-btn" type="button" data-mode="single-turn" aria-pressed="true" data-i18n="panel.mode.direct">Answer directly</button>
         <button id="mode-steps" class="mode-btn" type="button" data-mode="agent-loop" aria-pressed="false" data-i18n="panel.mode.steps">Work step by step</button>
       </div>
+      <span id="shot-group" class="shot-group">
+        <span class="mode-label" data-i18n="panel.shot.label">Screenshot</span>
+        <div class="mode-seg" role="group" aria-label="Screenshot for this question" data-i18n-aria-label="panel.shot.aria">
+          <button id="shot-auto" class="mode-btn" type="button" data-shot="auto" aria-pressed="true" data-i18n="panel.shot.auto">Auto</button>
+          <button id="shot-include" class="mode-btn" type="button" data-shot="include" aria-pressed="false" data-i18n="panel.shot.include">Include</button>
+          <button id="shot-exclude" class="mode-btn" type="button" data-shot="exclude" aria-pressed="false" data-i18n="panel.shot.exclude">Exclude</button>
+        </div>
+      </span>
     </div>
     <p id="mode-hint" class="mode-hint" data-i18n="panel.mode.hint">Step by step runs several model calls with Tweakie's tools. The mode itself grants no permission.</p>
+    <p id="shot-hint" class="shot-hint" hidden></p>
 
     <form id="ask-row" class="ask-row" autocomplete="off">
       <label class="sr-only" for="question" data-i18n="panel.question.ask-tweakie">Ask Tweakie</label>
