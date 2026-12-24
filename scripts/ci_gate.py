@@ -736,7 +736,11 @@ def is_trusted(pull: dict[str, Any]) -> bool:
 
 def is_ci_definition_path(path: str) -> bool:
     """CI definitions, scripts that run in CI, and their tests are not trusted from forks."""
-    if path == "Makefile" or path.startswith(".github/") or path.startswith("scripts/tests/"):
+    if (
+        path in ("GNUmakefile", "makefile", "Makefile")
+        or path.startswith(".github/")
+        or path.startswith("scripts/tests/")
+    ):
         return True
     return (
         path.startswith("scripts/ci_")

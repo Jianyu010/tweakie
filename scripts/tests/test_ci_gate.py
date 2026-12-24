@@ -1652,6 +1652,8 @@ def _external(**extra: Any) -> FakeGitHub:
         (".github/workflows/ci.yml", True),
         (".github/pull_request_template.md", True),
         ("Makefile", True),
+        ("makefile", True),
+        ("GNUmakefile", True),
         ("scripts/tests/test_ci_gate.py", True),
         ("scripts/ci_gate.py", True),
         ("scripts/ci_fork_review.py", True),
