@@ -18,7 +18,8 @@
 #   review to the run that produced it through this name.
 name: OpenCode Review
 # Quoted: unquoted, YAML reads ` #…` as a comment and every run is nameless (#94).
-run-name: "OpenCode review of #${{ inputs.pr }} at ${{ inputs.sha }}"
+# Fork reviews carry their own name so the review budget counts only automatic fork runs.
+run-name: "${{ (inputs.mode || 'opencode') == 'fork' && 'Fork review' || 'OpenCode review' }} of #${{ inputs.pr }} at ${{ inputs.sha }}"
 
 on:
   workflow_dispatch:

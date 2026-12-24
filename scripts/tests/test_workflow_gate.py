@@ -85,10 +85,21 @@ def test_the_review_run_name_names_the_pr_head_the_gate_reads() -> None:
     source = (WORKFLOWS / "opencode-review.yml").read_text(encoding="utf-8")
     line = next(x for x in source.splitlines() if x.startswith("run-name:"))
     title = _yaml_scalar(line)
-    assert title == "OpenCode review of #${{ inputs.pr }} at ${{ inputs.sha }}"
-    rendered = title.replace("${{ inputs.pr }}", "66").replace("${{ inputs.sha }}", "a" * 40)
-    match = REVIEW_RUN_NAME.search(rendered)
-    assert match is not None and match.groups() == ("66", "a" * 40)
+    assert title == (
+        "${{ (inputs.mode || 'opencode') == 'fork' && 'Fork review' || 'OpenCode review' }}"
+        " of #${{ inputs.pr }} at ${{ inputs.sha }}"
+    )
+    for mode, label in (("opencode", "OpenCode review"), ("fork", "Fork review")):
+        rendered = (
+            title.replace(
+                "${{ (inputs.mode || 'opencode') == 'fork' && 'Fork review' || 'OpenCode review' }}",
+                label,
+            )
+            .replace("${{ inputs.pr }}", "66")
+            .replace("${{ inputs.sha }}", "a" * 40)
+        )
+        match = REVIEW_RUN_NAME.search(rendered)
+        assert match is not None and match.groups() == ("66", "a" * 40)
 
 
 def test_a_finished_review_wakes_the_gate_from_a_trusted_runner() -> None:

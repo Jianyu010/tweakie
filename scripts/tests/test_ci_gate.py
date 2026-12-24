@@ -1747,7 +1747,13 @@ def test_a_differing_workflow_tree_or_merge_parent_is_distrusted() -> None:
         "parents": [{"sha": OLD}],
         "tree": {"sha": "merge-tree-sha"},
     }
-    assert "merge parents changed" in ci_gate.external_ci_definition_problem(gh, gh.pr, files)
+    pending = ci_gate.external_ci_definition_problem(gh, gh.pr, files)
+    assert "merge parents changed" in pending
+    assert not pending.startswith(ci_gate.CI_DEFINITION_PROBLEM)
+    missing = {**gh.pr, "merge_commit_sha": None}
+    assert ci_gate.external_ci_definition_problem(gh, missing, files) == (
+        ci_gate.CI_DEFINITION_PENDING
+    )
 
 
 def test_an_external_ci_definition_change_comments_once_and_keeps_the_gate_pending() -> None:
@@ -1767,6 +1773,15 @@ def test_an_external_ci_definition_change_comments_once_and_keeps_the_gate_pendi
     assert ci_gate.CI_DEFINITION_PROBLEM in gh.posted[-1][2]
     assert sum("needs maintainer review" in c for c in gh.comments) == 1
     assert gh.fork_dispatched == []
+    assert gh.approved == []
+
+
+def test_a_missing_merge_commit_keeps_the_gate_pending_without_the_distrust_comment() -> None:
+    gh = _external(merge_commit_sha=None)
+    auto(gh, 7, REQUIRED, "run")
+    assert gh.posted[-1][1] == "pending"
+    assert ci_gate.CI_DEFINITION_PENDING in gh.posted[-1][2]
+    assert gh.comments == []
     assert gh.approved == []
 
 
@@ -1876,6 +1891,18 @@ def test_ci_head_budgets_cover_author_and_global_limits() -> None:
     assert "the author reached the 7-day CI head budget" in ci_gate.ci_budget_problem(
         gh, gh.pr, now
     )
+    # an org-owned fork with the author as the pusher still charges the author
+    gh.recent_pr_runs = [
+        {
+            **run,
+            "head_repository": {"id": 88, "owner": {"id": 999}},
+            "actor": {"id": 42},
+        }
+        for run in author_runs
+    ]
+    assert "the author reached the 7-day CI head budget" in ci_gate.ci_budget_problem(
+        gh, gh.pr, now
+    )
     gh.recent_pr_runs = [
         {
             "head_repository": {"id": 100 + i, "owner": {"id": 500 + i}},
@@ -1929,7 +1956,7 @@ def test_a_busy_or_budgeted_fork_review_is_not_dispatched() -> None:
     assert note == "the external review slot is busy"
     assert gh.fork_dispatched == []
     gh.recent_reviews = [
-        {"display_title": f"OpenCode review of #7 at {SHA}", "status": "completed"}
+        {"display_title": f"Fork review of #7 at {SHA}", "status": "completed"}
         for _ in range(ci_gate.EXTERNAL_REVIEW_RUNS)
     ]
     note = ci_gate.request_fork_review(gh, gh.pr, gh.pull_files(7), sweeping=False)
@@ -1960,7 +1987,7 @@ def test_review_budgets_cover_per_author_and_global_limits() -> None:
     author_pulls = {100: pr, 8: _untrusted(8, 42)}
     gh = _PullMap(author_pulls)
     gh.recent_reviews = [
-        {"display_title": f"OpenCode review of #8 at {SHA}"} for _ in range(8)
+        {"display_title": f"Fork review of #8 at {SHA}"} for _ in range(8)
     ]
     assert "the author reached the 7-day AI review budget" in ci_gate.review_budget_problem(
         gh, pr, now
@@ -1968,12 +1995,16 @@ def test_review_budgets_cover_per_author_and_global_limits() -> None:
     pulls = {100: pr, **{n: _untrusted(n, 1000 + n) for n in range(1, 21)}}
     gh = _PullMap(pulls)
     gh.recent_reviews = [
-        {"display_title": f"OpenCode review of #{n} at {SHA}"} for n in range(1, 21)
+        {"display_title": f"Fork review of #{n} at {SHA}"} for n in range(1, 21)
     ]
     assert "global external 7-day AI review budget" in ci_gate.review_budget_problem(
         gh, pr, now
     )
     gh.recent_reviews.pop()
+    assert ci_gate.review_budget_problem(gh, pr, now) == ""
+    gh.recent_reviews = [
+        {"display_title": f"OpenCode review of #{n} at {SHA}"} for n in range(1, 21)
+    ]
     assert ci_gate.review_budget_problem(gh, pr, now) == ""
 
 
@@ -1995,7 +2026,16 @@ def test_a_failed_fork_review_run_is_retried_only_by_the_sweep_up_to_three_attem
     assert note == "review re-run (2/3)"
     assert gh.reran == ["/actions/runs/11/rerun"]
     gh.reran.clear()
+    for conclusion in ("cancelled", "startup_failure"):
+        gh.review_run_list[0].update(run_attempt=1, conclusion=conclusion)
+        gh.reran.clear()
+        assert (
+            ci_gate.request_fork_review(gh, gh.pr, gh.pull_files(7), True, now)
+            == "review re-run (2/3)"
+        )
+        assert gh.reran == ["/actions/runs/11/rerun"]
     gh.review_run_list[0]["run_attempt"] = ci_gate.REVIEW_RERUNS
+    gh.reran.clear()
     assert ci_gate.request_fork_review(gh, gh.pr, gh.pull_files(7), True, now) == ""
     assert gh.reran == []
     assert gh.fork_dispatched == []
@@ -2049,6 +2089,12 @@ def test_a_clean_fork_review_status_must_bind_scope_head_base_and_job_time() -> 
     gh.fork_job_of[11][0]["conclusion"] = "failure"
     assert ci_gate.fork_review_problems(gh, gh.pr, files) == [ci_gate.FORK_REVIEW_INVALID]
     gh.fork_job_of[11][0]["conclusion"] = "success"
+    # the run may still be in progress (wake-gate re-judges from inside it): the succeeded job counts
+    gh.review_run_list[0]["status"] = "in_progress"
+    gh.review_run_list[0]["conclusion"] = None
+    assert ci_gate.fork_review_problems(gh, gh.pr, files) == []
+    gh.review_run_list[0]["status"] = "completed"
+    gh.review_run_list[0]["conclusion"] = "success"
     gh.review_run_list[0]["head_branch"] = "feature"
     assert ci_gate.fork_review_problems(gh, gh.pr, files) == [ci_gate.FORK_REVIEW_INVALID]
 

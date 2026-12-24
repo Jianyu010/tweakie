@@ -153,7 +153,8 @@ def _snapshot_key(pull: dict[str, Any], files: list[dict[str, Any]]) -> tuple[st
 
 
 def _load(gh: GitHub, number: int, sha: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    pull = gh.pull(number, wait=False)
+    # wait=True: the test merge commit GitHub computes is needed for the CI-definition check.
+    pull = gh.pull(number, wait=True)
     files = gh.pull_files(number)
     return pull, files
 
@@ -223,7 +224,7 @@ def run(
                 ),
             )
             print(f"fork review: #{number}: not started: {problem}")
-            return 0
+            return 1  # a failed run is retried by the sweep once the snapshot is in scope
         before = _snapshot_key(pull, files)
         paths = {str(item.get("filename") or "") for item in files}
         try:

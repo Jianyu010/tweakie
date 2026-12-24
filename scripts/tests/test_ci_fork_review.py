@@ -284,7 +284,7 @@ def test_an_out_of_scope_snapshot_never_calls_the_model(monkeypatch, change: dic
             gh.pr[key] = value
     called: list[bool] = []
     monkeypatch.setattr(ci_fork_review, "ask_model", lambda *a, **k: called.append(True))
-    assert _run(gh, monkeypatch, '{"findings":[]}') == 0
+    assert _run(gh, monkeypatch, '{"findings":[]}') == 1
     assert called == []
     assert gh.statuses == []
     assert len(gh.comments) == 1 and "not started" in gh.comments[0]

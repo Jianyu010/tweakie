@@ -669,7 +669,9 @@ EXTERNAL_EXEMPT_DOCS = "this PR changes only review-exempt record docs; no autom
 CI_DEFINITION_PROBLEM = (
     "needs maintainer review: this PR changes CI definition files or their workflow tree"
 )
+CI_DEFINITION_PENDING = "CI definition check could not be completed yet"
 CI_DEFINITION_MARK = "<!-- gate:ci-definition sha={sha} -->"
+FORK_REVIEW_RUN_NAME = re.compile(r"Fork review of #(\d+) at ([0-9a-f]{40})$")
 EXTERNAL_OPEN_PRS = 2
 EXTERNAL_CI_HEADS = 8
 EXTERNAL_REVIEW_RUNS = 8
@@ -819,18 +821,18 @@ def external_ci_definition_problem(
     base = str((pull.get("base") or {}).get("sha") or "")
     merge_sha = str(pull.get("merge_commit_sha") or "")
     if not head or not base or not merge_sha:
-        return CI_DEFINITION_PROBLEM
+        return CI_DEFINITION_PENDING
     try:
         merge = gh.git_commit(merge_sha)
         parents = [str(p.get("sha") or "") for p in merge.get("parents") or []]
         if parents != [base, head]:
-            return f"{CI_DEFINITION_PROBLEM} (merge parents changed)"
+            return f"{CI_DEFINITION_PENDING} (merge parents changed)"
         merge_tree = github_tree_sha(gh, str((merge.get("tree") or {}).get("sha") or ""))
         base_tree = github_tree_sha(gh, base)
         head_tree = github_tree_sha(gh, head)
     except (ValueError, KeyError, TypeError, urllib.error.URLError, TimeoutError) as exc:
         print(f"::warning::CI definition tree unreadable for #{pull.get('number')}: {exc}")
-        return f"{CI_DEFINITION_PROBLEM} (workflow tree unreadable)"
+        return f"{CI_DEFINITION_PENDING} (workflow tree unreadable)"
     if not (merge_tree == base_tree == head_tree):
         return f"{CI_DEFINITION_PROBLEM} (workflow tree differs from base)"
     return ""
@@ -1070,14 +1072,6 @@ def fork_review_problems(
     """Why no clean strict-JSON fork review vouches for this head ([] when one does)."""
     number = int(pull["number"])
     sha = str(pull["head"]["sha"])
-    status = _latest_status(gh.commit_statuses(sha), FORK_REVIEW_CONTEXT.format(number))
-    if status is None:
-        return [FORK_REVIEW]
-    if (status.get("creator") or {}).get("login") != REVIEW_AUTHOR or status.get("state") != "success":
-        return [FORK_REVIEW_INVALID]
-    description = str(status.get("description") or "")
-    target = str(status.get("target_url") or "")
-    status_at = str(status.get("created_at") or "")
     runs = [
         r
         for r in gh.review_runs_for(number, sha)
@@ -1085,16 +1079,39 @@ def fork_review_problems(
         and r.get("head_branch") in (None, DEFAULT_BRANCH)
         and (not r.get("path") or str(r.get("path")).endswith(REVIEW_WORKFLOW))
     ]
-    for run in sorted(runs, key=lambda r: int(r.get("id") or 0), reverse=True):
+    runs = sorted(runs, key=lambda r: int(r.get("id") or 0), reverse=True)
+
+    def jobs_of(run_id: int) -> list[dict[str, Any]]:
+        try:
+            return gh.fork_review_jobs(run_id)
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError):
+            return []
+
+    running = any(
+        run.get("status") != "completed"
+        and any(
+            job.get("status") in ("queued", "in_progress", "waiting") for job in jobs_of(int(run.get("id") or 0))
+        )
+        for run in runs
+    )
+    status = _latest_status(gh.commit_statuses(sha), FORK_REVIEW_CONTEXT.format(number))
+    if status is None:
+        return [FORK_REVIEW_RUNNING] if running else [FORK_REVIEW]
+    if (status.get("creator") or {}).get("login") != REVIEW_AUTHOR or status.get("state") != "success":
+        return [FORK_REVIEW_INVALID]
+    description = str(status.get("description") or "")
+    target = str(status.get("target_url") or "")
+    status_at = str(status.get("created_at") or "")
+    for run in runs:
         run_id = int(run.get("id") or 0)
         attempt = int(run.get("run_attempt") or 1)
-        if run.get("status") != "completed" or run.get("conclusion") != "success":
+        if run.get("status") == "completed" and run.get("conclusion") != "success":
             continue
         if description != fork_review_digest(pull, files, run_id, attempt):
             continue
         if not target.endswith(f"/actions/runs/{run_id}"):
             continue
-        jobs = gh.fork_review_jobs(run_id)
+        jobs = jobs_of(run_id)
         if any(
             job.get("conclusion") == "success"
             and str(job.get("started_at") or "") <= status_at <= str(job.get("completed_at") or "")
@@ -1145,7 +1162,7 @@ def ci_budget_problem(
         hr = run.get("head_repository") or {}
         owner_id = int((hr.get("owner") or {}).get("id") or 0)
         actor_id = int((run.get("actor") or {}).get("id") or 0)
-        if author_id and (owner_id or actor_id) == author_id:
+        if author_id and author_id in (owner_id, actor_id):
             author_heads.add(_ci_head_key(run))
         repo_id = int((run.get("repository") or {}).get("id") or 0)
         if hr.get("id") and int(hr.get("id")) != repo_id:
@@ -1178,7 +1195,7 @@ def review_budget_problem(
     global_external = 0
     cache: dict[int, dict[str, Any]] = {}
     for run in runs:
-        match = REVIEW_RUN_NAME.search(str(run.get("display_title") or ""))
+        match = FORK_REVIEW_RUN_NAME.search(str(run.get("display_title") or ""))
         if not match:
             continue
         run_pr = int(match.group(1))
@@ -1266,7 +1283,7 @@ def request_fork_review(
         attempt = int(run.get("run_attempt") or 1)
         if (
             not sweeping
-            or run.get("conclusion") not in ("failure", "timed_out")
+            or run.get("conclusion") not in ("failure", "timed_out", "cancelled", "startup_failure")
             or attempt >= REVIEW_RERUNS
         ):
             return ""
@@ -1792,7 +1809,8 @@ def _judge(gh: GitHub, number: int, required: list[str], run_url: str, wait: boo
         files = gh.pull_files(number)
         ci_problem = external_ci_definition_problem(gh, pull, files)
         if ci_problem:
-            _comment_ci_definition_once(gh, number, str(pull["head"]["sha"]), run_url)
+            if ci_problem.startswith(CI_DEFINITION_PROBLEM):
+                _comment_ci_definition_once(gh, number, str(pull["head"]["sha"]), run_url)
         else:
             try:
                 note = approve_external_workflows(gh, pull, files)
@@ -2034,7 +2052,8 @@ def _external_guard_after_pending(
         files = gh.pull_files(number)
         ci_problem = external_ci_definition_problem(gh, pull, files)
         if ci_problem:
-            _comment_ci_definition_once(gh, number, str(pull["head"]["sha"]), run_url)
+            if ci_problem.startswith(CI_DEFINITION_PROBLEM):
+                _comment_ci_definition_once(gh, number, str(pull["head"]["sha"]), run_url)
             return
         note = approve_external_workflows(gh, pull, files)
         if note:
