@@ -1,7 +1,7 @@
 - 2026-12-24 — **External PR governance (#642)**: external PRs (authors outside
   `OWNER`/`MEMBER`/`COLLABORATOR`) now stay within 2 open PRs per author (drafts included; extras
   are commented and closed with the branch kept), distrust CI-definition edits (`.github/`,
-  `Makefile`, `scripts/ci_*.py`, `scripts/tests/`) and mismatched `.github` workflow trees
+  root `GNUmakefile`/`makefile`/`Makefile`, `scripts/ci_*.py`, `scripts/tests/`, `scripts/__init__.py`, `conftest.py` or root pytest config) and mismatched `.github` workflow trees
   (`needs maintainer review`), and get budgeted automatic approval of exact-head tier-1 workflow
   runs (8 heads per PR and per author in 7 days, 40 global) plus automatic strict-JSON fork review
   (1–25 files, ≤1000 changed lines, <45KB request; 8 review runs per PR and per author in 7 days,

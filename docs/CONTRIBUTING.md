@@ -34,7 +34,8 @@ is fine. Build and verify on the system you have, and say in the PR what you cou
    External contributions are governed as follows:
    - At most 2 open PRs per external author (drafts included). A PR opened over that limit is
      closed with a comment and its branch is kept.
-   - A PR that changes CI definitions (`.github/`, `Makefile`, `scripts/ci_*.py`,
+   - A PR that changes CI definitions (`.github/`, a root `GNUmakefile`/`makefile`/`Makefile`,
+     `scripts/ci_*.py`,
      `scripts/tests/`) or whose `.github` workflow tree differs from base is not trusted for
      automatic CI results: no automatic approval, review or merge; a maintainer reviews it by hand.
    - CI workflow runs for external PRs wait for approval. Within the quota (8 CI heads per PR and

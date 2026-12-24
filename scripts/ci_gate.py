@@ -737,9 +737,22 @@ def is_trusted(pull: dict[str, Any]) -> bool:
 def is_ci_definition_path(path: str) -> bool:
     """CI definitions, scripts that run in CI, and their tests are not trusted from forks."""
     if (
-        path in ("GNUmakefile", "makefile", "Makefile")
+        path in (
+            "GNUmakefile",
+            "makefile",
+            "Makefile",
+            "scripts/__init__.py",
+            "pytest.ini",
+            "pyproject.toml",
+            "setup.cfg",
+            "tox.ini",
+        )
         or path.startswith(".github/")
         or path.startswith("scripts/tests/")
+    ):
+        return True
+    if path.rsplit("/", 1)[-1] == "conftest.py" and (
+        path == "conftest.py" or path.startswith("scripts/")
     ):
         return True
     return (
@@ -1268,9 +1281,6 @@ def request_fork_review(
         return "review runs could not be checked"
     runs = []
     for run in all_runs:
-        if run.get("status") != "completed":
-            runs.append(run)
-            continue
         try:
             data = gh.call(
                 "GET", f"/actions/runs/{run.get('id')}/jobs?filter=all&per_page=100"
@@ -1279,10 +1289,10 @@ def request_fork_review(
             print(f"::warning::jobs of review run {run.get('id')} unreadable: {exc}")
             return "review runs could not be checked"
         jobs = data.get("jobs") or []
-        if not jobs or any(j.get("name") == FORK_REVIEW_JOB for j in jobs):
+        # A skipped fork-review job (internal run) is not a fork review attempt; a skipped review
+        # job (fork run) must not count as an internal review run.
+        if not jobs or any(_job_ran(j, FORK_REVIEW_JOB) for j in jobs):
             runs.append(run)
-        # A completed run with only the internal `review` job is a manual ai-review run: not a
-        # fork review attempt, so it neither blocks nor satisfies the fork review route.
     if runs:
         run = max(
             runs,
@@ -1495,6 +1505,15 @@ def approve_external_workflows(
     return ""
 
 
+def _job_ran(job: dict[str, Any], name: str) -> bool:
+    """Whether ``job`` is ``name`` and was not skipped by its ``if`` condition."""
+    return (
+        job.get("name") == name
+        and job.get("status") != "skipped"
+        and job.get("conclusion") != "skipped"
+    )
+
+
 def _internal_review_runs(
     gh: GitHub, pull: dict[str, Any], sha: str
 ) -> list[dict[str, Any]]:
@@ -1512,8 +1531,7 @@ def _internal_review_runs(
             kept.append(run)
             continue
         jobs = data.get("jobs") or []
-        names = {j.get("name") for j in jobs}
-        if REVIEW_JOB in names:
+        if any(_job_ran(j, REVIEW_JOB) for j in jobs):
             kept.append(run)
         elif not jobs and run.get("status") != "completed":
             kept.append(run)  # a just-dispatched internal run without jobs yet

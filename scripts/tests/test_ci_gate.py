@@ -1654,6 +1654,15 @@ def _external(**extra: Any) -> FakeGitHub:
         ("Makefile", True),
         ("makefile", True),
         ("GNUmakefile", True),
+        ("conftest.py", True),
+        ("scripts/conftest.py", True),
+        ("scripts/tests/conftest.py", True),
+        ("scripts/__init__.py", True),
+        ("pytest.ini", True),
+        ("pyproject.toml", True),
+        ("setup.cfg", True),
+        ("tox.ini", True),
+        ("src/conftest.py", False),
         ("scripts/tests/test_ci_gate.py", True),
         ("scripts/ci_gate.py", True),
         ("scripts/ci_fork_review.py", True),
@@ -2033,6 +2042,25 @@ def test_a_completed_internal_review_run_does_not_count_as_a_fork_attempt() -> N
     note = ci_gate.request_fork_review(gh, gh.pr, gh.pull_files(7), sweeping=False)
     assert note == "fork review requested"
     assert gh.fork_dispatched == [(7, SHA)]
+    # the skipped fork-review job of an internal run is not a fork attempt either
+    gh.fork_dispatched.clear()
+    gh.jobs_of[11] = [
+        dict(REVIEW_JOB),
+        {"name": "fork-review", "status": "completed", "conclusion": "skipped"},
+    ]
+    note = ci_gate.request_fork_review(gh, gh.pr, gh.pull_files(7), sweeping=False)
+    assert note == "fork review requested"
+    assert gh.fork_dispatched == [(7, SHA)]
+
+
+def test_a_fork_review_run_s_skipped_review_job_is_not_an_internal_run() -> None:
+    gh = _external()
+    gh.review_run_list = [dict(REVIEW_RUN)]
+    gh.jobs_of[11] = [
+        {"name": "review", "status": "completed", "conclusion": "skipped"},
+        {"name": "fork-review", "status": "completed", "conclusion": "success"},
+    ]
+    assert ci_gate._internal_review_runs(gh, gh.pr, SHA) == []
 
 
 def test_a_busy_or_budgeted_fork_review_is_not_dispatched() -> None:
