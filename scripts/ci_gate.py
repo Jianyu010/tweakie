@@ -946,8 +946,14 @@ def _latest_status(statuses: list[dict[str, Any]], context: str) -> dict[str, An
     )
 
 
-def docs_scope_problems(gh: GitHub, pull: dict[str, Any], files: list[dict[str, Any]]) -> list[str]:
+def docs_scope_problems(
+    gh: GitHub,
+    pull: dict[str, Any],
+    files: list[dict[str, Any]],
+    statuses: GitHub | None = None,
+) -> list[str]:
     """Why the maintainer scope confirmation does not cover this exact revision ([] when it does)."""
+    reader = statuses or gh
     number = int(pull["number"])
     labels = {label.get("name") for label in pull.get("labels") or []}
     if DOCS_LABEL not in labels:
@@ -986,7 +992,7 @@ def docs_scope_problems(gh: GitHub, pull: dict[str, Any], files: list[dict[str, 
             return ["scope confirmation label was removed"]
     expected = docs_scope_digest(pull, files, actor)
     status = _latest_status(
-        gh.commit_statuses(str(pull["head"]["sha"])), DOCS_SCOPE_CONTEXT.format(number)
+        reader.commit_statuses(str(pull["head"]["sha"])), DOCS_SCOPE_CONTEXT.format(number)
     )
     if (
         status is None
@@ -1067,9 +1073,13 @@ def _first_execution(gh: GitHub, run: dict[str, Any]) -> bool:
 
 
 def fork_review_problems(
-    gh: GitHub, pull: dict[str, Any], files: list[dict[str, Any]]
+    gh: GitHub,
+    pull: dict[str, Any],
+    files: list[dict[str, Any]],
+    statuses: GitHub | None = None,
 ) -> list[str]:
     """Why no clean strict-JSON fork review vouches for this head ([] when one does)."""
+    reader = statuses or gh
     number = int(pull["number"])
     sha = str(pull["head"]["sha"])
     runs = [
@@ -1094,7 +1104,7 @@ def fork_review_problems(
         )
         for run in runs
     )
-    status = _latest_status(gh.commit_statuses(sha), FORK_REVIEW_CONTEXT.format(number))
+    status = _latest_status(reader.commit_statuses(sha), FORK_REVIEW_CONTEXT.format(number))
     if status is None:
         return [FORK_REVIEW_RUNNING] if running else [FORK_REVIEW]
     if (status.get("creator") or {}).get("login") != REVIEW_AUTHOR or status.get("state") != "success":
@@ -1145,20 +1155,23 @@ def ci_budget_problem(
     head_ref = str(head.get("ref") or "")
     head_sha = str(head.get("sha") or "")
     head_key = (head_id, head_sha)
+    counted = [
+        r
+        for r in runs
+        if r.get("conclusion") != "action_required" and r.get("status") != "action_required"
+    ]
     pr_heads = {
         str(r.get("head_sha") or "")
-        for r in runs
+        for r in counted
         if int((r.get("head_repository") or {}).get("id") or 0) == head_id
         and str(r.get("head_branch") or "") == head_ref
     }
-    if len(pr_heads) > EXTERNAL_CI_HEADS or (
-        head_sha not in pr_heads and len(pr_heads) >= EXTERNAL_CI_HEADS
-    ):
+    if head_sha not in pr_heads and len(pr_heads) >= EXTERNAL_CI_HEADS:
         return "the PR reached its 7-day CI head budget"
     author_id = int((pull.get("user") or {}).get("id") or 0)
     author_heads: set[tuple[int, str]] = set()
     global_heads: set[tuple[int, str]] = set()
-    for run in runs:
+    for run in counted:
         hr = run.get("head_repository") or {}
         owner_id = int((hr.get("owner") or {}).get("id") or 0)
         actor_id = int((run.get("actor") or {}).get("id") or 0)
@@ -1167,13 +1180,9 @@ def ci_budget_problem(
         repo_id = int((run.get("repository") or {}).get("id") or 0)
         if hr.get("id") and int(hr.get("id")) != repo_id:
             global_heads.add(_ci_head_key(run))
-    if len(author_heads) > EXTERNAL_CI_HEADS or (
-        head_key not in author_heads and len(author_heads) >= EXTERNAL_CI_HEADS
-    ):
+    if head_key not in author_heads and len(author_heads) >= EXTERNAL_CI_HEADS:
         return "the author reached the 7-day CI head budget"
-    if len(global_heads) > EXTERNAL_GLOBAL_CI_HEADS or (
-        head_key not in global_heads and len(global_heads) >= EXTERNAL_GLOBAL_CI_HEADS
-    ):
+    if head_key not in global_heads and len(global_heads) >= EXTERNAL_GLOBAL_CI_HEADS:
         return "the global external 7-day CI head budget is reached"
     return ""
 
@@ -1394,22 +1403,6 @@ def approve_external_workflows(
         return ""
     if external_ci_definition_problem(gh, pull, files):
         return ""
-    if gh.open_pulls_with_head(sha) != [number]:
-        return "head is shared with another open PR"
-    try:
-        events = gh.issue_events(number)
-    except (urllib.error.URLError, TimeoutError):
-        return "issue events could not be read"
-    if any(e.get("event") == "base_ref_changed" for e in events):
-        return "base changed; manual workflow approval needed"
-    try:
-        if gh.main_sha() != str(base.get("sha") or ""):
-            return "base is not current main"
-    except (urllib.error.URLError, TimeoutError):
-        return "main could not be verified"
-    budget = ci_budget_problem(gh, pull, now)
-    if budget:
-        return budget
     try:
         runs = gh.workflow_runs(sha)
     except (urllib.error.URLError, TimeoutError):
@@ -1441,12 +1434,48 @@ def approve_external_workflows(
         path = str(run.get("path"))
         if path not in latest or int(run.get("id") or 0) > int(latest[path].get("id") or 0):
             latest[path] = run
-    for run in latest.values():
-        waiting = (
-            run.get("conclusion") == "action_required" or run.get("status") == "action_required"
-        )
-        if not waiting or not _first_execution(gh, run):
-            continue
+    waiting = [
+        run
+        for run in latest.values()
+        if run.get("conclusion") == "action_required"
+        or run.get("status") == "action_required"
+    ]
+    if not waiting:
+        return ""
+    if gh.open_pulls_with_head(sha) != [number]:
+        return "head is shared with another open PR"
+    try:
+        events = gh.issue_events(number)
+    except (urllib.error.URLError, TimeoutError):
+        return "issue events could not be read"
+    base_changed = max(
+        (
+            str(e.get("created_at") or "")
+            for e in events
+            if e.get("event") == "base_ref_changed"
+        ),
+        default="",
+    )
+    if base_changed:
+        waiting = [
+            run
+            for run in waiting
+            if not run.get("created_at") or str(run.get("created_at")) >= base_changed
+        ]
+        if not waiting:
+            return ""
+    try:
+        if gh.main_sha() != str(base.get("sha") or ""):
+            return "base is not current main"
+    except (urllib.error.URLError, TimeoutError):
+        return "main could not be verified"
+    approvable = [run for run in waiting if _first_execution(gh, run)]
+    if not approvable:
+        return ""
+    budget = ci_budget_problem(gh, pull, now)
+    if budget:
+        return budget
+    for run in approvable:
         try:
             gh.approve_workflow(int(run["id"]))
         except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:

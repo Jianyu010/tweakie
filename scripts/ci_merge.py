@@ -171,9 +171,15 @@ def _tier1_problems(checks: GitHub, sha: str, required: list[str]) -> list[str]:
 
 
 def external_docs_problems(
-    gh: GitHub, pull: dict[str, Any], files: list[dict[str, Any]]
+    gh: GitHub,
+    pull: dict[str, Any],
+    files: list[dict[str, Any]],
+    statuses: GitHub | None = None,
 ) -> str:
-    """Why an external PR may not use the narrow docs auto-merge route ("" when it may)."""
+    """Why an external PR may not use the narrow docs auto-merge route ("" when it may).
+
+    ``statuses`` is the reader client: the merge token may lack commit-statuses read.
+    """
     number = int(pull["number"])
     sha = str((pull.get("head") or {}).get("sha") or "")
     base = pull.get("base") or {}
@@ -200,13 +206,13 @@ def external_docs_problems(
     docs = low_risk_docs_problems(files)
     if docs:
         return docs
-    scope = docs_scope_problems(gh, pull, files)
+    scope = docs_scope_problems(gh, pull, files, statuses=statuses)
     if scope:
         return scope[0]
     tree = verify_merge_tree(gh, pull, files)
     if tree:
         return tree
-    review = fork_review_problems(gh, pull, files)
+    review = fork_review_problems(gh, pull, files, statuses=statuses)
     if review:
         return review[0]
     try:
@@ -259,7 +265,7 @@ def still_mergeable(
         return problems[0]
     if docs:
         files = gh.pull_files(number)
-        docs_problem = external_docs_problems(gh, pull, files)
+        docs_problem = external_docs_problems(gh, pull, files, statuses=checks)
         if docs_problem:
             return docs_problem
     return None
@@ -301,7 +307,7 @@ def facts(gh: GitHub, required: list[str], checks: GitHub | None = None) -> list
         if not trusted and DOCS_LABEL in labels:
             try:
                 files = gh.pull_files(number)
-                docs_eligible = external_docs_problems(gh, pull, files) == ""
+                docs_eligible = external_docs_problems(gh, pull, files, statuses=checks) == ""
             except Exception as exc:
                 # An external docs check failure must never change internal PRs or the sweep.
                 print(

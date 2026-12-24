@@ -641,6 +641,19 @@ def test_a_valid_narrow_docs_pr_is_eligible_for_auto_merge() -> None:
     assert _docs_problem(DocsFake()) == ""
 
 
+class _StatusDenied(DocsFake):
+    """The merger token cannot read commit statuses; the reader client can."""
+
+    def commit_statuses(self, sha: str) -> list[dict[str, Any]]:
+        raise AssertionError("the merger client must not read commit statuses")
+
+
+def test_docs_eligibility_reads_statuses_with_the_reader_client() -> None:
+    gh = _StatusDenied()
+    statuses = DocsFake()
+    assert ci_merge.external_docs_problems(gh, gh.pr, gh.files, statuses=statuses) == ""
+
+
 def test_a_trusted_pr_is_not_on_the_external_docs_route() -> None:
     gh = DocsFake()
     gh.pr["author_association"] = "OWNER"

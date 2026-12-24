@@ -1924,10 +1924,81 @@ def test_ci_head_budgets_cover_author_and_global_limits() -> None:
 def test_an_approval_problem_keeps_the_gate_pending_without_fork_dispatch() -> None:
     gh = _external()
     gh.main = "z" * 40  # base is no longer current main
+    gh.workflow_run_list = [_wf_run(7)]
     auto(gh, 7, REQUIRED, "run")
     assert gh.fork_dispatched == []
     assert gh.posted[-1][1] == "pending"
     assert "base is not current main" in gh.posted[-1][2]
+
+
+def test_a_historical_base_change_does_not_block_runs_created_after_it() -> None:
+    gh = _AttemptFake({"author_association": "CONTRIBUTOR"})
+    gh.workflow_run_list = [_wf_run(7, created_at="2026-10-15T02:00:00Z")]
+    gh.event_list = [
+        {"event": "base_ref_changed", "created_at": "2026-10-15T01:00:00Z"}
+    ]
+    assert ci_gate.approve_external_workflows(gh, gh.pr, gh.pull_files(7)) == ""
+    assert gh.approved == [21]
+    # a run created before the base change is not approved (and posts no approval note)
+    gh.approved.clear()
+    gh.workflow_run_list = [_wf_run(7, created_at="2026-10-15T00:30:00Z")]
+    assert ci_gate.approve_external_workflows(gh, gh.pr, gh.pull_files(7)) == ""
+    assert gh.approved == []
+
+
+def test_the_ci_budget_is_only_consulted_when_a_run_needs_approval() -> None:
+    gh = _AttemptFake({"author_association": "CONTRIBUTOR"})
+    now = 1_800_000_000
+    gh.recent_pr_runs = [
+        {
+            "head_repository": {"id": 100 + i, "owner": {"id": 500 + i}},
+            "head_branch": "b",
+            "head_sha": f"{i:040x}",
+            "actor": {"id": 900 + i},
+            "repository": {"id": 1},
+        }
+        for i in range(1, 41)
+    ]
+    # no action_required run: nothing is approved, so the budget is irrelevant
+    assert ci_gate.approve_external_workflows(gh, gh.pr, gh.pull_files(7), now) == ""
+    gh.workflow_run_list = [_wf_run(7)]
+    note = ci_gate.approve_external_workflows(gh, gh.pr, gh.pull_files(7), now)
+    assert "global external 7-day CI head budget" in note
+    assert gh.approved == []
+
+
+def test_unapproved_runs_do_not_count_and_a_counted_head_is_not_revoked() -> None:
+    gh = _AttemptFake({"author_association": "CONTRIBUTOR"})
+    now = 1_800_000_000
+    runs = [
+        {
+            "head_repository": {"id": 88, "owner": {"id": 42}},
+            "head_branch": "other",
+            "head_sha": f"{i:040x}",
+            "actor": {"id": 42},
+            "repository": {"id": 1},
+            "conclusion": "action_required",
+            "status": "completed",
+        }
+        for i in range(1, 9)
+    ]
+    gh.recent_pr_runs = runs
+    assert ci_gate.ci_budget_problem(gh, gh.pr, now) == ""
+    # eight executed heads plus the current head (manually approved past the limit): allowed
+    counted = [{**run, "conclusion": "success"} for run in runs]
+    counted.append(
+        {
+            **runs[0],
+            "head_sha": SHA,
+            "head_repository": {"id": 99, "owner": {"id": 42}},
+            "conclusion": "success",
+        }
+    )
+    gh.recent_pr_runs = counted
+    assert ci_gate.ci_budget_problem(gh, gh.pr, now) == ""
+    # a different new head is still refused while those eight are counted
+    gh.pr["head"]["sha"] = "f" * 40
+    assert "7-day CI head budget" in ci_gate.ci_budget_problem(gh, gh.pr, now)
 
 
 def test_fork_review_is_dispatched_for_an_eligible_pr() -> None:
