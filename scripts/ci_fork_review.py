@@ -47,7 +47,7 @@ from scripts.ci_gate import (  # noqa: E402
 
 DEFAULT_BASE_URL = "http://127.0.0.1:18081/v1"
 DEFAULT_MODEL = "DeepSeek-V4.1-Flash-1017"
-MARK = "<!-- fork-review:sha={sha} run={run} -->"
+MARK = "<!-- fork-review:sha={sha} run={run} attempt={attempt} -->"
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -207,7 +207,7 @@ def run(
     model: str = DEFAULT_MODEL,
     api_key: str = "",
 ) -> int:
-    mark = MARK.format(sha=sha, run=run_id)
+    mark = MARK.format(sha=sha, run=run_id, attempt=run_attempt)
     try:
         pull, files = _load(gh, number, sha)
         problem = _snapshot_problem(gh, pull, files, number, sha)
@@ -226,7 +226,11 @@ def run(
             print(f"fork review: #{number}: not started: {problem}")
             return 1  # a failed run is retried by the sweep once the snapshot is in scope
         before = _snapshot_key(pull, files)
-        paths = {str(item.get("filename") or "") for item in files}
+        paths = {
+            str(item.get(key) or "")
+            for item in files
+            for key in ("filename", "previous_filename")
+        } - {""}
         try:
             content = ask_model(
                 fork_review_messages(files), base_url, model, api_key

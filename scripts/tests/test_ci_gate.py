@@ -1676,6 +1676,9 @@ def test_entry_quota_keeps_the_oldest_two_external_prs_and_closes_the_newer() ->
     assert ci_gate.enforce_entry_quota(gh, gh.pr, "run") is True
     assert gh.closed == [9]
     assert "at most 2 open pull requests" in gh.comments[0]
+    # a repeated evaluation (e.g. the close failed first) does not repeat the comment
+    ci_gate.close_external_over_quota(gh, gh.pr, "run")
+    assert len(gh.comments) == 1
 
 
 def test_entry_quota_ignores_trusted_other_author_and_closed_prs() -> None:
@@ -1754,6 +1757,18 @@ def test_a_differing_workflow_tree_or_merge_parent_is_distrusted() -> None:
     assert ci_gate.external_ci_definition_problem(gh, missing, files) == (
         ci_gate.CI_DEFINITION_PENDING
     )
+    # a stale branch whose own .github differs from base but never touched it merges base's tree
+    gh.git_commit_list[merge] = {
+        "parents": [{"sha": OLD}, {"sha": SHA}],
+        "tree": {"sha": "merge-tree-sha"},
+    }
+    gh.git_tree_list[("merge-tree-sha", False)] = {
+        "tree": [{"path": ".github", "type": "tree", "sha": "workflow-tree"}]
+    }
+    gh.git_tree_list[(SHA, False)] = {
+        "tree": [{"path": ".github", "type": "tree", "sha": "old-tree"}]
+    }
+    assert ci_gate.external_ci_definition_problem(gh, gh.pr, files) == ""
 
 
 def test_an_external_ci_definition_change_comments_once_and_keeps_the_gate_pending() -> None:

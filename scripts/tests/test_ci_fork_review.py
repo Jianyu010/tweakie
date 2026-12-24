@@ -234,9 +234,12 @@ def test_invalid_output_posts_only_a_comment(monkeypatch) -> None:
     assert _run(gh, monkeypatch, "not json") == 0
     assert gh.statuses == []
     assert len(gh.comments) == 1 and "valid result" in gh.comments[0]
-    # a repeated run of the same head comments once
+    # a repeated run of the same attempt comments once; a retry reports its own outcome
     assert _run(gh, monkeypatch, "not json") == 0
     assert len(gh.comments) == 1
+    monkeypatch.setattr(ci_fork_review, "ask_model", lambda *a, **k: "not json")
+    assert run(gh, 7, SHA, 55, 3, "https://github.com/o/r/actions/runs/55") == 0
+    assert len(gh.comments) == 2
 
 
 def test_a_snapshot_change_during_review_posts_no_status(monkeypatch) -> None:
@@ -288,6 +291,17 @@ def test_an_out_of_scope_snapshot_never_calls_the_model(monkeypatch, change: dic
     assert called == []
     assert gh.statuses == []
     assert len(gh.comments) == 1 and "not started" in gh.comments[0]
+
+
+def test_a_finding_may_cite_a_renamed_file_s_previous_path(monkeypatch) -> None:
+    gh = FakeGitHub()
+    gh.files = [{**FILES[0], "status": "renamed", "previous_filename": "OLD.md"}]
+    content = json.dumps(
+        {"findings": [{"severity": "P1", "file": "OLD.md", "reason": "bad move"}]}
+    )
+    assert _run(gh, monkeypatch, content) == 0
+    assert gh.statuses == []
+    assert len(gh.comments) == 1 and "bad move" in gh.comments[0]
 
 
 def test_a_network_error_returns_failure_for_retry(monkeypatch) -> None:

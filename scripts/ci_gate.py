@@ -829,11 +829,11 @@ def external_ci_definition_problem(
             return f"{CI_DEFINITION_PENDING} (merge parents changed)"
         merge_tree = github_tree_sha(gh, str((merge.get("tree") or {}).get("sha") or ""))
         base_tree = github_tree_sha(gh, base)
-        head_tree = github_tree_sha(gh, head)
     except (ValueError, KeyError, TypeError, urllib.error.URLError, TimeoutError) as exc:
         print(f"::warning::CI definition tree unreadable for #{pull.get('number')}: {exc}")
         return f"{CI_DEFINITION_PENDING} (workflow tree unreadable)"
-    if not (merge_tree == base_tree == head_tree):
+    # Only the merged tree matters: a stale branch that never touched .github keeps base's tree.
+    if merge_tree != base_tree:
         return f"{CI_DEFINITION_PROBLEM} (workflow tree differs from base)"
     return ""
 
@@ -1353,16 +1353,22 @@ def external_over_quota(pulls: list[dict[str, Any]], pull: dict[str, Any]) -> bo
     return number not in {int(p.get("number") or 0) for p in same[:EXTERNAL_OPEN_PRS]}
 
 
+OVER_QUOTA_MARK = "<!-- gate:over-quota sha={sha} -->"
+
+
 def close_external_over_quota(gh: GitHub, pull: dict[str, Any], run_url: str) -> None:
     """Comment and close an over-quota external PR, preserving its branch."""
     number = int(pull["number"])
-    gh.comment(
-        number,
-        f"Thanks for contributing. Each external author can have at most {EXTERNAL_OPEN_PRS} "
-        "open pull requests at a time (drafts included), so this PR was closed to stay within "
-        "that limit. Your branch is preserved: close one of your other open pull requests and "
-        f"reopen this one.\n\n[Run]({run_url})",
-    )
+    sha = str((pull.get("head") or {}).get("sha") or "")
+    mark = OVER_QUOTA_MARK.format(sha=sha)
+    if not _has_comment(gh, number, mark):
+        gh.comment(
+            number,
+            f"Thanks for contributing. Each external author can have at most {EXTERNAL_OPEN_PRS} "
+            "open pull requests at a time (drafts included), so this PR was closed to stay within "
+            "that limit. Your branch is preserved: close one of your other open pull requests and "
+            f"reopen this one.\n\n[Run]({run_url})\n\n{mark}",
+        )
     gh.close_pull(number)
     print(f"auto: #{number}: closed for the per-author open PR limit")
 
