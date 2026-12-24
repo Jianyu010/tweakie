@@ -35,9 +35,10 @@ is fine. Build and verify on the system you have, and say in the PR what you cou
    - At most 2 open PRs per external author (drafts included). A PR opened over that limit is
      closed with a comment and its branch is kept.
    - A PR that changes CI definitions (`.github/`, a root `GNUmakefile`/`makefile`/`Makefile`,
-     `scripts/ci_*.py`,
-     `scripts/tests/`) or whose `.github` workflow tree differs from base is not trusted for
-     automatic CI results: no automatic approval, review or merge; a maintainer reviews it by hand.
+     `scripts/ci_*.py`, `scripts/__init__.py`, `scripts/tests/`, `pytest.ini`/`pyproject.toml`/
+     `setup.cfg`/`tox.ini` at the root or under `scripts/`, or `conftest.py` at the root or under
+     `scripts/`) or whose `.github` workflow tree differs from base is not trusted for automatic CI
+     results: no automatic approval, review or merge; a maintainer reviews it by hand.
    - CI workflow runs for external PRs wait for approval. Within the quota (8 CI heads per PR and
      per author in 7 days), the gate approves the current head's tier-1 runs automatically after
      verifying the head, base, source, workflow tree and current `main`.
