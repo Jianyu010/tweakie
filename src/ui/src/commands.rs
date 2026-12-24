@@ -2186,6 +2186,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String, screensho
                             &applied_issues,
                             &payload_rules,
                             supports_images,
+                            override_image,
                         );
                     } else {
                         payload.reader = None;

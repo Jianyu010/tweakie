@@ -14,7 +14,11 @@
   the model's image capability and the app's capture permission. The probe functions
   `ask_sends_image` and `dialogue_image_reason` take an `Option<bool>` override that replaces the
   consent policy for the turn, and the `submit` command takes `screenshot: Option<bool>`. The
-  panel state now carries display-only `imageConsent` and `textFloorTokens` fields for the hint.
+  panel state now carries display-only `imageConsent` and `textFloorTokens` fields for the hint
+  and a `conversationEpoch` bumped whenever the conversation is replaced, so the page resets the
+  one-shot choice on a deleted-open row or a policy reset without waiting for a panel-open event.
+  The reader mirror (`apply_bundle`) also receives the override so its keep/clear decision and
+  recorded reason and consent match the final request.
 
   Settings copy now says these policies are the default for new questions and that the chatbox
   can override one question, including choosing Include under "Never by default". The behavior

@@ -36,7 +36,8 @@ const { listen } = TAURI.event;
  *   readOnly: boolean, vision: boolean, reading: boolean, usage: Usage | null,
  *   mode: string, agentLoopAvailable: boolean, agentLoopReason: string | null,
  *   runUsage: RunUsage | null, action: ActionView | null,
- *   actionsStopped: boolean, imageConsent: string, textFloorTokens: number }} PanelState
+ *   actionsStopped: boolean, imageConsent: string, textFloorTokens: number,
+ *   conversationEpoch: number }} PanelState
  * @typedef {{ body: string, subject: string, recipient: string, context: string,
  *   source: string, commentary: string }} DraftCard
  * @typedef {{ id: string, title: string, turns: number, updatedAt: number | null }} HistoryItem
@@ -135,6 +136,9 @@ let modeError = null;
 /** The one-shot screenshot choice for the next ask: "auto", "include" or "exclude". */
 /** @type {"auto" | "include" | "exclude"} */
 let shotChoice = "auto";
+/** The conversation the choice belongs to; a changed epoch drops a stale selection. */
+/** @type {number | null} */
+let shotEpoch = null;
 /** The draft card shown by this open; only its body is ever copied. */
 /** @type {DraftCard | null} */
 let openedDraft = null;
@@ -142,6 +146,11 @@ let openedDraft = null;
 /** @param {PanelState} next */
 function render(next) {
   state = next;
+  // A replaced conversation (new, resumed, policy reset, deleted-open row) ends the previous
+  // conversation's one-shot choice even when no panel-open event follows.
+  const epoch = Number(next.conversationEpoch ?? 0);
+  if (shotEpoch !== null && shotEpoch !== epoch) shotChoice = "auto";
+  shotEpoch = epoch;
   // A refusal explains the last attempt, not this view: any re-render (a state push, reopening
   // the panel, entering or leaving History) answers it (#442 review F3).
   modeError = null;
@@ -699,6 +708,8 @@ function updateShot() {
     return;
   }
   const vision = state?.vision === true;
+  // A hidden choice must not reappear when a vision-capable model returns.
+  if (!vision) shotChoice = "auto";
   shotGroup.setAttribute("aria-disabled", String(!vision));
   const pressed = vision ? shotChoice : "auto";
   shotAuto.setAttribute("aria-pressed", String(pressed === "auto"));
@@ -763,6 +774,7 @@ function chooseShot(choice) {
   if (!state || state.readOnly === true || state.vision !== true) return;
   shotChoice = choice;
   updateShot();
+  fit();
 }
 
 /** A readable app name from the stable id: a Windows path ends in the executable, a bundle id
@@ -941,6 +953,7 @@ function submitQuestion(/** @type {string} */ wanted) {
     : shotChoice === "include" ? true : shotChoice === "exclude" ? false : null;
   shotChoice = "auto";
   updateShot();
+  fit();
   invoke("submit", { question, screenshot: screen });
   input.focus();
 }
@@ -1019,6 +1032,7 @@ async function showHistory(error = null) {
           const reset = await invoke("delete_conversation", { id: item.id });
           if (reset) {
             leaveHistory();
+            shotChoice = "auto";
             if (state) render(state);
             focusComposer();
           } else if (showingHistory) {

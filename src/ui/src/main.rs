@@ -1260,7 +1260,7 @@ pub(crate) fn wire_reader_job(app: &AppHandle, job: Arc<ReaderJob>) {
             && payload.reader.is_none()
             && let Some(read) = current.try_take()
         {
-            reader_job::apply_read(payload, &read, &rules, supports_images);
+            reader_job::apply_read(payload, &read, &rules, supports_images, None);
             Some(read.issues)
         } else {
             None
@@ -1306,7 +1306,7 @@ pub(crate) fn wire_reader_job(app: &AppHandle, job: Arc<ReaderJob>) {
         let applied = if let Some(payload) = session.payload_mut()
             && payload.reader.is_none()
         {
-            reader_job::apply_read(payload, &read, &rules, supports_images);
+            reader_job::apply_read(payload, &read, &rules, supports_images, None);
             true
         } else {
             false

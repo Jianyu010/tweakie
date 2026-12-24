@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use ambient_rt::api::{Cancel, RetainedRead};
 use common::tokens::text_tokens;
-use contracts::{Budget, ContextPayload, Evidence, Issue, TextBudget, ToolManifest};
+use contracts::{Budget, ContextPayload, Evidence, ImageConsent, Issue, TextBudget, ToolManifest};
 use probe::api::{ToolFailure, ToolOutcome, ToolRegistryPort};
 use protocols::api::{ReaderContext, ReaderRegistry};
 
@@ -220,6 +220,7 @@ pub fn apply_read(
     read: &ReaderRead,
     rules: &rules::RuleSet,
     supports_images: bool,
+    override_image: Option<bool>,
 ) {
     apply_bundle(
         payload,
@@ -227,17 +228,20 @@ pub fn apply_read(
         &read.issues,
         rules,
         supports_images,
+        override_image,
     );
 }
 
 /// [`apply_read`] for the hunt's outcome: whatever the reader rung read, pre-read or ladder,
-/// arrives as bundle evidence and issues.
+/// arrives as bundle evidence and issues. `override_image` is the per-question choice, so the
+/// mirror's keep/clear decision matches the final request.
 pub fn apply_bundle(
     payload: &mut ContextPayload,
     evidence: &[Evidence],
     issues: &[Issue],
     rules: &rules::RuleSet,
     supports_images: bool,
+    override_image: Option<bool>,
 ) {
     payload.reader = probe::api::first_body(evidence);
     let tokens = payload.reader.as_ref().map(|part| text_tokens(&part.body));
@@ -247,7 +251,7 @@ pub fn apply_bundle(
             tokens,
             rules.proactive.text_floor_tokens,
             false,
-            None,
+            override_image,
         )
     {
         if let Some(image) = &mut payload.image {
@@ -255,8 +259,12 @@ pub fn apply_bundle(
                 tokens,
                 rules.proactive.text_floor_tokens,
                 false,
-                None,
+                override_image,
             );
+            image.consent = match override_image {
+                Some(true) => ImageConsent::Always,
+                _ => rules.proactive.image_consent,
+            };
         }
     } else {
         // The panel and the request must agree: a body the fallback does not need (or a `never`
@@ -562,7 +570,7 @@ mod tests {
         assert_eq!(reader.calls.load(Ordering::SeqCst), 1);
 
         let mut payload = image_payload();
-        apply_read(&mut payload, &read, &always_image_rules(), true);
+        apply_read(&mut payload, &read, &always_image_rules(), true, None);
         let part = payload.reader.expect("the body reaches the payload");
         assert_eq!(part.body, LONG_BODY);
         assert_eq!(
@@ -593,7 +601,7 @@ mod tests {
         );
         let read = job.join().expect("the read finished inside its budget");
         let mut payload = image_payload();
-        apply_read(&mut payload, &read, &rules::RuleSet::default(), true);
+        apply_read(&mut payload, &read, &rules::RuleSet::default(), true, None);
         assert!(
             payload.image.is_none(),
             "fallback sends no screen once the body is sufficient"
@@ -605,14 +613,39 @@ mod tests {
         let mut rules = rules::RuleSet::default();
         rules.proactive.image_consent = ImageConsent::Never;
         let mut payload = image_payload();
-        apply_bundle(&mut payload, &[], &[], &rules, true);
+        apply_bundle(&mut payload, &[], &[], &rules, true, None);
+        assert!(payload.image.is_none());
+    }
+
+    #[test]
+    fn an_explicit_include_keeps_the_image_under_a_never_policy() {
+        let mut rules = rules::RuleSet::default();
+        rules.proactive.image_consent = ImageConsent::Never;
+        let mut payload = image_payload();
+        apply_bundle(&mut payload, &[], &[], &rules, true, Some(true));
+        let image = payload.image.expect("explicit include keeps the mirror");
+        assert_eq!(image.reason, ImageReason::UserAsked);
+        assert_eq!(image.consent, ImageConsent::Always);
+    }
+
+    #[test]
+    fn an_explicit_exclude_drops_the_image_under_an_always_policy() {
+        let mut payload = image_payload();
+        apply_bundle(
+            &mut payload,
+            &[],
+            &[],
+            &always_image_rules(),
+            true,
+            Some(false),
+        );
         assert!(payload.image.is_none());
     }
 
     #[test]
     fn a_text_only_provider_drops_the_panel_image() {
         let mut payload = image_payload();
-        apply_bundle(&mut payload, &[], &[], &always_image_rules(), false);
+        apply_bundle(&mut payload, &[], &[], &always_image_rules(), false, None);
         assert!(
             payload.image.is_none(),
             "the panel mirror must agree with a request that sends no image"
@@ -752,7 +785,14 @@ mod tests {
     #[test]
     fn a_short_body_leaves_the_screenshot_as_the_fallback_reason() {
         let mut payload = image_payload();
-        apply_bundle(&mut payload, &[], &[], &rules::RuleSet::default(), true);
+        apply_bundle(
+            &mut payload,
+            &[],
+            &[],
+            &rules::RuleSet::default(),
+            true,
+            None,
+        );
         assert!(payload.reader.is_none());
         assert_eq!(
             payload.image.expect("image kept").reason,
@@ -870,6 +910,7 @@ mod tests {
             &served_again.issues,
             &rules::RuleSet::default(),
             true,
+            None,
         );
         apply_bundle(
             &mut payload,
@@ -877,6 +918,7 @@ mod tests {
             &served_again.issues,
             &rules::RuleSet::default(),
             true,
+            None,
         );
         assert_eq!(
             payload.reader.expect("the body reaches the payload").body,
