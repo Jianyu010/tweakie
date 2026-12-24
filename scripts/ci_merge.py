@@ -15,7 +15,9 @@ One run looks at every open PR into ``main``; the job's concurrency group keeps 
 
 - a PR is **eligible** when it is not a draft, has no ``pr/hold`` label, does not conflict with
   its base and its author is trusted (``OWNER``, ``MEMBER`` or ``COLLABORATOR``); what it changes
-  does not matter. An outsider's PR is merged by a person, never by this queue;
+  does not matter. An outsider's PR is merged by a person, never by this queue, except the narrow
+  public-docs route (whitelisted docs, maintainer scope label, clean fork review, CI and merge-tree
+  checks), which runs after every internal merge and is rechecked at merge time;
 - **merge**: every eligible PR whose head has a green ``merge-gate`` is merged with a merge commit,
   oldest first, each pinned to its head (a push in between fails that merge). A green gate counts
   only while every tier-1 check (``REQUIRED_CHECKS``) still passes on the head: a tier-1 run that
@@ -44,16 +46,25 @@ import sys
 import urllib.error
 import urllib.parse
 from dataclasses import dataclass
+from typing import Any
 
 from scripts.ci_gate import (
     CONTEXT,
+    DOCS_LABEL,
     HOLD,
     HOLD_NAMES,
     LEGACY_OVERRIDE_SUCCESS,
+    LINKED_ISSUE,
     TRUSTED_AUTHORS,
     GitHub,
+    docs_scope_problems,
+    external_ci_definition_problem,
+    fork_review_problems,
+    is_trusted,
+    low_risk_docs_problems,
     tier1_problems,
     tier1_workflow_problems,
+    verify_merge_tree,
 )
 
 BASE = "main"
@@ -74,6 +85,8 @@ class Pull:
     conflicts: bool = False
     trusted: bool = True
     """An outsider's PR is merged by a person, never by this queue."""
+    docs_eligible: bool = False
+    """An external PR on the narrow docs whitelist with a current maintainer scope confirmation."""
 
     def blocked(self) -> str | None:
         """Why the merger leaves this PR alone, or ``None`` when it is eligible."""
@@ -83,7 +96,7 @@ class Pull:
             return f"`{HOLD}`"
         if self.conflicts:
             return "conflicts with main"
-        if not self.trusted:
+        if not self.trusted and not self.docs_eligible:
             return "external author: a person merges"
         return None
 
@@ -96,6 +109,8 @@ class Step:
     number: int
     sha: str
     reason: str
+    docs: bool = False
+    """The external narrow-docs route; internal merges always go first."""
 
 
 def plan(pulls: list[Pull]) -> list[Step]:
@@ -106,9 +121,29 @@ def plan(pulls: list[Pull]) -> list[Step]:
         for pull in ordered
         if pull.conflicts and not pull.draft and not HOLD_NAMES & pull.labels
     ]
-    for pull in ordered:
-        if pull.blocked() is None and pull.gate == "success":
-            steps.append(Step("merge", pull.number, pull.sha, f"`{CONTEXT}` green"))
+    internal = [
+        pull
+        for pull in ordered
+        if pull.trusted and pull.blocked() is None and pull.gate == "success"
+    ]
+    external_docs = [
+        pull
+        for pull in ordered
+        if not pull.trusted
+        and pull.docs_eligible
+        and pull.blocked() is None
+        and pull.gate == "success"
+    ]
+    for pull in internal + external_docs:
+        steps.append(
+            Step(
+                "merge",
+                pull.number,
+                pull.sha,
+                f"`{CONTEXT}` green",
+                docs=not pull.trusted,
+            )
+        )
     return steps
 
 
@@ -135,6 +170,56 @@ def _tier1_problems(checks: GitHub, sha: str, required: list[str]) -> list[str]:
     return tier1_problems(checks.check_runs(sha), required) + tier1_workflow_problems(checks, sha)
 
 
+def external_docs_problems(
+    gh: GitHub, pull: dict[str, Any], files: list[dict[str, Any]]
+) -> str:
+    """Why an external PR may not use the narrow docs auto-merge route ("" when it may)."""
+    number = int(pull["number"])
+    sha = str((pull.get("head") or {}).get("sha") or "")
+    base = pull.get("base") or {}
+    labels = {label.get("name") for label in pull.get("labels") or []}
+    if is_trusted(pull):
+        return "not an external PR"
+    if DOCS_LABEL not in labels:
+        return f"no `{DOCS_LABEL}` scope confirmation"
+    if pull.get("state", "open") != "open":
+        return "the PR is not open"
+    if pull.get("draft"):
+        return "the PR is a draft"
+    if base.get("ref") != BASE:
+        return f"the base is not `{BASE}`"
+    if HOLD_NAMES & labels:
+        return f"`{HOLD}`"
+    if pull.get("mergeable") is not True:
+        return "GitHub does not report the PR mergeable"
+    if not LINKED_ISSUE.search(str(pull.get("body") or "")):
+        return "no linked issue (Closes #N or Refs #N)"
+    ci_problem = external_ci_definition_problem(gh, pull, files)
+    if ci_problem:
+        return ci_problem
+    docs = low_risk_docs_problems(files)
+    if docs:
+        return docs
+    scope = docs_scope_problems(gh, pull, files)
+    if scope:
+        return scope[0]
+    tree = verify_merge_tree(gh, pull, files)
+    if tree:
+        return tree
+    review = fork_review_problems(gh, pull, files)
+    if review:
+        return review[0]
+    try:
+        if gh.main_sha() != str(base.get("sha") or ""):
+            return "base is not current main"
+        if gh.open_pulls_with_head(sha) != [number]:
+            return "head is shared with another open PR"
+    except (urllib.error.URLError, TimeoutError) as exc:
+        print(f"::warning::external docs facts for #{number} unreadable: {exc}")
+        return "base or head could not be verified"
+    return ""
+
+
 def still_mergeable(
     gh: GitHub,
     number: int,
@@ -142,6 +227,7 @@ def still_mergeable(
     *,
     required: list[str] | None = None,
     checks: GitHub | None = None,
+    docs: bool = False,
 ) -> str | None:
     """Why a PR planned for merging may no longer merge (``None`` when it still may).
 
@@ -149,7 +235,8 @@ def still_mergeable(
     PR's turn comes. Any of these since then stops that merge: a ``pr/hold`` or a draft conversion,
     a base other than ``main``, a new push, a gate that is no longer green, or a ``required`` tier-1
     check on the head that is running again or failed (the gate and the check runs are read with
-    ``checks``, as ``facts`` does).
+    ``checks``, as ``facts`` does). An external narrow-docs merge also rechecks every docs-route
+    fact at merge time.
     """
     checks = checks or gh
     pull = gh.call("GET", f"/pulls/{number}") or {}
@@ -170,6 +257,11 @@ def still_mergeable(
     problems = _tier1_problems(checks, sha, required) if required else []
     if problems:
         return problems[0]
+    if docs:
+        files = gh.pull_files(number)
+        docs_problem = external_docs_problems(gh, pull, files)
+        if docs_problem:
+            return docs_problem
     return None
 
 
@@ -205,6 +297,17 @@ def facts(gh: GitHub, required: list[str], checks: GitHub | None = None) -> list
             )
             continue
         pull = gh.pull(number)
+        docs_eligible = False
+        if not trusted and DOCS_LABEL in labels:
+            try:
+                files = gh.pull_files(number)
+                docs_eligible = external_docs_problems(gh, pull, files) == ""
+            except Exception as exc:
+                # An external docs check failure must never change internal PRs or the sweep.
+                print(
+                    f"::warning::external docs eligibility for #{number} failed: "
+                    f"{type(exc).__name__}: {str(exc)[:160]}"
+                )
         pulls.append(
             Pull(
                 number,
@@ -214,6 +317,7 @@ def facts(gh: GitHub, required: list[str], checks: GitHub | None = None) -> list
                 gate,
                 conflicts=pull.get("mergeable") is False,
                 trusted=trusted,
+                docs_eligible=docs_eligible,
             )
         )
     return pulls
@@ -250,8 +354,21 @@ def apply(
         n = step.number
         if step.action == "merge":
             try:
-                why = still_mergeable(gh, n, step.sha, required=required, checks=checks)
+                if step.docs:
+                    why = still_mergeable(
+                        gh, n, step.sha, required=required, checks=checks, docs=True
+                    )
+                else:
+                    why = still_mergeable(
+                        gh, n, step.sha, required=required, checks=checks
+                    )
             except Exception as exc:
+                if step.docs:
+                    print(
+                        f"merge: #{n} external docs skipped (re-check failed: "
+                        f"{type(exc).__name__}: {str(exc)[:180]})"
+                    )
+                    continue
                 # Fail closed for this candidate while processing later PRs. Record a
                 # nonzero job outcome below: repeated auth/API failures must never look
                 # like a healthy, successful merge sweep.

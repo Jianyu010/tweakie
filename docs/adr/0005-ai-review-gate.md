@@ -6,7 +6,8 @@
   trusted authors and record docs); amended by
   [ADR-0015](0015-collaborator-ai-review-label.md) (proposed: `ready` is removed, a collaborator's
   `ai-review` label starts the review of an outsider's PR, and the merger leaves outsider PRs to a
-  person)
+  person); amended by the external PR governance policy (#642: automatic strict-JSON fork review
+  for eligible external PRs and a narrow public-docs auto-merge route)
 - Date: 2026-10-22
 - Amends: ADR-0002 ("A merge gate and an automatic merger"): its port left out PPMA's AI review
 

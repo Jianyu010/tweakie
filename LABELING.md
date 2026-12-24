@@ -107,14 +107,15 @@ labels describe state.
 |---|---|---|
 | `pr/needs-human` | Auto-fix | Auto-fix gave up (N attempts or unresolvable conflict); the agent loop stops |
 | `pr/hold` | Humans only | Auto-merge must not merge, even if green |
-| `ai-review` | Collaborators only (`write`, `maintain`, `admin`) | Start the AI review of an outsider's PR; persists across commits. A label added by anyone else is removed (ADR-0015) |
+| `ai-review` | Collaborators only (`write`, `maintain`, `admin`) | Request or force the OpenCode review of an outsider's PR by hand; persists across commits and is not limited by the author's quota. A label added by anyone else is removed (ADR-0015) |
+| `pr/docs-approved` | Collaborators only (`write`, `maintain`, `admin`) | Confirm the narrow public-docs scope for automatic merge; a label added by anyone else is removed and new pushes, base changes, reopening or removal invalidate the confirmation |
 
 ## Rules for agents
 
 1. When filing an issue, always set `type/*`, `source/*`, `priority/*`. Set every `type/*` that applies; do not drop one to fit a single label. If unsure of priority, use `priority/medium` and say so in the body. Add `size/*` when you can tell.
 2. Issues you discover while working on something else are `source/incidental`; file them, do not fold them into the current PR. Search open issues first: if the issue already exists, do not file a duplicate. Add your `source/*` label (if new) and the matching `type/*` (if new), and comment with where you hit it and why it matters to that work. If that raises the impact, propose a priority change in the comment; raise it yourself only up to `priority/high`.
 3. Before you start work on an issue, refetch it: if it is assigned to someone else, do not start; comment and leave it to them. Otherwise assign it to the developer you work for (the person whose account or session you act for) and add `status/claimed`, then refetch and confirm you are the only assignee. Remove both if you abandon the work.
-4. Never add or remove `pr/hold`, `ai-review`, `agent/ok`, `agent/human-only`, or `blocker` on your own judgment. File `priority/critical` only with concrete evidence and flag a human.
+4. Never add or remove `pr/hold`, `ai-review`, `pr/docs-approved`, `agent/ok`, `agent/human-only`, or `blocker` on your own judgment. File `priority/critical` only with concrete evidence and flag a human.
 5. Never set `pr/needs-human` by hand; it belongs to automation.
 6. Do not create labels outside this standard. If a new `area/*` value is needed, add it to the manifest below in the same PR.
 
@@ -161,3 +162,4 @@ table (`gh label create --force`); `scripts/ci_autolabel.py` offers the model on
 | pr/needs-human | D93F0B | Auto-fix gave up |
 | pr/hold | B60205 | Do not merge |
 | ai-review | 0E8A16 | Collaborator requests the AI review |
+| pr/docs-approved | 0E8A16 | Collaborator confirms the narrow public-docs auto-merge scope |

@@ -33,6 +33,11 @@ on:
         description: Review again even if this commit was already reviewed
         type: boolean
         default: false
+      mode:
+        description: Internal OpenCode review or the strict-JSON external fork review
+        type: choice
+        options: [opencode, fork]
+        default: opencode
 
 permissions:
   contents: read
@@ -40,13 +45,18 @@ permissions:
   pull-requests: write
 
 concurrency:
-  # One review per PR at a time; a dispatch for a newer head cancels the older run.
-  group: opencode-review-${{ github.repository }}-${{ inputs.pr }}
-  cancel-in-progress: true
+  # Internal: one review per PR, a newer head cancels the older run. External fork reviews use
+  # one repository-wide queue (one slot, never cancelling) so untrusted PRs cannot take the
+  # internal review's runner slot.
+  group: >-
+    ${{ (inputs.mode || 'opencode') == 'fork'
+        && format('opencode-review-{0}-fork', github.repository)
+        || format('opencode-review-{0}-{1}', github.repository, inputs.pr) }}
+  cancel-in-progress: ${{ (inputs.mode || 'opencode') != 'fork' }}
 
 jobs:
   review:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (inputs.mode || 'opencode') != 'fork'
     runs-on: [self-hosted, opencode-review]
     timeout-minutes: 35
     steps:
@@ -66,6 +76,43 @@ jobs:
           fi
           exec python3 -I "$OPENCODE_REVIEW_HOME/bin/review-pr"
 
+  # The strict-JSON external fork review: no checkout, no PR code, only main's script and the
+  # tool-less local model gateway. It posts the digest-bound `Fork review #<pr>` status only for a
+  # clean result; invalid or empty output leaves the automatic route closed for that head.
+  fork-review:
+    if: github.ref == 'refs/heads/main' && (inputs.mode || 'opencode') == 'fork'
+    runs-on: [self-hosted, opencode-review]
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write # post the review result/findings comment
+      pull-requests: read
+      statuses: write # post the digest-bound Fork review status
+    steps:
+      - name: Fetch main's fork review scripts (contents API, not git)
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.sha }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/fork-review/scripts"
+          for f in ci_gate.py ci_fork_review.py; do
+            curl -fsSL --connect-timeout 10 --max-time 15 --retry 3 --retry-delay 2 --retry-max-time 55 --retry-all-errors \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw" \
+              -o "$RUNNER_TEMP/fork-review/scripts/$f" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/scripts/$f?ref=$REF"
+          done
+
+      - name: Run the strict-JSON fork review
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          SHA: ${{ inputs.sha }}
+          FORK_REVIEW_BASE_URL: ${{ vars.FORK_REVIEW_BASE_URL || 'http://127.0.0.1:18081/v1' }}
+          FORK_REVIEW_MODEL: ${{ vars.FORK_REVIEW_MODEL || 'DeepSeek-V4.1-Flash-1017' }}
+        run: |
+          exec env PYTHONPATH="$RUNNER_TEMP/fork-review" python3 -I "$RUNNER_TEMP/fork-review/scripts/ci_fork_review.py"
+
   # A run the gate dispatched with the workflow token starts no `workflow_run` when it ends, so the
   # gate would wait for the next sweep (#94). This job dispatches `gate-queue.yml` for the PR at
   # once; GitHub can leave a dispatched run queued with no jobs (#622), so it checks that the new
@@ -74,7 +121,7 @@ jobs:
   # It cannot fail the run: a lost wake leaves the PR to the next sweep, never the review uncounted
   # (the gate reads the `review` job, not the run).
   wake-gate:
-    needs: review
+    needs: [review, fork-review]
     if: always() && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 5

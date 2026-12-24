@@ -1,6 +1,6 @@
 # ADR-0002: A merge gate and an automatic merger
 
-- Status: Accepted; amended by ADR-0005 (the AI review gates the automatic merge)
+- Status: Accepted; amended by ADR-0005 (the AI review gates the automatic merge) and by the external PR governance policy (#642: narrow public-docs external auto-merge after internal PRs)
 - Date: 2026-10-21
 - Amends: ADR-0001 ("CI runs `make check` and nothing else")
 

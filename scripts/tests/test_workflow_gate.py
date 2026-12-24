@@ -52,15 +52,24 @@ def test_the_review_runs_only_from_main_and_never_runs_pr_code() -> None:
     triggers, jobs = _parts("opencode-review.yml")
     assert triggers == {"workflow_dispatch"}  # the gate starts it; a PR event cannot
     source = (WORKFLOWS / "opencode-review.yml").read_text(encoding="utf-8")
-    review, wake = jobs.split("\n  wake-gate:\n", 1)
+    review, rest = jobs.split("\n  fork-review:\n", 1)
+    fork, wake = rest.split("\n  wake-gate:\n", 1)
     assert "if: github.ref == 'refs/heads/main'" in review
     assert "runs-on: [self-hosted, opencode-review]" in review
+    assert "if: github.ref == 'refs/heads/main'" in fork
+    assert "runs-on: [self-hosted, opencode-review]" in fork
     assert "actions/checkout" not in source
     assert "secrets." not in source
-    for job in (review, wake):
+    for job in (review, fork, wake):
         for run in re.findall(r"(?ms)^        run: \|\n(.*?)(?=^      - |\Z)", job):
             assert "${{" not in run  # untrusted values reach the scripts only through env
-    assert "group: opencode-review-${{ github.repository }}-${{ inputs.pr }}" in source
+    assert "format('opencode-review-{0}-{1}', github.repository, inputs.pr)" in source
+    assert "format('opencode-review-{0}-fork', github.repository)" in source
+    assert "cancel-in-progress: ${{ (inputs.mode || 'opencode') != 'fork' }}" in source
+    assert "for f in ci_gate.py ci_fork_review.py; do" in fork
+    assert "statuses: write" in fork  # the fork review posts its digest-bound status
+    assert "issues: write" in fork  # and its findings comment
+    assert "actions: write" not in fork
 
 
 def _yaml_scalar(line: str) -> str:
@@ -85,9 +94,11 @@ def test_the_review_run_name_names_the_pr_head_the_gate_reads() -> None:
 def test_a_finished_review_wakes_the_gate_from_a_trusted_runner() -> None:
     """#94: a run the gate dispatched starts no `workflow_run`, so the review wakes the gate."""
     _, jobs = _parts("opencode-review.yml")
-    review, wake = jobs.split("\n  wake-gate:\n", 1)
+    review, rest = jobs.split("\n  fork-review:\n", 1)
+    fork, wake = rest.split("\n  wake-gate:\n", 1)
     assert "actions: write" not in review  # the reviewer's job never holds it
-    assert "needs: review" in wake
+    assert "needs: [review, fork-review]" in wake
+    assert "actions: write" not in fork
     assert "if: always() && github.ref == 'refs/heads/main'" in wake
     assert "runs-on: ubuntu-24.04" in wake
     assert "actions: write" in wake
@@ -233,7 +244,8 @@ def test_queue_jobs_start_only_on_runs_that_can_change_a_gate() -> None:
     auto, merge = rest.split("  merge:", 1)
     # a draft's skipped tier-1 run does not fail the gate
     conclusion = "github.event.workflow_run.conclusion"
-    assert f"""!contains(fromJSON('["success","skipped"]'), {conclusion})""" in revoke
+    assert f"""!contains(fromJSON('["success","skipped","action_required"]'), {conclusion})""" in revoke
+    assert f"""contains(fromJSON('["success","action_required"]'), {conclusion})""" in auto
     # the automatic route ignores the Gate run itself; a newer run for the same head replaces one
     assert "github.event.workflow_run.name != 'Gate'" in auto
     group = (
