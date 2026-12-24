@@ -29,7 +29,7 @@ Windows：只做其中一个平台也可以，在你能用的系统上构建并�
 
    外部贡献者的 PR 按以下规则处理：
    - 每位外部作者同时最多有 2 个打开 PR（含 draft）；超限新开的 PR 会被评论并关闭，分支保留。
-   - 修改 CI 定义文件（`.github/`、根目录 `GNUmakefile`/`makefile`/`Makefile`、`scripts/ci_*.py`、`scripts/tests/`、`scripts/__init__.py`、`conftest.py` 或根目录 pytest 配置）或
+   - 修改 CI 定义文件（`.github/`、根目录 `GNUmakefile`/`makefile`/`Makefile`、`scripts/ci_*.py`、`scripts/tests/`、`scripts/__init__.py`、`conftest.py` 或根目录/`scripts/` 下 pytest 配置）或
      `.github` workflow 树与 base 不一致的 PR 不信任其 CI 结果：不自动批准、不自动审查、不自动
      合并，转维护者人工审查。
    - 外部 PR 的 workflow run 需审批。在额度内（每 PR、每作者 7 天各 8 个 CI head），gate 核对

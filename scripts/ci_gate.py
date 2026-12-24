@@ -746,6 +746,10 @@ def is_ci_definition_path(path: str) -> bool:
             "pyproject.toml",
             "setup.cfg",
             "tox.ini",
+            "scripts/pytest.ini",
+            "scripts/pyproject.toml",
+            "scripts/setup.cfg",
+            "scripts/tox.ini",
         )
         or path.startswith(".github/")
         or path.startswith("scripts/tests/")
