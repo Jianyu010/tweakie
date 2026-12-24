@@ -21,6 +21,8 @@ from scripts.ci_gate import (
     BASE_CHANGED,
     CALL_RETRIES,
     CHANGED,
+    EXTERNAL_EXEMPT_DOCS,
+    FORK_REVIEW,
     HOLD,
     LEGACY_OVERRIDE_PENDING,
     LEGACY_OVERRIDE_SUCCESS,
@@ -103,30 +105,42 @@ class FakeGitHub(GitHub):
             "draft": False,
             "mergeable": True,
             "labels": [],
-            "head": {"sha": SHA},
-            "base": {"sha": OLD, "ref": "main"},
-            "user": {"login": "dev"},
+            "head": {
+                "sha": SHA,
+                "ref": "feature",
+                "repo": {"id": 99, "owner": {"id": 55}, "name": "fork"},
+            },
+            "base": {"sha": OLD, "ref": "main", "repo": {"id": 1}},
+            "merge_commit_sha": "c" * 40,
+            "user": {"login": "dev", "id": 42},
             "author_association": "OWNER",
             **(pull or {}),
         }
         self.paths = ["src/x/src/lib.rs"]
+        self.file_list: list[dict[str, Any]] | None = None
         self.review_list: list[dict[str, Any]] = [dict(REVIEW)]
         self.review_run_list: list[dict[str, Any]] = [dict(REVIEW_RUN)]
         self.review_job_of: dict[int, list[dict[str, Any]]] = {11: [dict(REVIEW_JOB)]}
+        self.fork_job_of: dict[int, list[dict[str, Any]]] = {}
+        self.jobs_of: dict[int, list[dict[str, Any]]] = {11: [dict(REVIEW_JOB)]}
         self.job_reads: list[int] = []
         self.forced: list[bool] = []
         self.thread_list: list[dict[str, Any]] = []
         self.comment_list: list[dict[str, Any]] = []
         self.dispatched: list[tuple[int, str]] = []
+        self.fork_dispatched: list[tuple[int, str]] = []
         self.reran: list[str] = []
         self.roles: dict[str, str] = {"maintainer": "admin", "dev": "write"}
         self.removed = 0
+        self.removed_named: list[str] = []
+        self.closed: list[int] = []
         self.comments: list[str] = []
         self.runs: list[dict[str, Any]] = list(GREEN)
         self.workflow_run_list: list[dict[str, Any]] = []
         self.workflow_run_fail = False
         self.heads = [7]
         self.posted: list[tuple[str, str, str]] = []
+        self.status_contexts: list[tuple[str, str, str, str, str | None]] = []
         self.base_changed = ""
         self.gates: dict[str, str] = {}
         self.waits: list[bool] = []
@@ -135,6 +149,16 @@ class FakeGitHub(GitHub):
         self.later: dict[str, Any] = {}
         self.later_from = 2
         self.recovers_after = 0
+        self.event_list: list[dict[str, Any]] = []
+        self.status_list: list[dict[str, Any]] = []
+        self.main = OLD
+        self.open_pull_list: list[dict[str, Any]] | None = None
+        self.recent_pr_runs: list[dict[str, Any]] = []
+        self.recent_reviews: list[dict[str, Any]] = []
+        self.approved: list[int] = []
+        self.git_commit_list: dict[str, dict[str, Any]] = {}
+        self.git_tree_list: dict[tuple[str, bool], dict[str, Any]] = {}
+        self.git_tree_fail = False
 
     def call(self, method: str, path: str, body: Any = None) -> Any:
         if path.startswith("/statuses/"):
@@ -143,10 +167,30 @@ class FakeGitHub(GitHub):
             )
         if path.endswith("/rerun"):
             self.reran.append(path)
+        if path.startswith("/actions/runs/") and "/jobs?" in path:
+            try:
+                run_id = int(path.split("/")[3])
+            except (IndexError, ValueError):
+                return {"jobs": []}
+            return {"jobs": self.jobs_of.get(run_id, [])}
         return None
 
     def files(self, number: int) -> list[str]:
-        return self.paths
+        return list(self.paths)
+
+    def pull_files(self, number: int) -> list[dict[str, Any]]:
+        if self.file_list is not None:
+            return [dict(item) for item in self.file_list]
+        return [
+            {
+                "filename": path,
+                "status": "modified",
+                "changes": 1,
+                "patch": "+changed\n",
+                "sha": f"{i + 1:040x}",
+            }
+            for i, path in enumerate(self.paths)
+        ]
 
     def reviews(self, number: int) -> list[dict[str, Any]]:
         return self.review_list
@@ -154,19 +198,38 @@ class FakeGitHub(GitHub):
     def review_runs(self, sha: str) -> list[dict[str, Any]]:
         return self.review_run_list
 
+    def review_runs_for(self, number: int, sha: str | None = None) -> list[dict[str, Any]]:
+        found = []
+        for run in self.review_run_list:
+            match = ci_gate.REVIEW_RUN_NAME.search(str(run.get("display_title") or ""))
+            if match and match.group(1) == str(number) and (
+                sha is None or match.group(2) == sha
+            ):
+                found.append(run)
+        return found
+
     def review_jobs(self, run_id: int) -> list[dict[str, Any]]:
         self.job_reads.append(run_id)
         return self.review_job_of.get(run_id, [])
 
+    def fork_review_jobs(self, run_id: int) -> list[dict[str, Any]]:
+        return self.fork_job_of.get(run_id, [])
+
     def dispatch_review(self, number: int, sha: str, force: bool = False) -> None:
         self.dispatched.append((number, sha))
         self.forced.append(force)
+
+    def dispatch_fork_review(self, number: int, sha: str) -> None:
+        self.fork_dispatched.append((number, sha))
 
     def threads(self, number: int) -> list[dict[str, Any]]:
         return self.thread_list
 
     def issue_comments(self, number: int, since: str) -> list[dict[str, Any]]:
         return self.comment_list
+
+    def issue_events(self, number: int) -> list[dict[str, Any]]:
+        return self.event_list
 
     def role(self, user: str) -> str:
         return self.roles.get(user, "read")
@@ -175,8 +238,59 @@ class FakeGitHub(GitHub):
         self.removed += 1
         self.pr["labels"] = [x for x in self.pr["labels"] if x["name"] != REVIEW_LABEL]
 
+    def remove_label_named(self, number: int, name: str) -> None:
+        self.removed_named.append(name)
+        self.pr["labels"] = [x for x in self.pr["labels"] if x["name"] != name]
+
+    def close_pull(self, number: int) -> None:
+        self.closed.append(number)
+        self.pr["state"] = "closed"
+
     def comment(self, number: int, text: str) -> None:
         self.comments.append(text)
+        self.comment_list.append({"body": text})
+
+    def commit_statuses(self, sha: str) -> list[dict[str, Any]]:
+        return self.status_list
+
+    def set_status_context(
+        self,
+        sha: str,
+        context: str,
+        state: str,
+        description: str,
+        url: str | None = None,
+    ) -> None:
+        self.status_contexts.append((sha, context, state, description, url))
+
+    def main_sha(self) -> str:
+        return self.main
+
+    def git_commit(self, sha: str) -> dict[str, Any]:
+        if sha in self.git_commit_list:
+            return self.git_commit_list[sha]
+        return {
+            "parents": [{"sha": OLD}, {"sha": SHA}],
+            "tree": {"sha": "merge-tree-sha"},
+        }
+
+    def git_tree(self, sha: str, recursive: bool = False) -> dict[str, Any]:
+        if self.git_tree_fail:
+            raise urllib.error.URLError("tree unavailable")
+        if (sha, recursive) in self.git_tree_list:
+            return self.git_tree_list[(sha, recursive)]
+        if recursive:
+            return {"tree": []}
+        return {"tree": [{"path": ".github", "type": "tree", "sha": "workflow-tree"}]}
+
+    def approve_workflow(self, run_id: int) -> None:
+        self.approved.append(run_id)
+
+    def recent_pull_request_runs(self, since: float) -> list[dict[str, Any]]:
+        return self.recent_pr_runs
+
+    def recent_review_runs(self, since: float) -> list[dict[str, Any]]:
+        return self.recent_reviews
 
     def pull(self, number: int, wait: bool = True) -> dict[str, Any]:
         self.waits.append(wait)
@@ -204,7 +318,7 @@ class FakeGitHub(GitHub):
         return self.base_changed
 
     def open_pulls(self) -> list[dict[str, Any]]:
-        return [self.pr]
+        return self.open_pull_list if self.open_pull_list is not None else [self.pr]
 
     def gate_description(self, sha: str) -> str:
         return self.gates.get(sha, "")
@@ -1160,10 +1274,11 @@ def test_a_draft_gets_no_review() -> None:
     assert gh.dispatched == []
 
 
-def test_an_outsiders_pr_gets_no_review_until_a_collaborator_adds_ai_review() -> None:
+def test_an_outsiders_pr_gets_an_automatic_fork_review_request() -> None:
     gh = FakeGitHub({"author_association": "CONTRIBUTOR"})
     gh.review_list, gh.review_run_list = [], []
-    assert _reason(gh) == f"{AUTO_PENDING}{UNTRUSTED}"
+    assert _reason(gh) == f"{AUTO_PENDING}{FORK_REVIEW}; fork review requested"
+    assert gh.fork_dispatched == [(7, SHA)]
     assert gh.dispatched == []
 
 
@@ -1308,12 +1423,12 @@ def test_other_docs_of_a_member_are_reviewed(path: str) -> None:
     assert gh.dispatched == [(7, SHA)]
 
 
-def test_an_outsiders_docs_only_pr_waits_for_ai_review() -> None:
+def test_an_outsiders_docs_only_pr_waits_without_automatic_review() -> None:
     gh = FakeGitHub({"author_association": "CONTRIBUTOR"})
     gh.review_list, gh.review_run_list = [], []
     gh.paths = ["docs/updates/2026-10-22-x.md", "docs/status/2026-10-22-x.md"]
-    assert _reason(gh) == f"{AUTO_PENDING}{UNTRUSTED}"
-    assert gh.dispatched == []
+    assert _reason(gh) == f"{AUTO_PENDING}{EXTERNAL_EXEMPT_DOCS}"
+    assert gh.dispatched == [] and gh.fork_dispatched == []
 
 
 def test_an_outsider_with_ai_review_and_a_clean_review_passes() -> None:
@@ -1473,14 +1588,14 @@ def test_new_commits_and_edits_keep_ai_review() -> None:
 
 def test_an_outsider_without_ai_review_stays_pending_with_a_clean_review() -> None:
     gh = FakeGitHub({"author_association": "CONTRIBUTOR"})
-    assert _reason(gh) == f"{AUTO_PENDING}{UNTRUSTED}"
+    assert _reason(gh) == f"{AUTO_PENDING}{FORK_REVIEW}; fork review requested"
 
 
-def test_removing_ai_review_returns_an_outsiders_pr_to_untrusted_pending() -> None:
+def test_removing_ai_review_returns_an_outsiders_pr_to_the_fork_route() -> None:
     gh = FakeGitHub({"author_association": "CONTRIBUTOR"})
     gh.gates[SHA] = f"{AUTO_PENDING}{NO_REVIEW}"  # it was pending on the review
-    assert _reason(gh) == f"{AUTO_PENDING}{UNTRUSTED}"
-    assert gh.dispatched == []
+    assert _reason(gh) == f"{AUTO_PENDING}{FORK_REVIEW}; fork review requested"
+    assert gh.dispatched == [] and gh.fork_dispatched == [(7, SHA)]
 
 
 def test_removing_ai_review_hands_back_to_auto(autos: list[int]) -> None:
@@ -1497,7 +1612,7 @@ def test_the_sweep_re_judges_a_legacy_ready_override_gate() -> None:
     gh.gates[SHA] = LEGACY_OVERRIDE_SUCCESS
     sweep(gh, REQUIRED, "run")
     assert gh.posted[-1][:2] == (SHA, "pending")
-    assert UNTRUSTED in gh.posted[-1][2]
+    assert FORK_REVIEW in gh.posted[-1][2]
     gh = FakeGitHub()
     gh.review_list, gh.review_run_list = [], []
     gh.gates[SHA] = f"{LEGACY_OVERRIDE_PENDING}the PR is a draft; mark it ready for review first"
@@ -1522,3 +1637,702 @@ def test_auto_preserves_startup_failure_without_a_check_run() -> None:
     assert gh.posted == []
     gh.workflow_run_list.append({**failed, "id": 5, "conclusion": "success"})
     assert _state(gh) == "success"
+
+
+# --- external governance ----------------------------------------------------------------------
+
+
+def _external(**extra: Any) -> FakeGitHub:
+    return FakeGitHub({"author_association": "CONTRIBUTOR", **extra})
+
+
+@pytest.mark.parametrize(
+    "path,expected",
+    [
+        (".github/workflows/ci.yml", True),
+        (".github/pull_request_template.md", True),
+        ("Makefile", True),
+        ("makefile", True),
+        ("GNUmakefile", True),
+        ("conftest.py", True),
+        ("scripts/conftest.py", True),
+        ("scripts/tests/conftest.py", True),
+        ("scripts/__init__.py", True),
+        ("pytest.ini", True),
+        ("pyproject.toml", True),
+        ("setup.cfg", True),
+        ("tox.ini", True),
+        ("scripts/pytest.ini", True),
+        ("scripts/pyproject.toml", True),
+        ("scripts/setup.cfg", True),
+        ("scripts/tox.ini", True),
+        ("src/conftest.py", False),
+        ("scripts/tests/test_ci_gate.py", True),
+        ("scripts/ci_gate.py", True),
+        ("scripts/ci_fork_review.py", True),
+        ("scripts/actual.py", False),
+        ("scripts/sub/ci_gate.py", False),
+        ("README.md", False),
+        ("scripts/tests.md", False),
+    ],
+)
+def test_ci_definition_paths_are_not_trusted_from_forks(path: str, expected: bool) -> None:
+    assert ci_gate.is_ci_definition_path(path) is expected
+
+
+def test_entry_quota_keeps_the_oldest_two_external_prs_and_closes_the_newer() -> None:
+    gh = _external(number=9, created_at="2026-10-16T00:00:00Z")
+    base = gh.pr
+    gh.open_pull_list = [
+        {**base, "number": 1, "created_at": "2026-10-01T00:00:00Z", "draft": True},
+        {**base, "number": 2, "created_at": "2026-10-02T00:00:00Z"},
+        {**base, "number": 9, "created_at": "2026-10-16T00:00:00Z"},
+    ]
+    assert ci_gate.enforce_entry_quota(gh, gh.pr, "run") is True
+    assert gh.closed == [9]
+    assert "at most 2 open pull requests" in gh.comments[0]
+    # a repeated evaluation (e.g. the close failed first) does not repeat the comment
+    ci_gate.close_external_over_quota(gh, gh.pr, "run")
+    assert len(gh.comments) == 1
+
+
+def test_entry_quota_ignores_trusted_other_author_and_closed_prs() -> None:
+    gh = _external()
+    other = {**gh.pr, "number": 8, "user": {"login": "other", "id": 43}}
+    trusted = {**gh.pr, "number": 9, "author_association": "MEMBER"}
+    closed = {**gh.pr, "number": 10, "state": "closed"}
+    gh.open_pull_list = [
+        {**gh.pr, "number": 1, "created_at": "2026-10-01T00:00:00Z"},
+        {**gh.pr, "number": 2, "created_at": "2026-10-02T00:00:00Z"},
+        other,
+        trusted,
+        closed,
+    ]
+    assert ci_gate.enforce_entry_quota(gh, gh.pr, "run") is False
+    assert gh.closed == []
+
+
+def test_the_guard_closes_an_over_quota_external_pr_on_open() -> None:
+    gh = _external(number=9, created_at="2026-10-16T00:00:00Z")
+    base = gh.pr
+    gh.open_pull_list = [
+        {**base, "number": 1, "created_at": "2026-10-01T00:00:00Z"},
+        {**base, "number": 2, "created_at": "2026-10-02T00:00:00Z"},
+        gh.pr,
+    ]
+    event = _event("opened")
+    event["pull_request"]["author_association"] = "CONTRIBUTOR"
+    event["pull_request"]["number"] = 9
+    guard(gh, event, REQUIRED, "run")
+    assert gh.closed == [9]
+    assert gh.posted[0][1] == "pending"
+
+
+def test_an_external_ci_definition_change_is_never_trusted() -> None:
+    gh = _external()
+    gh.file_list = [
+        {
+            "filename": ".github/workflows/ci.yml",
+            "status": "modified",
+            "changes": 1,
+            "patch": "+x\n",
+            "sha": "1" * 40,
+        }
+    ]
+    files = gh.pull_files(7)
+    assert ci_gate.external_ci_definition_problem(gh, gh.pr, files).startswith(
+        ci_gate.CI_DEFINITION_PROBLEM
+    )
+    # the normal file list with matching workflow trees is accepted
+    assert ci_gate.external_ci_definition_problem(gh, gh.pr, FakeGitHub().pull_files(7)) == ""
+
+
+def test_a_differing_workflow_tree_or_merge_parent_is_distrusted() -> None:
+    gh = _external()
+    files = gh.pull_files(7)
+    merge = "c" * 40
+    gh.git_commit_list[merge] = {
+        "parents": [{"sha": OLD}, {"sha": SHA}],
+        "tree": {"sha": "merge-tree-sha"},
+    }
+    gh.git_tree_list[("merge-tree-sha", False)] = {
+        "tree": [{"path": ".github", "type": "tree", "sha": "other-tree"}]
+    }
+    assert "workflow tree differs from base" in ci_gate.external_ci_definition_problem(
+        gh, gh.pr, files
+    )
+    gh.git_commit_list[merge] = {
+        "parents": [{"sha": OLD}],
+        "tree": {"sha": "merge-tree-sha"},
+    }
+    pending = ci_gate.external_ci_definition_problem(gh, gh.pr, files)
+    assert "merge parents changed" in pending
+    assert not pending.startswith(ci_gate.CI_DEFINITION_PROBLEM)
+    missing = {**gh.pr, "merge_commit_sha": None}
+    assert ci_gate.external_ci_definition_problem(gh, missing, files) == (
+        ci_gate.CI_DEFINITION_PENDING
+    )
+    # a stale branch whose own .github differs from base but never touched it merges base's tree
+    gh.git_commit_list[merge] = {
+        "parents": [{"sha": OLD}, {"sha": SHA}],
+        "tree": {"sha": "merge-tree-sha"},
+    }
+    gh.git_tree_list[("merge-tree-sha", False)] = {
+        "tree": [{"path": ".github", "type": "tree", "sha": "workflow-tree"}]
+    }
+    gh.git_tree_list[(SHA, False)] = {
+        "tree": [{"path": ".github", "type": "tree", "sha": "old-tree"}]
+    }
+    assert ci_gate.external_ci_definition_problem(gh, gh.pr, files) == ""
+
+
+def test_an_external_ci_definition_change_comments_once_and_keeps_the_gate_pending() -> None:
+    gh = _external()
+    gh.file_list = [
+        {
+            "filename": ".github/workflows/ci.yml",
+            "status": "modified",
+            "changes": 1,
+            "patch": "+x\n",
+            "sha": "1" * 40,
+        }
+    ]
+    auto(gh, 7, REQUIRED, "run")
+    auto(gh, 7, REQUIRED, "run")
+    assert gh.posted[-1][1] == "pending"
+    assert ci_gate.CI_DEFINITION_PROBLEM in gh.posted[-1][2]
+    assert sum("needs maintainer review" in c for c in gh.comments) == 1
+    assert gh.fork_dispatched == []
+    assert gh.approved == []
+
+
+def test_a_missing_merge_commit_keeps_the_gate_pending_without_the_distrust_comment() -> None:
+    gh = _external(merge_commit_sha=None)
+    auto(gh, 7, REQUIRED, "run")
+    assert gh.posted[-1][1] == "pending"
+    assert ci_gate.CI_DEFINITION_PENDING in gh.posted[-1][2]
+    assert gh.comments == []
+    assert gh.approved == []
+
+
+def _wf_run(number: int, **extra: Any) -> dict[str, Any]:
+    return {
+        "id": 21,
+        "event": "pull_request",
+        "path": ".github/workflows/ci.yml",
+        "head_sha": SHA,
+        "head_branch": "feature",
+        "head_repository": {"id": 99},
+        "repository": {"full_name": "o/r"},
+        "created_at": "2026-10-15T01:00:00Z",
+        "pull_requests": [{"number": number}],
+        "status": "completed",
+        "conclusion": "action_required",
+        "run_attempt": 1,
+        **extra,
+    }
+
+
+class _AttemptFake(FakeGitHub):
+    def __init__(self, pull: dict[str, Any] | None = None) -> None:
+        super().__init__(pull)
+        self.attempt1: dict[int, dict[str, Any]] = {}
+
+    def call(self, method: str, path: str, body: Any = None) -> Any:
+        if "/attempts/1" in path:
+            return self.attempt1.get(int(path.split("/")[3]), {})
+        return super().call(method, path, body)
+
+
+def test_exact_head_tier1_runs_are_approved_once_within_budget() -> None:
+    gh = _AttemptFake({"author_association": "CONTRIBUTOR"})
+    gh.workflow_run_list = [
+        _wf_run(7),
+        _wf_run(7, id=22, path=".github/workflows/other.yml"),
+        _wf_run(7, id=23, head_branch="other"),
+        _wf_run(7, id=24, head_sha=OLD),
+        _wf_run(7, id=25, event="push"),
+        _wf_run(8),
+        _wf_run(7, id=26, created_at="2026-10-14T00:00:00Z"),
+        _wf_run(7, id=27, path=".github/workflows/hygiene.yml", status="completed", conclusion="success"),
+    ]
+    assert ci_gate.approve_external_workflows(gh, gh.pr, gh.pull_files(7)) == ""
+    assert gh.approved == [21]
+
+
+def test_an_action_required_attempt_two_is_approved_after_its_first_attempt() -> None:
+    gh = _AttemptFake({"author_association": "CONTRIBUTOR"})
+    gh.workflow_run_list = [_wf_run(7, run_attempt=2)]
+    gh.attempt1[21] = {
+        "conclusion": "action_required",
+        "run_attempt": 1,
+        "id": 21,
+        "workflow_id": None,
+        "event": "pull_request",
+        "head_sha": SHA,
+    }
+    assert ci_gate.approve_external_workflows(gh, gh.pr, gh.pull_files(7)) == ""
+    assert gh.approved == [21]
+    gh.attempt1[21] = {**gh.attempt1[21], "head_sha": OLD}
+    gh.approved.clear()
+    assert ci_gate.approve_external_workflows(gh, gh.pr, gh.pull_files(7)) == ""
+    assert gh.approved == []
+
+
+def test_ci_head_budgets_block_only_new_heads_past_the_limit() -> None:
+    gh = _AttemptFake({"author_association": "CONTRIBUTOR"})
+    now = 1_800_000_000
+    runs = [
+        {
+            "head_repository": {"id": 99, "owner": {"id": 55}},
+            "head_branch": "feature",
+            "head_sha": f"{i:040x}",
+            "actor": {"id": 55},
+            "repository": {"id": 1},
+        }
+        for i in range(1, 9)
+    ]
+    gh.recent_pr_runs = runs
+    assert "PR reached its 7-day CI head budget" in ci_gate.ci_budget_problem(
+        gh, gh.pr, now
+    )
+    # the current head is one of the eight counted heads: approving it again is allowed
+    runs[-1]["head_sha"] = SHA
+    assert ci_gate.ci_budget_problem(gh, gh.pr, now) == ""
+    # seven other heads on the branch leave room for one new head
+    gh.recent_pr_runs = runs[:-1]
+    assert ci_gate.ci_budget_problem(gh, gh.pr, now) == ""
+
+
+def test_ci_head_budgets_cover_author_and_global_limits() -> None:
+    gh = _AttemptFake({"author_association": "CONTRIBUTOR"})
+    now = 1_800_000_000
+    author_runs = [
+        {
+            "head_repository": {"id": 88, "owner": {"id": 42}},
+            "head_branch": "other",
+            "head_sha": f"{i:040x}",
+            "actor": {"id": 42},
+            "repository": {"id": 1},
+        }
+        for i in range(1, 9)
+    ]
+    gh.recent_pr_runs = author_runs
+    assert "the author reached the 7-day CI head budget" in ci_gate.ci_budget_problem(
+        gh, gh.pr, now
+    )
+    # an org-owned fork with the author as the pusher still charges the author
+    gh.recent_pr_runs = [
+        {
+            **run,
+            "head_repository": {"id": 88, "owner": {"id": 999}},
+            "actor": {"id": 42},
+        }
+        for run in author_runs
+    ]
+    assert "the author reached the 7-day CI head budget" in ci_gate.ci_budget_problem(
+        gh, gh.pr, now
+    )
+    gh.recent_pr_runs = [
+        {
+            "head_repository": {"id": 100 + i, "owner": {"id": 500 + i}},
+            "head_branch": "b",
+            "head_sha": f"{i:040x}",
+            "actor": {"id": 900 + i},
+            "repository": {"id": 1},
+        }
+        for i in range(1, 41)
+    ]
+    assert "global external 7-day CI head budget" in ci_gate.ci_budget_problem(
+        gh, gh.pr, now
+    )
+    gh.recent_pr_runs.pop()
+    assert ci_gate.ci_budget_problem(gh, gh.pr, now) == ""
+    assert gh.approved == []
+
+
+def test_an_approval_problem_keeps_the_gate_pending_without_fork_dispatch() -> None:
+    gh = _external()
+    gh.main = "z" * 40  # base is no longer current main
+    gh.workflow_run_list = [_wf_run(7)]
+    auto(gh, 7, REQUIRED, "run")
+    assert gh.fork_dispatched == []
+    assert gh.posted[-1][1] == "pending"
+    assert "base is not current main" in gh.posted[-1][2]
+
+
+def test_a_historical_base_change_does_not_block_runs_created_after_it() -> None:
+    gh = _AttemptFake({"author_association": "CONTRIBUTOR"})
+    gh.workflow_run_list = [_wf_run(7, created_at="2026-10-15T02:00:00Z")]
+    gh.event_list = [
+        {"event": "base_ref_changed", "created_at": "2026-10-15T01:00:00Z"}
+    ]
+    assert ci_gate.approve_external_workflows(gh, gh.pr, gh.pull_files(7)) == ""
+    assert gh.approved == [21]
+    # a run created before the base change is not approved (and posts no approval note)
+    gh.approved.clear()
+    gh.workflow_run_list = [_wf_run(7, created_at="2026-10-15T00:30:00Z")]
+    assert ci_gate.approve_external_workflows(gh, gh.pr, gh.pull_files(7)) == ""
+    assert gh.approved == []
+
+
+def test_the_ci_budget_is_only_consulted_when_a_run_needs_approval() -> None:
+    gh = _AttemptFake({"author_association": "CONTRIBUTOR"})
+    now = 1_800_000_000
+    gh.recent_pr_runs = [
+        {
+            "head_repository": {"id": 100 + i, "owner": {"id": 500 + i}},
+            "head_branch": "b",
+            "head_sha": f"{i:040x}",
+            "actor": {"id": 900 + i},
+            "repository": {"id": 1},
+        }
+        for i in range(1, 41)
+    ]
+    # no action_required run: nothing is approved, so the budget is irrelevant
+    assert ci_gate.approve_external_workflows(gh, gh.pr, gh.pull_files(7), now) == ""
+    gh.workflow_run_list = [_wf_run(7)]
+    note = ci_gate.approve_external_workflows(gh, gh.pr, gh.pull_files(7), now)
+    assert "global external 7-day CI head budget" in note
+    assert gh.approved == []
+
+
+def test_unapproved_runs_do_not_count_and_a_counted_head_is_not_revoked() -> None:
+    gh = _AttemptFake({"author_association": "CONTRIBUTOR"})
+    now = 1_800_000_000
+    runs = [
+        {
+            "head_repository": {"id": 88, "owner": {"id": 42}},
+            "head_branch": "other",
+            "head_sha": f"{i:040x}",
+            "actor": {"id": 42},
+            "repository": {"id": 1},
+            "conclusion": "action_required",
+            "status": "completed",
+        }
+        for i in range(1, 9)
+    ]
+    gh.recent_pr_runs = runs
+    assert ci_gate.ci_budget_problem(gh, gh.pr, now) == ""
+    # eight executed heads plus the current head (manually approved past the limit): allowed
+    counted = [{**run, "conclusion": "success"} for run in runs]
+    counted.append(
+        {
+            **runs[0],
+            "head_sha": SHA,
+            "head_repository": {"id": 99, "owner": {"id": 42}},
+            "conclusion": "success",
+        }
+    )
+    gh.recent_pr_runs = counted
+    assert ci_gate.ci_budget_problem(gh, gh.pr, now) == ""
+    # a different new head is still refused while those eight are counted
+    gh.pr["head"]["sha"] = "f" * 40
+    assert "7-day CI head budget" in ci_gate.ci_budget_problem(gh, gh.pr, now)
+
+
+def test_fork_review_is_dispatched_for_an_eligible_pr() -> None:
+    gh = _external()
+    gh.review_run_list = []
+    note = ci_gate.request_fork_review(gh, gh.pr, gh.pull_files(7), sweeping=False)
+    assert note == "fork review requested"
+    assert gh.fork_dispatched == [(7, SHA)]
+
+
+def test_a_completed_internal_review_run_does_not_count_as_a_fork_attempt() -> None:
+    gh = _external()
+    gh.review_run_list = [dict(REVIEW_RUN)]
+    gh.jobs_of[11] = [dict(REVIEW_JOB)]  # only the internal review job
+    note = ci_gate.request_fork_review(gh, gh.pr, gh.pull_files(7), sweeping=False)
+    assert note == "fork review requested"
+    assert gh.fork_dispatched == [(7, SHA)]
+    # the skipped fork-review job of an internal run is not a fork attempt either
+    gh.fork_dispatched.clear()
+    gh.jobs_of[11] = [
+        dict(REVIEW_JOB),
+        {"name": "fork-review", "status": "completed", "conclusion": "skipped"},
+    ]
+    note = ci_gate.request_fork_review(gh, gh.pr, gh.pull_files(7), sweeping=False)
+    assert note == "fork review requested"
+    assert gh.fork_dispatched == [(7, SHA)]
+
+
+def test_a_fork_review_run_s_skipped_review_job_is_not_an_internal_run() -> None:
+    gh = _external()
+    gh.review_run_list = [dict(REVIEW_RUN)]
+    gh.jobs_of[11] = [
+        {"name": "review", "status": "completed", "conclusion": "skipped"},
+        {"name": "fork-review", "status": "completed", "conclusion": "success"},
+    ]
+    assert ci_gate._internal_review_runs(gh, gh.pr, SHA) == []
+
+
+def test_a_busy_or_budgeted_fork_review_is_not_dispatched() -> None:
+    gh = _external()
+    gh.review_run_list = []
+    gh.recent_reviews = [{"id": 77, "status": "in_progress"}]
+    gh.fork_job_of[77] = [{"status": "queued"}]
+    note = ci_gate.request_fork_review(gh, gh.pr, gh.pull_files(7), sweeping=False)
+    assert note == "the external review slot is busy"
+    assert gh.fork_dispatched == []
+    gh.recent_reviews = [
+        {"display_title": f"Fork review of #7 at {SHA}", "status": "completed"}
+        for _ in range(ci_gate.EXTERNAL_REVIEW_RUNS)
+    ]
+    note = ci_gate.request_fork_review(gh, gh.pr, gh.pull_files(7), sweeping=False)
+    assert "7-day AI review budget" in note
+    assert gh.fork_dispatched == []
+
+
+class _PullMap(FakeGitHub):
+    def __init__(self, pulls: dict[int, dict[str, Any]]) -> None:
+        super().__init__()
+        self.pull_map = pulls
+
+    def pull(self, number: int, wait: bool = True) -> dict[str, Any]:
+        return self.pull_map[number]
+
+
+def _untrusted(number: int, author: int) -> dict[str, Any]:
+    return {
+        "number": number,
+        "user": {"login": f"dev{author}", "id": author},
+        "author_association": "CONTRIBUTOR",
+    }
+
+
+def test_review_budgets_cover_per_author_and_global_limits() -> None:
+    now = 1_800_000_000
+    pr = _untrusted(100, 42)
+    author_pulls = {100: pr, 8: _untrusted(8, 42)}
+    gh = _PullMap(author_pulls)
+    gh.recent_reviews = [
+        {"display_title": f"Fork review of #8 at {SHA}"} for _ in range(8)
+    ]
+    assert "the author reached the 7-day AI review budget" in ci_gate.review_budget_problem(
+        gh, pr, now
+    )
+    pulls = {100: pr, **{n: _untrusted(n, 1000 + n) for n in range(1, 21)}}
+    gh = _PullMap(pulls)
+    gh.recent_reviews = [
+        {"display_title": f"Fork review of #{n} at {SHA}"} for n in range(1, 21)
+    ]
+    assert "global external 7-day AI review budget" in ci_gate.review_budget_problem(
+        gh, pr, now
+    )
+    gh.recent_reviews.pop()
+    assert ci_gate.review_budget_problem(gh, pr, now) == ""
+    gh.recent_reviews = [
+        {"display_title": f"OpenCode review of #{n} at {SHA}"} for n in range(1, 21)
+    ]
+    assert ci_gate.review_budget_problem(gh, pr, now) == ""
+
+
+def test_a_failed_fork_review_run_is_retried_only_by_the_sweep_up_to_three_attempts() -> None:
+    gh = _external()
+    gh.review_run_list = [
+        dict(
+            REVIEW_RUN,
+            status="completed",
+            conclusion="failure",
+            run_attempt=1,
+            updated_at="2026-10-20T04:06:00Z",
+        )
+    ]
+    gh.jobs_of[11] = [{"name": "fork-review", "status": "completed", "conclusion": "failure"}]
+    now = ci_gate._epoch("2026-10-20T04:20:00Z")
+    assert ci_gate.request_fork_review(gh, gh.pr, gh.pull_files(7), False, now) == ""
+    note = ci_gate.request_fork_review(gh, gh.pr, gh.pull_files(7), True, now)
+    assert note == "review re-run (2/3)"
+    assert gh.reran == ["/actions/runs/11/rerun"]
+    gh.reran.clear()
+    for conclusion in ("cancelled", "startup_failure"):
+        gh.review_run_list[0].update(run_attempt=1, conclusion=conclusion)
+        gh.reran.clear()
+        assert (
+            ci_gate.request_fork_review(gh, gh.pr, gh.pull_files(7), True, now)
+            == "review re-run (2/3)"
+        )
+        assert gh.reran == ["/actions/runs/11/rerun"]
+    gh.review_run_list[0]["run_attempt"] = ci_gate.REVIEW_RERUNS
+    gh.reran.clear()
+    assert ci_gate.request_fork_review(gh, gh.pr, gh.pull_files(7), True, now) == ""
+    assert gh.reran == []
+    assert gh.fork_dispatched == []
+
+
+def _fork_status(gh: FakeGitHub, run_id: int = 11, attempt: int = 3, **extra: Any) -> dict[str, Any]:
+    files = gh.pull_files(7)
+    return {
+        "context": ci_gate.FORK_REVIEW_CONTEXT.format(7),
+        "creator": {"login": REVIEW_AUTHOR},
+        "state": "success",
+        "description": ci_gate.fork_review_digest(gh.pr, files, run_id, attempt),
+        "target_url": f"https://github.com/o/r/actions/runs/{run_id}",
+        "created_at": "2026-10-20T04:02:00Z",
+        **extra,
+    }
+
+
+def test_a_clean_fork_review_status_must_bind_scope_head_base_and_job_time() -> None:
+    gh = _external()
+    gh.review_run_list = [
+        dict(
+            REVIEW_RUN,
+            run_attempt=3,
+            event="workflow_dispatch",
+            head_branch="main",
+            path=REVIEW_WORKFLOW,
+        )
+    ]
+    gh.fork_job_of[11] = [
+        {
+            "name": "fork-review",
+            "conclusion": "success",
+            "started_at": "2026-10-20T04:01:00Z",
+            "completed_at": "2026-10-20T04:05:30Z",
+        }
+    ]
+    files = gh.pull_files(7)
+    gh.status_list = [_fork_status(gh)]
+    assert ci_gate.fork_review_problems(gh, gh.pr, files) == []
+    for change in (
+        {"creator": {"login": "someone"}},
+        {"state": "pending"},
+        {"target_url": "https://github.com/o/r/actions/runs/99"},
+        {"created_at": "2026-10-20T04:00:59Z"},
+        {"description": ci_gate.fork_review_digest(gh.pr, files, 11, 2)},
+    ):
+        gh.status_list = [_fork_status(gh, **change)]
+        assert ci_gate.fork_review_problems(gh, gh.pr, files) == [ci_gate.FORK_REVIEW_INVALID]
+    gh.status_list = [_fork_status(gh)]
+    gh.fork_job_of[11][0]["conclusion"] = "failure"
+    assert ci_gate.fork_review_problems(gh, gh.pr, files) == [ci_gate.FORK_REVIEW_INVALID]
+    gh.fork_job_of[11][0]["conclusion"] = "success"
+    # the run may still be in progress (wake-gate re-judges from inside it): the succeeded job counts
+    gh.review_run_list[0]["status"] = "in_progress"
+    gh.review_run_list[0]["conclusion"] = None
+    assert ci_gate.fork_review_problems(gh, gh.pr, files) == []
+    gh.review_run_list[0]["status"] = "completed"
+    gh.review_run_list[0]["conclusion"] = "success"
+    gh.review_run_list[0]["head_branch"] = "feature"
+    assert ci_gate.fork_review_problems(gh, gh.pr, files) == [ci_gate.FORK_REVIEW_INVALID]
+
+
+def test_the_sweep_judges_a_waiting_external_pr_and_closes_an_over_quota_draft() -> None:
+    gh = _external()
+    gh.open_pull_list = [gh.pr]
+    gh.gates[SHA] = WAITING
+    sweep(gh, REQUIRED, "run", budget_s=120)
+    assert gh.fork_dispatched == [(7, SHA)]
+
+    gh = _external(number=3, created_at="2026-10-16T00:00:00Z")
+    base = gh.pr
+    gh.open_pull_list = [
+        {**base, "number": 1, "created_at": "2026-10-01T00:00:00Z", "draft": True},
+        {**base, "number": 2, "created_at": "2026-10-02T00:00:00Z"},
+        {**base, "number": 3, "created_at": "2026-10-16T00:00:00Z"},
+    ]
+    sweep(gh, REQUIRED, "run", budget_s=120)
+    assert gh.closed == [3]
+
+
+def _docs_status(gh: FakeGitHub, actor: str = "maintainer", number: int = 7) -> dict[str, Any]:
+    return {
+        "context": ci_gate.DOCS_SCOPE_CONTEXT.format(number),
+        "creator": {"login": REVIEW_AUTHOR},
+        "state": "success",
+        "description": ci_gate.docs_scope_digest(gh.pr, gh.pull_files(number), actor),
+        "created_at": "2026-10-20T04:00:00Z",
+    }
+
+
+def test_the_docs_scope_confirmation_binds_actor_head_and_file_set() -> None:
+    gh = _external(labels=[{"name": ci_gate.DOCS_LABEL}])
+    files = gh.pull_files(7)
+    gh.event_list = [
+        {
+            "event": "labeled",
+            "id": 1,
+            "created_at": "2026-10-20T04:00:00Z",
+            "label": {"name": ci_gate.DOCS_LABEL},
+            "actor": {"login": "maintainer"},
+        }
+    ]
+    gh.status_list = [_docs_status(gh)]
+    assert ci_gate.docs_scope_problems(gh, gh.pr, files) == []
+    # a different actor or file set does not match the recorded digest
+    assert ci_gate.docs_scope_problems(gh, gh.pr, files + [{"filename": "README.md"}])
+    # added by a non-collaborator
+    gh.event_list[0]["actor"] = {"login": "random"}
+    gh.status_list = [_docs_status(gh, actor="random")]
+    assert ci_gate.docs_scope_problems(gh, gh.pr, files) == [
+        "scope confirmation was not made by a collaborator"
+    ]
+
+
+@pytest.mark.parametrize(
+    "event_name,label",
+    [
+        ("synchronize", None),
+        ("base_ref_changed", None),
+        ("reopened", None),
+        ("head_ref_force_pushed", None),
+        ("unlabeled", ci_gate.DOCS_LABEL),
+    ],
+)
+def test_a_later_push_base_change_or_label_removal_makes_scope_stale(
+    event_name: str, label: str | None
+) -> None:
+    gh = _external(labels=[{"name": ci_gate.DOCS_LABEL}])
+    files = gh.pull_files(7)
+    gh.event_list = [
+        {
+            "event": "labeled",
+            "id": 1,
+            "created_at": "2026-10-20T04:00:00Z",
+            "label": {"name": ci_gate.DOCS_LABEL},
+            "actor": {"login": "maintainer"},
+        },
+        {
+            "event": event_name,
+            "id": 2,
+            "created_at": "2026-10-20T05:00:00Z",
+            **({"label": {"name": label}} if label else {}),
+        },
+    ]
+    gh.status_list = [_docs_status(gh)]
+    problems = ci_gate.docs_scope_problems(gh, gh.pr, files)
+    assert problems and (
+        problems[0] == "scope confirmation label was removed"
+        or problems[0].startswith("scope confirmation is stale after")
+    )
+
+
+def test_the_docs_scope_label_event_records_the_digest_and_rejects_outsiders() -> None:
+    gh = _external()
+    event = _event("labeled", ci_gate.DOCS_LABEL)
+    event["sender"] = {"login": "maintainer"}
+    guard(gh, event, REQUIRED, "run")
+    assert gh.status_contexts[0][0] == SHA
+    assert gh.status_contexts[0][1] == ci_gate.DOCS_SCOPE_CONTEXT.format(7)
+    assert gh.status_contexts[0][2] == "success"
+    assert gh.status_contexts[0][3] == ci_gate.docs_scope_digest(
+        gh.pr, gh.pull_files(7), "maintainer"
+    )
+    # a label added by a non-collaborator is removed and not recorded
+    gh = _external()
+    event["sender"] = {"login": "random"}
+    guard(gh, event, REQUIRED, "run")
+    assert gh.removed_named == [ci_gate.DOCS_LABEL]
+    assert gh.status_contexts == []
+    assert "only a collaborator" in gh.comments[0]
+
+
+def test_the_docs_scope_label_is_ignored_for_trusted_authors() -> None:
+    gh = FakeGitHub()
+    event = _event("labeled", ci_gate.DOCS_LABEL)
+    event["sender"] = {"login": "maintainer"}
+    guard(gh, event, REQUIRED, "run")
+    assert gh.removed_named == []
+    assert gh.status_contexts == []

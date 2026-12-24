@@ -449,3 +449,324 @@ def test_workflow_without_a_check_blocks_both_merge_reads(
     apply(gh, steps, "run", required=REQUIRED, checks=reader)
     assert gh.writes == []
     assert facts(gh, REQUIRED, reader)[0].gate == "pending"
+
+
+# --- narrow external docs route ---------------------------------------------------------------
+
+from scripts.ci_gate import (  # noqa: E402
+    DOCS_LABEL,
+    FORK_REVIEW,
+    REVIEW_AUTHOR,
+    REVIEW_WORKFLOW,
+    docs_scope_digest,
+    fork_review_digest,
+)
+
+DOC_SHA = "a" * 40
+DOC_BASE = "b" * 40
+DOC_MERGE = "c" * 40
+
+
+def _docs_pull(number: int) -> Pull:
+    return Pull(
+        number,
+        _sha(number),
+        frozenset(),
+        False,
+        "success",
+        trusted=False,
+        docs_eligible=True,
+    )
+
+
+def test_internal_merges_go_before_external_docs_and_docs_steps_carry_the_flag() -> None:
+    steps = plan([_docs_pull(1), _pull(9), _pull(3, trusted=False)])
+    assert _actions(steps) == [("merge", 9), ("merge", 1)]
+    assert [step.docs for step in steps] == [False, True]
+
+
+class DocsFake(GitHub):
+    def __init__(self) -> None:
+        super().__init__("o/r", "t")
+        self.pr: dict[str, Any] = {
+            "number": 5,
+            "state": "open",
+            "draft": False,
+            "mergeable": True,
+            "labels": [{"name": DOCS_LABEL}],
+            "head": {
+                "sha": DOC_SHA,
+                "ref": "patch",
+                "repo": {"id": 77, "owner": {"id": 55}},
+            },
+            "base": {"sha": DOC_BASE, "ref": "main"},
+            "merge_commit_sha": DOC_MERGE,
+            "user": {"login": "dev", "id": 42},
+            "author_association": "CONTRIBUTOR",
+            "body": "Closes #123",
+        }
+        self.files: list[dict[str, Any]] = [
+            {
+                "filename": "README.md",
+                "status": "modified",
+                "changes": 1,
+                "patch": "+x\n",
+                "sha": "2" * 40,
+            }
+        ]
+        self.events: list[dict[str, Any]] = [
+            {
+                "event": "labeled",
+                "id": 1,
+                "created_at": "2026-10-20T04:00:00Z",
+                "label": {"name": DOCS_LABEL},
+                "actor": {"login": "maintainer"},
+            }
+        ]
+        self.roles = {"maintainer": "admin", "dev": "write"}
+        self.main = DOC_BASE
+        self.heads = [5]
+        self.statuses: list[dict[str, Any]] = [
+            {
+                "context": "Docs scope #5",
+                "creator": {"login": REVIEW_AUTHOR},
+                "state": "success",
+                "description": docs_scope_digest(self.pr, self.files, "maintainer"),
+                "created_at": "2026-10-20T04:00:00Z",
+            },
+            {
+                "context": "Fork review #5",
+                "creator": {"login": REVIEW_AUTHOR},
+                "state": "success",
+                "description": fork_review_digest(self.pr, self.files, 11, 1),
+                "target_url": "https://github.com/o/r/actions/runs/11",
+                "created_at": "2026-10-20T04:02:00Z",
+            },
+        ]
+        self.review_run_list = [
+            {
+                "id": 11,
+                "display_title": f"OpenCode review of #5 at {DOC_SHA}",
+                "event": "workflow_dispatch",
+                "head_branch": "main",
+                "path": REVIEW_WORKFLOW,
+                "status": "completed",
+                "conclusion": "success",
+                "run_attempt": 1,
+            }
+        ]
+        self.fork_job = {
+            "name": "fork-review",
+            "conclusion": "success",
+            "started_at": "2026-10-20T04:01:00Z",
+            "completed_at": "2026-10-20T04:05:30Z",
+        }
+
+    def call(self, method: str, path: str, body: Any = None) -> Any:
+        if method == "GET" and path.startswith("/pulls/"):
+            return {**self.pr, "mergeable": True}
+        if method == "GET" and path.startswith("/commits/") and "/status?" in path:
+            return {"statuses": [{"context": "merge-gate", "state": "success"}]}
+        if method == "GET" and "/actions/runs/" in path and "/jobs?" in path:
+            return {"jobs": [self.fork_job]}
+        raise AssertionError(f"unexpected {method} {path}")
+
+    def pull(self, number: int, wait: bool = True) -> dict[str, Any]:
+        return dict(self.pr)
+
+    def pull_files(self, number: int) -> list[dict[str, Any]]:
+        return [dict(item) for item in self.files]
+
+    def commit_statuses(self, sha: str) -> list[dict[str, Any]]:
+        return self.statuses
+
+    def issue_events(self, number: int) -> list[dict[str, Any]]:
+        return self.events
+
+    def role(self, user: str) -> str:
+        return self.roles.get(user, "read")
+
+    def main_sha(self) -> str:
+        return self.main
+
+    def open_pulls_with_head(self, sha: str) -> list[int]:
+        return self.heads
+
+    def git_commit(self, sha: str) -> dict[str, Any]:
+        return {
+            "parents": [{"sha": DOC_BASE}, {"sha": DOC_SHA}],
+            "tree": {"sha": "merge-tree"},
+        }
+
+    def git_tree(self, sha: str, recursive: bool = False) -> dict[str, Any]:
+        if not recursive:
+            return {"tree": [{"path": ".github", "type": "tree", "sha": "wt"}]}
+        if sha == "merge-tree":
+            return {
+                "tree": [
+                    {"path": ".github", "type": "tree", "sha": "wt"},
+                    {"path": "README.md", "type": "blob", "mode": "100644", "sha": "2" * 40},
+                ]
+            }
+        if sha == DOC_BASE:
+            return {
+                "tree": [
+                    {"path": ".github", "type": "tree", "sha": "wt"},
+                    {"path": "README.md", "type": "blob", "mode": "100644", "sha": "1" * 40},
+                ]
+            }
+        return {"tree": []}
+
+    def review_runs_for(self, number: int, sha: str | None = None) -> list[dict[str, Any]]:
+        return self.review_run_list
+
+    def fork_review_jobs(self, run_id: int) -> list[dict[str, Any]]:
+        return [self.fork_job]
+
+    def check_runs(self, sha: str) -> list[dict[str, Any]]:
+        return [
+            {"name": "check", "status": "completed", "conclusion": "success", "started_at": "1"},
+            {"name": "hygiene", "status": "completed", "conclusion": "success", "started_at": "1"},
+        ]
+
+    def workflow_runs(self, sha: str) -> list[dict[str, Any]]:
+        return []
+
+
+def _docs_problem(gh: DocsFake) -> str:
+    return ci_merge.external_docs_problems(gh, gh.pr, gh.files)
+
+
+def test_a_valid_narrow_docs_pr_is_eligible_for_auto_merge() -> None:
+    assert _docs_problem(DocsFake()) == ""
+
+
+class _StatusDenied(DocsFake):
+    """The merger token cannot read commit statuses; the reader client can."""
+
+    def commit_statuses(self, sha: str) -> list[dict[str, Any]]:
+        raise AssertionError("the merger client must not read commit statuses")
+
+
+def test_docs_eligibility_reads_statuses_with_the_reader_client() -> None:
+    gh = _StatusDenied()
+    statuses = DocsFake()
+    assert ci_merge.external_docs_problems(gh, gh.pr, gh.files, statuses=statuses) == ""
+
+
+def test_a_trusted_pr_is_not_on_the_external_docs_route() -> None:
+    gh = DocsFake()
+    gh.pr["author_association"] = "OWNER"
+    assert _docs_problem(gh) == "not an external PR"
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("no_label", f"no `{DOCS_LABEL}`"),
+        ("no_issue", "no linked issue"),
+        ("not_whitelisted", "outside the narrow docs whitelist"),
+        ("too_many_changes", "not 1-200 changed lines"),
+        ("removed_file", "outside the narrow docs whitelist"),
+        ("renamed_file", "outside the narrow docs whitelist"),
+        ("too_many_files", "not 1-6 changed files"),
+        ("draft", "the PR is a draft"),
+        ("closed", "the PR is not open"),
+        ("hold", f"`{HOLD}`"),
+        ("not_mergeable", "does not report the PR mergeable"),
+        ("wrong_base", "the base is not `main`"),
+        ("main_moved", "base is not current main"),
+        ("shared_head", "head is shared"),
+        ("bad_scope_actor", "not made by a collaborator"),
+        ("docs_digest_mismatch", "scope confirmation summary does not match"),
+        ("no_fork_status", FORK_REVIEW),
+        ("blob_differs", "blob differs from the reviewed file"),
+        ("tree_extra", "changes more than the reviewed regular files"),
+    ],
+)
+def test_the_narrow_docs_route_refuses_every_unmet_condition(case: str, expected: str) -> None:
+    gh = DocsFake()
+    if case == "no_label":
+        gh.pr["labels"] = []
+    elif case == "no_issue":
+        gh.pr["body"] = ""
+    elif case == "not_whitelisted":
+        gh.files[0]["filename"] = "src/main.rs"
+    elif case == "too_many_changes":
+        gh.files[0]["changes"] = 201
+        gh.files[0]["patch"] = "+x\n" * 201
+    elif case == "removed_file":
+        gh.files[0]["status"] = "removed"
+    elif case == "renamed_file":
+        gh.files[0]["previous_filename"] = "OLD.md"
+    elif case == "too_many_files":
+        gh.files = [dict(gh.files[0]) for _ in range(7)]
+    elif case == "draft":
+        gh.pr["draft"] = True
+    elif case == "closed":
+        gh.pr["state"] = "closed"
+    elif case == "hold":
+        gh.pr["labels"] = [{"name": DOCS_LABEL}, {"name": HOLD}]
+    elif case == "not_mergeable":
+        gh.pr["mergeable"] = False
+    elif case == "wrong_base":
+        gh.pr["base"]["ref"] = "dev"
+    elif case == "main_moved":
+        gh.main = "z" * 40
+    elif case == "shared_head":
+        gh.heads = [5, 6]
+    elif case == "bad_scope_actor":
+        gh.events[0]["actor"] = {"login": "random"}
+    elif case == "docs_digest_mismatch":
+        gh.statuses[0]["description"] = "0" * 64
+    elif case == "no_fork_status":
+        gh.statuses = gh.statuses[:1]
+    elif case == "blob_differs":
+        gh.files[0]["sha"] = "3" * 40
+    elif case == "tree_extra":
+        gh.git_tree = lambda sha, recursive=False: {
+            "tree": [
+                {"path": ".github", "type": "tree", "sha": "wt"},
+                {"path": "README.md", "type": "blob", "mode": "100644", "sha": "2" * 40},
+                {"path": "other.txt", "type": "blob", "mode": "100644", "sha": "4" * 40},
+            ]
+        } if recursive and sha == "merge-tree" else {"tree": [{"path": ".github", "type": "tree", "sha": "wt"}]}
+    assert expected in _docs_problem(gh)
+
+
+def test_a_docs_merge_rechecks_every_fact_before_merging() -> None:
+    gh = DocsFake()
+    assert (
+        ci_merge.still_mergeable(
+            gh, 5, DOC_SHA, required=REQUIRED, checks=gh, docs=True
+        )
+        is None
+    )
+    gh.main = "z" * 40
+    assert (
+        ci_merge.still_mergeable(
+            gh, 5, DOC_SHA, required=REQUIRED, checks=gh, docs=True
+        )
+        == "base is not current main"
+    )
+
+
+def test_a_docs_recheck_error_never_stops_or_fails_internal_merges(monkeypatch) -> None:
+    gh = FakeGitHub([_api_pull(1), _api_pull(2)])
+
+    def recheck(gh_: GitHub, number: int, sha: str, **kwargs: Any) -> str | None:
+        if kwargs.get("docs"):
+            raise RuntimeError("boom")
+        return None
+
+    monkeypatch.setattr(ci_merge, "still_mergeable", recheck)
+    apply(
+        gh,
+        [
+            Step("merge", 1, _sha(1), "internal"),
+            Step("merge", 2, _sha(2), "external docs", docs=True),
+        ],
+        "run",
+    )
+    merged = [path for method, path, _ in gh.writes if path.endswith("/merge")]
+    assert merged == ["/pulls/1/merge"]

@@ -1,6 +1,6 @@
 # ADR-0015: The `ai-review` label replaces the `ready` override; external PRs are merged by a person
 
-- Status: Proposed
+- Status: Proposed; amended by the external PR governance policy (#642: automatic fork review within scope and the narrow public-docs auto-merge route; manual `ai-review` remains the collaborator override)
 - Date: 2026-12-18
 - Amends: [ADR-0005](0005-ai-review-gate.md) decisions 3 and 5;
   [ADR-0014](0014-gate-docs-exemption-trust.md) (outsider wording)

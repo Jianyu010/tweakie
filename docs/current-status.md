@@ -111,8 +111,16 @@ Updated 2026-12-18. This page is mutable current guidance, not a history log.
   ([ADR-0005](adr/0005-ai-review-gate.md)), the automatic merger
   ([ADR-0002](adr/0002-merge-gate-and-merger.md)), and the auto-label bot on hp-laptop's
   `tweakie-merge` runner (local model gateway).
-  There is no review-override label: a collaborator's `ai-review` label starts the AI review of an
-  outsider's PR, and the merger leaves outsider PRs to a person ([ADR-0015](adr/0015-collaborator-ai-review-label.md), #615).
+  There is no review-override label: a collaborator's `ai-review` label forces the internal AI
+  review of an outsider's PR. External PRs are governed by the external-PR policy (#642): at most
+  2 open PRs per author (drafts included), CI-definition/workflow-tree checks, budgeted automatic
+  workflow approval (8 heads per PR/author per 7 days, 40 globally), automatic strict-JSON fork
+  review within scope (1-25 files, <=1000 changed lines, <45KB request; 8 review runs per
+  PR/author per 7 days, 20 globally, one external slot) posting a digest-bound `Fork review #<pr>`
+  status, and a narrow public-docs auto-merge route gated by a collaborator's `pr/docs-approved`
+  scope label and pre-merge rechecking after internal PRs. Other outsider PRs are merged by a
+  person ([ADR-0015](adr/0015-collaborator-ai-review-label.md), #615) and the internal flow is
+  unchanged.
 - **Owner-approved self-evolving documentation governance** (#211): concise static [AGENTS.md](../AGENTS.md)
   / `CLAUDE.md`, [docs/README.md](README.md), `docs/protocols/`, `docs/procedures/`, `docs/lessons/`,
   and unified history in [docs/UPDATES.md](UPDATES.md) + `docs/updates/`.
